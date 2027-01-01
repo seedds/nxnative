@@ -10,8 +10,11 @@
   0xbc-byte name records (NUL-terminated name at +0x2c). Each entry's compressed blocks have magic 33 AA FB 57 99 FA 04 10, u16 version 1, u8 type (4 Mermaid, 6 Leviathan), u16 0x8000,
   u16 0x8000, u16 chunk count, {u16 raw size, u16 stored size} per chunk, then per chunk u32 checksum and stored bytes; equal sizes are stored, the others are Oodle. The decoded material
   templates hold NVN control sections (+0x20 its length, 0x880) each followed directly by its code area (length at control +0x704).
-· Version 27 (Assassin's Creed III Remastered): the Scimitar chained tables, with the first table pointer at data header +0x24, 20-byte index rows {u64 offset, u64 ID, u32 full size},
-  and 0xc0-byte name records. The blocks use the same version 1 u16 chunk sizes with type 0 (LZO1X). Material templates contain complete BNSH files.
+· Version 27 (Assassin's Creed III Remastered and The Rebel Collection): the Scimitar chained tables, with the first table pointer at data header +0x24, 20-byte index rows {u64 offset, u64 ID, u32 full size},
+  and 0xc0-byte name records. Type 0 (LZO1X) blocks have a u16 chunk count and either u16 (block v1) or u32 (block v2) sizes. Material templates contain complete BNSH files.
+· Version 42 (Anvil, Assassin's Creed Shadows, Switch 2): 'scimitar\\0', u32 42, u64 data header offset; the data header holds u32 count at +0 and u64 first index header at +0x1c; each chained
+  index header {u32 count, u64 index table offset, u64 next or -1} points at 24-byte rows {u64 offset, u64 file ID, u32 size, u32 type ID}. Entries use the same Oodle container blocks as v28;
+  entries with type ID 0x7af98a66 (in *_nvn.forge) hold 'NVN2' single-stage shader records (shader_split.py anvil_nvn2_shaders).
 Used by shader_split.py (forge_jobs, forge_shaders)."""
 import ctypes
 import ctypes.util
@@ -23,10 +26,13 @@ import sys
 MAGIC, BLOCK = b'scimitar\0', bytes.fromhex('33aafb5799fa0410')
 SCIMITAR_LZO_VERSION = 27
 SCIMITAR_VERSIONS = frozenset((25, SCIMITAR_LZO_VERSION, 31))
-ANVIL_VERSIONS = frozenset((28,))
+ANVIL_V42_VERSION = 42
+ANVIL_V42_SHADER_TYPE = 0x7af98a66
+ANVIL_VERSIONS = frozenset((28, ANVIL_V42_VERSION))
 KNOWN_VERSIONS = SCIMITAR_VERSIONS | ANVIL_VERSIONS
 OODLE = {4: 'Mermaid', 6: 'Leviathan'}   # v25/v31 block types: Oodle compressors (stored chunks in either)
 LZO = {0: 'LZO1X'}
+CHUNK_V1, CHUNK_V2 = struct.Struct('<HH'), struct.Struct('<II')
 NAME_REC, NAME_AT = 0xbc, 0x2c
 ENTRY_HEAD = 0x1b8   # v25/v31 entry FILEDATA header, which the index's size leaves out
 CTL_MAGIC, GFX_MAGIC, CS_MAGIC = bytes.fromhex('34127698'), bytes.fromhex('78563412'), bytes.fromhex('79563412')
@@ -46,6 +52,7 @@ def entries(d, what='forge'):
     """A .forge file's entries in index order:
     · versions 25 / 27 / 31: [(offset, full entry size, name)]
     · version 28: [(offset, size, file ID)]
+    · version 42: [(offset, size, file ID, type ID)]
     Raises ValueError on any unknown version or out-of-bounds table/entry."""
     ver = version(d, what)
     if len(d) < 0x15: raise ValueError(f'{what}: the header runs past the end')
@@ -73,19 +80,27 @@ def entries(d, what='forge'):
         if len(out) != count: raise ValueError(f'{what}: {len(out)} entries in the tables, the header counts {count}')
         return out
     if ver in ANVIL_VERSIONS:
+        v42 = ver == ANVIL_V42_VERSION
+        hdr_off, ih_size, row_size = (0x1c, 0x14, 24) if v42 else (0x24, 0x18, 20)
         hdr = struct.unpack_from('<Q', d, 13)[0]
-        if not 0x15 <= hdr <= len(d) - 0x2c: raise ValueError(f'{what}: the data header at {hdr:#x} is outside the file')
-        count, ih = struct.unpack_from('<I', d, hdr)[0], struct.unpack_from('<Q', d, hdr + 0x24)[0]
+        if not 0x15 <= hdr <= len(d) - hdr_off - 8: raise ValueError(f'{what}: the data header at {hdr:#x} is outside the file')
+        count, ih = struct.unpack_from('<I', d, hdr)[0], struct.unpack_from('<Q', d, hdr + hdr_off)[0]
         out, seen = [], set()
         while ih != 0xffffffffffffffff:
-            if ih in seen or not 0 <= ih <= len(d) - 0x18: raise ValueError(f'{what}: index header {ih:#x} is outside the file or chained twice')
+            if ih in seen or not 0 <= ih <= len(d) - ih_size: raise ValueError(f'{what}: index header {ih:#x} is outside the file or chained twice')
             seen.add(ih)
-            cnt, _, tab, nxt = struct.unpack_from('<IIQQ', d, ih)
-            if not (0 <= tab and tab + 20 * cnt <= len(d)): raise ValueError(f'{what}: index table at {tab:#x} runs past the end')
+            if v42: cnt, tab, nxt = struct.unpack_from('<IQQ', d, ih)
+            else: cnt, _, tab, nxt = struct.unpack_from('<IIQQ', d, ih)
+            if not (0 <= tab and tab + row_size * cnt <= len(d)): raise ValueError(f'{what}: index table at {tab:#x} runs past the end')
             for i in range(cnt):
-                off, fid, size = struct.unpack_from('<QQI', d, tab + 20 * i)
-                if not (0 <= off and size <= len(d) - off): raise ValueError(f'{what}: entry {len(out)} ({off:#x}, {size:#x} bytes) is outside the file')
-                out.append((off, size, fid))
+                if v42:
+                    off, fid, size, tid = struct.unpack_from('<QQII', d, tab + 24 * i)
+                    if not (0 <= off and size <= len(d) - off): raise ValueError(f'{what}: entry {len(out)} ({off:#x}, {size:#x} bytes) is outside the file')
+                    out.append((off, size, fid, tid))
+                else:
+                    off, fid, size = struct.unpack_from('<QQI', d, tab + 20 * i)
+                    if not (0 <= off and size <= len(d) - off): raise ValueError(f'{what}: entry {len(out)} ({off:#x}, {size:#x} bytes) is outside the file')
+                    out.append((off, size, fid))
             ih = nxt
         if len(out) != count: raise ValueError(f'{what}: the index tables list {len(out)} files, the data header {count}')
         return out
@@ -99,13 +114,18 @@ def blocks(d, off, size, what='entry', version=31):
     p, end, out = off, off + size, []
     while (p := d.find(BLOCK, p, end)) >= 0:
         if p + 17 > end: raise ValueError(f'{what}: a block header at {p - off:#x} runs past the entry')
-        ver, typ, _, _, n = struct.unpack_from('<HBHHH', d, p + 8)
-        if ver != 1 or typ not in types: raise ValueError(f'{what}: a block at {p - off:#x} of version {ver}, type {typ} (known: version 1, types {sorted(types)})')
-        q = p + 17 + 4 * n
+        ver, typ, chunk_size, n = struct.unpack_from('<HBIH', d, p + 8)
+        if ver == 1: sizes = CHUNK_V1
+        elif ver == 2 and version == SCIMITAR_LZO_VERSION: sizes = CHUNK_V2
+        else: raise ValueError(f'{what}: unsupported block version {ver} at {p - off:#x} in forge version {version}')
+        if typ not in types: raise ValueError(f'{what}: unsupported compression type {typ} at {p - off:#x} (known: {sorted(types)})')
+        q = p + 17 + sizes.size * n
         if q > end: raise ValueError(f'{what}: the chunk table of the block at {p - off:#x} runs past the entry')
         chunks = []
         for i in range(n):
-            raw, stored = struct.unpack_from('<HH', d, p + 17 + 4 * i)
+            raw, stored = sizes.unpack_from(d, p + 17 + sizes.size * i)
+            # Rogue's v2 header has 0x80040000 at +11 for 256 KiB chunks. Bound the LZO output before allocating it.
+            if ver == 2 and raw > (chunk_size & 0x7fffffff): raise ValueError(f'{what}: chunk {i} exceeds the block chunk size at {p - off:#x}')
             if q + 4 + stored > end: raise ValueError(f'{what}: chunk {i} of the block at {p - off:#x} runs past the entry')
             chunks.append((raw, stored, q + 4)); q += 4 + stored
         out.append((typ, chunks)); p = q

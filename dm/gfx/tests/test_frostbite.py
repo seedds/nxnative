@@ -1,10 +1,13 @@
 """frostbite.py on a synthetic Frostbite RomFS: layout.toc's install chunks, a superbundle toc whose one bundle has a CompiledBytecode resource and a texture, the bundle manifest in a cas file,
 the item's blocks (stored and through a decoder) and the VNVN record's code area and control section."""
+import ntpath
+import os
 from pathlib import Path
 import struct
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 import frostbite as fb
@@ -37,8 +40,8 @@ def block(data, codec=0, stored=None):   # an item block: stored bytes as they a
     return struct.pack('>IBBH', len(data), codec, 0x70 | len(s) >> 16, len(s) & 0xffff) + s
 
 
-def vnvn(code, ctl):   # a CompiledBytecode resource: a 0x20-byte header, then the VNVN record (version 9, one register mapping in the first list)
-    head = b'VNVN' + struct.pack('<IHHI', 0, 9, 0, 0) + b'\0' + struct.pack('<H', 1) + bytes(4) + struct.pack('<HHHH', 0, 0, 0, 0)
+def vnvn(code, ctl, magic=b'VNVN', version=9):   # one register mapping in the first list
+    head = magic + struct.pack('<IHHI', 0, version, 0, 0) + b'\0' + struct.pack('<H', 1) + bytes(4) + struct.pack('<HHHH', 0, 0, 0, 0)
     co = len(head) + 24; ko = co + len(code)
     rec = head + struct.pack('<4IQ', co, len(code), ko, len(ctl), 0) + code + ctl
     return bytes([5, 0, 8, 0]) + bytes(0x1c) + rec
@@ -88,8 +91,34 @@ class FrostbiteTests(unittest.TestCase):
         res = fb.resources(self.root, fb.COMPILED_BYTECODE)
         self.assertEqual(list(res.values()), [(len(self.shader), 'shaders/bytecode/0001')])
         (cas, off, stored), = res
-        self.assertTrue(cas.endswith('installpackage_00/cas_01.cas'))
+        self.assertEqual(Path(cas).parts[-2:], ('installpackage_00', 'cas_01.cas'))
         self.assertEqual((off, stored), (len(self.man), len(self.items[0])))
+
+    def test_external_superbundle(self):
+        root = Path(self.root)
+        chunks = dbo_obj('installChunks', [dbo_obj(None, [dbo_str('name', 'first')]),
+                                           dbo_obj(None, [dbo_str('name', 'second')])], kind=1)
+        (root / 'Data/layout.toc').write_bytes(toc_file(dbo_obj(None, [dbo_obj('installManifest', [chunks])])))
+        # One big-endian resource in a Patch file of chunk 1. The manifest itself lives in test.sb.
+        body = struct.pack('>8I', fb.BUNDLE_MAGIC, 1, 0, 1, 0, 88, 0, 0) + bytes(20)
+        body += struct.pack('>3I', 0, 42, fb.COMPILED_BYTECODE) + bytes(24) + b'example\0'
+        man = struct.pack('>I', len(body)) + body
+        p = 32 + len(man)
+        sb = struct.pack('>8I', 32, len(man), p + 12, 1, p, p, p, 0) + man
+        sb += struct.pack('>4BII', 0, 1, 1, 2, 123, 30) + bytes([1])
+        (root / 'Data/NX/test.sb').write_bytes(bytes(4) + sb)
+        toc = struct.pack('>24I', 0, 0x60, 1, *([0] * 21)) + struct.pack('>IIQ', 0, len(sb), 4)
+        (root / 'Data/NX/test.toc').write_bytes(toc_file(toc))
+        self.assertEqual(fb.resources(self.root, fb.COMPILED_BYTECODE),
+                         {(str(root / 'Patch/NX/second/cas_02.cas'), 123, 30): (42, 'example')})
+
+    def test_patch_table_references_base_cas_on_same_platform(self):
+        root = Path(self.root)
+        (root / 'Data/NX').rename(root / 'Data/Sprout')
+        (root / 'Patch/Sprout').mkdir(parents=True)
+        (root / 'Data/Sprout/test.toc').rename(root / 'Patch/Sprout/test.toc')
+        (cas, _, _), = fb.resources(self.root, fb.COMPILED_BYTECODE)
+        self.assertEqual(Path(cas), root / 'Data/Sprout/superbundlelayout/installpackage_00/cas_01.cas')
 
     def test_read_and_nvn_shader(self):
         (cas, off, stored), (size, _) = next(iter(fb.resources(self.root, fb.COMPILED_BYTECODE).items()))
@@ -98,13 +127,51 @@ class FrostbiteTests(unittest.TestCase):
         self.assertEqual(b, self.shader)
         self.assertEqual(fb.nvn_shader(b), (self.code, self.ctl))
 
-    def test_decoded_blocks(self):   # codec 0x19 goes to the decoder with the block's raw size
+    def test_nvn2_record(self):
+        code = bytes(0x200)
+        ctl = bytearray(0xe0)
+        struct.pack_into('<II', ctl, 0, 0x98761234, 0xc9)
+        struct.pack_into('<I', ctl, 0x44, len(code))
+        shader = vnvn(code, ctl, b'2NVN', 28)
+        self.assertEqual(fb.nvn_shader(shader), (code, ctl))
+        with self.assertRaisesRegex(ValueError, '2NVN record'): fb.nvn_shader(shader[:-1])
+
+    def test_decoded_blocks(self):
         data = b'0123456789' * 10
-        d = block(data[:60], 0x19, b'A' * 7) + block(data[60:])
-        seen = []
-        def decode(comp, n): seen.append((comp, n)); return data[:n]
-        self.assertEqual(fb.read(d, 0, len(d), len(data), decode), data)
-        self.assertEqual(seen, [(b'A' * 7, 60)])
+        for codec in (0x15, 0x19):
+            d = block(data[:60], codec, b'A' * 7) + block(data[60:])
+            seen = []
+            def decode(comp, n): seen.append((comp, n)); return data[:n]
+            self.assertEqual(fb.read(d, 0, len(d), len(data), decode), data)
+            self.assertEqual(seen, [(b'A' * 7, 60)])
+
+    def test_cas_path_and_frostbite_jobs_use_native_separators(self):
+        class _WinOS:
+            sep = '\\'
+            path = ntpath
+            def __getattr__(self, name): return getattr(os, name)
+
+        win_os = _WinOS()
+        cid = bytes([0, 0]) + struct.pack('>IH', CHUNK, 1)
+        with patch.object(fb, 'os', win_os):
+            cas = fb.cas_path('C:\\RomFS\\', 'NX', cid, {CHUNK: 'superbundlelayout/installpackage_00'})
+        self.assertEqual(cas, r'C:\RomFS\Data\NX\superbundlelayout\installpackage_00\cas_01.cas')
+
+        with patch.dict(os.environ, {'DM_GAME': '0100C49025D3E000'}):
+            import shader_split as ss
+        files = [
+            (r'C:\RomFS\Data\layout.toc', 'Data/layout.toc'),
+            (cas, 'Data/NX/superbundlelayout/installpackage_00/cas_01.cas'),
+        ]
+        res = {(cas, 16, 32): (64, 'shaders/bytecode/0001')}
+        with patch.object(ss._eng, 'os', win_os), \
+             patch.object(fb, 'is_frostbite', return_value=True) as is_fb, \
+             patch.object(fb, 'resources', return_value=res):
+            jobs, taken = ss.frostbite_jobs(files, parts=1)
+        is_fb.assert_called_once_with('C:\\RomFS\\')
+        self.assertEqual(jobs, [(cas, 'Data/NX/superbundlelayout/installpackage_00/cas_01.cas',
+                                 (ss.FB_CAS, ((16, 32, 64, 'shaders/bytecode/0001'),)))])
+        self.assertEqual(taken, {r'C:\RomFS\Data\layout.toc', cas})
 
     def test_damaged_items(self):
         d = block(b'abc')

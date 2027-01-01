@@ -7,8 +7,28 @@
 #include "../hle_sf.c"
 #include "../hle_irs.c"
 #include "../hle_hid_sv.c"
+#include "../hle_bt_sv.c"
 
 static int checks, fails, events, write_preps;
+static int test_sdk_major = 16;
+static uintptr_t test_guest_lo, test_guest_hi, test_mod_addr;
+static uint64_t test_resolve_in, test_resolve_size, test_resolve_out;
+static int test_resolve_calls, test_resolve_rc;
+int dm_sdk_major(void) { return test_sdk_major; }
+int dm_guest_as_contains(uintptr_t a) { return test_guest_lo && a >= test_guest_lo && a < test_guest_hi; }
+int dm_guest_as_resolve_36(uint64_t a36, uint64_t size, uint64_t *out) {
+    test_resolve_calls++;
+    test_resolve_in = a36;
+    test_resolve_size = size;
+    if (test_resolve_rc < 0) { if (out) *out = 0; return -1; }
+    if (test_resolve_rc > 0) { if (out) *out = test_resolve_out; return 1; }
+    if (out) *out = a36;
+    return 0;
+}
+module_t *module_of(const void *p) {
+    static module_t fake_mod;
+    return test_mod_addr && (uintptr_t)p == test_mod_addr ? &fake_mod : NULL;
+}
 #define CHECK(c, msg) do { checks++; if (!(c)) { fails++; fprintf(stderr, "FAIL: %s (line %d)\n", msg, __LINE__); } } while (0)
 uint32_t hle_new_event(uint32_t *write_end) { events++; if (write_end) *write_end = 0x2000 + events; return 0x1000 + events; }
 static const hle_readonly_shmem *shared;
@@ -287,6 +307,49 @@ static void hid_service_checks(uint32_t *m) {
     CHECK(request(hid, m, 100) == RES_OK && m[6] == 0xf601u, "hid rejects unimplemented commands");
     h_sf_Close(hid);
 }
+
+static void bt_service_checks(uint32_t *m) {
+    uint32_t bt = 0, btm = 0, unserved = 0;
+    CHECK(h_sf_Connect(&bt, "bt") == RES_OK && bt, "bt has a direct service session");
+    CHECK(h_sf_Connect(&btm, "btm:u") == RES_OK && btm, "btm:u has a direct service session");
+    CHECK(h_sf_Connect(&unserved, "btm:sys") == 0xe15u && h_sf_Connect(&unserved, "btdrv") == 0xe15u,
+          "other bluetooth service names remain unserved");
+    if (bt) {
+        int ev_before = events;
+        CHECK(request(bt, m, 9) == RES_OK && m[6] == RES_OK, "bt RegisterBleEvent succeeds");
+        CHECK((m[1] >> 31) && m[2] == 2 && m[3] == (uint32_t)(0x1000 + ev_before + 1),
+              "bt RegisterBleEvent returns one copied event handle");
+        CHECK(request(bt, m, 0) == RES_OK && m[6] == 0xf601u, "bt rejects unimplemented commands");
+        h_sf_Close(bt);
+    }
+    if (!btm) return;
+
+    CHECK(request(btm, m, 0) == RES_OK && m[6] == RES_OK, "btm:u GetCore succeeds");
+    CHECK((m[1] >> 31) && m[2] == (1u << 5) && m[3] >= SF_H0, "btm:u GetCore returns one moved IBtmUserCore session");
+    uint32_t core = m[3];
+    CHECK(request(btm, m, 99) == RES_OK && m[6] == 0xf601u, "btm:u rejects unimplemented commands");
+    h_sf_Close(btm);
+
+    const unsigned ev_cmds[] = {0, 17, 21, 26, 33};
+    int ev_before = events;
+    for (size_t i = 0; i < sizeof ev_cmds / sizeof *ev_cmds; ++i) {
+        CHECK(request(core, m, ev_cmds[i]) == RES_OK && m[6] == RES_OK, "btm:uc acquires BLE event");
+        CHECK((m[1] >> 31) && m[2] == 2 && m[3] == (uint32_t)(0x1000 + ev_before + (int)i + 1),
+              "btm:uc returns one copied event handle");
+        CHECK((m[8] & 0xffu) == 1, "btm:uc sets acquired bool to true");
+    }
+    const unsigned ok_cmds[] = {4, 7, 9, 36, 37};
+    for (size_t i = 0; i < sizeof ok_cmds / sizeof *ok_cmds; ++i)
+        CHECK(request(core, m, ok_cmds[i]) == RES_OK && m[6] == RES_OK && !(m[1] >> 31), "btm:uc stop/register succeeds offline");
+    const unsigned zero_cmds[] = {5, 10, 20};
+    for (size_t i = 0; i < sizeof zero_cmds / sizeof *zero_cmds; ++i)
+        CHECK(request(core, m, zero_cmds[i]) == RES_OK && m[6] == RES_OK && (m[8] & 0xffu) == 0, "btm:uc list query reports zero entries");
+    const unsigned fail_cmds[] = {1, 2, 3, 6, 8, 18, 19};
+    for (size_t i = 0; i < sizeof fail_cmds / sizeof *fail_cmds; ++i)
+        CHECK(request(core, m, fail_cmds[i]) == RES_OK && m[6] == RES_FAIL, "btm:uc active radio command fails offline");
+    CHECK(request(core, m, 34) == RES_OK && m[6] == 0xf601u, "btm:uc rejects unimplemented post-connect commands");
+    h_sf_Close(core);
+}
 // The same on a domain session as the SDK's notif:a client sends it: the process ID in a special header when pid, one B descriptor (the buffer buf) when buf, the domain header for
 // object 1 at the first 16-byte boundary after them, then "SFCI"
 static Result domain_request(uint32_t h, uint32_t *m, unsigned cmd, int pid, void *buf, uint32_t size) {
@@ -398,6 +461,7 @@ int main(void) {
     CHECK(request(dup, m, 5) == RES_OK && m[6] == 0x7c4u, "the duplicate answers as the camera");
     CHECK(request(dup, m, 4) == RES_OK && m[6] == RES_OK, "finalizing the camera library: success");
     h_sf_Close(dup); h_sf_Close(cam); h_sf_Close(h);
+    bt_service_checks(m);
 
     // Shared ownership across duplicate handles (closing in both orders), per-slot domain flags, and concurrent close during an in-flight request
     {
@@ -453,6 +517,88 @@ int main(void) {
               "in-flight request completes reply after handle closed and slot was reused");
         CHECK(s3.closes == 1 && s3.alive == 0 && s3.calls == 1, "destructor runs exactly once when last in-flight request finishes");
         h_sf_Close(reused);
+    }
+    // SDK 0 36-bit HIPC buffer descriptors: restore bits 36+ only on SDK 0 when unique, keep non-colliding
+    // module/guest-AS/host-stack pointers untouched, and reject ambiguous resolutions fail-closed.
+    {
+        uint64_t trunc = 0x123456000ull, restored = 0x7123456000ull, out = 0;
+        uint32_t lo = (uint32_t)trunc, mid4 = (uint32_t)(trunc >> 32 & 0xf);
+
+        // SDK 16 never calls the 36-bit resolver.
+        test_sdk_major = 16; test_resolve_calls = 0; test_resolve_rc = 1; test_resolve_out = restored;
+        CHECK(sf_desc_addr(lo, mid4, 0, 0x400, &out) == 0 && out == trunc && test_resolve_calls == 0,
+              "SDK 16 leaves low 36-bit descriptor address untouched");
+
+        // SDK 0 resolves a unique truncated guest address and forwards the buffer size.
+        test_sdk_major = 0; test_resolve_calls = 0; test_resolve_rc = 1; test_resolve_out = restored;
+        test_guest_lo = test_guest_hi = test_mod_addr = 0;
+        CHECK(sf_desc_addr(lo, mid4, 0, 0x400, &out) == 0 && out == restored && test_resolve_calls == 1 &&
+              test_resolve_in == trunc && test_resolve_size == 0x400,
+              "SDK 0 restores bits 36+ for a truncated guest descriptor");
+
+        // SDK 0 leaves descriptors with non-zero high bits untouched.
+        test_resolve_calls = 0;
+        CHECK(sf_desc_addr(lo, mid4, 7, 0x400, &out) == 0 && out == restored && test_resolve_calls == 0,
+              "SDK 0 keeps full address when hi bits are set");
+
+        // SDK 0 keeps loaded module, low guest-AS, and host-stack pointers when no higher guest candidate collides.
+        test_mod_addr = (uintptr_t)trunc; test_resolve_calls = 0; test_resolve_rc = 0;
+        CHECK(sf_desc_addr(lo, mid4, 0, 0x400, &out) == 0 && out == trunc && test_resolve_calls == 1,
+              "SDK 0 keeps non-colliding loaded module address untouched");
+        // Colliding loaded module vs backed guest address above 2^36 is rejected as ambiguous.
+        test_resolve_rc = 1; test_resolve_out = restored;
+        CHECK(sf_desc_addr(lo, mid4, 0, 0x400, &out) == -1 && out == 0,
+              "SDK 0 rejects module address colliding with backed guest address");
+        test_mod_addr = 0;
+
+        test_guest_lo = (uintptr_t)trunc; test_guest_hi = (uintptr_t)trunc + 0x10000;
+        test_resolve_rc = 1; test_resolve_out = trunc;
+        CHECK(sf_desc_addr(lo, mid4, 0, 0x400, &out) == 0 && out == trunc,
+              "SDK 0 keeps unique low address already inside guest AS");
+        test_resolve_rc = 1; test_resolve_out = restored;
+        CHECK(sf_desc_addr(lo, mid4, 0, 0x400, &out) == -1 && out == 0,
+              "SDK 0 rejects low guest-AS address colliding with higher backed guest address");
+        test_guest_lo = test_guest_hi = 0;
+
+        // Use an address on the real Darwin thread stack (under ASan detect_stack_use_after_return, locals move to the fake stack).
+        uintptr_t sp_top = (uintptr_t)pthread_get_stackaddr_np(pthread_self()), sp_sz = pthread_get_stacksize_np(pthread_self());
+        uint64_t stack_addr = sp_top - (sp_sz >= 0x2000 ? 0x1000 : sp_sz / 2);
+        test_resolve_calls = 0; test_resolve_rc = 0;
+        CHECK(sf_desc_addr((uint32_t)stack_addr, (uint32_t)(stack_addr >> 32 & 0xf), (uint32_t)(stack_addr >> 36), 64, &out) == 0 && out == stack_addr,
+              "SDK 0 keeps non-colliding calling host-thread stack address untouched");
+        if ((stack_addr >> 36) == 0) {
+            test_resolve_rc = 1; test_resolve_out = stack_addr | (UINT64_C(7) << 36);
+            CHECK(sf_desc_addr((uint32_t)stack_addr, (uint32_t)(stack_addr >> 32 & 0xf), 0, 64, &out) == -1 && out == 0,
+                  "SDK 0 rejects host-stack address colliding with backed guest address");
+        }
+
+        // Ambiguous guest resolution (-1) fails sf_desc_addr and aborts sf_send_sync_request before invoking the handler.
+        test_resolve_rc = -1; test_resolve_out = 0;
+        CHECK(sf_desc_addr(lo, mid4, 0, 0x400, &out) == -1 && out == 0,
+              "SDK 0 rejects ambiguous guest resolution");
+        count_svc amb = { .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER, .alive = 1 };
+        uint32_t amb_h = sf_session("amb", count_answer, &amb, count_close);
+        uint32_t amsg[0x40];
+        memset(amsg, 0, sizeof amsg);
+        amsg[0] = 4u | (1u << 16);   // type 4, 1 X descriptor
+        amsg[1] = 8u;
+        amsg[2] = (0x40u << 16) | (mid4 << 12);
+        amsg[3] = lo;
+        amsg[4] = 0x49434653u; amsg[6] = 1u;
+        CHECK(h_sf_Send(amb_h, amsg, sizeof amsg) == 0xe401u && amb.calls == 0,
+              "SDK 0 SendSyncRequest rejects ambiguous X descriptor without calling service");
+        memset(amsg, 0, sizeof amsg);
+        amsg[0] = 4u | (1u << 20);   // type 4, 1 A descriptor
+        amsg[1] = 8u;
+        amsg[2] = 0x40u;
+        amsg[3] = lo;
+        amsg[4] = mid4 << 28;
+        amsg[8] = 0x49434653u; amsg[10] = 1u;
+        CHECK(h_sf_Send(amb_h, amsg, sizeof amsg) == 0xe401u && amb.calls == 0,
+              "SDK 0 SendSyncRequest rejects ambiguous A descriptor without calling service");
+        h_sf_Close(amb_h);
+
+        test_sdk_major = 16; test_resolve_rc = 0; test_resolve_out = 0;
     }
     printf("t_sf: %d checks, %d failed\n", checks, fails);
     return fails != 0;

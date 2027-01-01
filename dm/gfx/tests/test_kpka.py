@@ -1,4 +1,4 @@
-"""RE Engine PAKs (KPKA) and SDF shader definitions, without game data: Monster Hunter Rise's layouts, Kunitsu-Gami's (0x110-byte entries at +0x10), PRAGMATA's (block table, 0x110-byte entries at +0x18) and Resident Evil 4's (0x60-byte stage record headers)."""
+"""RE Engine PAKs (KPKA) and SDF shader definitions, without game data: Monster Hunter Rise's layouts, Kunitsu-Gami's (0x110-byte entries at +0x10), PRAGMATA's (block table, 0x110-byte entries at +0x18), Resident Evil 4's (0x60-byte stage record headers) and Street Fighter 6's (0x108-byte entries at +0x10 with 0x58-byte stage record headers)."""
 from pathlib import Path
 import re
 import struct
@@ -19,16 +19,19 @@ def nvn2(stage_byte, sph_type):
     return bytes(ctl), code
 
 
-def sdf(layout, stages):
-    """One SDF entry with stages {slot: (ctl, code)} in layout 0 (Monster Hunter Rise), 1 (Kunitsu-Gami), 2 (PRAGMATA) or 3 (Resident Evil 4)"""
+def sdf(layout, stages, count=1):
+    """SDF with count entries, each holding stages {slot: (ctl, code)}, in layout 0 (Monster Hunter Rise), 1 (Kunitsu-Gami), 2 (PRAGMATA), 3 (Resident Evil 4) or 4 (Street Fighter 6)"""
     base, size, lens, at = kpka.SDF_LAYOUTS[layout]
-    head = b'SDF\0' + struct.pack('<HH', 1, 1) + bytes(base - 8)
-    body, offs, o = b'', [0] * 6, base + size
-    for slot, (ctl, code) in stages.items():
-        rec = bytes(lens) + struct.pack('<II', len(ctl), len(code)) + bytes(at - lens - 8) + ctl + code
-        offs[slot] = o + len(body); body += rec
-    entry = bytearray(size); struct.pack_into('<6Q', entry, 0x10, *offs)
-    return head + bytes(entry) + body
+    head = b'SDF\0' + struct.pack('<HH', 1, count) + bytes(base - 8)
+    body, entries, o = b'', bytearray(), base + size * count
+    for _ in range(count):
+        offs = [0] * 6
+        for slot, (ctl, code) in stages.items():
+            rec = bytes(lens) + struct.pack('<II', len(ctl), len(code)) + bytes(at - lens - 8) + ctl + code
+            offs[slot] = o + len(body); body += rec
+        entry = bytearray(size); struct.pack_into('<6Q', entry, 0x10, *offs)
+        entries += entry
+    return head + bytes(entries) + body
 
 
 class SdfTests(unittest.TestCase):
@@ -40,6 +43,7 @@ class SdfTests(unittest.TestCase):
                 self.assertEqual([(st, c, k) for _, st, c, k in got], [('vs', *vs), ('ps', *ps)])
                 self.assertEqual(kpka.sdf_layout(sdf(layout, {0: vs}), 1, 'x'), kpka.SDF_LAYOUTS[layout])
                 self.assertEqual(kpka.sdf_layout(sdf(layout, {5: cs}), 1, 'x'), kpka.SDF_LAYOUTS[layout])
+                self.assertEqual(kpka.sdf_layout(sdf(layout, {0: vs}, count=2), 2, 'x'), kpka.SDF_LAYOUTS[layout])
 
     def test_mesh_shader_in_the_hull_slot(self):   # PRAGMATA keeps mesh shaders in the hull slot
         got = kpka.sdf_shaders(sdf(2, {1: nvn2(7, 3), 4: nvn2(0, 5)}), 'x')

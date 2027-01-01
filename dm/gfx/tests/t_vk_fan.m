@@ -121,6 +121,36 @@ static uint64_t render_pair(int fan, int mid_copy, const uint32_t *a, uint32_t n
     h_vkFreeCommandBuffers(dev, pool, 1, &cb); h_vkDestroyPipeline(dev, p, NULL); return samples;
 }
 
+// One indexed draw in each of NSEC secondary command buffers, with a query of its own there. A fan's indices are converted before the encoder starts, up to vkCmdExecuteCommands only, so each
+// secondary's fan splits the encoder once more, and each new encoder needs a place in the submit's visibility buffer
+enum { NSEC = 8 };
+static void render_secondaries(int fan, const uint32_t *data, uint32_t n, uint64_t samples[NSEC]) {
+    VkPipeline p = pipeline(fan, 0, VK_CULL_MODE_NONE);
+    VkQueryPoolCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_OCCLUSION, .queryCount = NSEC}; VkQueryPool q; h_vkCreateQueryPool(dev, &qi, NULL, &q);
+    VkCommandBufferAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool, .commandBufferCount = 1}, si = ai;
+    si.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY; si.commandBufferCount = NSEC;
+    VkCommandBuffer cb, sec[NSEC]; h_vkAllocateCommandBuffers(dev, &ai, &cb); h_vkAllocateCommandBuffers(dev, &si, sec);
+    memset(bytes(indices), 0, 512); memcpy(bytes(indices), data, n * 4); memset(bytes(instances), 0, 8 + 2 * 8);
+    VkCommandBufferInheritanceInfo inherit = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO, .renderPass = rp, .framebuffer = fb};
+    VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}, sbi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT, .pInheritanceInfo = &inherit};
+    for (uint32_t i = 0; i < NSEC; i++) {
+        VkBuffer vb[2] = {vertices, instances}; VkDeviceSize offsets[2] = {8, 8};
+        h_vkBeginCommandBuffer(sec[i], &sbi);
+        h_vkCmdBindVertexBuffers(sec[i], 0, 2, vb, offsets); h_vkCmdBindPipeline(sec[i], VK_PIPELINE_BIND_POINT_GRAPHICS, p); h_vkCmdBindIndexBuffer(sec[i], indices, 0, VK_INDEX_TYPE_UINT32);
+        h_vkCmdBeginQuery(sec[i], q, i, VK_QUERY_CONTROL_PRECISE_BIT); h_vkCmdDrawIndexed(sec[i], n, 1, 0, 0, 0); h_vkCmdEndQuery(sec[i], q, i);
+        h_vkEndCommandBuffer(sec[i]);
+    }
+    VkClearValue clear = {.color.float32 = {0, 0, 0, 1}};
+    VkRenderPassBeginInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = rp, .framebuffer = fb, .renderArea = {{0, 0}, {W, H}}, .clearValueCount = 1, .pClearValues = &clear};
+    h_vkBeginCommandBuffer(cb, &bi); h_vkCmdResetQueryPool(cb, q, 0, NSEC);
+    h_vkCmdBeginRenderPass(cb, &ri, VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS); h_vkCmdExecuteCommands(cb, NSEC, sec); h_vkCmdEndRenderPass(cb); h_vkEndCommandBuffer(cb);
+    VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
+    CHECK(h_vkQueueSubmit(&g_queue, 1, &submit, NULL) == VK_SUCCESS, "submit succeeded"); h_vkQueueWaitIdle(&g_queue);
+    CHECK(h_vkGetQueryPoolResults(dev, q, 0, NSEC, NSEC * 8, samples, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS, "queries completed");
+    h_vkFreeCommandBuffers(dev, pool, 1, &cb); h_vkFreeCommandBuffers(dev, pool, NSEC, sec); h_vkDestroyQueryPool(dev, q, NULL); h_vkDestroyPipeline(dev, p, NULL);
+}
+
 static void check_indices(unsigned isz, int restart, const uint32_t *input, uint32_t count, const uint32_t *expected, uint32_t n) {
     NSError *err = nil; id<MTLLibrary> lib = host_msl_lib(g_dev, nil, "vk_fan", &err);
     id<MTLFunction> fn = [lib newFunctionWithName:@"vk_fan"];
@@ -237,6 +267,12 @@ int main(void) {
             CHECK(want > 0 && n == want && !memcmp(got, expected, PIXELS), "two fans in one pass match their lists, around a copy inside the pass");
             CHECK(rf == (uint64_t)mid_copy && rl == (uint64_t)mid_copy, "fans split the pass only where its copy does");
             if (rf != (uint64_t)mid_copy) fprintf(stderr, "  mid_copy=%d: the fans resumed the pass %llu times\n", mid_copy, (unsigned long long)rf);
+        }
+        {
+            uint32_t fan[] = {7,8,9,10}, list[] = {8,9,7, 9,10,7}; uint64_t got_n[NSEC], want_n[NSEC];
+            render_secondaries(0, list, 6, want_n); render_secondaries(1, fan, 4, got_n);
+            CHECK(want_n[0] > 0 && !memcmp(got_n, want_n, sizeof got_n), "a query around a fan in each secondary command buffer counts what its list does");
+            for (int i = 0; i < NSEC; i++) if (got_n[i] != want_n[i]) fprintf(stderr, "  secondary %d: %llu samples, the list's %llu\n", i, (unsigned long long)got_n[i], (unsigned long long)want_n[i]);
         }
         VkBuffer buffers[] = {vertices, instances, indices, source, output};
         for (int i = 0; i < 5; i++) { h_vkDestroyBuffer(dev, buffers[i], NULL); h_vkFreeMemory(dev, memories[i], NULL); }

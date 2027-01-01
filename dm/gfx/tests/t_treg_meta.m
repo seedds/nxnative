@@ -152,6 +152,55 @@ int main(void) { @autoreleasepool {
     mtl_tex_release(&fs); mtl_tex_release(&fb);
     mtl_alias_drop_pool(&fpool); mtl_pool_del(fpool.mem); free(fmem);
 
+    // 9. Packaged texture in pool A stays on tex_fast (treg_view_fresh) when pool B is written, and invalidates on writes to pool A or nvn_dirty_touch
+    {
+        size_t pg = (size_t)getpagesize();
+        size_t psz = pg * 4;
+        uint8_t *ma = mmap(NULL, psz, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        uint8_t *mb = mmap(NULL, psz, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        if (ma == MAP_FAILED || mb == MAP_FAILED) abort();
+        memset(ma, 0x22, psz); memset(mb, 0x33, psz);
+        pool_t pa = {.magic = MAGIC('P', 'O', 'O', 'L'), .flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED, .mem = ma, .size = psz};
+        pool_t pb = {.magic = MAGIC('P', 'O', 'O', 'L'), .flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED, .mem = mb, .size = psz};
+        mtl_pool_add(pa.mem, pa.size); nvn_dirty_add_range(pa.mem, pa.size);
+        mtl_pool_add(pb.mem, pb.size); nvn_dirty_add_range(pb.mem, pb.size);
+        tex_t ta = {.magic = MAGIC('T', 'E', 'X', 0), .serial = 99620, .pool = &pa, .mem = pa.mem};
+        ta.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 16, .height = 16, .depth = 1, .levels = 1, .samples = 1};
+        nvn_tex_layout(&ta.d, &ta.L);
+        mtl_tex_init(&ta); mtl_tex_cpu_written(&ta);
+        mtl_reg_tex(109, &ta, NULL);
+
+        mtl_sub_begin();
+        os_unfair_lock_lock(&g_rmu);
+        void *va = NULL;
+        uint64_t ra = tex_fast_rid_meta(109, &va, NULL, NULL);
+        CHECK("packaged texture caches view_span and view_rgen", ra != 0 && va != NULL && g_treg[109].view_pkg && g_treg[109].view_span != NULL && g_treg[109].view_rgen != 0);
+        CHECK("packaged texture is initially fresh", treg_view_fresh(&g_treg[109]));
+        // Write to unrelated pool B: global nvn_dirty_now moves, but pool A's packaged texture stays fresh
+        nvn_dirty_protect(pb.mem, pg);
+        uint64_t gn0 = nvn_dirty_now();
+        dm_guest_write_prepare(pb.mem, pg); mb[0] = 0x44;
+        CHECK("write to pool B moves global nvn_dirty_now", nvn_dirty_now() != gn0);
+        CHECK("write to pool B leaves pool A packaged texture fresh on fast path", treg_view_fresh(&g_treg[109]));
+        // Write to pool A itself: invalidates fast path
+        dm_guest_write_prepare(pa.mem, pg); ma[0] = 0x55;
+        CHECK("write to pool A invalidates pool A packaged texture", !treg_view_fresh(&g_treg[109]));
+        // Re-resolve re-latches freshness, then nvn_dirty_touch invalidates it
+        (void)tex_fast_rid_meta(109, &va, NULL, NULL);
+        CHECK("re-resolve re-latches pool A freshness", treg_view_fresh(&g_treg[109]));
+        nvn_dirty_touch();
+        CHECK("nvn_dirty_touch invalidates per-range cached view", !treg_view_fresh(&g_treg[109]));
+        os_unfair_lock_unlock(&g_rmu);
+        mtl_wait(mtl_sub_commit(), 5000000000ull); mtl_drain();
+
+        mtl_reg_tex_gone(109);
+        mtl_tex_release(&ta);
+        nvn_dirty_remove_range(pa.mem); nvn_dirty_remove_range(pb.mem);
+        mtl_pool_del(pa.mem); mtl_pool_del(pb.mem);
+        mtl_drain();
+        munmap(ma, psz); munmap(mb, psz);
+    }
+
     mtl_pool_del(bmem);
     mtl_drain();
     munmap(bmem, bsz);

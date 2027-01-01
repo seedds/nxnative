@@ -1,0 +1,31 @@
+# Eigengrau 1.3.4 (Switch). OpenGL 4.6 (EGL), Core Engine, SDL2, Nintendo SDK 17.5.6.
+
+# ---- Identity ----
+title_id	010079701C15C000
+program_id	010079701C15C000
+name	Eigengrau
+ipa	Eigengrau.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v393216	1.3.4	main=ffc190f51d7c40839fa3ec8ed6330fd0	sdk=38873c89d24e5d11020e8d0aafe51cab
+package	v393216
+shader_versions	v393216
+
+# ---- Files ----
+# The host supplies EGL and OpenGL. subsdk0 (NintendoSDK_OpenGL) is not needed.
+modules	main sdk
+romfs_marker	data/fonts/noto_schinese.ttf
+zip_store	.ogg:.png:.ttf:.metallib
+
+# ---- Memory ----
+# The NPDM declares 128 MB of system resource. The 2.00 GB startup heap fits a 2.00 GB heap region (mem_alias 0xa0000000).
+mem_reserve	0x140000000
+mem_alias	0xa0000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x8000000
+
+# ---- Graphics ----
+# All 201 GLSL shaders are assembled and compiled at startup before the first frame (no capture route needed).
+shader_note	Eigengrau has no NVN shaders (its GLSL shaders go through the GL layer)

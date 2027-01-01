@@ -1,0 +1,38 @@
+# PICROSS S, Switch update 1.6.1.
+# Unity 2019.4.35f1 IL2CPP, FMOD, Nintendo SDK 13.3.2, NVN 55.15.
+
+# ---- Identity ----
+title_id	0100BA0003EEA000
+program_id	0100BA0003EEA000
+
+# ---- App ----
+name	Picross S
+ipa	PicrossS.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v524288	1.6.1	main=260797018fefb8459d1bf07815e71c23	subsdk0=a8cb97803f7f442a3b6cce1c7cd4ee4a	sdk=357efc198e728cb5d55265aff304f03c
+package	v524288
+shader_versions	v524288
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/sharedassets0.assets
+zip_store	.assets:.dat:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	Picross S shaders
+
+# ---- Graphics ----
+# Match the near-zero depth mode selected at boot for pipeline prebuilds.
+depth_mode	zero

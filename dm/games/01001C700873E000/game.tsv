@@ -1,0 +1,33 @@
+# GOD EATER 3 2.5.1, Nintendo SDK 6.4.2 (Shift / Marvelous engine, CRIWARE, NVN).
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	01001C700873E000
+program_id	01001C700873E000
+
+# ---- App ----
+name	GOD EATER™ 3
+ipa	GodEater3.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v720896	2.5.1	main=c0f144f5139f542ef1aedc8cdfe34251	subsdk0=16577266bb9797abf6029f85025f6d35	sdk=184751379007f9c50fc96ba4d26a5dca
+package	v720896
+shader_versions	v720896
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	resource/target/nx/pack/mount/retail/archive01.pk
+zip_store	.pk:.usm:.metallib
+
+# ---- Memory ----
+# The NPDM declares 0 MB of system resource (no virtual address memory); main allocates a 3.05 GB conventional heap.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/resource/=resource
+shader_note	GOD EATER 3 2.5.1 shaders

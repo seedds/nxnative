@@ -34,6 +34,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
 
         public Instruction RayQueryScene { get; set; }
         public Instruction RayQueryVariable { get; set; }
+        public Dictionary<int, Instruction> AccelerationStructures { get; } = new();
 
         public Dictionary<SetBindingPair, SamplerType> SamplersTypes { get; } = new();
         public Dictionary<SetBindingPair, SamplerDeclaration> Samplers { get; } = new();
@@ -44,17 +45,20 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
         public Dictionary<IoDefinition, Instruction> InputsPerPatch { get; } = new();
         public Dictionary<IoDefinition, Instruction> OutputsPerPatch { get; } = new();
 
-        // nxnative: indexed fragment inputs with mixed per-location interpolation modes are split into
-        // individually decorated Input vec4 variables and gathered into a Private array at main entry
+        // nxnative: indexed fragment inputs are always declared as individual Input vec4 variables
+        // (loc 0..15) with their SPH qualifiers and read directly (static) or via OpSwitch (dynamic),
+        // avoiding a 256-byte local array that triggers Apple AGX FB25954515 before discard_fragment.
         public Instruction[] IndexedFragmentInputs { get; set; }
-        public Instruction IndexedFragmentInputArray { get; set; }
         public Instruction IndexedFragmentInputElemType { get; set; }
-        public Instruction IndexedFragmentInputArrayType { get; set; }
+        public AggregateType IndexedFragmentInputScalarType { get; set; }
 
         public StructuredFunction CurrentFunction { get; set; }
         private readonly Dictionary<AstOperand, Instruction> _locals = new();
         private readonly Dictionary<int, Instruction> _funcArgs = new();
         private readonly Dictionary<int, (StructuredFunction, Instruction)> _functions = new();
+        private readonly Dictionary<(int, object, object, object, object), Instruction> _sanitizedTexCoords = new();
+        private readonly HashSet<AstOperand> _nonNanLocals = new();
+        public int SpvBlockEpoch { get; private set; }
 
         private class BlockState
         {
@@ -122,7 +126,69 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             MayHaveReturned = false;
             _locals.Clear();
             _funcArgs.Clear();
+            ResetTexCoordCache();
         }
+
+        public new void AddLabel(Instruction label)
+        {
+            ResetTexCoordCache();
+            base.AddLabel(label);
+        }
+
+        private void ResetTexCoordCache()
+        {
+            SpvBlockEpoch++;
+            _sanitizedTexCoords.Clear();
+            _nonNanLocals.Clear();
+        }
+
+        public bool IsNonNanLocal(AstOperand local) => _nonNanLocals.Contains(local);
+
+        public void SetNonNanLocal(AstOperand local, bool isNonNan)
+        {
+            if (isNonNan)
+            {
+                _nonNanLocals.Add(local);
+            }
+            else
+            {
+                _nonNanLocals.Remove(local);
+            }
+        }
+
+        public void InvalidateLocalTexCoordState(AstOperand local)
+        {
+            _nonNanLocals.Remove(local);
+            if (_sanitizedTexCoords.Count == 0)
+            {
+                return;
+            }
+
+            List<(int, object, object, object, object)> toRemove = null;
+            foreach (var key in _sanitizedTexCoords.Keys)
+            {
+                if (ReferenceEquals(key.Item2, local) || ReferenceEquals(key.Item3, local) ||
+                    ReferenceEquals(key.Item4, local) || ReferenceEquals(key.Item5, local))
+                {
+                    toRemove ??= [];
+                    toRemove.Add(key);
+                }
+            }
+
+            if (toRemove != null)
+            {
+                for (int i = 0; i < toRemove.Count; i++)
+                {
+                    _sanitizedTexCoords.Remove(toRemove[i]);
+                }
+            }
+        }
+
+        public bool TryGetSanitizedTexCoords((int, object, object, object, object) key, out Instruction coords)
+            => _sanitizedTexCoords.TryGetValue(key, out coords);
+
+        public void SetSanitizedTexCoords((int, object, object, object, object) key, Instruction coords)
+            => _sanitizedTexCoords[key] = coords;
 
         public void EnterBlock(AstBlock block)
         {
@@ -164,13 +230,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
         {
             List<Instruction> mainInterface = [];
 
-            foreach (Instruction input in Inputs.Values)
-            {
-                if (input != IndexedFragmentInputArray)
-                {
-                    mainInterface.Add(input);
-                }
-            }
+            mainInterface.AddRange(Inputs.Values);
 
             if (IndexedFragmentInputs != null)
             {

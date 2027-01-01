@@ -2,6 +2,7 @@
 # of their own, so one program's extract/<version>/RomFS.img does not replace another's (docs/reference/packing.md)
 import importlib.util
 from pathlib import Path
+import tempfile
 import types
 import unittest
 from unittest import mock
@@ -34,6 +35,32 @@ class BuildFolder(unittest.TestCase):
         others = [nsp.build_folder(args('/b/w', program=n, in_programs={}), NSP, f'010049900F54600{n}') for n in (1, 2)]
         self.assertEqual(others, [first / 'programs' / '010049900F546001_build', first / 'programs' / '010049900F546002_build'])
         self.assertEqual(len({first, *others}), 3)
+
+    def test_cleanable_build_folder_protects_outputs_inputs_and_cli_saves(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            nsp_dir = root / 'Game'
+            work = nsp_dir / '010049900F546000_build'
+            work.mkdir(parents=True)
+            out_app = root / 'Apps/Game.app'
+            # Ordinary standalone build: cleanable
+            self.assertEqual(nsp.cleanable_build_folder(work, raw_input=nsp_dir, out_ipa=out_app), work)
+            # Explicit --work-dir, existing build input, Xcode project, separate RomFS: withheld
+            self.assertIsNone(nsp.cleanable_build_folder(work, explicit_work=work, raw_input=nsp_dir, out_ipa=out_app))
+            self.assertIsNone(nsp.cleanable_build_folder(work, existing=True, raw_input=work, out_ipa=out_app))
+            self.assertIsNone(nsp.cleanable_build_folder(work, prepare_xcode=True, raw_input=nsp_dir, out_ipa=None))
+            self.assertIsNone(nsp.cleanable_build_folder(work, romfs_mode='separate', raw_input=nsp_dir, out_ipa=root / 'Game.ipa'))
+            # Output or input inside work: withheld
+            self.assertIsNone(nsp.cleanable_build_folder(work, raw_input=nsp_dir, out_ipa=work / 'Game.app'))
+            self.assertIsNone(nsp.cleanable_build_folder(work, raw_input=work / 'Game.nup', out_ipa=out_app))
+            # Existing Xcode project inside work: withheld
+            proj = work / 'xcode/DmIOS.xcodeproj'
+            proj.mkdir(parents=True)
+            self.assertIsNone(nsp.cleanable_build_folder(work, raw_input=nsp_dir, out_ipa=out_app))
+            proj.rmdir(); proj.parent.rmdir()
+            # Existing CLI Mac play run/ directory inside work: withheld
+            (work / 'run/save').mkdir(parents=True)
+            self.assertIsNone(nsp.cleanable_build_folder(work, raw_input=nsp_dir, out_ipa=out_app))
 
 
 if __name__ == '__main__':

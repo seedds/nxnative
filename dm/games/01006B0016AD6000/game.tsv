@@ -1,0 +1,35 @@
+# Taiko no Tatsujin: Rhythm Festival 7.0.0, Unity 2020.3.26f1 IL2CPP, Nintendo SDK 13.3.2.
+
+# ---- Identity ----
+title_id	01006B0016AD6000
+program_id	01006B0016AD6000
+
+# ---- App ----
+name	Taiko no Tatsujin: Rhythm Festival
+ipa	TaikoNoTatsujinRhythmFestival.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v2162688	7.0.0	main=3529f63d750c6abd6363f2db5a43ac36	subsdk0=a8cb97803f7f442a3b6cce1c7cd4ee4a	sdk=357efc198e728cb5d55265aff304f03c
+package	v2162688
+shader_versions	v2162688
+
+# ---- Files ----
+# subsdk0 provides NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/data.unity3d
+zip_store	.acb:.dat:.usm:.usme:.metallib
+
+# ---- Memory ----
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# The NPDM declares 128 MiB of system resource.
+sys_resource	0x8000000
+
+# ---- Graphics ----
+shader_groups	/Data/=data
+shader_note	Taiko no Tatsujin: Rhythm Festival shaders
+# Unity sets the NVN near plane to zero at startup.
+depth_mode	zero

@@ -1,0 +1,36 @@
+# Game profile of Pikmin 3 Deluxe (Switch, 32-bit ARM / AArch32, update 1.2.0 = v327680).
+# Format: see dm/games/README.md
+# Nintendo EPD / Eighting engine (nx_carrot.nss, NintendoWare G3d/Ui2d/Vfx/Font/Atk) on NVN, SDK 8.2.0, 32-bit ARM (AArch32) binaries translated AOT to AArch64 (arm32_xlate).
+# Modules: main (nx_carrot.nss) + subsdk0 (NintendoSDK_movie-8_2_0-Release) + sdk (nnSdk-8_2_0-Release).
+
+# ---- Identity ----
+title_id	0100F4C009322000
+program_id	0100F4C009322000
+arch	32
+
+# ---- App ----
+name	Pikmin 3 Deluxe
+ipa	Pikmin3Deluxe.ipa
+app_category	public.app-category.strategy-games
+pad_layout	full
+
+# ---- Versions ----
+build	v327680	1.2.0	main=d467f5ad367bbee88c51f8c468143cf2	subsdk0=08017c1724547bca2faf28e22598d22a	sdk=189f7f5188482508612f96a2daae5d9b
+package	v327680
+shader_versions	v327680
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	CMCmn/nw_shader/nwsh_model.szs
+zip_store	.bfstm:.szs:.mp4:.bfsar:.bfgrp:.metallib
+
+# ---- Memory ----
+mem_reserve	0x100000000
+mem_alias	0x100000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Shader split (shader_split.py) ----
+shader_groups	/=root
+shader_note	Pikmin 3 Deluxe shaders

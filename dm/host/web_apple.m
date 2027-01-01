@@ -4,7 +4,7 @@
 // sendMessage, endApplet, the footer's setAssign / unsetAssign, playSystemSe silent, playReport's counters dropped, anything else at any depth a logged no-op),
 // navigator.getGamepads as the browser maps the controller (the standard mapping: 0 B, 1 A, 2 Y, 3 X, 4 L, 5 R, 6 ZL, 7 ZR, 8 −, 9 +, 10 / 11 stick presses, 12-15 up down
 // left right), and key events: the D-pad and the left stick are the arrow keys with key repeat, and the browser's spatial navigation as their default action (the focus moves
-// to the nearest focusable element that way, unless the page prevented the key or moved the focus itself); at load the first element in tab order takes the focus. A is
+// to the nearest focusable element that way, unless the page prevented the key or moved the focus itself); at load the first element in tab order takes the focus. A runs the assigned footer callback or sends
 // keyCode 32 (as the pause menu reads it) and clicks the focused link or button when the page does not take it. B goes back, or ends the page from its first one
 // (exit reason 1), unless the page took B over with nx.footer. The page ends when it loads a URL under its callback URL (exit reason 3), or when it calls window.close()
 // (exit reason 4, no last URL); other URLs outside the document are refused.
@@ -26,6 +26,7 @@ typedef NSView DmView;
 
 void front_web_attach(DmView *box);   // front_mac.m / front_ios.m: puts the page's view over the game picture (main thread)
 void front_web_detach(DmView *box);   // and takes it away again, handing the keyboard focus back to the game
+int dm_audio_muted(void);             // hle_audio.c: process-wide mute (DM_AUDIO_MUTE / live toggle)
 
 static NSString *const SHIM = @R"JS(
 (function () {
@@ -246,10 +247,15 @@ static NSString *const SHIM = @R"JS(
         if (!on && before) { delete held[x[0]]; key('keyup', x[0]); }
       });
       lastDirs = d;
-      if (down & 1) pressA();
+      if (down & 1) {
+        if (typeof assign.A === 'function') footer('A');
+        else pressA();
+      }
       if (down & 2) footer('B');
       if (down & 4) footer('X');
       if (down & 8) footer('Y');
+      if (down & 0x40) footer('L');
+      if (down & 0x80) footer('R');
       if (down & 0x400) footer('Plus');
       if (down & 0x800) footer('Minus');
     },
@@ -325,7 +331,7 @@ static NSString *mime(NSString *ext) {
 #if TARGET_OS_IPHONE
     c.allowsInlineMediaPlayback = YES;
 #endif
-    const char *ae = getenv("DM_AUDIO"); int sound = ae ? atoi(ae) != 0 : TARGET_OS_IPHONE;   // as hle_audio.c real_audio
+    const char *ae = getenv("DM_AUDIO"); int sound = (ae ? atoi(ae) != 0 : TARGET_OS_IPHONE) && !dm_audio_muted();   // as hle_audio.c real_audio + mute
     const char *dbg = getenv("DM_WEB_LOG");   // DM_WEB_LOG=1: each key the page is given and where the focus is after it
     NSString *cfg = [NSString stringWithFormat:@"window.__dm_cfg={muted:%s,repeat_delay:%u,repeat_pulse:%u,debug:%s};", sound ? "false" : "true", o.repeat_delay, o.repeat_pulse, dbg && atoi(dbg) ? "true" : "false"];
     [c.userContentController addUserScript:[[WKUserScript alloc] initWithSource:[cfg stringByAppendingString:SHIM] injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:NO]];
@@ -413,7 +419,7 @@ static NSString *mime(NSString *ext) {
     for (NSString *m in _pending) [self deliver:m];
     [_pending removeAllObjects];
 }
-- (void)failed:(NSError *)e { if (!_loaded && !_closed) dm_web_failed(e.localizedDescription.UTF8String); }
+- (void)failed:(NSError *)e { if (!_loaded && !_closed) { _closed = YES; dm_web_failed(e.localizedDescription.UTF8String); } }   // its last report: dm_web_failed closes it
 - (void)webView:(WKWebView *)wv didFailProvisionalNavigation:(WKNavigation *)n withError:(NSError *)e { (void)wv; (void)n; [self failed:e]; }
 - (void)webView:(WKWebView *)wv didFailNavigation:(WKNavigation *)n withError:(NSError *)e { (void)wv; (void)n; [self failed:e]; }
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)wv { (void)wv; LOG("[RED] web: the page's process ended"); if (!_closed) { _closed = YES; [self stopInput]; dm_web_ended(4, NULL); } }
@@ -464,7 +470,8 @@ int front_web_open(const char *dir, const char *path, const char *callback, int 
         NSArray *parts = [p componentsSeparatedByString:@"/"]; if (parts.count > 1) box.top = parts[0];
         front_web_attach(box);
         [box place];
-        NSString *q = [p stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLFragmentAllowedCharacterSet];
+        NSMutableCharacterSet *keep = [NSCharacterSet.URLFragmentAllowedCharacterSet mutableCopy]; [keep addCharactersInString:@"#"];   // the path's anchor, as its query, is not part of the file's name (web_find)
+        NSString *q = [p stringByAddingPercentEncodingWithAllowedCharacters:keep];
         [box.web loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:[@"dmweb://doc/" stringByAppendingString:q ?: @""]]]];   // NOLINT(clang-analyzer-nullability.NullablePassedToNonnull): percent-encoded, it always parses; a path that does not encode reaches the [RED] line of a page not found
         if (!hidden) { box.shown = YES; g_touch = 1; [box setHiddenState:NO]; [box startInput]; }
     });

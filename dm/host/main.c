@@ -3,7 +3,8 @@
 #include "front.h"
 #include "session_events.h"
 #include "dm_lan_peers.h"
-#include "../gfx/nvn/dmsh_chain.h"
+#include "sysprof.h"
+const char *dm_sh_chain(void);
 #include <CoreFoundation/CoreFoundation.h>
 #include <stdatomic.h>
 #include <sys/resource.h>
@@ -22,6 +23,34 @@ static void guest_main(void) {
     guest_gate_stack(0);   // the guest code runs on this thread's own stack: its SVCs get a stack of their own
     { void dm_oodle_serve_maybe(int); dm_oodle_serve_maybe(0); }   // DM_OODLE_SERVE tool mode: the game's own Oodle decoder over stdin / stdout (hle_oodle.c, exits when the input ends)
     uint32_t hmain = svc_thread_main_init();   // Main thread handle: x0 of nnosInitialize (stored in an sdk global, used by ThreadManagerImplByHorizon); x1 = pointer to the argument area
+    if (g_is_arm32) {
+        // Allocate main thread's 32-bit guest stack (4 MiB at top of ARM32_STACK_START + 4 MiB) and 32-bit argv
+        uint32_t main_stk_top = ARM32_STACK_START + 0x00400000u;
+        arm32_thread_init(main_stk_top);
+        uint32_t argv32 = arm32_alloc_aux((size_t)(g_argc + 1) * 4, 16);
+        uint32_t *av = (uint32_t *)arm32_ptr(argv32);
+        for (int i = 0; i < g_argc; i++) {
+            size_t len = strlen(g_argv[i]) + 1;
+            uint32_t s32 = arm32_alloc_aux(len, 8);
+            memcpy(arm32_ptr(s32), g_argv[i], len);
+            av[i] = s32;
+        }
+        av[g_argc] = 0;
+        #define REQ32(nm) arm32_addr(req(nm))
+        arm32_call(REQ32("_init_libc0"), 0, 0, 0, 0);
+        LOG(">>> nnosInitialize (arm32)"); arm32_call(REQ32("nnosInitialize"), hmain, 0, 0, 0);
+        arm32_call(REQ32("_init_libc1"), 0, 0, 0, 0);
+        LOG(">>> nninitInitializeSdkModule (arm32)"); arm32_call(REQ32("nninitInitializeSdkModule"), 0, 0, 0, 0);
+        if (guest_sym("_ZN2nn2os11SetHostArgcEi")) arm32_call(REQ32("_ZN2nn2os11SetHostArgcEi"), (uint32_t)g_argc, 0, 0, 0);
+        if (guest_sym("_ZN2nn2os11SetHostArgvEPPc")) arm32_call(REQ32("_ZN2nn2os11SetHostArgvEPPc"), argv32, 0, 0, 0);
+        LOG(">>> nninitStartup (arm32)"); arm32_call(REQ32("nninitStartup"), 0, 0, 0, 0);
+        arm32_call(REQ32("_init_libc2"), 0, 0, 0, 0);
+        run_module_inits();
+        LOG(">>> nnMain (arm32)"); arm32_call(REQ32("nnMain"), 0, 0, 0, 0);
+        LOG("nnMain (arm32) returned");
+        #undef REQ32
+        return;
+    }
     // Copy Start step by step: _init_libc1 = __nnmusl_init_locks (initializes the stdio etc. locks as recursive locks; skipping it self-deadlocks on nested locking in putc) + __init_ssp.
     // The three callbacks passed in by rtld: A only sets an rtld flag (skipped), B = each module's DT_INIT (before nnMain), C = destructors (not done)
     ((fn0)req("_init_libc0"))();
@@ -35,9 +64,9 @@ static void guest_main(void) {
     LOG(">>> nninitStartup"); ((fn0)req("nninitStartup"))();
     ((fn0)req("_init_libc2"))();
     run_module_inits();   // rtld callback B: each module's DT_INIT (global constructors)
-    { void dm_guest_spawn_selftest(void); dm_guest_spawn_selftest(); }   // DM_GUEST_SPAWN_TEST self-test of host-created guest threads (hle_guestthread.c)
     { void dm_oodle_serve_maybe(int); dm_oodle_serve_maybe(1); }   // DM_OODLE_SERVE with a decoder that needs the game's malloc (LZ5, hle_oodle.c)
     { void dm_oodle_job_maybe(void); dm_oodle_job_maybe(); }   // DM_OODLE_JOB: decode a job file with the game's own Oodle and exit (hle_oodle.c, for the offline shader tools)
+    { void dm_glslc_serve_maybe(void); dm_glslc_serve_maybe(); }   // DM_GLSLC_SERVE: compile GLSL sources on stdin with the game's own GLSLC module and exit (hle_glslc.c)
     LOG(">>> nnMain"); ((fn0)req("nnMain"))();
     LOG("nnMain returned");
 }
@@ -59,52 +88,41 @@ static uint64_t proc_start_mono_ns(void) {
     return age > 0 ? mono - (uint64_t)age : mono;
 }
 
-#ifdef DM_GAME_MULTI
-// A host over the programs of a multi-program application (game.py header_multi): the profile of the program DM_PROGRAM names, program 0 without it. One run is one program (hle_oe.c)
-const dm_game_t *dm_game_cur(void) {
-    static const dm_game_t *g;
-    if (!g) {
-        const char *e = getenv("DM_PROGRAM"); int p = e ? atoi(e) : 0; g = &dm_games[0];
-        for (size_t i = 0; i < sizeof dm_games / sizeof *dm_games; i++) if (dm_games[i].program == p) g = &dm_games[i];
-    }
-    return g;
-}
-#endif
 // The modules to load when the command line names none: those of the profile's build row for main's build (its build ID from the rewriter's main.fixups.tsv), else all the profile's
 // modules. A game's versions may differ in modules: Mario Kart World's base game has main subsdk0 (a Mono runtime) sdk, its update 1.8.0 main subsdk0 (the movie player) subsdk1 sdk
 static int profile_modules(const char *dir, const char **names) {
-    const char *all[] = DM_GAME_MODULES;
-    const struct { const char *build, *mods; } rows[] = {DM_GAME_BUILD_MODULES};
+    const dm_game_t *gp = dm_game_cur();
     char path[1024], line[256], bid[33] = "";
     snprintf(path, sizeof path, "%s/main.fixups.tsv", dir);
     FILE *f = fopen(path, "r");
     while (f && fgets(line, sizeof line, f)) if (sscanf(line, "# BUILD_ID %32s", bid) == 1) break;
     if (f) fclose(f);
-    for (size_t r = 0; *bid && r < sizeof rows / sizeof *rows; r++) {
-        if (!rows[r].build || strcmp(rows[r].build, bid)) continue;
+    for (int r = 0; *bid && r < gp->nbuild_modules; r++) {
+        if (!gp->build_modules[r].key || strcmp(gp->build_modules[r].key, bid)) continue;
         int n = 0;
-        for (int k = 0; k < DM_GAME_NMOD; k++) {   // in the profile's load order; build_modules (game.py) made the row from it
-            const char *s = strstr(rows[r].mods, all[k]); size_t l = strlen(all[k]);
-            while (s && !((s == rows[r].mods || s[-1] == ' ') && (!s[l] || s[l] == ' '))) s = strstr(s + 1, all[k]);
-            if (s) names[n++] = all[k];
+        const char *mods = gp->build_modules[r].val;
+        for (int k = 0; k < gp->nmod; k++) {   // in the profile's load order; build_modules (game.py) made the row from it
+            const char *s = strstr(mods, gp->modules[k]); size_t l = strlen(gp->modules[k]);
+            while (s && !((s == mods || s[-1] == ' ') && (!s[l] || s[l] == ' '))) s = strstr(s + 1, gp->modules[k]);
+            if (s) names[n++] = gp->modules[k];
         }
-        if (n < DM_GAME_NMOD) LOG("modules of main's build %.16s: %s (the profile lists %d)", bid, rows[r].mods, DM_GAME_NMOD);
+        if (n < gp->nmod) LOG("modules of main's build %.16s: %s (the profile lists %d)", bid, mods, gp->nmod);
         return n;
     }
-    for (int k = 0; k < DM_GAME_NMOD; k++) names[k] = all[k];
-    return DM_GAME_NMOD;
+    for (int k = 0; k < gp->nmod; k++) names[k] = gp->modules[k];
+    return gp->nmod;
 }
 
 // Host loading (independent of UIKit / Metal): read the NSO, relocate, forced take-over, probes / tick gate / keys, start prefetch. By default it runs synchronously in main;
 // the iOS front end can call dm_host_preload_start(same arguments) at the very start of the App's main() so that it runs first on a background thread, in parallel with the UIKit startup chain (⓪ + ① ≈ max(UIKit chain, host loading)).
-static pthread_key_t g_race_keys[512];
-static unsigned g_race_n, g_race_want;
-static void *keyrace_thread(void *unused);
 static void host_preload(int argc, char **argv) {
+    if (!dm_game_init(argc >= 2 ? argv[1] : NULL))
+        die("missing or invalid game_profile.tsv (set DM_GAME_PROFILE or place game_profile.tsv beside dmhost or the rewritten modules)");
     dm_net_set_lan_hooks(dm_lan_hooks());
     g_t0_ns = proc_start_mono_ns();
     flags_init();
     { void dm_diag_samplers_start(void); dm_diag_samplers_start(); }   // DM_MEMSTAT / DM_THRCPU (memstat.m): after the iOS front end has set the env files' switches
+    dm_sysprof_start();                                                // DM_SYSPROF (sysprof.m, Mac): started here so memstat.m stays standalone for unit tests
     if (argc < 2) die("usage: dmhost <dir> [mod...] [-- game arguments...]");
     // Time zone: a game gets local time from nn::time (ToCalendarTime / ToPosixTime, hle_time.c), which converts with the host's zone, so its screens show this machine's time.
     // The guest C library's localtime / mktime stay UTC, as on a Switch. Only deterministic comparison (DM_FIXED_TIME) pins the host to UTC: the same replay must convert to the same
@@ -115,20 +133,12 @@ static void host_preload(int argc, char **argv) {
         rlim_t was = rl.rlim_cur; rl.rlim_cur = rl.rlim_max < 4096 ? rl.rlim_max : 4096;
         if (setrlimit(RLIMIT_NOFILE, &rl)) LOG("open file limit %llu could not be raised", (unsigned long long)was);
     }
-    dm_session_events_init(NULL, DM_GAME_ID, 1);
+    dm_session_events_init(NULL, DM_GAME_APP_TITLE_ID, 1);
     crash_install();
     {   // Which build this is: the commit the packer stamped into the app (DMCommit; a run outside an app has none), the shader chain the host loads, the profile
         CFBundleRef b = CFBundleGetMainBundle(); CFTypeRef c = b ? CFBundleGetValueForInfoDictionaryKey(b, CFSTR("DMCommit")) : NULL; char cs[64] = "not recorded";
         if (c && CFGetTypeID(c) == CFStringGetTypeID()) CFStringGetCString((CFStringRef)c, cs, sizeof cs, kCFStringEncodingUTF8);
-        LOG("build: commit %s, shader chain %s, profile %s", cs, DMSH_CHAIN, DM_GAME_ID);
-    }
-    const char *race = getenv("DM_TEST_KEYRACE");
-    if (race && *race) {
-        g_race_want = (unsigned)strtoul(race, NULL, 10);
-        if (g_race_want > 512) g_race_want = 512;
-        pthread_t th;
-        if (pthread_create(&th, NULL, keyrace_thread, NULL)) die("DM_TEST_KEYRACE cannot start its thread");
-        pthread_detach(th);
+        LOG("build: commit %s, shader chain %s, profile %s", cs, dm_sh_chain(), DM_GAME_ID);
     }
     { void dm_term_install(void); dm_term_install(); }   // SIGTERM graceful exit (hle_lifecycle.c)
     { void crash_set_dump_hook(void (*)(void)); void svc_thread_dump(void); crash_set_dump_hook(svc_thread_dump); }   // Dump guest thread state on a crash
@@ -153,16 +163,10 @@ static void host_preload(int argc, char **argv) {
     uint64_t tb = now_ns();
     stubs_report();
     if (g_flag.bootprof) LOG("① breakdown (after loading): probes / keys %.1f ms, stub report %.1f ms", (tb - ta) / 1e6, (now_ns() - tb) / 1e6);
-    { void loader_hash_log(void); loader_hash_log(); }   // DM_LOADHASH=1: address-independent hash of the load result (loader.c)
     { void dm_ue_malloc_install(void); dm_ue_malloc_install(); }   // Unreal's allocator on a host malloc zone, for the builds whose constructor call is cut (hle_uemalloc.c)
 }
 static struct { int argc; char **argv; pthread_t th; _Atomic int started; } g_pre;
 static void *preload_thread(void *a) { (void)a; host_preload(g_pre.argc, g_pre.argv); return NULL; }
-static void *keyrace_thread(void *unused) {
-    (void)unused;
-    for (unsigned i = 0; i < g_race_want; i++) if (pthread_key_create(&g_race_keys[g_race_n++], NULL)) break;
-    return NULL;
-}
 // Start host loading early. When to call: as one of the first things in the process (iOS: in the App's main() before entering UIApplicationMain); the environment variables loading needs must already be set
 // (DM_ROMFS / DM_SAVE / DM_TEMP etc. and the cwd -- loading and the prefetch start read them); the arguments must be identical, item by item, to those of the later dm_main (a difference reports a failure and exits).
 // May be called only once; if not called, loading is synchronous inside main and behavior is exactly as before this call existed. Does not depend on UIKit / Metal.
@@ -175,6 +179,9 @@ void dm_host_preload_start(int argc, char **argv) {
 }
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--check-tables")) { int dm_check_tables(void); return dm_check_tables(); }   // build-time check of the linked __DATA,swforce table (loader.c)
+    if (argc < 2 && !getenv("DM_PSO_PREBUILD")) die("usage: dmhost <dir> [mod...] [-- game arguments...]");
+    if (!dm_game_init(argc >= 2 ? argv[1] : NULL))
+        die("missing or invalid game_profile.tsv (set DM_GAME_PROFILE or place game_profile.tsv beside dmhost or the rewritten modules)");
     { int mtl_pso_prebuild_tool(void); int r = mtl_pso_prebuild_tool(); if (r) return r == 2; }   // DM_PSO_PREBUILD=tool: what a first start would build, made with no game (nvn_mtl.m)
     if (getenv("DM_PRELOAD")) dm_host_preload_start(argc, argv);   // Exercise the early-start path on Mac (on iOS it is called from the App's main())
     if (atomic_load(&g_pre.started)) {
@@ -185,6 +192,7 @@ int main(int argc, char **argv) {
         LOG("host loading already finished early in the background (dm_host_preload_start)");
     } else host_preload(argc, argv);
     { void dm_fps_state_apply(void); dm_fps_state_apply(); }   // frame rate and render scale into the frame step state page (loader.c): the iOS launcher sets them after the loading began
+    dm_mods_report();   // the mods this run starts with (hle_mods.c): after preload joins so iOS launcher setenv calls have finished and environ can be walked safely
     dm_session_events_start();
     front_run(guest_main);
     return 0;

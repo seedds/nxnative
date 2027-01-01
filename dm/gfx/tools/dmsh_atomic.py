@@ -25,8 +25,8 @@ _EMULATED = re.compile(r'\bspvImage2DAtomicCoord\b|device\s+atomic_u?int\s*\*\s*
 # inside the IGN bounds check. wide_atomics turns each such pair into the one 64-bit atomic and declares the image as ulong; the high word is the more significant half, as the
 # RG32Uint texel's R channel holds the low 32 bits (Metal's ulong view of RG32Uint, little-endian as the guest's 64-bit texel). The image may be bound only for that: any
 # other access of it (a read, a write, a lone 32-bit atomic) fails the shader rather than run on the wrong type
-_WIDE_DECL = re.compile(r'\b(texture(?:2d|2d_array|3d))<uint, access::read_write>(\s+)(\w+_rg32ui)\b')
-_WIDE_STMT = r'^([ \t]*)(?:uint _\d+ = )?([\w.]*?\b%s)\.atomic_fetch_(max|min)\((.*)\)(?:\.x)?;[ \t]*$'
+_WIDE_DECL = re.compile(r'\b(texture(?:2d|2d_array|3d))<uint, access::read_write>((?:,\s*\d+>)?\s+)(\w+_rg32ui)\b')
+_WIDE_STMT = r'^([ \t]*)(?:uint _\d+ = )?([\w.]*?\b%s(?:\[[^\]]+\])?)\.atomic_fetch_(max|min)\((.*)\)(?:\.x)?;[ \t]*$'
 _WIDE_QUERY = r'\.get_(?:width|height|depth|array_size)\(\)'
 
 
@@ -49,7 +49,7 @@ def wide_atomics(source):
         return source
     for m in list(_WIDE_DECL.finditer(source)):
         name = m.group(3)
-        if not re.search(r'\b%s\.atomic_' % re.escape(name), source):
+        if not re.search(r'\b%s(?:\[[^\]]+\])?\.atomic_' % re.escape(name), source):
             continue   # an rg32ui image the shader only reads or writes: not this case
         lines = source.split('\n')
         stmt = re.compile(_WIDE_STMT % re.escape(name))
@@ -67,11 +67,11 @@ def wide_atomics(source):
             out.append(f'{a.group(1)}{a.group(2)}.atomic_{a.group(3)}({", ".join(x[:-1])}, ulong4(as_type<ulong>(uint2({x[-1]}, {y[-1]}))));')
             i += 2
         source = '\n'.join(out)
-        left = re.sub(r'\b%s(?:%s|\.atomic_(?:max|min)\()' % (re.escape(name), _WIDE_QUERY), '', source)
+        left = re.sub(r'\b%s(?:\[[^\]]+\])?(?:%s|\.atomic_(?:max|min)\()' % (re.escape(name), _WIDE_QUERY), '', source)
         uses = len(re.findall(r'\b%s\b' % re.escape(name), left))
         if uses != 1:   # the declaration alone
             raise ValueError(f'{name}: {uses - 1} accesses of a 64-bit atomic image besides its atomics and size queries')
-        source = re.sub(r'\b(texture(?:2d|2d_array|3d))<uint, access::read_write>(\s+%s)\b' % re.escape(name), r'\1<ulong, access::read_write>\2', source)
+        source = re.sub(r'\b(texture(?:2d|2d_array|3d))<uint, access::read_write>((?:,\s*\d+>)?\s+%s)\b' % re.escape(name), r'\1<ulong, access::read_write>\2', source)
     return source
 
 

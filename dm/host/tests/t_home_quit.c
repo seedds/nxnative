@@ -1,5 +1,6 @@
 // The Home button's hold and quit prompt (home_quit.h): the hold time, letting go early, A and B in the prompt, a button already held when it opens, Home closing it,
-// the settle phase that keeps the closing B from the game, losing the focus, the hold indicator, the switch, a front end's texts and the setting's log word
+// the settle phase that keeps the closing B from the game, losing the focus, the last controller going away, the hold indicator, the switch, a front end's texts and
+// the setting's log word
 #include "../home_quit.h"
 #include <stdio.h>
 
@@ -60,6 +61,26 @@ int main(void) {
     CHECK(hq_step(&q, 3.0, 1, 0, 0) == HQ_IDLE, "a Home held through the focus change needs a new press");
     hq_step(&q, 3.1, 0, 0, 0);
     CHECK(hq_step(&q, 3.2, 1, 0, 0) == HQ_HOLDING, "then a press holds again");
+
+    // A controller goes away while the prompt is open (front_mac.m hq_poll): it stays as long as another one can answer it
+    q = (home_quit){0};
+    hq_step(&q, 0, 1, 0, 0); hq_step(&q, 2.0, 1, 0, 0);
+    CHECK(!hq_unanswered(&q, 1) && q.phase == HQ_PROMPT, "another controller can answer: the prompt stays");
+    CHECK(hq_step(&q, 2.1, 0, 0, 0) == HQ_PROMPT && hq_step(&q, 2.2, 1, 0, 0) == HQ_SETTLE, "and its first press of Home closes it");
+    CHECK(!hq_unanswered(&q, 1) && hq_step(&q, 2.3, 0, 0, 0) == HQ_IDLE, "gone with Home held while another controller stays: settles once excluded");
+    q = (home_quit){0};
+    hq_step(&q, 0, 1, 0, 0); hq_step(&q, 2.0, 1, 0, 0);
+    CHECK(hq_unanswered(&q, 0) && q.phase == HQ_IDLE && !hq_blocks_input(q.phase), "no controller left to answer: the prompt closes, the game has its input");
+    CHECK(!hq_unanswered(&q, 0), "once");
+    CHECK(hq_step(&q, 2.1, 1, 0, 0) == HQ_IDLE, "its Home still read as down does not start a new hold");
+    hq_step(&q, 2.2, 0, 0, 0); hq_step(&q, 3.0, 1, 0, 0);
+    CHECK(hq_step(&q, 5.0, 1, 0, 0) == HQ_PROMPT, "it is back: holding Home opens the prompt again");
+    hq_step(&q, 5.1, 0, 0, 1);
+    CHECK(hq_unanswered(&q, 0) && q.phase == HQ_IDLE, "gone with the B down that closed the prompt: the game has its input");
+    q = (home_quit){0};
+    CHECK(!hq_unanswered(&q, 0) && hq_step(&q, 0, 1, 0, 0) == HQ_HOLDING && !hq_unanswered(&q, 0) && q.phase == HQ_HOLDING, "no prompt: nothing to close");
+    hq_step(&q, 2.0, 1, 0, 0); hq_step(&q, 2.1, 0, 0, 0); hq_step(&q, 2.2, 0, 1, 0);
+    CHECK(!hq_unanswered(&q, 0) && q.phase == HQ_QUIT, "A was pressed: it still quits");
 
     CHECK(hq_enabled(NULL) && hq_enabled("1") && hq_enabled(""), "on by default");
     CHECK(!hq_enabled("0"), "DM_HOME_QUIT=0: off");

@@ -19,10 +19,10 @@ static tex_t at(int pool, int64_t off) {
 }
 static void pool_stats(int pool, uint32_t *n, uint32_t *cap) {
     uint64_t k = (uint64_t)(uintptr_t)&pools[pool];
-    pthread_mutex_lock(&g_smu);
+    os_unfair_lock_lock(&g_smu);
     const nvn_hmap *pm = nvn_hm_get(&g_pkg_share, &k);
     *n = pm ? pm->n : 0; *cap = pm ? pm->cap : 0;
-    pthread_mutex_unlock(&g_smu);
+    os_unfair_lock_unlock(&g_smu);
 }
 static void put_dead(int pool, int first, int count) {   // entries whose package is gone at once
     for (int i = 0; i < count; i++) @autoreleasepool { tex_t t = at(pool, (int64_t)(first + i) * 64); NvPkg *p = [NvPkg new]; pkg_share_put(&t, p); }
@@ -84,7 +84,7 @@ int main(void) { @autoreleasepool {
 
     mtl_alias_drop_pool(&pools[1]);
     mtl_alias_drop_pool(&pools[3]);
-    pthread_mutex_lock(&g_smu); uint32_t leftover = g_pkg_share.n; pthread_mutex_unlock(&g_smu);
+    os_unfair_lock_lock(&g_smu); uint32_t leftover = g_pkg_share.n; os_unfair_lock_unlock(&g_smu);
     CHECK(leftover == 0, "no pool map is left after finalizing every pool");
     printf("t_pkg_share: %d checks, %d failed\n", checks, failed);
     return failed != 0;

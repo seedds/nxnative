@@ -30,6 +30,10 @@ namespace Ryujinx.Graphics.Shader.IntermediateRepresentation
         // two LDG.128 of one block have the same count, so the word index alone does not tell their words apart
         public int GlobalVectorGroup { get; set; }
 
+        // nxnative: Ampere .STRONG.GPU / .STRONG.SYS global load or store (SM80+ memory scope/order bits 77..80 = 0x7 / 0xa); GlobalToStorage marks the resolved storage
+        // buffer coherent (SPIR-V Decoration.Coherent -> MSL 3.2 `coherent device`) so Apple7/Apple8 per-core L1 caches stay coherent across threadgroups.
+        public bool GlobalCoherent { get; set; }
+
         private Operand[] _dests;
 
         public Operand Dest

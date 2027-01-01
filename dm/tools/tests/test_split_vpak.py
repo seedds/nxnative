@@ -1,4 +1,4 @@
-"""VPAK graphics records use unaligned NVN code followed by its control section; no game assets needed."""
+"""VPAK and RFX records use unaligned NVN code followed by its control section."""
 import os
 import struct
 import sys
@@ -16,14 +16,23 @@ else: os.environ['DM_GAME'] = _had
 
 def record(stage):
     code, ctl = bytearray(0x100), bytearray(0x880)
-    code[:4], ctl[:4] = ss.GFX_MAGIC, ss.CTL_MAGIC
+    code[:4], ctl[:4] = ss.CS_MAGIC if stage == 6 else ss.GFX_MAGIC, ss.CTL_MAGIC
     struct.pack_into('<I', code, 0x30, (stage << 10) | 0x61)
     struct.pack_into('<I', ctl, 0x20, len(ctl))
     struct.pack_into('<I', ctl, 0x704, len(code))
     return struct.pack('<II', len(code), len(ctl)) + code + ctl
 
 
-class Vpak(unittest.TestCase):
+class AdjacentPrograms(unittest.TestCase):
+    def test_rfx_version_selects_graphics_and_compute_records(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'effect.shaderbin'
+            for version, expected in [(9, ['cs', 'ps', 'vs']), (10, [])]:
+                path.write_bytes(b'RFX ' + struct.pack('<I', version) + b'padding' + record(1) + record(5) + record(6))
+                _, found, _, extra = ss.scan_file((str(path), path.name))
+                self.assertEqual(sorted(r[1] for r in found.values()), expected)
+                self.assertEqual(extra, {})
+
     def test_file_scanner_reaches_vpak_reader(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'shaders.pak'

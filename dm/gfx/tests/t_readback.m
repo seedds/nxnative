@@ -388,6 +388,30 @@ static void copy_stream(void) { @autoreleasepool {
     bad = 0; for (uint64_t i = lo[0][1]; i < hi[0][1]; i++) bad += m[OFF + i] != 0x55;
     EXPECT("the store is in the storage, every byte of the level", 0, bad);
     EXPECT("and the CPU write", 0x66, m[OFF + lo[2][0] + 3]);
+    // Stores into more storages than the initial capacity, none of them this texture's (The Adventures of Elliot: up to 394 in one command buffer): each is held, gaps and zero-size queries are not,
+    // adjacent/overlapping ranges coalesce, and a CPU write into another texture is still uploaded
+    {
+        enum { MANY = 200 };
+        mtl_sub_begin();
+        for (int i = MANY - 1; i >= 0; i--) gsb_hold(m + OUT + 256 * i, 128);
+        gsb_hold(m + OUT, 0);
+        int held = 0;
+        for (int i = 0; i < MANY; i++)
+            held += gsb_held(m + OUT + 256 * i, 128) && !gsb_held(m + OUT + 256 * i + 128, 128) && !gsb_held(m + OUT + 256 * i, 0);
+        EXPECT("many stores in one command buffer: each storage is held, and nothing between them", MANY, held);
+        EXPECT("many stores keep exact disjoint count", MANY, g_gsbh_n);
+        uint64_t r3 = g_pkg_reuploads; m[OFF + lo[2][0] + 3] = 0x67; tex_mtl(t);
+        EXPECT("... and a CPU write into another texture is uploaded", 1, (int)(g_pkg_reuploads - r3));
+        // Bridge adjacent ranges [0, 128) + [128, 256) + [256, 384) and an overlapping span covering two more entries
+        gsb_hold(m + OUT + 128, 128);
+        EXPECT("adjacent bridge coalesces two intervals into one", MANY - 1, g_gsbh_n);
+        EXPECT("bridged span is held, boundaries are not", 1, gsb_held(m + OUT, 384) && !gsb_held(m + OUT - 16, 16) && !gsb_held(m + OUT + 384, 16));
+        gsb_hold(m + OUT + 300, 600);
+        EXPECT("overlapping bridge coalesces covered intervals", MANY - 3, g_gsbh_n);
+        EXPECT("overlapped span is held through its merged end", 1, gsb_held(m + OUT + 899, 1) && !gsb_held(m + OUT + 900, 16) && gsb_held(m + OUT + 1024, 128) && !gsb_held(m + OUT + 1152, 16));
+        mtl_wait(mtl_sub_commit(), 5000000000ull); EXPECT("many stores GPU success", 0, mtl_last_commit_error());
+        EXPECT("many stores cleared after commit", 0, gsb_held(m + OUT, 384));
+    }
     mtl_finish_gpu();   // the re-upload's batch, before another queue reads its texture
     {   // the new host texture, read on the GPU: the stored level
         id<MTLBuffer> rb = [g_dev newBufferWithLength:(size_t)W * W * 4 options:MTLResourceStorageModeShared];
@@ -424,13 +448,13 @@ static void copy_stream(void) { @autoreleasepool {
     h_nvnTextureFinalize(&arr); nvn_dirty_remove_range(mem); mtl_pool_del(mem); free(mem);
 } }
 
-// Two texture objects over the same storage, the second of format fb: the same format shares the first's package (pkg_shared), sRGB has a package of its own. A store
-// through the first holds the storage until its command buffer is committed: an upload batch runs before the main command buffer being encoded, so an upload through
-// either object would read the storage before the store, and the page tracking never sees the store come in after. As in copy_stream, the CPU writes a different layer
-// while that buffer is open. Every layer and level of both is read back on the GPU against literal bytes (no swizzle logic in the expected values), except the stored image of
-// the sRGB object: its package never learns of a store through another package (open, docs/reference/nvn-objects.md "A pending storage write through one alias is lost ...")
+// Two texture objects over the same storage, the second of format fb: same format and sRGB / linear twins share one package (pkg_shared; sRGB gets a zero-cost
+// pixel-format view of the linear backing). A store through the first holds the storage until its command buffer is committed: an upload batch runs before the main
+// command buffer being encoded, so an upload through either object would read the storage before the store, and the page tracking never sees the store come in after.
+// As in copy_stream, the CPU writes a different layer while that buffer is open. Every layer and level of both is read back on the GPU against literal bytes (no
+// swizzle logic in the expected values).
 static void copy_stream_alias(NVNformat fb) { @autoreleasepool {
-    const int shared = fb == NVN_FORMAT_RGBA8;
+    const int same_fmt = fb == NVN_FORMAT_RGBA8;
     enum { W = 64, LAYERS = 4, LEVELS = 3, POOL = 1 << 20, OFF = 0x11000, SRC = 0x80000 };
     void *mem = NULL; if (posix_memalign(&mem, getpagesize(), POOL)) abort(); memset(mem, 0, POOL);
     uint8_t *m = mem;
@@ -454,8 +478,9 @@ static void copy_stream_alias(NVNformat fb) { @autoreleasepool {
     if (!host) abort();
     EXPECT("alias: distinct serials", 1, ta->serial != tbx->serial);
     id<MTLTexture> host_b = tex_mtl(tbx);
-    EXPECT("alias: the second object's first look shares the host texture as its package does (or not)", shared, host_b == host);
-    EXPECT("alias: the same format shares one package, sRGB has its own", shared, tex_get(ta->serial) == tex_get(tbx->serial));
+    EXPECT("alias: the second object's first look shares the host texture (or views it for sRGB)", 1,
+           same_fmt ? (host_b == host) : (host_b != host && host_b.parentTexture == host && host_b.pixelFormat == MTLPixelFormatRGBA8Unorm_sRGB));
+    EXPECT("alias: same format and sRGB twin share one package", 1, tex_get(ta->serial) == tex_get(tbx->serial));
     EXPECT("alias: both packaged", 1, [tex_get(ta->serial) isKindOfClass:[NvPkg class]] && [tex_get(tbx->serial) isKindOfClass:[NvPkg class]]);
     mtl_finish_gpu();
 
@@ -477,8 +502,9 @@ static void copy_stream_alias(NVNformat fb) { @autoreleasepool {
     if (!completed) exit(1);   // Do not inspect or free storage still owned by the GPU.
     EXPECT("alias: store command buffer succeeded", 0, mtl_last_commit_error());
     id<MTLTexture> resolved[2] = {tex_mtl(ta), tex_mtl(tbx)};
-    EXPECT("alias: one upload per package takes the CPU write", shared ? 1 : 2, (int)(g_pkg_reuploads - reuploads));
-    EXPECT("alias: both objects see the shared replacement (or each its own)", shared, resolved[0] == resolved[1]);
+    EXPECT("alias: one upload takes the CPU write for the shared package", 1, (int)(g_pkg_reuploads - reuploads));
+    EXPECT("alias: both objects see the shared replacement (or its sRGB view)", 1,
+           same_fmt ? (resolved[0] == resolved[1]) : (resolved[1].parentTexture == resolved[0] && resolved[1].pixelFormat == MTLPixelFormatRGBA8Unorm_sRGB));
     mtl_finish_gpu();
     id<MTLBuffer> rb = [g_dev newBufferWithLength:W * W * 4 options:MTLResourceStorageModeShared];
     if (!rb) abort();
@@ -490,10 +516,9 @@ static void copy_stream_alias(NVNformat fb) { @autoreleasepool {
                 sourceSize:MTLSizeMake(w, w, 1) toBuffer:rb destinationOffset:0 destinationBytesPerRow:w * 4 destinationBytesPerImage:w * w * 4];
         [be endEncoding]; [cb commit]; [cb waitUntilCompleted];
         EXPECT("alias: independent readback succeeded", MTLCommandBufferStatusCompleted, cb.status);
-        if (!shared && alias == 1 && z == 0 && l == 1) continue;   // open: see above
         uint8_t want = z == 0 && l == 1 ? 0x55 : z == 2 && l == 0 ? 0x66 : 0x11;
         int bad = 0; for (int i = 0; i < w * w * 4; i++) bad += ((uint8_t *)rb.contents)[i] != want;
-        char label[100]; snprintf(label, sizeof label, "alias %c%s layer %d mip %d has GPU copy, CPU write or unchanged bytes", 'A' + alias, shared ? "" : " (sRGB)", z, l);
+        char label[100]; snprintf(label, sizeof label, "alias %c%s layer %d mip %d has GPU copy, CPU write or unchanged bytes", 'A' + alias, same_fmt ? "" : " (sRGB)", z, l);
         EXPECT(label, 0, bad);
     }
     nvn_tex_level_range(ta, 1, 0, &lo, &hi);
@@ -501,6 +526,188 @@ static void copy_stream_alias(NVNformat fb) { @autoreleasepool {
     EXPECT("alias: queued store reached guest storage", 0, bad);
     h_nvnTextureFinalize(&b); h_nvnTextureFinalize(&a);
     nvn_dirty_remove_range(mem); mtl_pool_del(mem); free(mem);
+} }
+
+// A BC1 texture and its sRGB twin over one storage in a CPU_UNCACHED pool, as Kingdom Come: Deliverance's terrain tiles (GitHub #4567): the game fills the linear
+// one by copies and shaders sample the sRGB one. Both share one NvPkg with a zero-cost pixel-format view, so copies (buffer or texture) and WriteTexels into the linear
+// texture are immediately visible through the sRGB twin with zero extra re-uploads and zero command-buffer cuts. Also checks ASTC LDR/sRGB twins, GPU-alias mixed
+// resolution in a CPU_CACHED pool, and tex_upgrade / cpu_unc_drop handover of a shared RGBA8 / RGBA8_SRGB package.
+static void sib_read(NVNcommandBuffer *cmd, const NVNtexture *x, int level, int w, uint8_t *out) {
+    NVNtextureView v; h_nvnTextureViewSetDefaults(&v); h_nvnTextureViewSetLevels(&v, level, 1);
+    NVNcopyRegion r = {0, 0, 0, w, w, 1}; h_nvnCommandBufferCopyTextureToBuffer(cmd, x, &v, &r, (NVNbufferAddress)out, 0);
+}
+static int sib_bad(const uint8_t *p, size_t n, uint8_t want) { int bad = 0; for (size_t i = 0; i < n; i++) bad += p[i] != want; return bad; }
+static void sib_run(NVNcommandHandle h, const char *what) {
+    uint8_t *rec = nvn_rec_linear(h, NULL);
+    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin(); mtl_exec(rec); free(rec); mtl_sub_commit();
+    mtl_finish_gpu(); EXPECT(what, 0, mtl_last_commit_error());
+}
+static void copy_sibling(void) { @autoreleasepool {
+    crash_install();   // the game's writes into protected storage go through the page-fault hook, as in production
+    enum { W = 256, POOL = 1 << 20, OFF = 0x11000, FROM = 0x30000, SRC = 0x50000, OUT = 0x80000, L0 = W / 4 * (W / 4) * 8 };
+    void *mem = NULL; if (posix_memalign(&mem, getpagesize(), POOL)) abort(); memset(mem, 0, POOL);
+    uint8_t *m = mem;
+    pool_t pool = {0}; pool_builder_t pb = {.mem = mem, .size = POOL, .flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+    EXPECT("sibling: pool init", 1, h_nvnMemoryPoolInitialize((NVNmemoryPool *)&pool, (const NVNmemoryPoolBuilder *)&pb));
+    NVNtextureBuilder tb; h_nvnTextureBuilderSetDefaults(&tb); h_nvnTextureBuilderSetTarget(&tb, NVN_TEXTURE_TARGET_2D);
+    h_nvnTextureBuilderSetSize2D(&tb, W, W); h_nvnTextureBuilderSetLevels(&tb, 2); h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA_DXT1);
+    h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&pool, OFF);
+    NVNtexture lin, srgb, from; EXPECT("sibling: BC1 init", 1, h_nvnTextureInitialize(&lin, &tb));
+    h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA_DXT1_SRGB); EXPECT("sibling: BC1 sRGB init", 1, h_nvnTextureInitialize(&srgb, &tb));
+    h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA_DXT1); h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&pool, FROM);
+    EXPECT("sibling: copy source texture init", 1, h_nvnTextureInitialize(&from, &tb));
+    const tex_t *tl = (const tex_t *)&lin, *ts = (const tex_t *)&srgb;
+    uint64_t lo0, hi0, lo1, hi1; nvn_tex_level_range(tl, 0, 0, &lo0, &hi0); nvn_tex_level_range(tl, 1, 0, &lo1, &hi1);
+    EXPECT("sibling: textures fit before the source", 1, OFF + tl->L.size <= FROM && FROM + tl->L.size <= SRC);
+    memset(m + OFF, 0x11, tl->L.size); memset(m + FROM, 0x55, tl->L.size);
+    uint8_t *out = m + OUT;
+    NVNcommandBuffer cmd; EXPECT("sibling: command init", 1, h_nvnCommandBufferInitialize(&cmd, NULL));
+    h_nvnCommandBufferAddCommandMemory(&cmd, (NVNmemoryPool *)&pool, 0, 65536);
+    h_nvnCommandBufferSetCopyRowStride(&cmd, 0); h_nvnCommandBufferSetCopyImageStride(&cmd, 0);
+    memset(out, 0xEE, 6 * L0);
+    h_nvnCommandBufferBeginRecording(&cmd); sib_read(&cmd, &srgb, 0, W, out); sib_read(&cmd, &lin, 0, W, out + L0);
+    sib_run(h_nvnCommandBufferEndRecording(&cmd), "sibling: first read GPU success");
+    EXPECT("sibling: BC1 and BC1 sRGB share one NvPkg", 1, [tex_get(tl->serial) isKindOfClass:[NvPkg class]] && tex_get(tl->serial) == tex_get(ts->serial));
+    EXPECT("sibling: the sRGB twin before the copy", 0, sib_bad(out, L0, 0x11));
+    EXPECT("sibling: the linear twin before the copy", 0, sib_bad(out + L0, L0, 0x11));
+    uint64_t r0 = g_pkg_reuploads, c0 = g_b2b_cuts;
+    memset(m + SRC, 0x22, L0);
+    NVNtextureView v0; h_nvnTextureViewSetDefaults(&v0); h_nvnTextureViewSetLevels(&v0, 0, 1);
+    NVNcopyRegion all = {0, 0, 0, W, W, 1};
+    h_nvnCommandBufferBeginRecording(&cmd);
+    sib_read(&cmd, &srgb, 0, W, out + 2 * L0);
+    h_nvnCommandBufferCopyBufferToTexture(&cmd, (NVNbufferAddress)(m + SRC), &lin, &v0, &all, 0);
+    sib_read(&cmd, &srgb, 0, W, out + 3 * L0);
+    sib_run(h_nvnCommandBufferEndRecording(&cmd), "sibling: copy GPU success");
+    EXPECT("sibling: the twin read before the copy in its command buffer", 0, sib_bad(out + 2 * L0, L0, 0x11));
+    EXPECT("sibling: the twin after the copy, same command buffer", 0, sib_bad(out + 3 * L0, L0, 0x22));
+    h_nvnCommandBufferBeginRecording(&cmd); sib_read(&cmd, &srgb, 0, W, out + 4 * L0); sib_read(&cmd, &lin, 0, W, out + 5 * L0);
+    sib_run(h_nvnCommandBufferEndRecording(&cmd), "sibling: later read GPU success");
+    EXPECT("sibling: the twin after the copy, next command buffer", 0, sib_bad(out + 4 * L0, L0, 0x22));
+    EXPECT("sibling: the destination holds the copy", 0, sib_bad(out + 5 * L0, L0, 0x22));
+    EXPECT("sibling: the storage holds the copy", 0, sib_bad(m + OFF + lo0, (size_t)(hi0 - lo0), 0x22));
+    EXPECT("sibling: zero re-uploads and zero command-buffer cuts on shared twin", 1, g_pkg_reuploads == r0 && g_b2b_cuts == c0);
+    // Two copies into the destination in one command buffer, the CPU writing level 1 between them on the replay: both twins see level 1 and the last copy
+    memset(m + SRC, 0x33, L0);
+    h_nvnCommandBufferBeginRecording(&cmd); h_nvnCommandBufferCopyBufferToTexture(&cmd, (NVNbufferAddress)(m + SRC), &lin, &v0, &all, 0);
+    NVNcommandHandle first = h_nvnCommandBufferEndRecording(&cmd);
+    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin(); mtl_exec(nvn_rec_linear(first, NULL));
+    memset(m + OFF + lo1, 0x44, (size_t)(hi1 - lo1));
+    h_nvnCommandBufferBeginRecording(&cmd); h_nvnCommandBufferCopyBufferToTexture(&cmd, (NVNbufferAddress)(m + SRC), &lin, &v0, &all, 0);
+    mtl_exec(nvn_rec_linear(h_nvnCommandBufferEndRecording(&cmd), NULL)); mtl_sub_commit(); mtl_finish_gpu();
+    EXPECT("sibling: two copies GPU success", 0, mtl_last_commit_error());
+    h_nvnCommandBufferBeginRecording(&cmd); sib_read(&cmd, &lin, 1, W / 2, out); sib_read(&cmd, &srgb, 1, W / 2, out + L0); sib_read(&cmd, &srgb, 0, W, out + 2 * L0);
+    sib_run(h_nvnCommandBufferEndRecording(&cmd), "sibling: read after the CPU write GPU success");
+    EXPECT("sibling: the CPU's level 1 reaches the destination", 0, sib_bad(out, L0 / 4, 0x44));
+    EXPECT("sibling: and the twin", 0, sib_bad(out + L0, L0 / 4, 0x44));
+    EXPECT("sibling: and the twin's level 0 is the last copy", 0, sib_bad(out + 2 * L0, L0, 0x33));
+    EXPECT("sibling: one shared re-upload for the CPU write", 1, (int)(g_pkg_reuploads - r0));
+    // A texture copy into lin is immediately visible through srgb in the same command buffer
+    h_nvnCommandBufferBeginRecording(&cmd); h_nvnCommandBufferCopyTextureToTexture(&cmd, &from, &v0, &all, &lin, &v0, &all, 0); sib_read(&cmd, &srgb, 0, W, out);
+    sib_run(h_nvnCommandBufferEndRecording(&cmd), "sibling: texture copy GPU success");
+    EXPECT("sibling: the twin after a texture copy", 0, sib_bad(out, L0, 0x55));
+    // WriteTexels into lin reaches srgb too
+    memset(m + SRC, 0x66, L0);
+    h_nvnTextureWriteTexels(&lin, &v0, &all, m + SRC);
+    h_nvnCommandBufferBeginRecording(&cmd); sib_read(&cmd, &srgb, 0, W, out);
+    sib_run(h_nvnCommandBufferEndRecording(&cmd), "sibling: WriteTexels read GPU success");
+    EXPECT("sibling: the twin after WriteTexels", 0, sib_bad(out, L0, 0x66));
+    h_nvnTextureFinalize(&from); h_nvnTextureFinalize(&srgb); h_nvnTextureFinalize(&lin); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&pool); free(mem);
+
+    // ASTC 4x4 LDR / sRGB twins share one NvPkg via zero-cost pixel-format view; copy into LDR is immediately visible in sRGB
+    {
+        enum { AW = 32, APOOL = 1 << 19, AOFF = 0x10000, ASRC = 0x20000, AOUT = 0x30000, AL0 = (AW / 4) * (AW / 4) * 16 };
+        void *amem = NULL; if (posix_memalign(&amem, getpagesize(), APOOL)) abort(); memset(amem, 0, APOOL);
+        uint8_t *am = amem;
+        pool_t ap = {0}; pool_builder_t apb = {.mem = amem, .size = APOOL, .flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+        EXPECT("sibling-astc: pool init", 1, h_nvnMemoryPoolInitialize((NVNmemoryPool *)&ap, (const NVNmemoryPoolBuilder *)&apb));
+        NVNtextureBuilder atb; h_nvnTextureBuilderSetDefaults(&atb); h_nvnTextureBuilderSetTarget(&atb, NVN_TEXTURE_TARGET_2D);
+        h_nvnTextureBuilderSetSize2D(&atb, AW, AW); h_nvnTextureBuilderSetLevels(&atb, 1); h_nvnTextureBuilderSetFormat(&atb, NVN_FORMAT_RGBA_ASTC_4x4);
+        h_nvnTextureBuilderSetStorage(&atb, (NVNmemoryPool *)&ap, AOFF);
+        NVNtexture aldr, asrgb; EXPECT("sibling-astc: LDR init", 1, h_nvnTextureInitialize(&aldr, &atb));
+        h_nvnTextureBuilderSetFormat(&atb, NVN_FORMAT_RGBA_ASTC_4x4_SRGB); EXPECT("sibling-astc: sRGB init", 1, h_nvnTextureInitialize(&asrgb, &atb));
+        memset(am + AOFF, 0x12, ((const tex_t *)&aldr)->L.size); memset(am + ASRC, 0x77, AL0); memset(am + AOUT, 0xEE, AL0);
+        NVNcommandBuffer acmd; EXPECT("sibling-astc: cmd init", 1, h_nvnCommandBufferInitialize(&acmd, NULL));
+        h_nvnCommandBufferAddCommandMemory(&acmd, (NVNmemoryPool *)&ap, 0, 65536);
+        h_nvnCommandBufferSetCopyRowStride(&acmd, 0); h_nvnCommandBufferSetCopyImageStride(&acmd, 0);
+        NVNtextureView av; h_nvnTextureViewSetDefaults(&av); h_nvnTextureViewSetLevels(&av, 0, 1);
+        NVNcopyRegion ar = {0, 0, 0, AW, AW, 1};
+        h_nvnCommandBufferBeginRecording(&acmd); sib_read(&acmd, &asrgb, 0, AW, am + AOUT);
+        h_nvnCommandBufferCopyBufferToTexture(&acmd, (NVNbufferAddress)(am + ASRC), &aldr, &av, &ar, 0);
+        sib_read(&acmd, &asrgb, 0, AW, am + AOUT + AL0);
+        sib_run(h_nvnCommandBufferEndRecording(&acmd), "sibling-astc: GPU success");
+        EXPECT("sibling-astc: share one NvPkg", 1, tex_get(((const tex_t *)&aldr)->serial) == tex_get(((const tex_t *)&asrgb)->serial));
+        EXPECT("sibling-astc: sRGB before copy", 0, sib_bad(am + AOUT, AL0, 0x12));
+        EXPECT("sibling-astc: sRGB after copy in same CB", 0, sib_bad(am + AOUT + AL0, AL0, 0x77));
+        h_nvnTextureFinalize(&asrgb); h_nvnTextureFinalize(&aldr); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&ap); free(amem);
+    }
+
+    // Mixed GPU-alias in CPU_CACHED pool: BC1 starts over zero memory (g_alias), CopyBufferToTexture writes it and stores non-zero bytes into guest RAM, then BC1 sRGB resolves:
+    // it joins the g_alias texture as an sRGB view instead of splitting into an NvPkg, so a second copy into BC1 updates BC1 sRGB immediately
+    {
+        enum { MW = 64, MPOOL = 1 << 19, MOFF = 0x10000, MSRC = 0x20000, MOUT = 0x30000, ML0 = (MW / 4) * (MW / 4) * 8 };
+        void *mmem = NULL; if (posix_memalign(&mmem, getpagesize(), MPOOL)) abort(); memset(mmem, 0, MPOOL);
+        uint8_t *mm = mmem;
+        pool_t mp = {0}; pool_builder_t mpb = {.mem = mmem, .size = MPOOL, .flags = NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+        EXPECT("sibling-mixed: pool init", 1, h_nvnMemoryPoolInitialize((NVNmemoryPool *)&mp, (const NVNmemoryPoolBuilder *)&mpb));
+        NVNtextureBuilder mtb; h_nvnTextureBuilderSetDefaults(&mtb); h_nvnTextureBuilderSetTarget(&mtb, NVN_TEXTURE_TARGET_2D);
+        h_nvnTextureBuilderSetSize2D(&mtb, MW, MW); h_nvnTextureBuilderSetLevels(&mtb, 1); h_nvnTextureBuilderSetFormat(&mtb, NVN_FORMAT_RGBA_DXT1);
+        h_nvnTextureBuilderSetStorage(&mtb, (NVNmemoryPool *)&mp, MOFF);
+        NVNtexture mlin, msrgb; EXPECT("sibling-mixed: BC1 init", 1, h_nvnTextureInitialize(&mlin, &mtb));
+        h_nvnTextureBuilderSetFormat(&mtb, NVN_FORMAT_RGBA_DXT1_SRGB); EXPECT("sibling-mixed: BC1 sRGB init", 1, h_nvnTextureInitialize(&msrgb, &mtb));
+        NVNcommandBuffer mcmd; EXPECT("sibling-mixed: cmd init", 1, h_nvnCommandBufferInitialize(&mcmd, NULL));
+        h_nvnCommandBufferAddCommandMemory(&mcmd, (NVNmemoryPool *)&mp, 0, 65536);
+        h_nvnCommandBufferSetCopyRowStride(&mcmd, 0); h_nvnCommandBufferSetCopyImageStride(&mcmd, 0);
+        NVNtextureView mv; h_nvnTextureViewSetDefaults(&mv); h_nvnTextureViewSetLevels(&mv, 0, 1);
+        NVNcopyRegion mr = {0, 0, 0, MW, MW, 1};
+        memset(mm + MSRC, 0x3A, ML0);
+        h_nvnCommandBufferBeginRecording(&mcmd); h_nvnCommandBufferCopyBufferToTexture(&mcmd, (NVNbufferAddress)(mm + MSRC), &mlin, &mv, &mr, 0);
+        sib_run(h_nvnCommandBufferEndRecording(&mcmd), "sibling-mixed: first copy GPU success");
+        EXPECT("sibling-mixed: lin is GPU texture (not NvPkg)", 1, ![tex_get(((const tex_t *)&mlin)->serial) isKindOfClass:[NvPkg class]]);
+        memset(mm + MOUT, 0xEE, 2 * ML0);
+        memset(mm + MSRC, 0x4B, ML0);
+        h_nvnCommandBufferBeginRecording(&mcmd); sib_read(&mcmd, &msrgb, 0, MW, mm + MOUT);
+        h_nvnCommandBufferCopyBufferToTexture(&mcmd, (NVNbufferAddress)(mm + MSRC), &mlin, &mv, &mr, 0);
+        sib_read(&mcmd, &msrgb, 0, MW, mm + MOUT + ML0);
+        sib_run(h_nvnCommandBufferEndRecording(&mcmd), "sibling-mixed: second copy GPU success");
+        EXPECT("sibling-mixed: srgb joined g_alias view (not split NvPkg)", 1, ![tex_get(((const tex_t *)&msrgb)->serial) isKindOfClass:[NvPkg class]]);
+        EXPECT("sibling-mixed: srgb sees first copy", 0, sib_bad(mm + MOUT, ML0, 0x3A));
+        EXPECT("sibling-mixed: srgb sees second copy in same CB", 0, sib_bad(mm + MOUT + ML0, ML0, 0x4B));
+        h_nvnTextureFinalize(&msrgb); h_nvnTextureFinalize(&mlin); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&mp); free(mmem);
+    }
+
+    // Shared uncompressed RGBA8 / RGBA8_SRGB NvPkg: tex_upgrade through the sRGB twin and cpu_unc_drop handover keep both serials sharing one Metal texture
+    {
+        enum { UW = 16, UPOOL = 1 << 18, UOFF = 0x10000 };
+        void *umem = NULL; if (posix_memalign(&umem, getpagesize(), UPOOL)) abort(); memset(umem, 0, UPOOL);
+        uint8_t *um = umem; memset(um + UOFF, 0x2A, UW * UW * 4);
+        pool_t up = {0}; pool_builder_t upb = {.mem = umem, .size = UPOOL, .flags = NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+        EXPECT("sibling-unc: pool init", 1, h_nvnMemoryPoolInitialize((NVNmemoryPool *)&up, (const NVNmemoryPoolBuilder *)&upb));
+        NVNtextureBuilder utb; h_nvnTextureBuilderSetDefaults(&utb); h_nvnTextureBuilderSetTarget(&utb, NVN_TEXTURE_TARGET_2D);
+        h_nvnTextureBuilderSetSize2D(&utb, UW, UW); h_nvnTextureBuilderSetLevels(&utb, 1); h_nvnTextureBuilderSetFormat(&utb, NVN_FORMAT_RGBA8);
+        h_nvnTextureBuilderSetStorage(&utb, (NVNmemoryPool *)&up, UOFF);
+        NVNtexture ulin, usrgb; EXPECT("sibling-unc: RGBA8 init", 1, h_nvnTextureInitialize(&ulin, &utb));
+        h_nvnTextureBuilderSetFormat(&utb, NVN_FORMAT_RGBA8_SRGB); EXPECT("sibling-unc: RGBA8_SRGB init", 1, h_nvnTextureInitialize(&usrgb, &utb));
+        const tex_t *tul = (const tex_t *)&ulin, *tus = (const tex_t *)&usrgb;
+        mtl_sub_begin();
+        id<MTLTexture> ml = tex_mtl(tul), ms = tex_mtl(tus);
+        EXPECT("sibling-unc: share one NvPkg and sRGB view", 1, ml && ms && ms.parentTexture == ml && ms.pixelFormat == MTLPixelFormatRGBA8Unorm_sRGB && tex_get(tul->serial) == tex_get(tus->serial));
+        id<MTLTexture> up_s = tex_upgrade(tus, ms, MTLTextureUsageRenderTarget, ms.pixelFormat);
+        id<MTLTexture> ml2 = tex_mtl(tul);
+        EXPECT("sibling-unc: upgrade through sRGB twin upgrades backing and keeps pair sharing", 1,
+               up_s && ml2 && up_s != ms && up_s.pixelFormat == MTLPixelFormatRGBA8Unorm_sRGB && up_s.parentTexture == ml2 && (ml2.usage & MTLTextureUsageRenderTarget));
+        mtl_tex_gpu_written(tul);
+        cpu_unc_drop();
+        EXPECT("sibling-unc: cpu_unc_drop hands base to lin and sRGB view to srgb", 1,
+               tex_get(tul->serial) == (id)ml2 && tex_get(tus->serial) == (id)up_s);
+        EXPECT("sibling-unc: handed-over sRGB view stays valid across next resolve", 1, tex_mtl(tus) == up_s && tex_mtl(tul) == ml2);
+        id<MTLTexture> up_l = tex_upgrade(tul, ml2, MTLTextureUsageShaderWrite, ml2.pixelFormat);
+        id<MTLTexture> ms3 = tex_mtl(tus);
+        EXPECT("sibling-unc: upgrade after handover keeps sRGB view attached and valid", 1,
+               up_l && ms3 && up_l != ml2 && ms3.parentTexture == up_l && ms3.pixelFormat == MTLPixelFormatRGBA8Unorm_sRGB);
+        EXPECT("sibling-unc: submission completes", 1, mtl_wait(mtl_sub_commit(), 5000000000ull));
+        h_nvnTextureFinalize(&usrgb); h_nvnTextureFinalize(&ulin); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&up); free(umem);
+    }
 } }
 
 // The same into a 3D texture, a slice per copy, as LEGO Star Wars fills its light-probe volumes (GitHub #1856): each slice is stored into its plane of the level's block-linear order
@@ -665,6 +872,20 @@ static void store_kinds(void) { @autoreleasepool {
     }
     h_nvnCommandBufferFinalize(&cmd); h_nvnSyncFinalize(&sync);
     h_nvnTextureFinalize(&qt); h_nvnTextureFinalize(&pt); h_nvnTextureFinalize(&rgb); h_nvnTextureFinalize(&bc);
+    // CPU_UNCACHED (write-combined) pools skip GPU-to-storage mirroring for non-packaged, non-CPU-written GPU-only textures
+    {
+        pool_t ucpool = {.magic=MAGIC('P','O','O','L'), .mem=mem, .size=POOL, .flags=NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+        tex_t plain = {.magic=MAGIC('T','E','X',0), .serial=980001, .pool=&ucpool, .mem=m + 0xB0000, .off=0xB0000};
+        plain.d = (nvn_texdesc){.target=NVN_TEXTURE_TARGET_2D, .format=NVN_FORMAT_RGBA8, .width=64, .height=64, .depth=1, .levels=1, .samples=1};
+        nvn_tex_layout(&plain.d, &plain.L);
+        EXPECT("CPU_UNCACHED non-packaged non-CPU-written texture skips gsb_target", 0, gsb_target(&plain));
+        plain.has_layout = 1;
+        EXPECT("CPU_UNCACHED packaged texture still mirrors via gsb_target", 1, gsb_target(&plain));
+        plain.has_layout = 0;
+        pool_t cpool = {.magic=MAGIC('P','O','O','L'), .mem=mem, .size=POOL, .flags=NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+        plain.pool = &cpool;
+        EXPECT("CPU_CACHED non-packaged texture still mirrors via gsb_target", 1, gsb_target(&plain));
+    }
     nvn_dirty_remove_range(mem); mtl_pool_del(mem); free(mem);
 } }
 
@@ -798,6 +1019,7 @@ int main(void) { @autoreleasepool {
     store_completion();
     copy_stream();
     copy_stream_alias(NVN_FORMAT_RGBA8); copy_stream_alias(NVN_FORMAT_RGBA8_SRGB);
+    copy_sibling();
     copy_stream_3d();
     gpu_storage();
     store_kinds();

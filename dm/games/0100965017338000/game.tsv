@@ -14,9 +14,13 @@ ipa	SuperMarioPartyJamboree.ipa
 app_category	public.app-category.board-games
 
 # ---- Versions ----
+# v0 is the Switch 2 Edition cartridge's Program 0 (2.3.0, adds Jamboree TV to the title and calls oe::ExecuteProgram(1)); v458752 is the standalone Switch 1 update 2.3.0
+build	v0	2.3.0	main=a48358d03301b958fbf997bf3cb2dc86	subsdk0=ff2b1a8f14147dc58034940e78a104ef	sdk=fcd139127b9c99988c2613230db18e26
 build	v458752	2.3.0	main=d70ce1726c979e45ed4200e9c2b23b2a	subsdk0=ff2b1a8f14147dc58034940e78a104ef	sdk=fcd139127b9c99988c2613230db18e26
 package	v458752
 shader_versions	v458752
+# Switch 2 Edition packs Program 1 (Jamboree TV, NVN2) into the same app when present; standalone Switch 1 inputs skip it
+programs	1=0400965017338001
 
 # ---- Files ----
 # load order as on Horizon: main, subsdk*, sdk (subsdk0 = NintendoSDK_movie)

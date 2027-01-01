@@ -78,9 +78,18 @@ public final class AppState {
 
     // Library & Running Sessions
     public var games: [GameBundle] = []
+    public private(set) var isScanningLibrary = false
+    private var libraryScanTask: Task<Void, Never>?
+    private var libraryScanGeneration: UInt64 = 0
     public var runningGameIDs: Set<String> = []
+    public var stoppingGameIDs: Set<String> = []
+    public var trashingGameIDs: Set<String> = []
+    public var changingIconGameIDs: Set<String> = []
+    public var iconRevisions: [String: Int] = [:]
     public var lastSessionResults: [String: GameSessionResult] = [:]
     public var launchErrorMessage: String?
+    public var trashError: (game: GameBundle, message: String)?
+    public var iconChangeError: (game: GameBundle, message: String)?
 
     // Builder State
     public var buildConfig = BuildJobConfig()
@@ -88,8 +97,8 @@ public final class AppState {
     public private(set) var buildQueue = BuildQueue()
     public private(set) var currentBuild: QueuedBuild?
     public private(set) var finishedBuilds: [FinishedBuild] = []
-    /// True while a finished build's post-build folder delete is running before the next queued build starts.
-    public private(set) var isCleaningAfterBuild = false
+    /// True while a build-folder deletion (manual or post-build) is running so builds queue until it finishes.
+    public private(set) var isCleaningBuildFolder = false
     private let buildHistory = BuildHistory()
     public var isBuilding = false
     public var buildStageIndex = 0
@@ -272,22 +281,49 @@ public final class AppState {
 
     // MARK: - Library Management
 
-    public func refreshLibrary() {
+    public var libraryScanRootURLs: [URL] {
         let extraApps = appsFolder.trimmingCharacters(in: .whitespacesAndNewlines)
-        let urls = (libraryFolders + (extraApps.isEmpty ? [] : [extraApps]) + pinnedAppPaths)
+        return (libraryFolders + (extraApps.isEmpty ? [] : [extraApps]))
             .filter { !$0.isEmpty }
             .map { URL(fileURLWithPath: $0) }
-        games = GameBundle.discover(in: urls)
-        refreshFreshness()
-        refreshCleanableBuildFolders()
+    }
+
+    public func refreshLibrary(showProgress: Bool = true) {
+        libraryScanTask?.cancel()
+        libraryScanGeneration &+= 1
+        let generation = libraryScanGeneration
+        let urls = libraryScanRootURLs + pinnedAppPaths
+            .filter { !$0.isEmpty }
+            .map { URL(fileURLWithPath: $0) }
+        if showProgress {
+            isScanningLibrary = true
+        }
+        libraryScanTask = Task.detached(priority: .userInitiated) { [weak self] in
+            let discovered = GameBundle.discover(in: urls, isCancelled: { Task.isCancelled })
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard let self, !Task.isCancelled, self.libraryScanGeneration == generation else { return }
+                self.games = discovered
+                if let sheetGame = self.selectedGameForSheet,
+                   !discovered.contains(where: { $0.id == sheetGame.id }) {
+                    self.selectedGameForSheet = nil
+                }
+                self.isScanningLibrary = false
+                self.refreshFreshness()
+                self.refreshCleanableBuildFolders()
+            }
+        }
     }
 
     /// Each app compared with the checkout (by `game.id`), worked out off the main thread: git is run per app.
     public var freshness: [String: AppFreshness] = [:]
     private var freshnessTask: Task<Void, Never>?
 
-    /// Cached cleanable `<title ID>_build` folder per uppercase title ID, refreshed off the main thread.
-    public var cleanableBuildFolders: [String: URL] = [:]
+    /// Cached cleanable `<title ID>_build` target per uppercase title ID, refreshed off the main thread.
+    public var cleanableBuildTargets: [String: CleanableBuildTarget] = [:]
+    public var cleanableBuildFolders: [String: URL] {
+        cleanableBuildTargets.mapValues(\.folder)
+    }
     private var cleanableFoldersTask: Task<Void, Never>?
 
     public func refreshFreshness() {
@@ -319,29 +355,45 @@ public final class AppState {
         let titleIDs = Array(Set(games.map { $0.titleID.uppercased() }))
         let history = buildHistory
         cleanableFoldersTask = Task.detached(priority: .utility) { [weak self] in
-            var found: [String: URL] = [:]
+            var found: [String: CleanableBuildTarget] = [:]
             for tid in titleIDs {
                 if Task.isCancelled { return }
-                if let url = history.cleanableBuildFolder(titleID: tid) {
-                    found[tid] = url
+                if let target = history.cleanableBuildTarget(titleID: tid) {
+                    found[tid] = target
                 }
             }
             guard !Task.isCancelled else { return }
             await MainActor.run {
                 guard !Task.isCancelled else { return }
-                self?.cleanableBuildFolders = found
+                self?.cleanableBuildTargets = found
             }
         }
     }
 
     @discardableResult
     public func addAppBundle(at url: URL) -> Bool {
-        guard let bundle = GameBundle.inspect(appURL: url) else { return false }
-        if !pinnedAppPaths.contains(bundle.id) {
-            pinnedAppPaths.append(bundle.id)
+        addAppBundles(at: [url]) > 0
+    }
+
+    @discardableResult
+    public func addAppBundles(at urls: [URL]) -> Int {
+        var newPaths: [String] = []
+        var existing = Set(pinnedAppPaths)
+        var accepted = 0
+        for url in urls {
+            guard let bundle = GameBundle.inspect(appURL: url) else { continue }
+            accepted += 1
+            if existing.insert(bundle.id).inserted {
+                newPaths.append(bundle.id)
+            }
         }
-        refreshLibrary()
-        return true
+        if !newPaths.isEmpty {
+            pinnedAppPaths.append(contentsOf: newPaths)
+        }
+        if accepted > 0 {
+            refreshLibrary()
+        }
+        return accepted
     }
 
     public func addLibraryFolder(_ url: URL) {
@@ -357,39 +409,145 @@ public final class AppState {
         refreshLibrary()
     }
 
+    /// True when `game` was pinned individually and is not covered by any scanned library folder,
+    /// so unpinning will actually remove it from Your Games.
+    public func canRemoveFromLibrary(_ game: GameBundle) -> Bool {
+        pinnedAppPaths.contains { URL(fileURLWithPath: $0).standardizedFileURL.path == game.id }
+            && !GameBundle.isApp(game.appURL, coveredBy: libraryScanRootURLs)
+    }
+
+    public func canTrash(_ game: GameBundle) -> Bool {
+        !runningGameIDs.contains(game.id)
+            && !isRebuilding(game)
+            && !isRebuildQueued(game)
+            && !trashingGameIDs.contains(game.id)
+            && !changingIconGameIDs.contains(game.id)
+    }
+
+    public func canChangeIcon(_ game: GameBundle) -> Bool {
+        !runningGameIDs.contains(game.id)
+            && !isRebuilding(game)
+            && !isRebuildQueued(game)
+            && !trashingGameIDs.contains(game.id)
+            && !changingIconGameIDs.contains(game.id)
+    }
+
+    /// Replaces `game`'s `.app` bundle icon off the main thread, re-signing the top-level bundle
+    /// and persisting a PNG copy in Application Support so future Rebuilds keep the custom icon.
+    public func changeIcon(of game: GameBundle, to imageURL: URL) {
+        guard canChangeIcon(game) else { return }
+        iconChangeError = nil
+        changingIconGameIDs.insert(game.id)
+        let appURL = game.appURL
+        let titleID = game.titleID
+        let persistedPNG = game.customIconURL
+        let history = buildHistory
+        Task.detached(priority: .userInitiated) { [weak self] in
+            do {
+                let result = try AppIconUpdater.replaceIcon(
+                    of: appURL,
+                    with: imageURL,
+                    persistPNGTo: persistedPNG
+                )
+                if let writtenPNG = result.persistedPNGURL {
+                    history.updateSavedIconPath(writtenPNG.path, titleID: titleID)
+                }
+                let refreshed = GameBundle.inspect(appURL: appURL)
+                await MainActor.run {
+                    guard let self else { return }
+                    self.changingIconGameIDs.remove(game.id)
+                    self.iconRevisions[game.id, default: 0] &+= 1
+                    if let refreshed {
+                        if let idx = self.games.firstIndex(where: { $0.id == game.id }) {
+                            self.games[idx] = refreshed
+                        }
+                        if self.selectedGameForSheet?.id == game.id {
+                            self.selectedGameForSheet = refreshed
+                        }
+                    }
+                }
+            } catch {
+                await MainActor.run {
+                    guard let self else { return }
+                    self.changingIconGameIDs.remove(game.id)
+                    self.iconChangeError = (game: game, message: error.localizedDescription)
+                }
+            }
+        }
+    }
+
     public func removePinnedApp(_ game: GameBundle) {
-        pinnedAppPaths.removeAll { $0 == game.id }
-        refreshLibrary()
+        pinnedAppPaths.removeAll { URL(fileURLWithPath: $0).standardizedFileURL.path == game.id }
+        if selectedGameForSheet?.id == game.id {
+            selectedGameForSheet = nil
+        }
+        refreshLibrary(showProgress: false)
+    }
+
+    /// Moves `game`'s `.app` bundle to the macOS Trash off the main thread, leaving saves, cheats, and settings intact.
+    public func trashGame(_ game: GameBundle) {
+        guard canTrash(game) else { return }
+        trashError = nil
+        trashingGameIDs.insert(game.id)
+        let appURL = game.appURL
+        Task.detached(priority: .userInitiated) { [weak self] in
+            do {
+                _ = try GameBundle.trashBundle(at: appURL)
+                await MainActor.run {
+                    guard let self else { return }
+                    self.trashingGameIDs.remove(game.id)
+                    self.pinnedAppPaths.removeAll { URL(fileURLWithPath: $0).standardizedFileURL.path == game.id }
+                    self.games.removeAll { $0.id == game.id }
+                    if self.selectedGameForSheet?.id == game.id {
+                        self.selectedGameForSheet = nil
+                    }
+                    self.refreshLibrary(showProgress: false)
+                }
+            } catch {
+                await MainActor.run {
+                    guard let self else { return }
+                    self.trashingGameIDs.remove(game.id)
+                    self.trashError = (game: game, message: error.localizedDescription)
+                }
+            }
+        }
     }
 
     // MARK: - Launching Games
 
     public func launchGame(_ game: GameBundle, showNativeLauncher: Bool = false) {
-        guard !runningGameIDs.contains(game.id) else { return }
+        guard !runningGameIDs.contains(game.id),
+              !isRebuilding(game),
+              !trashingGameIDs.contains(game.id),
+              !changingIconGameIDs.contains(game.id) else { return }
         launchErrorMessage = nil
         let options = LaunchOptions(skipNativeLauncher: !showNativeLauncher)
         do {
             try gameLauncher.launch(game: game, options: options) { [weak self] result in
                 Task { @MainActor in
                     self?.runningGameIDs.remove(result.gameID)
+                    self?.stoppingGameIDs.remove(result.gameID)
                     self?.lastSessionResults[result.gameID] = result
                 }
             }
             runningGameIDs.insert(game.id)
+            stoppingGameIDs.remove(game.id)
         } catch {
             launchErrorMessage = error.localizedDescription
         }
     }
 
     public func stopGame(_ game: GameBundle) {
-        gameLauncher.stop(gameID: game.id)
+        if gameLauncher.stop(gameID: game.id) == .requestedGracefulQuit {
+            stoppingGameIDs.insert(game.id)
+        }
     }
 
     // MARK: - Building Games
 
-    /// True while a build is running or cleaning up its build folder before the next queued build starts.
+    /// True while a build or a build-folder deletion is running, so incoming builds wait in the queue.
     public var isBuildBusy: Bool {
-        isBuilding || currentBuild != nil || isCleaningAfterBuild
+        isBuilding || currentBuild != nil || isCleaningBuildFolder
     }
 
     /// The builder's Build, and its Add to Queue while a build runs: the builder's settings as they are now, so editing
@@ -413,9 +571,26 @@ public final class AppState {
     public func clearQueue() { buildQueue.clear() }
     public func clearFinishedBuilds() { finishedBuilds.removeAll() }
 
-    /// Whether `game` is the app currently rebuilding.
+    /// Standardized bundle paths of currently running apps (GUI-tracked games plus externally launched bundles).
+    private var allRunningAppPaths: Set<String> {
+        var paths = runningGameIDs
+        for app in NSWorkspace.shared.runningApplications {
+            if let path = app.bundleURL?.standardizedFileURL.path {
+                paths.insert(path)
+            }
+        }
+        return paths
+    }
+
+    /// Whether `game` is the app currently rebuilding (including a builder job targeting this app bundle).
     public func isRebuilding(_ game: GameBundle) -> Bool {
-        currentBuild?.appPath == game.appURL.path
+        if currentBuild?.targetAppPath == game.id {
+            return true
+        }
+        if isBuilding, let outPath = buildDetectedGame?.outPath {
+            return QueuedBuild.normalizedAppBundlePath(outPath) == game.id
+        }
+        return false
     }
 
     /// Whether a Rebuild of `game` is waiting in the queue.
@@ -449,8 +624,8 @@ public final class AppState {
             skip(job, "Select a valid nxnative repository folder in Settings first.")
             return
         }
-        // a Rebuild replaces its app: never while that game runs
-        if let appPath = job.appPath, games.contains(where: { $0.appURL.path == appPath && runningGameIDs.contains($0.id) }) {
+        // Never overwrite an app bundle while that game is running (both Rebuild and Builder jobs).
+        if job.targetsRunningApp(runningPaths: allRunningAppPaths) != nil {
             skip(job, "Skipped: the game was running.")
             return
         }
@@ -487,29 +662,39 @@ public final class AppState {
         buildExitStatus = nil
 
         let jobID = job.id
+        // BuildRunner delivers callbacks serially; DispatchQueue.main.async preserves strict FIFO ordering onto @MainActor
+        // so final events and logs are always applied before handleBuildCompletion clears currentBuild.
         let callbacks = BuildRunner.Callbacks(
             onEvent: { [weak self] event in
-                Task { @MainActor in
-                    guard let self, self.currentBuild?.id == jobID else { return }
-                    self.handleBuildEvent(event)
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self, self.currentBuild?.id == jobID else { return }
+                        self.handleBuildEvent(event)
+                    }
                 }
             },
             onStderrLine: { [weak self] line in
-                Task { @MainActor in
-                    guard let self, self.currentBuild?.id == jobID else { return }
-                    self.appendBuildLog(line, isError: line.contains("[RED]") || line.lowercased().contains("error"), isStderr: true)
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self, self.currentBuild?.id == jobID else { return }
+                        self.appendBuildLog(line, isError: line.contains("[RED]") || line.lowercased().contains("error"), isStderr: true)
+                    }
                 }
             },
             onRawStdoutLine: { [weak self] line in
-                Task { @MainActor in
-                    guard let self, self.currentBuild?.id == jobID else { return }
-                    self.appendBuildLog(line, isError: line.hasPrefix("[RED] "), isStderr: false)
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self, self.currentBuild?.id == jobID else { return }
+                        self.appendBuildLog(line, isError: line.hasPrefix("[RED] "), isStderr: false)
+                    }
                 }
             },
             onComplete: { [weak self] status in
-                Task { @MainActor in
-                    guard let self, self.currentBuild?.id == jobID else { return }
-                    self.handleBuildCompletion(status)
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self, self.currentBuild?.id == jobID else { return }
+                        self.handleBuildCompletion(status)
+                    }
                 }
             }
         )
@@ -519,6 +704,7 @@ public final class AppState {
                 pythonExecutable: pythonPath,
                 repoRoot: repoURL,
                 config: config.applyingDefaultFolders(appsFolder: appsFolder, buildsFolder: buildsFolder),
+                expectedTitleID: job.expectedTitleID,
                 callbacks: callbacks
             )
         } catch {
@@ -547,39 +733,63 @@ public final class AppState {
     /// now, or after the builds already queued.
     @discardableResult
     public func rebuild(_ game: GameBundle) -> RebuildAttempt {
-        guard !runningGameIDs.contains(game.id) else { return .running }
-        guard let saved = buildHistory.load(titleID: game.titleID),
-              let config = buildHistory.rebuildConfig(
-                titleID: game.titleID,
-                appURL: game.appURL,
-                fallbackKeysPath: effectiveKeysPath
-              ) else {
+        guard !runningGameIDs.contains(game.id),
+              !trashingGameIDs.contains(game.id),
+              !changingIconGameIDs.contains(game.id) else { return .running }
+        guard let saved = buildHistory.load(titleID: game.titleID) else {
             return .noSavedBuild
         }
         let input = saved.inputPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard FileManager.default.fileExists(atPath: input) else {
             return .missingInput(input)
         }
-        enqueue(QueuedBuild(title: game.name, config: config, remember: saved, appPath: game.appURL.path))
+        let config = BuildHistory.rebuildConfig(
+            from: saved,
+            appURL: game.appURL,
+            fallbackKeysPath: effectiveKeysPath,
+            managedCustomIconURL: game.customIconURL
+        )
+        enqueue(QueuedBuild(
+            title: game.name,
+            config: config,
+            remember: saved,
+            appPath: game.appURL.path,
+            expectedTitleID: game.titleID
+        ))
         return .queued
     }
 
     /// Rebuilds `game` over its app in place using a newly chosen source folder or `.nup` file, remembering it on success.
     @discardableResult
     public func rebuild(_ game: GameBundle, withInputPath inputPath: String) -> Bool {
-        guard !runningGameIDs.contains(game.id) else { return false }
+        guard !runningGameIDs.contains(game.id),
+              !trashingGameIDs.contains(game.id),
+              !changingIconGameIDs.contains(game.id) else { return false }
         let trimmed = inputPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
-        var remember = buildHistory.load(titleID: game.titleID) ?? BuildJobConfig()
+        let existingSaved = buildHistory.load(titleID: game.titleID)
+        var remember = existingSaved ?? BuildJobConfig()
+        if existingSaved == nil, FileManager.default.isReadableFile(atPath: game.customIconURL.path) {
+            remember.iconPath = game.customIconURL.path
+        }
         remember.inputPath = trimmed
         remember.platform = .macApp
         remember.outputPath = ""
-        if remember.keysPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && remember.likelyRequiresKeys {
-            remember.keysPath = effectiveKeysPath
-        }
-        var config = remember
-        config.outputPath = game.appURL.path
-        enqueue(QueuedBuild(title: game.name, config: config, remember: remember, appPath: game.appURL.path))
+        let config = BuildHistory.rebuildConfig(
+            from: remember,
+            appURL: game.appURL,
+            fallbackKeysPath: effectiveKeysPath,
+            managedCustomIconURL: game.customIconURL
+        )
+        remember.keysPath = config.keysPath
+        remember.iconPath = config.iconPath
+        enqueue(QueuedBuild(
+            title: game.name,
+            config: config,
+            remember: remember,
+            appPath: game.appURL.path,
+            expectedTitleID: game.titleID
+        ))
         return true
     }
 
@@ -626,34 +836,65 @@ public final class AppState {
         buildHistory.load(titleID: game.titleID)
     }
 
-    /// The game's build folder, when the GUI built it and it is there to delete.
+    /// The game's cached cleanable build target, when one is currently eligible to delete.
+    public func cleanableBuildTarget(for game: GameBundle) -> CleanableBuildTarget? {
+        cleanableBuildTargets[game.titleID.uppercased()]
+    }
+
+    /// The game's build folder, when the GUI or CLI built it and it is eligible to delete.
     public func cleanableBuildFolder(for game: GameBundle) -> URL? {
-        cleanableBuildFolders[game.titleID.uppercased()]
+        cleanableBuildTarget(for: game)?.folder
     }
 
     /// What the last Clean Build Folder did, for an alert.
     public var cleanMessage: String?
 
-    /// Deletes the game's build folder off the main thread (not during a build: the folder may be in use), then runs `then`.
-    public func cleanBuildFolder(titleID: String, name: String, then: (@MainActor @Sendable () -> Void)? = nil) {
-        guard !isBuilding, let folder = buildHistory.cleanableBuildFolder(titleID: titleID) else { then?(); return }
+    /// Revalidates `expectedTarget` against current build history immediately before deletion off the main thread,
+    /// holding `isCleaningBuildFolder` so incoming builds queue until deletion completes, cancels, or fails,
+    /// then starts the next queued build if any.
+    public func cleanBuildFolder(
+        titleID: String,
+        name: String,
+        expectedTarget: CleanableBuildTarget,
+        then: (@MainActor @Sendable () -> Void)? = nil
+    ) {
+        guard !isBuildBusy else {
+            then?()
+            return
+        }
         let tid = titleID.uppercased()
+        let history = buildHistory
+        let expectedFolder = expectedTarget.folder
+        let expectedIdentity = expectedTarget.identity
+        isCleaningBuildFolder = true
         Task.detached(priority: .utility) { [weak self] in
             let message: String
             let deleted: Bool
             do {
-                try BuildFolderCleaner.delete(folder)
-                message = "\(name): build folder cleared."
-                deleted = true
+                switch try history.cleanConfirmedBuildFolder(
+                    titleID: tid,
+                    expectedFolder: expectedFolder,
+                    expectedIdentity: expectedIdentity
+                ) {
+                case .deleted:
+                    message = "\(name): build folder cleared."
+                    deleted = true
+                case .cancelled(let reason):
+                    message = "\(name): cleanup cancelled — \(reason)"
+                    deleted = false
+                }
             } catch {
-                message = "Could not delete \(folder.path): \(error.localizedDescription)"
+                message = "Could not delete \(expectedFolder.path): \(error.localizedDescription)"
                 deleted = false
             }
             await MainActor.run {
-                if deleted { self?.cleanableBuildFolders.removeValue(forKey: tid) }
-                self?.refreshCleanableBuildFolders()
-                self?.cleanMessage = message
+                guard let self else { then?(); return }
+                if deleted { self.cleanableBuildTargets.removeValue(forKey: tid) }
+                self.refreshCleanableBuildFolders()
+                self.cleanMessage = message
+                self.isCleaningBuildFolder = false
                 then?()
+                self.startNextBuild()
             }
         }
     }
@@ -714,6 +955,13 @@ public final class AppState {
             if let iconPath = info.iconPath, let image = NSImage(contentsOfFile: iconPath) {
                 buildDetectedIcon = image
             }
+            if isBuilding,
+               let job = currentBuild,
+               let runningPath = job.targetsRunningApp(runningPaths: allRunningAppPaths, detectedOutPath: info.outPath) {
+                let appName = URL(fileURLWithPath: runningPath).lastPathComponent
+                appendBuildLog("[RED] Build cancelled: \(appName) is currently running. Close it before replacing the app.", isError: true, isStderr: false)
+                buildRunner.cancel()
+            }
         case .say(let info):
             appendBuildLog(info.message, isError: info.isError, isStderr: false)
         case .unknown:
@@ -732,19 +980,21 @@ public final class AppState {
         }
         currentBuild = nil
 
-        var cleanAfter: (tid: String, name: String)?
+        var cleanAfter: (tid: String, name: String, target: CleanableBuildTarget)?
         if status.isSuccess {
             buildFraction = 1.0
             if let tid = detected?.titleID, let finished {
                 let remember = finished.remember ?? finished.config
-                buildHistory.save(remember, titleID: tid)
-                if let folder = detected?.buildPath {
-                    buildHistory.saveBuildFolder(folder, titleID: tid)
-                } else {
-                    buildHistory.clearBuildFolder(titleID: tid)
-                }
-                if remember.cleanAfterBuild {
-                    cleanAfter = (tid, detected?.name ?? tid)
+                buildHistory.recordCompletedBuild(remember, buildFolder: detected?.buildPath, titleID: tid)
+                if finished.config.cleanAfterBuild,
+                   let buildPath = detected?.buildPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !buildPath.isEmpty {
+                    let url = URL(fileURLWithPath: buildPath)
+                    cleanAfter = (
+                        tid,
+                        detected?.name ?? tid,
+                        CleanableBuildTarget(folder: url, config: remember, identity: BuildFolderIdentity.capture(at: url))
+                    )
                 }
             }
             if let outPath = detected?.outPath {
@@ -757,15 +1007,10 @@ public final class AppState {
         }
 
         if let clean = cleanAfter {
-            // the next build waits: it may use the same folder
-            isCleaningAfterBuild = true
-            cleanBuildFolder(titleID: clean.tid, name: clean.name) { [weak self] in
-                self?.isCleaningAfterBuild = false
-                self?.startNextBuild()
-            }
-        } else {
-            startNextBuild()
+            // If deletion starts, isCleaningBuildFolder holds the queue until completion or cancellation; otherwise startNextBuild runs now.
+            cleanBuildFolder(titleID: clean.tid, name: clean.name, expectedTarget: clean.target)
         }
+        startNextBuild()
     }
 
     private func appendBuildLog(_ text: String, isError: Bool, isStderr: Bool) {

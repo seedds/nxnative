@@ -568,6 +568,10 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             Operand srcA = context.Copy(new Operand(new Register(ra, RegisterType.Gpr)));
 
+            // nxnative: the words of one STG.64 / STG.128 are marked as one access (Operation.GlobalVectorCount, as in InstEmitAmpereMem.AStg)
+            bool vector = count > 1 && storageKind == StorageKind.GlobalMemory;
+            int group = vector ? ++context.GlobalVectorGroups : 0;
+
             for (int index = 0; index < count; index++)
             {
                 bool isRz = rd + index >= RegisterConsts.RegisterZeroIndex;
@@ -576,7 +580,16 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
                 Operand addrLowOffset = context.IAdd(srcA, Const(offset + index * 4));
 
-                context.Store(storageKind, addrLowOffset, addrHigh, value);
+                Operation store = new(Instruction.Store, storageKind, null, addrLowOffset, addrHigh, value);
+
+                if (vector)
+                {
+                    store.GlobalVectorCount = count;
+                    store.GlobalVectorWord = index;
+                    store.GlobalVectorGroup = group;
+                }
+
+                context.Add(store);
             }
         }
 

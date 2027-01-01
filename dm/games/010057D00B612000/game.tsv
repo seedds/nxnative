@@ -1,0 +1,32 @@
+# Into The Breach 1.2.88 (Switch). Subset Games' engine, FMOD, Nintendo SDK 13.3.5.
+
+# ---- Identity ----
+title_id	010057D00B612000
+program_id	010057D00B612000
+name	Into The Breach
+ipa	IntoTheBreach.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v589824	1.2.88	main=ffd0078f805bf3dc13c281319095f8e7	sdk=3644a6760469451cabc99f00c540acc2
+package	v589824
+shader_versions	v589824
+
+# ---- Files ----
+modules	main sdk
+romfs_marker	resources/resource.dat
+zip_store	.bank:.dat:.metallib
+
+# ---- Memory ----
+# The game requests a 3.14 GiB heap. The NPDM declares no system resource.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Graphics ----
+shader_groups	/shaders/=shaders
+shader_note	Into The Breach shaders
+# Match the depth mode the game selects at boot when prebuilding pipeline bases.
+depth_mode	zero

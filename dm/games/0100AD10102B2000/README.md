@@ -80,4 +80,3 @@ their bring-ups needed the same save-file workaround.
   in-game menu system were not exercised. There is no `smoke.tsv` and no `bench.tsv` route yet.
 - **The iPhone was not built.** The Mac app is the only artifact so far.
 - **`depth_mode` is unrecorded**: no run's NVN depth calls were read for the profile, so an offline pipeline archive has no observed mode to use.
-- **`pso_manifest.tsv` is empty**: no prewarm seed list has been recorded for the profile yet, so pipelines compile on first draw.

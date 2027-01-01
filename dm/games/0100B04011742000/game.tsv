@@ -30,10 +30,8 @@ zip_store	.pak:.metallib
 
 # ---- Graphics ----
 # RE Engine fills small textures from the CPU in place (the menu cursor's 8 × 8 BC1 texture: 32 bytes written into a CPU-visible pool, no packaged layout, no WriteTexels), so they must be uploaded
-# from guest memory (without these keys the cursor highlight composited black on black and the menus looked frozen)
-tex_flush_upload	on
-tex_dirty_upload	on
-# 60 fps (30 on the Switch): the host raises RE Engine's frame limit from 30 to 60 (hle_fpslock.c, FPSLocker's address for this build); the game still asks for present interval 2,
+# from guest memory (without tex_dirty_upload the cursor highlight composited black on black and the menus looked frozen)
+# 60 fps (30 on the Switch): the rewriter locates RE Engine's frame limit dynamically (FPS_TARGET_PTR / FPS_TARGET_FIELD / FPS_TARGET_F32 via dm/tools/fps_target.py) and the host raises it from 30 to 60; the game still asks for present interval 2,
 # which display mode ignores. The game steps by the time that really passed. DM_FPS_TARGET=30 (Documents/env.txt on the iPhone) keeps 30 and saves power
 fps_target	60
 present_interval	display

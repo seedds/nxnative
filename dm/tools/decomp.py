@@ -1,14 +1,20 @@
-"""Shared zstd and LZ4 block decompression helpers for game archive and module tools."""
+"""Shared zstd, LZ4 and Yaz0 decompression helpers for game archive and module tools."""
+import ctypes
 import importlib
+import os
 import struct
 import sys
 
 # An LZ4 block expands at most 255x: each extra match-length byte adds 255 output bytes for one input byte.
 LZ4_MAX_RATIO = 255
+# A Yaz0 stream expands at most 91x: a 3-byte back-reference copies at most 0x111 bytes.
+YAZ0_MAGIC = b'Yaz0'
+YAZ0_RATIO = 91
 ZSTD_MAGIC = b'\x28\xb5\x2f\xfd'
 ZDICT_MAGIC = b'\x37\xa4\x30\xec'
 
 _ZSTD = None
+_YAZ0_FN = False
 
 
 def zstd_mod(*, exit_on_missing=False):
@@ -101,3 +107,78 @@ def lz4_block(data, size, *, dictionary=None, check_size=True, where=None):
     if check_size and len(out) != size:
         raise ValueError(f'{prefix}LZ4 decoded {len(out):#x} bytes, expected {size:#x}')
     return out
+
+
+def _yaz0_native():
+    global _YAZ0_FN
+    if _YAZ0_FN is False:
+        _YAZ0_FN = None
+        if os.environ.get('DM_YAZ0_NATIVE') != '0':
+            try:
+                tools_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'gfx', 'tools')
+                if tools_dir not in sys.path:
+                    sys.path.insert(0, tools_dir)
+                import native_c
+                lib = native_c.load(os.path.join(tools_dir, 'yaz0.c'))
+                if lib is not None:
+                    fn = lib.dm_yaz0
+                    fn.restype = ctypes.c_int
+                    fn.argtypes = (ctypes.c_char_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t)
+                    _YAZ0_FN = fn
+            except Exception:
+                _YAZ0_FN = None
+    return _YAZ0_FN
+
+
+def yaz0_decompress(data, *, where=None):
+    """Decode one Yaz0 stream with ratio-based bomb protection and optional native yaz0.c acceleration."""
+    prefix = f'{where}: ' if where else ''
+    if len(data) < 16 or data[:4] != YAZ0_MAGIC:
+        raise ValueError(f'{prefix}not a Yaz0 stream')
+    size = struct.unpack_from('>I', data, 4)[0]
+    if size == 0:
+        return b''
+    if size > YAZ0_RATIO * (len(data) - 16):
+        raise ValueError(f'{prefix}Yaz0 stream of {len(data)} bytes would expand to {size} (exceeds {YAZ0_RATIO} to 1)')
+    fn = _yaz0_native()
+    if fn is not None:
+        out = bytearray(size)
+        src = data if isinstance(data, bytes) else bytes(data)
+        if fn(src, len(src), ctypes.byref(ctypes.c_char.from_buffer(out)), size) == 0:
+            return bytes(out)
+    out = bytearray()
+    si, slen = 16, len(data)
+    while len(out) < size:
+        if si >= slen:
+            raise ValueError(f'{prefix}truncated Yaz0 stream at {len(out):#x}/{size:#x}')
+        hdr = data[si]; si += 1
+        for _ in range(8):
+            if len(out) >= size:
+                break
+            if hdr & 0x80:
+                if si >= slen:
+                    raise ValueError(f'{prefix}truncated Yaz0 literal at {len(out):#x}/{size:#x}')
+                out.append(data[si]); si += 1
+            else:
+                if si + 2 > slen:
+                    raise ValueError(f'{prefix}truncated Yaz0 back-reference at {len(out):#x}/{size:#x}')
+                b1, b2 = data[si], data[si + 1]; si += 2
+                dist = ((b1 & 0xf) << 8 | b2) + 1
+                ln = b1 >> 4
+                if ln:
+                    ln += 2
+                else:
+                    if si >= slen:
+                        raise ValueError(f'{prefix}truncated Yaz0 extended length at {len(out):#x}/{size:#x}')
+                    ln = data[si] + 0x12; si += 1
+                if dist > len(out):
+                    raise ValueError(f'{prefix}Yaz0 back-reference distance {dist} past output {len(out)}')
+                start = len(out) - dist
+                if dist >= ln:
+                    out += out[start:start + ln]
+                else:
+                    out += (out[start:] * (ln // dist + 1))[:ln]
+            hdr <<= 1
+    if len(out) != size:
+        raise ValueError(f'{prefix}Yaz0 decoded {len(out):#x} bytes, expected {size:#x}')
+    return bytes(out)

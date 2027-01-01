@@ -88,12 +88,42 @@ static void test_freed_small_blocks(void) {
     }
     assert_filled(tiny_pinned, 16, 0x4d);
     assert_filled(mid_pinned, 128, 0x5e);
-    // Each class ring holds a bounded number of blocks: the oldest is really freed
+    // Each class ring holds a bounded number of blocks, keeps the newest half untouched, and reuses older blocks without growing the zone
     m_Trim(NULL);
     assert(!COUNTS_ZONE_BLOCKS || blocks_in_zone() == 0);
-    unsigned cap16 = (unsigned)k_freed_ring[0].mask + 1;
-    for (unsigned i = 0; i < cap16 * 2; i++) m_Free(NULL, m_Malloc(NULL, 16, 0));
+    unsigned cap16 = (unsigned)k_freed_ring[0].mask + 1, half16 = cap16 >> 1;
+    uint8_t *recent = m_Malloc(NULL, 16, 0);
+    memset(recent, 0x7a, 16);
+    m_Free(NULL, recent);
+    for (unsigned i = 0; i < half16 - 1; i++) {
+        uint8_t *p = m_Malloc(NULL, 16, 0);
+        memset(p, 0x22, 16);
+        m_Free(NULL, p);
+    }
+    assert_filled(recent, 16, 0x7a);   // still inside the newest half16 frees
+    // Filling past half16 reuses blocks from the oldest end without touching the newest half16
+    uint8_t *fresh = m_Malloc(NULL, 16, 0);
+    memset(fresh, 0x8b, 16);
+    m_Free(NULL, fresh);
+    size_t steady_blocks = blocks_in_zone();
+    for (unsigned i = 0; i < cap16 * 2; i++) {
+        uint8_t *p = m_Malloc(NULL, 16, 0);
+        if (i < half16) assert(p != fresh);
+        else if (i == half16) assert(p == fresh);
+        memset(p, 0x33, 16);
+        m_Free(NULL, p);
+        if (i < half16) assert_filled(fresh, 16, 0x8b);
+    }
+    assert(!COUNTS_ZONE_BLOCKS || blocks_in_zone() == steady_blocks);
     assert(!COUNTS_ZONE_BLOCKS || blocks_in_zone() <= cap16);
+    // Mixed sizes and >16B alignment inside one class never hand back an undersized or misaligned block
+    for (unsigned i = 0; i < 128; i++) {
+        uint8_t *p = m_Malloc(NULL, (i & 1) ? 40 : 64, (i & 3) == 0 ? 64 : 0);
+        if ((i & 3) == 0) assert(((uintptr_t)p & 63) == 0);
+        size_t sz = 0;
+        assert(m_GetAllocationSize(NULL, p, &sz) && sz >= ((i & 1) ? 40 : 64));
+        m_Free(NULL, p);
+    }
     for (unsigned i = 0; i < 256; i++) m_Free(NULL, m_Malloc(NULL, 128, 0));
     assert(!COUNTS_ZONE_BLOCKS || blocks_in_zone() <= FREED_SLOTS);
     // A block over the limit is not kept

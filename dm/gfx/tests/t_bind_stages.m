@@ -152,6 +152,50 @@ int main(void) { @autoreleasepool {
     CHECK(S.bst[0] == &p_vs && S.bst[1] == &p_unloaded_ps,
           "pixel-only program with recorded stages bit but unloaded shader still preserves vertex slot");
 
+    // 10. Hash-indexed composite cache (>64 active separate-stage combinations, plus >512 eviction + backward-shift delete)
+    enum { NVS = 25, NFS = 25 };
+    NvShader *vs_arr[NVS], *fs_arr[NFS];
+    prog_t pvs_arr[NVS], pfs_arr[NFS];
+    for (int i = 0; i < NVS; i++) { vs_arr[i] = mk_shader(0, 0); pvs_arr[i] = mk_prog(vs_arr[i], nil, nil, nil, nil, nil); }
+    for (int i = 0; i < NFS; i++) { fs_arr[i] = mk_shader(1, 0); pfs_arr[i] = mk_prog(nil, fs_arr[i], nil, nil, nil, nil); }
+    const prog_t *first200[200];
+    for (int k = 0; k < 200; k++) {
+        bind_op(&pvs_arr[k / NFS], 0x1);
+        bind_op(&pfs_arr[k % NFS], 0x2);
+        first200[k] = S.prog;
+    }
+    int stable200 = 1;
+    for (int k = 0; k < 200; k++) {
+        bind_op(&pvs_arr[k / NFS], 0x1);
+        bind_op(&pfs_arr[k % NFS], 0x2);
+        if (S.prog != first200[k]) stable200 = 0;
+    }
+    CHECK(stable200, "200 separate-stage combinations stay cached in O(1) without ring thrash");
+    // Exercise eviction past NCMP (512) and backward-shift deletion in the open-addressed hash table.
+    int evict_ok = 1;
+    for (int k = 0; k < NVS * NFS; k++) {
+        bind_op(&pvs_arr[k / NFS], 0x1);
+        bind_op(&pfs_arr[k % NFS], 0x2);
+        NvProg *rp = prog_get(S.prog);
+        if (!rp || rp->sh[0] != vs_arr[k / NFS] || rp->sh[1] != fs_arr[k % NFS]) evict_ok = 0;
+    }
+    for (int k = NVS * NFS - 200; k < NVS * NFS; k++) {
+        bind_op(&pvs_arr[k / NFS], 0x1);
+        bind_op(&pfs_arr[k % NFS], 0x2);
+        NvProg *rp = prog_get(S.prog);
+        if (!rp || rp->sh[0] != vs_arr[k / NFS] || rp->sh[1] != fs_arr[k % NFS]) evict_ok = 0;
+    }
+    CHECK(evict_ok, "evicting past 512 composite programs preserves hash lookup integrity");
+
+    // 11. Distinct prog_t copies with the same serials (e.g. command-buffer ring snapshots) hit the same cached composite.
+    prog_t pvs_copy = pvs_arr[NVS - 1], pfs_copy = pfs_arr[NFS - 1];
+    bind_op(&pvs_arr[NVS - 1], 0x1);
+    bind_op(&pfs_arr[NFS - 1], 0x2);
+    const prog_t *orig_cmp = S.prog;
+    bind_op(&pvs_copy, 0x1);
+    bind_op(&pfs_copy, 0x2);
+    CHECK(S.prog == orig_cmp, "separate prog_t copies with identical serials reuse the same composite cache slot");
+
     printf("t_bind_stages: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 } }

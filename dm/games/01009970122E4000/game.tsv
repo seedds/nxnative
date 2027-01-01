@@ -29,8 +29,6 @@ sys_resource	0xc00000
 
 # ---- Graphics ----
 depth_mode	zero
-tex_flush_upload	on
-tex_dirty_upload	on
 
 # ---- Shader split ----
 shader_groups	ShaderArchive-Global-=global ShaderArchive-=game

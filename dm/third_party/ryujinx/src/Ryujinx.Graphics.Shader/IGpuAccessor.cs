@@ -99,6 +99,13 @@ namespace Ryujinx.Graphics.Shader
         SetBindingPair CreateTextureBinding(int count, bool isBuffer);
 
         /// <summary>
+        /// Gets the binding number of an acceleration structure slot (NVN2 Ampere inline RayQuery).
+        /// </summary>
+        /// <param name="slot">Stage acceleration structure slot index</param>
+        /// <returns>Binding number</returns>
+        SetBindingPair CreateAccelerationStructureBinding(int slot) => new(0, 0);
+
+        /// <summary>
         /// Gets the set index for an additional set, or -1 if there's no extra set available.
         /// </summary>
         /// <returns>Extra set index, or -1 if not available</returns>
@@ -469,6 +476,17 @@ namespace Ryujinx.Graphics.Shader
         SamplerType QuerySamplerType(int handle, int cbufSlot = -1)
         {
             return SamplerType.Texture2D;
+        }
+
+        /// <summary>
+        /// nxnative: when a static TXQ handle has no known texture shape (neither answered by the host nor
+        /// uniquely typed by another instruction in the shader), returns the NVN c[2] texture/image slot
+        /// (combined 0..31, image 32..39, separate 128..255) to lower the query to per-slot descriptor
+        /// metadata (nvn_texq_&lt;slot&gt;), or -1 to keep a typed texture binding.
+        /// </summary>
+        int QueryTextureMetadataSlot(int handle, int cbufSlot = -1)
+        {
+            return -1;
         }
 
         /// <summary>

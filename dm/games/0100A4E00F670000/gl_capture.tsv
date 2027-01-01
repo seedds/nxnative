@@ -1,0 +1,27 @@
+# GLSL 1.50 stages compiled by Barony at startup and on tutorial dungeon entry (minimap shader), captured with DM_GL_CAPTURE.
+# Each key is the first 16 hex digits of the SHA-256 of the GLSL source.
+00ed22be7e422fbd.vert
+0cd7fbbe8b4866a3.vert
+232c240909ff4ae3.vert
+3227558dfc87ad79.frag
+3331cfde6b0ed92d.frag
+3f230ea025e2be74.frag
+4860a4517724e5db.vert
+4b540e3b407c4ce4.frag
+4f27d9c64e0a4b06.vert
+615e0d77834fde60.vert
+7d98f56a52d04bbd.frag
+7f86ae31cec7d54a.vert
+8f4dab5ee4d14e52.frag
+932bec78dd280a9c.frag
+99d7ab1d6ad74185.frag
+9bb8f746b0319076.frag
+b73cb90a82c26d4f.vert
+bebcf21189b6be45.frag
+c977bd09ed5f276d.vert
+d39d55c63328cc10.frag
+e3a4db05047f3afb.frag
+e55a877075c7e93e.frag
+ea371ecded1152c2.frag
+f141ac26ed1d5185.frag
+f4b4276aae5c20c3.frag

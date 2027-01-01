@@ -306,7 +306,7 @@ int main(void) { @autoreleasepool {
     MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
     id<MTLLibrary> vl6 = lib_from_file([msl stringByAppendingPathComponent:@"v1_bp.metallib"], nil), fl6 = lib_from_file([msl stringByAppendingPathComponent:@"f4_b.metallib"], nil);
     pd.vertexFunction = [vl6 newFunctionWithName:@"main0"]; pd.fragmentFunction = [fl6 newFunctionWithName:@"main0"];
-    pd.vertexDescriptor = [MTLVertexDescriptor vertexDescriptor]; pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    pd.vertexDescriptor = [MTLVertexDescriptor vertexDescriptor]; pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm; pd.label = PSO_PULL;
     fn4_note(pd.vertexFunction, vl6, @"main0", nil); fn4_note(pd.fragmentFunction, fl6, @"main0", nil);
     // Record a prior archive miss before prepare_prebuild runs, proving arch_adopt_prebuilt clears g_pbase_miss
     EXPECT("adopt: misses before prepare_prebuild", 1, pso_build_ex(pd, FN_OFF_BORDER, nil, 0) == nil);
@@ -324,6 +324,59 @@ int main(void) { @autoreleasepool {
     NSUInteger ixf_n = g_arch_ixf.count;
     arch_adopt_prebuilt();
     EXPECT("adopt: idempotent on already-opened files", ixf_n, g_arch_ixf.count);
+
+    // Re-running pso_prebuild without prebuilt.tsv checks g_arch_ix via arch_index_has without instantiating pipeline states (#4007),
+    // and marks ArchUse hits on live indexed archive files so arch_sweep preserves them.
+    ArchUse *ix_use = [ArchUse new];
+    if (g_arch_ixf.count) objc_setAssociatedObject(g_arch_ixf[0], &g_arch_use_tag, ix_use, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    unlink([arch6 stringByAppendingPathComponent:@"prebuilt.tsv"].fileSystemRepresentation);
+    uint64_t asks0 = atomic_load(&g_arch_asks);
+    reset_counts();
+    EXPECT("indexed prebuild walk: two pairs", 2, pso_prebuild(1, 1, QOS_CLASS_USER_INITIATED));
+    EXPECT("indexed prebuild walk: both already archived", 2, g_pre_archived);
+    EXPECT("indexed prebuild walk: none rebuilt", 0, g_pre_built);
+    EXPECT("indexed prebuild walk: zero MTL4Archive instantiations", asks0, atomic_load(&g_arch_asks));
+    EXPECT("indexed prebuild walk: marks live archive file used", 1, ix_use->hits >= 1);
+
+    // Done-stamp path (prebuilt.tsv matches) and DM_PSO_PREBUILD=0 (#4075):
+    // With a current prebuilt.tsv, both paths run plain-only sweep (g_sweep_pairs = 2), retiring unused plain files while keeping p*.mtl4a and prebuilt.tsv.
+    // With DM_PSO_PREBUILD=0 and a stale/missing prebuilt.tsv, prepare_prebuild runs full sweep (g_sweep_pairs = 3), retiring unused p*.mtl4a and unlinking the stale stamp.
+    {
+        NSString *stamp6 = [arch6 stringByAppendingPathComponent:@"prebuilt.tsv"];
+        NSString *plain1 = [arch6 stringByAppendingPathComponent:@"99991-1.mtl4a"];
+        NSString *plain2 = [arch6 stringByAppendingPathComponent:@"99993-1.mtl4a"];
+        NSString *pf_file = [arch6 stringByAppendingPathComponent:@"p99992.mtl4a"];
+        put(plain1, @"x"); put(plain2, @"x"); put(pf_file, @"x");
+        ArchUse *u1 = [ArchUse new]; u1->path = plain1; u1->pf = 0;
+        ArchUse *u2 = [ArchUse new]; u2->path = pf_file; u2->pf = 1;
+        g_arch_use = @[u1, u2];
+        atomic_store(&g_sweep_warm, 1); atomic_store(&g_sweep_pairs, 0);
+        EXPECT("done-stamp sweep: pso_prebuild skips walk", -1, pso_prebuild(1, 1, QOS_CLASS_USER_INITIATED));
+        EXPECT("done-stamp sweep: sets plain-only mode", 2, atomic_load(&g_sweep_pairs));
+        EXPECT("done-stamp sweep: retired unused plain file", 0, [NSFileManager.defaultManager fileExistsAtPath:plain1]);
+        EXPECT("done-stamp sweep: preserved p*.mtl4a", 1, [NSFileManager.defaultManager fileExistsAtPath:pf_file]);
+        EXPECT("done-stamp sweep: preserved current prebuilt.tsv", 1, [NSFileManager.defaultManager fileExistsAtPath:stamp6]);
+
+        ArchUse *u3 = [ArchUse new]; u3->path = plain2; u3->pf = 0;
+        g_arch_use = @[u3, u2];
+        setenv("DM_PSO_PREBUILD", "0", 1);
+        atomic_store(&g_sweep_pairs, 0);
+        prepare_prebuild();
+        EXPECT("prebuild=0 current stamp: sets plain-only mode", 2, atomic_load(&g_sweep_pairs));
+        EXPECT("prebuild=0 current stamp: retired unused plain file", 0, [NSFileManager.defaultManager fileExistsAtPath:plain2]);
+        EXPECT("prebuild=0 current stamp: preserved p*.mtl4a", 1, [NSFileManager.defaultManager fileExistsAtPath:pf_file]);
+        EXPECT("prebuild=0 current stamp: preserved current prebuilt.tsv", 1, [NSFileManager.defaultManager fileExistsAtPath:stamp6]);
+
+        put(stamp6, @"chain\toldchain\ndepth\tnear=-w\npairs\t0\t0000000000000000\nlibs\tall\n");
+        atomic_store(&g_sweep_pairs, 0);
+        prepare_prebuild();
+        EXPECT("prebuild=0 stale stamp: sets full sweep mode", 3, atomic_load(&g_sweep_pairs));
+        EXPECT("prebuild=0 stale stamp: retired unused p*.mtl4a", 0, [NSFileManager.defaultManager fileExistsAtPath:pf_file]);
+        EXPECT("prebuild=0 stale stamp: unlinked stale prebuilt.tsv", 0, [NSFileManager.defaultManager fileExistsAtPath:stamp6]);
+
+        unsetenv("DM_PSO_PREBUILD");
+        g_arch_use = nil; atomic_store(&g_sweep_warm, 0); atomic_store(&g_sweep_pairs, 0);
+    }
 
     // prepare_prebuild still does not hang past g_pre_tail_ms when a compile never returns (#294)
     NSString *arch7 = [root stringByAppendingPathComponent:@"archive7"];

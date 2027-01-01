@@ -54,10 +54,12 @@ int main(void) { @autoreleasepool {
     if (!g_comp4) { printf("no Metal 4 bases on this system: nothing to check\n"); return 0; }
     dispatch_queue_t other = dispatch_queue_create("t.owner", DISPATCH_QUEUE_SERIAL);
 
-    // 1. The other thread's lookup finds the base after 200 ms: the compile 0 call waits for it and specializes it, with no compile of its own
-    {   NvProg *p = program(.25f); pso_key k; pbase_key bk; MTLRenderPipelineDescriptor *d = desc(p, &k, &bk);
+    // Keep test programs alive so ARC cannot recycle an MTLDebugFunction address into a later subtest's pbase_key.
+    NvProg *p1 = program(.25f), *p2 = program(.5f), *p3 = program(.75f);
+    // 1. The other thread's lookup finds the pipeline after 200 ms: the compile 0 call waits for it and returns it, with no compile of its own
+    {   pso_key k; pbase_key bk; MTLRenderPipelineDescriptor *d = desc(p1, &k, &bk);
         NSError *e = nil; id<MTLRenderPipelineState> base = nil;
-        { MTL4RenderPipelineDescriptor *b = pso_desc4(d, 1, !k.border); base = [g_comp4 newRenderPipelineStateWithDescriptor:b compilerTaskOptions:nil error:&e]; }
+        { MTL4RenderPipelineDescriptor *b = pso_desc4(d, !pso_whole_direct(d), !k.border); base = [g_comp4 newRenderPipelineStateWithDescriptor:b compilerTaskOptions:nil error:&e]; }
         CHECK(base != nil, "the base builds");
         PbaseBuild *job = plant(&bk);
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC), other, ^{ job->found = base; dispatch_group_leave(job->looked); finish(job, &bk, base); });
@@ -70,7 +72,7 @@ int main(void) { @autoreleasepool {
         dispatch_sync(other, ^{});
     }
     // 2. The other thread's lookup finds nothing after 100 ms and then compiles for 2 s: the compile 0 call returns nil after the lookup, not after the compile
-    {   NvProg *p = program(.5f); pso_key k; pbase_key bk; MTLRenderPipelineDescriptor *d = desc(p, &k, &bk);
+    {   pso_key k; pbase_key bk; MTLRenderPipelineDescriptor *d = desc(p2, &k, &bk);
         PbaseBuild *job = plant(&bk);
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), other, ^{ dispatch_group_leave(job->looked); usleep(2000000); finish(job, &bk, nil); });
         NSError *e = nil; uint64_t t0 = bp_now();
@@ -81,7 +83,7 @@ int main(void) { @autoreleasepool {
         dispatch_sync(other, ^{});
     }
     // 3. A compile 0 owner (no other thread): an archive miss still returns nil and marks the base missing; a later compile 0 call returns nil at once
-    {   NvProg *p = program(.75f); pso_key k; pbase_key bk; MTLRenderPipelineDescriptor *d = desc(p, &k, &bk);
+    {   pso_key k; pbase_key bk; MTLRenderPipelineDescriptor *d = desc(p3, &k, &bk);
         NSError *e = nil;
         CHECK(pso_build_ex(d, !k.border, &e, 0) == nil, "a compile 0 owner with no archive finds nothing");
         os_unfair_lock_lock(&g_pbase_lock); int miss = hm_get_id(&g_pbase_miss, &bk) != nil, pend = hm_get_id(&g_pbase_pending, &bk) != nil; os_unfair_lock_unlock(&g_pbase_lock);

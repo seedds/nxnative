@@ -1,0 +1,27 @@
+# Bravely Default Flying Fairy HD Remaster, Unity 6000.0.28f1 IL2CPP, Nintendo SDK 19.3.7 (Ounce).
+title_id	0400DC401FCE6000
+program_id	0400DC401FCE6000
+name	Bravely Default Flying Fairy HD Remaster
+ipa	BravelyDefaultFlyingFairyHdRemaster.ipa
+app_category	public.app-category.games
+
+build	v131072	?	main=6c35eb62f9e7cc2adb4d529b1d1fe74a	subsdk0=da4d547fddc3345a9e818bffbbe1be6a	sdk=5e81e79381e8be36fe8bcf05ae18d6dd
+package	v131072
+shader_versions	v131072
+
+# subsdk0 supplies NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/VOICE_en.acb
+zip_store	.acb:.assets:.bin:.bundle:.dat:.ress:.webm:.metallib
+
+# Unity maps its own memory. Boot needs more than the default 4.375 GiB alias region.
+mem_reserve	0x180000000
+mem_alias	0x158000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x1000000
+
+shader_groups	/Data/=data
+shader_note	Bravely Default Flying Fairy HD Remaster shaders
+# Unity sets the NVN near plane to zero during startup.
+depth_mode	zero

@@ -1,0 +1,36 @@
+# BUSTAFELLOWS season2 1.0.3 (Switch v196608). Unity 6000.0.25f1 IL2CPP, FMOD, Nintendo SDK 18.3.5, NVN.
+
+# ---- Identity ----
+title_id	0100F6F0207CC000
+program_id	0100F6F0207CC000
+
+# ---- App ----
+name	BUSTAFELLOWS season2
+ipa	BustafellowsSeason2.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v196608	1.0.3	main=73b4fe6af070cdc31ee29a1b4b921c39	subsdk0=6b29d0c7a23a7c0bf7fb98699cc8bcb7	sdk=6075151627016eef437c1312f2e3ed56
+package	v196608
+shader_versions	v196608
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/voice
+zip_store	.assets:.bytes:.dat:.resource:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource. Unity reserves its own address regions.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	BUSTAFELLOWS season2 shaders
+
+# The game sets NVN near = 0. Build offline pipeline bases for that mode.
+depth_mode	zero

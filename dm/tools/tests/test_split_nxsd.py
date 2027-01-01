@@ -111,7 +111,7 @@ class Nxsd(unittest.TestCase):
         bad = bytearray(d); struct.pack_into('<I', bad, 0x50 + 24 + 8, 0)
         ctl, code = struct.unpack_from('<QQ', bad, 48)
         struct.pack_into('<I', bad, ctl + 0x880 + 0x704, n)
-        with patch.object(ss, 'span', wraps=ss.span) as span:
+        with patch.object(ss._nvn, 'span', wraps=ss._nvn.span) as span:
             with self.assertRaisesRegex(SystemExit, r'\[RED\].*NXSD.*overlap'):
                 self.scan(bad)
         self.assertFalse(any(call.args[1] >= code for call in span.call_args_list))

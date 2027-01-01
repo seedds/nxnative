@@ -94,6 +94,7 @@ static const struct { const char *name, *same; } gl_aliases[] = {
     {"glCopyConvolutionFilter1DEXT", "glCopyConvolutionFilter1D"},
     {"glCopyConvolutionFilter2DEXT", "glCopyConvolutionFilter2D"},
     {"glCopyImageSubDataEXT", "glCopyImageSubData"},
+    {"glCopyImageSubDataNV", "glCopyImageSubData"},
     {"glCopyImageSubDataOES", "glCopyImageSubData"},
     {"glCopyTexImage1DEXT", "glCopyTexImage1D"},
     {"glCopyTexImage2DEXT", "glCopyTexImage2D"},

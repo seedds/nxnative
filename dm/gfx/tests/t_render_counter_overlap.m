@@ -3,7 +3,7 @@
 // unfinished. OPEN lines show the CPU-post report bytes: the host writes reports when the
 // submission completes, so a later GPU read can still see the bytes from before the report
 // (it did in 3 of 60 runs); the predicates, which the host's encode-time values decide, are checked.
-#include "game_profile.h"
+#include <game_profile.h>
 #define nvn_game_fps nvn_game_fps_mtl_default
 #include "../nvn/nvn_mtl.m"
 #undef nvn_game_fps

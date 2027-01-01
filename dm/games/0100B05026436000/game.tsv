@@ -1,0 +1,32 @@
+# TetherGeist 1.0.8 (Switch). GameMaker Studio 2, OpenGL ES, Nintendo SDK 20.5.19.
+
+# ---- Identity ----
+title_id	0100B05026436000
+program_id	0100B05026436000
+name	TetherGeist
+ipa	TetherGeist.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v262144	1.0.8	main=9dd9e478eeefcbbf3fd938f95d3c4fcc	subsdk1=b1b31ebc17b9417164a4f5fea049367e	sdk=8bfebccd6f5c1392597b364b9ab22a8d
+package	v262144
+shader_versions	v262144
+
+# ---- Files ----
+# The host supplies EGL and OpenGL ES. subsdk1 is NintendoSDK_movie.
+modules	main subsdk1 sdk
+romfs_marker	game.win
+zip_store	.dat:.ogg:.win:.metallib
+# The supplied RomFS registers but omits YYSwitchOutputLib and YYSwitchProfilerLib.
+nro_optional	2b7f2543d43aff1231b2384d80d73a80f431b7c5d6a9865d3d69874afeaa8cbe a6aae930ad39d5528112882a87c7873e1665c1fc404e6c2504611bddca616258
+
+# ---- Memory ----
+# The NPDM declares zero system resource. The 3.14 GiB startup heap fits the 3.25 GiB heap region.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Graphics ----
+shader_note	TetherGeist shaders

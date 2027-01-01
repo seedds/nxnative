@@ -1,0 +1,36 @@
+# Game profile of New Super Mario Bros. U Deluxe (Switch, 32-bit ARM / AArch32, update 1.0.2 = v131072).
+# Format: see dm/games/README.md
+# Nintendo EPD engine (RedPro-S.nss, sead / agl / NintendoWare G3d/Ui2d/Vfx/Font/Atk) on NVN, SDK 4.4.0, 32-bit ARM (AArch32) binaries translated AOT to AArch64 (arm32_xlate).
+# Modules: main (RedPro-S.nss) + sdk (nnSdk-4_4_0-Release).
+
+# ---- Identity ----
+title_id	0100EA80032EA000
+program_id	0100EA80032EA000
+arch	32
+
+# ---- App ----
+name	New Super Mario Bros. U Deluxe
+ipa	NSMBUDX.ipa
+app_category	public.app-category.action-games
+pad_layout	full
+
+# ---- Versions ----
+build	v131072	1.0.2	main=aee6dccc06d9c05b42061e2019123a61	sdk=f0d9307b48e4e8f147a40e44a9cbc555
+package	v131072
+shader_versions	v131072
+
+# ---- Files ----
+modules	main sdk
+romfs_marker	Shader/apkg.Nin_NX_NVN.release.szs
+zip_store	.szs:.bfsar:.metallib
+
+# ---- Memory ----
+mem_reserve	0x100000000
+mem_alias	0x100000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Shader split (shader_split.py) ----
+shader_groups	/=root
+shader_note	New Super Mario Bros. U Deluxe shaders

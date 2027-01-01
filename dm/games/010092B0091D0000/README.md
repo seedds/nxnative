@@ -28,7 +28,7 @@ On the Mac (2026-10-29): the Sumo Digital and Wwise logos with their movies, the
 ## Shaders
 
 - **Current:** 4,516 distinct shaders (2,116 vertex, 2,399 pixel, one compute): 28,258 `Ninty_NX` descriptors in 337 `.sp4` resources (zlib-packed `MuxFDMR` streams), 586 in `main` and four stages in the two `.nvnbin` files. All 4,516 translate and compile for the Mac.
-- **Open:** the prewarm list (`pso_manifest.tsv`) is empty. The pipeline prebuild of the 4,232 shader pairs covers most pipelines; on a first run, single 50–70 ms frames came from pipelines built on first use in the race (two bases and four shader libraries each).
+- **Current:** the prewarm list is [`pso_manifest.tsv.gz`](pso_manifest.tsv.gz). The pipeline prebuild of the 4,232 shader pairs covers most pipelines; on a first run without the list, single 50–70 ms frames came from pipelines built on first use in the race (two bases and four shader libraries each).
 
 ## Memory
 
@@ -50,5 +50,4 @@ Otherwise it runs on mechanisms found on other games, including SDK 5's NVN and 
 ## Open
 
 - iPhone: build and gameplay with the 60 fps profile are open.
-- The empty prewarm list ([Shaders](#shaders)).
 - Only the first lap of one race and the opening of Team Adventure were played: whole races and their results, a full Grand Prix, the rest of Team Adventure, other tracks, the garage, local split-screen, and other languages are untested. Online play is not supported.

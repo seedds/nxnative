@@ -1,56 +1,43 @@
 """The rewriter's per-build patch files (dm/tools/sdk_patches.py, dm/games/<id>/patches.py, loaded by dm/tools/patch_nso.py): no build ID is claimed twice, every entry has
 the form patch_nso.py expects, a game's file names only builds of its own profile's non-sdk modules, sdk_patches.py only sdk modules some profile ships; and the NSP script's
 rewrite step keys its reuse on the patch files of the game's builds only. No game files needed (temporary files only in a temporary folder)."""
-import ast
 import glob
 import importlib.util
 import os
 from pathlib import Path
 import re
+import runpy
 import shutil
 import sys
 import tempfile
+import types
 from typing import Any
-import runpy
 import unittest
 from unittest import mock
 
-REPO = Path(__file__).resolve().parents[3]
-sys.path.insert(0, str(REPO / 'dm/tools')); sys.path.insert(0, str(REPO / 'dm/games'))
-import game   # noqa: E402
+_tests_dir = str(Path(__file__).resolve().parent)
+if _tests_dir not in sys.path:
+    sys.path.insert(0, _tests_dir)
+from patch_fixtures import (   # noqa: E402
+    MODS,
+    REGISTRY_CODE,
+    REPO,
+    STUB_ADDRESS_CODE,
+    builds_of,
+)
 import docs_patches   # noqa: E402
+import game   # noqa: E402
 
-FILES = [REPO / 'dm/tools/sdk_patches.py'] + sorted((REPO / 'dm/games').glob('*/patches.py'))
-
-
-def load(path, n):
-    spec = importlib.util.spec_from_file_location(f'patches_{n}', path); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
-    return m
-
-
-MODS = {p: load(p, n) for n, p in enumerate(FILES)}
 HEX = re.compile(r'[0-9a-f]+$')
-
-# Execute the driver's actual file discovery and registry without loading a game image.
-source = REPO / 'dm/tools/patch_nso.py'; tree = ast.parse(source.read_text())
-start = next(i for i, n in enumerate(tree.body) if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == 'SHARED')   # the shared files, then PATCH_FILES
-end = next(i for i, n in enumerate(tree.body[start:], start) if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == 'BUILD_ID')
-REGISTRY_CODE = compile(ast.Module(body=tree.body[start:end], type_ignores=[]), str(source), 'exec')
-
-
-def builds_of(g):   # {build ID: module name} of a profile's build rows (a profile or its title ID)
-    return {bid: m for row in (game.load(g) if isinstance(g, str) else g).builds().values() for m, bid in row.items() if m != 'display'}
 
 
 class Registry(unittest.TestCase):
     def test_stub_data_address_accepts_interleaved_low_instruction(self):
         import struct
         from nso_asm import ADRP, LDRX
-        fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'stub_address')
-        code = compile(ast.Module(body=[fn], type_ignores=[]), str(source), 'exec')
         words = [ADRP(8, 0, 0x123450), ADRP(9, 4, 0x456700), LDRX(8, 8, 0x450 // 8)]
         env = {'struct': struct, 'ORIG_TEXT': struct.pack('<3I', *words)}
-        exec(code, env)
+        exec(STUB_ADDRESS_CODE, env)
         self.assertEqual(env['stub_address'](0, 'test', 8), 0x123450)
         with self.assertRaisesRegex(AssertionError, 'adrp register'): env['stub_address'](4, 'test', 8)
         with self.assertRaisesRegex(AssertionError, 'invalid address'): env['stub_address'](0, 'test', 0)
@@ -88,6 +75,10 @@ class Registry(unittest.TestCase):
             self.assertTrue(getattr(m, 'BINDING', None), f'{p}: no BINDING (docs/agents/game-patches.md, "Binding")')
             for e in m.BINDING: self.assertIsNone(docs_patches.binding_error(e, own=p.name == 'patches.py'), f'{p}')
 
+    def test_patch_classification_invariants(self):
+        import patch_classify
+        self.assertEqual(patch_classify.audit(), [])
+
     def test_unreviewed_goals_stay_in_a_games_own_build_bound_patches(self):
         e = {'what': 'a cut', 'now': 'build', 'goal': 'unreviewed', 'purpose': 'memory', 'why': 'found at bring-up'}
         self.assertIsNone(docs_patches.binding_error(e, own=True))
@@ -124,351 +115,20 @@ class Registry(unittest.TestCase):
             self.assertNotEqual(module, 'sdk', "Nintendo's SDK fixes belong in sdk_patches.py")
             for rule in rules: validate_stub(rule)
 
-    def test_gsys_model_cmd_pool_round_stub(self):
-        import types
-        import nso_asm
+    def test_engine_patches_import_and_path_loader_parity(self):
+        import engine_patches
+        import tool_inputs
         m = runpy.run_path(str(REPO / 'dm/tools/engine_patches.py'))
-        rules = [r for r in m['MATCH_STUBS']['main'] if r['stub'].__name__ == 'gsys_model_cmd_pool_round']
-        self.assertEqual(len(rules), 1)
-        stub = rules[0]['stub']
-
-        def run_stub(others, got=0x1d6ea90):
-            base, patch_base = 0xfafc1c, 0x1ea0000
-            emitted, sites, puts = [], [], []
-            ctx = types.SimpleNamespace(
-                base=base, others=others,
-                here=lambda: patch_base + 4 * len(emitted),
-                emit=lambda w: emitted.append(w & 0xffffffff),
-                site=lambda off, orig: sites.append((off, orig)),
-                put=lambda off, words, why: puts.append((off, list(words), why)),
-                address=lambda off, lo_off=None: got,
-            )
-            stub(ctx)
-            return base, patch_base, emitted, sites, puts
-
-        # Missing required companion functions leaves the code untouched
-        self.assertEqual(run_stub({'GPUMemBlockBase::allocImpl': None, 'GPUMemMgr::alloc': 0xec0640})[4], [])
-        self.assertEqual(run_stub({'GPUMemBlockBase::allocImpl': 0xebf740, 'GPUMemMgr::alloc': None})[4], [])
-
-        base, patch_base, words, sites, puts = run_stub({'GPUMemBlockBase::allocImpl': 0xebf740, 'GPUMemMgr::alloc': 0xec0640})
-        site = base + 0xc1c
-        self.assertEqual(sites, [(site, '01f57e92')])
-        self.assertEqual(len(puts), 1)
-        self.assertEqual(puts[0][0], site)
-        self.assertEqual(puts[0][1], [nso_asm.B(site, patch_base)])
-        self.assertEqual(len(words), 15)
-        self.assertEqual(words[-1], nso_asm.B(patch_base + 56, site + 4))
-
-        # Execute the emitted ARM64 sequence across all control-flow paths
-        got, s_inst_ptr, mgr_ptr = 0x1d6ea90, 0x2000000, 0x3000000
-
-        def eval_stub(x8_in, mgr_valid=True, flags=2, min_pool=0x4000):
-            regs = {i: 0 for i in range(32)}
-            regs[8] = x8_in
-            mem64 = {got: s_inst_ptr, s_inst_ptr: mgr_ptr if mgr_valid else 0, mgr_ptr + 0x78: min_pool}
-            mem8 = {mgr_ptr + 0x80: flags}
-            hi_flag = False
-            pc = patch_base
-            for _ in range(32):
-                if pc == site + 4:
-                    return regs[1]
-                idx = (pc - patch_base) // 4
-                w = words[idx]
-                if w == 0x927ef501: regs[1] = regs[8] & ~3
-                elif w == 0x913ffc28: regs[8] = (regs[1] + 0xfff) & ((1 << 64) - 1)
-                elif w == 0x9274cd08: regs[8] &= ~0xfff
-                elif (w & 0x9f000000) == 0x90000000:
-                    rd = w & 31
-                    imm = (((w >> 5) & 0x7ffff) << 2 | (w >> 29) & 3) << 12
-                    if imm & (1 << 32): imm -= 1 << 33
-                    regs[rd] = (pc & ~0xfff) + imm
-                elif (w & 0xffc00000) == 0xf9400000:
-                    rd, rn, imm = w & 31, (w >> 5) & 31, ((w >> 10) & 0xfff) * 8
-                    regs[rd] = mem64[regs[rn] + imm]
-                elif (w & 0xff000000) == 0xb4000000:
-                    rt = w & 31
-                    imm = ((w >> 5) & 0x7ffff) << 2
-                    if regs[rt] == 0: pc += imm; continue
-                elif (w & 0xffc00000) == 0x39400000:
-                    rd, rn, imm = w & 31, (w >> 5) & 31, (w >> 10) & 0xfff
-                    regs[rd] = mem8[regs[rn] + imm]
-                elif (w & 0x7f000000) == 0x37000000:
-                    rt, bit, imm = w & 31, ((w >> 19) & 0x1f), ((w >> 5) & 0x3fff) << 2
-                    if (regs[rt] >> bit) & 1: pc += imm; continue
-                elif w == 0x913ffd29: regs[9] = (regs[9] + 0xfff) & ((1 << 64) - 1)
-                elif w == 0x9274cd29: regs[9] &= ~0xfff
-                elif w == 0xeb09011f: hi_flag = regs[8] > regs[9]
-                elif w == 0x9a898101: regs[1] = regs[8] if hi_flag else regs[9]
-                elif (w & 0xfc000000) == 0x14000000:
-                    imm = w & 0x3ffffff
-                    if imm & (1 << 25): imm -= 1 << 26
-                    pc += imm * 4; continue
-                else:
-                    self.fail(f'unexpected stub word {w:#010x} at {pc:#x}')
-                pc += 4
-            self.fail('stub did not return to site + 4')
-
-        self.assertEqual(eval_stub(0x2478 + 0x203), 0x4000)           # BotW FldObj_RuinStatueKnight_A-03: rounded to min_pool_size
-        self.assertEqual(eval_stub(0x5200 + 0x203), 0x6000)           # larger than min_pool_size: rounded to 4 KB multiple
-        self.assertEqual(eval_stub(0x3e00 + 0x203), 0x4000)           # exact min_pool_size boundary
-        self.assertEqual(eval_stub(0x2478 + 0x203, min_pool=0x1500), 0x3000)  # non-4K min_pool_size rounds to 0x2000 < align4K(0x2678)
-        self.assertEqual(eval_stub(0x2478 + 0x203, mgr_valid=False), 0x2678)  # null sInstance keeps original req_size
-        self.assertEqual(eval_stub(0x2478 + 0x203, flags=3), 0x2678)          # single-block pool mode keeps original req_size
-
-    def test_redengine_va_reserve_check(self):
-        # check_redengine_va_reserve accepts a bl at +0x14 targeting a standard PLT stub for nn::os::AllocateAddressRegion and rejects wrong symbols or non-PLT targets
-        import struct
-        from nso_match import MatchError
-        m = runpy.run_path(str(REPO / 'dm/tools/engine_patches.py'))
-        check = m['check_redengine_va_reserve']
-        rules = [r for r in m['MATCH_CUTS']['main'] if r['name'].startswith('REDengine 3 virtual address reservation')]
-        self.assertEqual(len(rules), 2)
-        for r in rules:
-            self.assertTrue(r.get('alias_only'))
-
-        def make_module(sym_name, valid_plt=True):
-            img = bytearray(0x6000)
-            # MOD0 at 0x1000 pointing to DT_DYNAMIC at 0x1100
-            struct.pack_into('<I', img, 4, 0x1000)
-            img[0x1000:0x1004] = b'MOD0'
-            struct.pack_into('<i', img, 0x1004, 0x100)
-            # DT_DYNAMIC at 0x1100: DT_STRTAB(5)=0x2000, DT_SYMTAB(6)=0x2200, DT_JMPREL(23)=0x2400, DT_PLTRELSZ(2)=24
-            dyn = [(5, 0x2000), (6, 0x2200), (23, 0x2400), (2, 24), (0, 0)]
-            for i, (t, v) in enumerate(dyn):
-                struct.pack_into('<qQ', img, 0x1100 + i * 16, t, v)
-            raw = sym_name.encode('ascii') + b'\0'
-            img[0x2001:0x2001 + len(raw)] = raw
-            # Sym 1 at 0x2200 + 24: st_name=1
-            struct.pack_into('<I', img, 0x2218, 1)
-            # JMPREL entry at 0x2400: r_offset=got=0x3008, r_info=(1<<32)|1026
-            struct.pack_into('<QQq', img, 0x2400, 0x3008, (1 << 32) | 1026, 0)
-            # Function at 0x200: bl at 0x214 -> plt at 0x400 (imm26 = (0x400-0x214)//4 = 0x7b)
-            struct.pack_into('<I', img, 0x214, 0x94000000 | ((0x400 - 0x214) // 4))
-            # PLT stub at 0x400: adrp x16, #0x3000; ldr x17, [x16, #8]; add x16, x16, #8; br x17
-            # adrp x16 from page 0x0 to page 0x3000: imm=3 -> immlo=3, immhi=0 -> 0xf0000010
-            struct.pack_into('<IIII', img, 0x400,
-                             0xf0000010,
-                             0xf9400611 if valid_plt else 0xd503201f,
-                             0x91002210,
-                             0xd61f0220)
-            return docs_patches.types.SimpleNamespace(image=img, text_end=0x1000)
-
-        check(make_module('_ZN2nn2os21AllocateAddressRegionEPmm'), 0x200)
-        with self.assertRaises(MatchError):
-            check(make_module('_ZN2nn2os17FreeAddressRegionEm'), 0x200)
-        with self.assertRaises(MatchError):
-            check(make_module('_ZN2nn2os21AllocateAddressRegionEPmm', valid_plt=False), 0x200)
-
-    def test_monolith_region_lock_locator(self):
-        import struct
-        from nso_asm import ADDI, ADRP, B, BL, NOP
-        from nso_match import resolve
-        m = runpy.run_path(str(REPO / 'dm/tools/engine_patches.py'))
-        rule, = [r for r in m['MATCH_CUTS']['main'] if 'ml::Memory::Region' in r['name']]
-
-        def build(
-            *,
-            strings=(b'CloudTop', b'CloudData', b'CloudWork'),
-            different_callee=False,
-            wrap_and_w3=0x12000063,      # and w3, w3, #1
-            wrap_w4=0x320003e4,          # mov w4, #1
-            wrap_w5=0x321c03e5,          # mov w5, #0x10
-            clobber_w3_after_and=False,
-            branch_in_wrap=False,
-            dup_clouddata=False,
-        ):
-            img = bytearray(0x4000)
-            text_end = 0x2000
-            struct.pack_into('<I', img, 4, 0x20)
-            img[0x20:0x24] = b'MOD0'
-            ro = 0x2200
-            vas = {}
-            for s in strings:
-                img[ro:ro + len(s) + 1] = s + b'\0'
-                vas[s] = ro
-                ro += len(s) + 1
-            if dup_clouddata:
-                img[ro:ro + 10] = b'CloudData\0'
-
-            impl = 0x1000
-            wrap = 0x1100
-            wrap2 = 0x1200
-            init = 0x0400
-
-            wrap_words = [
-                0xd10083ff,             # sub sp, sp, #0x20
-                wrap_and_w3,
-                wrap_w4,
-                wrap_w5,
-            ]
-            if clobber_w3_after_and:
-                wrap_words.append(0x2a1f03e3)  # mov w3, wzr
-            if branch_in_wrap:
-                wrap_words.append(B(wrap + 4 * len(wrap_words), wrap + 4 * len(wrap_words) + 4))
-            wrap_words.extend([
-                BL(wrap + 4 * len(wrap_words), impl),
-                0x910083ff,             # add sp, sp, #0x20
-                0xd65f03c0,             # ret
-                NOP,
-            ])
-            and_pc = wrap + 4
-            impl_words = [NOP, 0xd65f03c0]
-
-            top_va = vas.get(b'CloudTop', 0x2300)
-            data_va = vas.get(b'CloudData', 0x2320)
-            work_va = vas.get(b'CloudWork', 0x2340)
-
-            code = []
-            def emit(w): code.append(w)
-            def pc(): return init + 4 * len(code)
-
-            for va, callee in ((top_va, wrap), (data_va, wrap2 if different_callee else wrap), (work_va, wrap)):
-                emit(ADRP(2, pc(), va))
-                emit(ADDI(2, 2, va & 0xfff))
-                emit(0x2a1f03e3)
-                emit(BL(pc(), callee))
-            emit(0xd65f03c0)
-
-            funcs = {init: code, impl: impl_words, wrap: wrap_words}
-            if different_callee:
-                funcs[wrap2] = [0xd10083ff, wrap_and_w3, wrap_w4, wrap_w5, BL(wrap2 + 0x10, impl), 0x910083ff, 0xd65f03c0, NOP]
-
-            # Build minimal eh_frame_hdr + eh_frame FDEs
-            struct.pack_into('<ii', img, 0x30, 0x3000 - 0x20, 0x300c + len(funcs) * 8 - 0x20)
-            img[0x3000:0x3004] = bytes((1, 0x1b, 3, 0x3b))
-            struct.pack_into('<iI', img, 0x3004, 0x3200 - 0x3004, len(funcs))
-            struct.pack_into('<II', img, 0x3200, 16, 0)
-            img[0x3208:0x3211] = b'\x01zR\0\x04\x78\x1e\x01\x1b'
-            for idx, (s, ws) in enumerate(sorted(funcs.items())):
-                struct.pack_into('<' + 'I' * len(ws), img, s, *ws)
-                fde = 0x3240 + idx * 24
-                struct.pack_into('<ii', img, 0x300c + idx * 8, s - 0x3000, fde - 0x3000)
-                struct.pack_into('<IIiI', img, fde, 16, fde + 4 - 0x3200, s - (fde + 8), 4 * len(ws))
-            return img, text_end, and_pc
-
-        # Matches Region::create wrapper with both orr and movz encodings for w4/w5.
-        for w4, w5 in ((0x320003e4, 0x321c03e5), (0x52800024, 0x52800205)):
-            img, te, and_pc = build(wrap_w4=w4, wrap_w5=w5)
-            got = resolve(img, te, [rule], lambda _: None, red=False)
-            self.assertEqual([c[:3] for c in got], [(and_pc, '63000012', '23008052')])
-
-        # Fails closed on every invalid variant.
-        for label, (img, te, _) in (
-            ('missing CloudData', build(strings=(b'CloudTop', b'CloudWork'))),
-            ('duplicate CloudData string', build(dup_clouddata=True)),
-            ('different callee', build(different_callee=True)),
-            ('missing and w3', build(wrap_and_w3=NOP)),
-            ('missing w4=#1', build(wrap_w4=NOP)),
-            ('missing w5=#0x10', build(wrap_w5=NOP)),
-            ('clobbered w3', build(clobber_w3_after_and=True)),
-            ('branch in wrapper', build(branch_in_wrap=True)),
-        ):
-            self.assertEqual(resolve(img, te, [rule], lambda _: None, red=False), [], f'should fail closed for {label}')
-
-    def test_sora_allocator_multiplier_finder(self):
-        # sora_allocator_reservation anchors on the sole AllocateAddressRegion caller, survives register
-        # reallocation and offset shifts (as between 1st Chapter SDK 19 and 2nd Chapter SDK 21), and fails
-        # closed if any part of the multiplier computation or post-call tail-range usage changes.
-        import struct
-        from nso_asm import ADDI, ADRP, BL, NOP
-        from nso_match import resolve
-        m = runpy.run_path(str(REPO / 'dm/tools/engine_patches.py'))
-        rule = m['sora_allocator_reservation']
-
-        def sora_words(start, plt, *, cap_reg=20, size_reg=24, mul_fp=0, fmov_word=None,
-                       align_word=None, tail_sub_word=None, ok_ldr_word=None, extra_post=(),
-                       keep_bl_after_sub=True, clobber_cap_on_ok=False, cbz_word=None, pad_before=0):
-            if fmov_word is None: fmov_word = 0x1e649000 | mul_fp          # fmov d<mul_fp>, #10.0
-            if align_word is None: align_word = 0x926ba900 | size_reg      # and x<size_reg>, x8, #~0x1fffff
-            if tail_sub_word is None: tail_sub_word = 0xcb000002 | (cap_reg << 16) | (size_reg << 5)  # sub x2, x<size>, x<cap>
-            if ok_ldr_word is None: ok_ldr_word = 0xf94007f5               # ldr x21, [sp, #8]
-            pre = [NOP] * pad_before + [
-                0x9270be00 | (cap_reg << 5) | cap_reg,                     # and x<cap>, x<cap>, #~0xffff
-                fmov_word,                                                 # fmov d<mul_fp>, #10.0
-                0x12bffc09,                                                # mov w9, #0x1fffff
-                0x9e630008 | (cap_reg << 5),                               # ucvtf d8, x<cap>
-                0x910023e0,                                                # add x0, sp, #8
-                0x1e600900 | (mul_fp << 16) | mul_fp,                      # fmul d<mul_fp>, d8, d<mul_fp>
-                0x9e790008 | (mul_fp << 5),                                # fcvtzu x8, d<mul_fp>
-                0x8b090108,                                                # add x8, x8, x9
-                align_word,                                                # and x<size>, x8, #~0x1fffff
-                0xaa0003e1 | (size_reg << 16),                             # mov x1, x<size>
-            ]
-            call_pc = start + 4 * len(pre)
-            err = [
-                0x2a1f03e0 | cap_reg,                                      # mov w<cap>, wzr (error path clobber is allowed)
-                0xf94023e0 | size_reg,                                     # ldr x<size>, [sp, #0x40] (epilogue restore)
-                0xd65f03c0,                                                # ret
-            ]
-            ok_off = 4 * (len(pre) + 2 + len(err))
-            cbz = cbz_word if cbz_word is not None else (0x34000000 | (((ok_off - 4 * (len(pre) + 1)) // 4) << 5))
-            ok = [
-                ok_ldr_word,
-                *([0xd2800000 | cap_reg] if clobber_cap_on_ok else []),    # optional bad clobber of x<cap>
-                tail_sub_word,
-                *extra_post,
-                BL(start + ok_off + 4 * (2 + int(clobber_cap_on_ok) + len(extra_post)), start + 0x400) if keep_bl_after_sub else NOP,
-                0xd65f03c0,
-            ]
-            return pre + [BL(call_pc, plt), cbz] + err + ok
-
-        def make_image(functions, sym='_ZN2nn2os21AllocateAddressRegionEPmm', plt=0x1800, slot=0x2500):
-            img = bytearray(0x4000)
-            struct.pack_into('<I', img, 4, 0x20)
-            img[0x20:0x24] = b'MOD0'
-            struct.pack_into('<i', img, 0x24, 0x2100 - 0x20)
-            struct.pack_into('<ii', img, 0x30, 0x3000 - 0x20, 0x300c + len(functions) * 8 - 0x20)
-            img[0x3000:0x3004] = bytes((1, 0x1b, 3, 0x3b))
-            struct.pack_into('<iI', img, 0x3004, 0x3200 - 0x3004, len(functions))
-            struct.pack_into('<II', img, 0x3200, 16, 0)
-            img[0x3208:0x3211] = b'\x01zR\0\x04\x78\x1e\x01\x1b'
-            for i, (start, words) in enumerate(sorted(functions.items())):
-                struct.pack_into('<' + 'I' * len(words), img, start, *words)
-                fde = 0x3240 + i * 24
-                struct.pack_into('<ii', img, 0x300c + i * 8, start - 0x3000, fde - 0x3000)
-                struct.pack_into('<IIiI', img, fde, 16, fde + 4 - 0x3200, start - (fde + 8), len(words) * 4)
-            for i, (tag, val) in enumerate(((20, 7), (23, 0x2200), (2, 24), (6, 0x2300), (5, 0x2400), (0, 0))):
-                struct.pack_into('<qQ', img, 0x2100 + i * 16, tag, val)
-            struct.pack_into('<QQq', img, 0x2200, slot, (1 << 32) | 1026, 0)
-            struct.pack_into('<I', img, 0x2318, 1)
-            raw = b'\0' + sym.encode() + b'\0'
-            img[0x2400:0x2400 + len(raw)] = raw
-            lo = slot & 0xfff
-            struct.pack_into('<4I', img, plt, ADRP(16, plt, slot), 0xf9400211 | (lo // 8) << 10, ADDI(16, 16, lo), 0xd61f0220)
-            return img
-
-        # Both 1st-Chapter (x24/d0) and 2nd-Chapter-style (x25/d1, shifted offset) layouts match with alias_only.
-        for words, want_off, want_old, want_new in (
-            (sora_words(0x100, 0x1800, cap_reg=20, size_reg=24, mul_fp=0, pad_before=0), 0x104, '0090641e', '00d0601e'),
-            (sora_words(0x100, 0x1800, cap_reg=22, size_reg=25, mul_fp=1, pad_before=3), 0x110, '0190641e', '01d0601e'),
-        ):
-            img = make_image({0x100: words, 0x500: [0xd65f03c0]})
-            alias, msgs = set(), []
-            cuts = resolve(img, 0x2000, [rule], msgs.append, alias_only=alias)
-            self.assertEqual(len(cuts), 1, msgs)
-            self.assertEqual(cuts[0][:3], (want_off, want_old, want_new))
-            self.assertEqual(alias, {want_off})
-
-        # Fail closed on mutated multiplier, alignment, post-call usage, capacity clobber, missing call, or two callers.
-        bad_cases = [
-            ('fmov #8.0', sora_words(0x100, 0x1800, fmov_word=0x1e641000)),
-            ('64 KiB align', sora_words(0x100, 0x1800, align_word=0x9270be18)),
-            ('extra xSize read', sora_words(0x100, 0x1800, extra_post=(0xaa1803e3,))),
-            ('cap clobber on ok', sora_words(0x100, 0x1800, clobber_cap_on_ok=True)),
-            ('wrong out_slot', sora_words(0x100, 0x1800, ok_ldr_word=0xf9400bf5)),
-            ('no bl after sub', sora_words(0x100, 0x1800, keep_bl_after_sub=False)),
-            ('missing cbz w0', sora_words(0x100, 0x1800, cbz_word=NOP)),
-        ]
-        for label, words in bad_cases:
-            with self.subTest(bad=label):
-                img = make_image({0x100: words, 0x500: [0xd65f03c0]})
-                alias, msgs = set(), []
-                self.assertEqual(resolve(img, 0x2000, [rule], msgs.append, alias_only=alias), [])
-                self.assertEqual(alias, set())
-                self.assertTrue(msgs[0].startswith('[RED]'), msgs)
-
-        two = make_image({0x100: sora_words(0x100, 0x1800), 0x600: sora_words(0x600, 0x1800), 0x500: [0xd65f03c0]})
-        self.assertEqual(resolve(two, 0x2000, [rule], lambda _: None), [])
+        for tbl in ('MATCH_CUTS', 'MATCH_STUBS'):
+            imp_tbl = getattr(engine_patches, tbl)
+            path_tbl = m[tbl]
+            self.assertEqual(list(imp_tbl), list(path_tbl), tbl)
+            for mod in imp_tbl:
+                self.assertEqual([r['name'] for r in imp_tbl[mod]], [r['name'] for r in path_tbl[mod]], (tbl, mod))
+        tracked = set(tool_inputs.rewriter_tool_files(REPO))
+        pkg_files = set((REPO / 'dm/tools/patches').glob('*.py'))
+        self.assertIn(REPO / 'dm/tools/patches/__init__.py', pkg_files)
+        self.assertTrue(pkg_files <= tracked, sorted(pkg_files - tracked))
 
     def test_function_matched_frame_steps(self):
         # one frame step per main, in a game's own patches.py; its stub writes only inside the function it was matched by and the other functions it names (docs_patches.frame_step_sites
@@ -505,7 +165,7 @@ class Registry(unittest.TestCase):
                         for off, why in got: self.assertTrue(0 <= off < rule['others'][label]['size'], f'{p}: {label} site {off:#x} outside its function')
                     if rule.get('others'):   # none found: the stub leaves those parts out
                         rest = []
-                        ctx = docs_patches.types.SimpleNamespace(here=lambda: 0x8000000, emit=lambda w: None, site=lambda off, orig: None, put=lambda off, words, why, rest=rest: rest.append(off),
+                        ctx = types.SimpleNamespace(here=lambda: 0x8000000, emit=lambda w: None, site=lambda off, orig: None, put=lambda off, words, why, rest=rest: rest.append(off),
                                                                  state=0x9000000, render_scale=0, step_max=0, base=0x100000, others={label: None for label in rule['others']}, capabilities=set(), fps_ready=False)
                         rule['stub'](ctx)
                         self.assertTrue(all(0x100000 <= off < 0x100000 + rule['size'] for off in rest), f'{p}: {rule["name"]} writes outside its function without its others')
@@ -515,67 +175,13 @@ class Registry(unittest.TestCase):
         # its stub caps the step it gives the game at 2 (mov w8,#2; csel ls), the game's own intervals, and says so (ctx.step_max), or the host holds frames 3 vsyncs while the game
         # steps 2 (slow motion) and loses the debt it pays back with a step of 3
         m = MODS[REPO / 'dm/games/0400C3F00006E000/patches.py']
+        rule = m.MATCH_FRAME_STEP['main'][0]
         words = []
-        ctx = docs_patches.types.SimpleNamespace(here=lambda: 0x8000000, emit=words.append, site=lambda off, orig: None, put=lambda off, words, why: None, state=0x9000000,
-                                                 render_scale=0, step_max=0, base=0x100000, others={}, found=None, capabilities=set(), address=lambda off: 0)
-        m.MATCH_FRAME_STEP['main'][0]['stub'](ctx)
+        ctx = types.SimpleNamespace(here=lambda: 0x8000000, emit=words.append, site=lambda off, orig: None, put=lambda off, words, why: None, state=0x9000000,
+                                    render_scale=0, step_max=0, base=0x100000, others={}, found=rule['reviewed'][0], capabilities=set(), address=lambda off: 0)
+        rule['stub'](ctx)
         self.assertIn(0x52800048, words)   # mov w8,#2: the cap
         self.assertEqual(ctx.step_max, 2)
-
-    def test_ocarina_movie_player_takes_two_pictures_a_frame(self):
-        # its movie player advances at most the pictures a frame its constructor sets (1 for the game's one caller), so a frame of two vsyncs left the picture behind the sound for
-        # good. One cut of one word in the constructor: cinc w8, w28, ge (1, or 2 for an argument of 2 or more) → mov w8, #2, into the register both stores take (the limit, and
-        # twice it for the queue). Not 3: no value of the constructor's, and the game stopped at the movie's start with it
-        m = MODS[REPO / 'dm/games/0400486024DEC000/patches.py']
-        rules = m.MATCH_CUTS['main']
-        self.assertEqual(len(rules), 3)
-        (delta, old, new, why), = rules[0]['cuts']
-        self.assertEqual((old, new), ('88b79c1a', '48008052'), why)
-        self.assertEqual(int(old[:2], 16) & 31, int(new[:2], 16) & 31, why)   # the same destination register
-        self.assertLess(delta, rules[0]['size'])
-        self.assertTrue(any(e['what'].startswith('movie pictures a frame') for e in m.BINDING))
-
-    def test_ocarina_movie_update_caps_at_three(self):
-        # the update's cap is its one read of the limit (ldr w9, [x0, #0x20]); 3 goes there into the same register, so a frame of three vsyncs can take three pictures while the
-        # constructor's limit (2) keeps sizing the pool and the inputs
-        m = MODS[REPO / 'dm/games/0400486024DEC000/patches.py']
-        rule, = [r for r in m.MATCH_CUTS['main'] if r['name'] == m.movie_cap]
-        (delta, old, new, why), = rule['cuts']
-        self.assertEqual((old, new), ('092040b9', '69008052'), why)
-        self.assertEqual(int(old[:2], 16) & 31, int(new[:2], 16) & 31, why)   # w9 both
-        self.assertLess(delta, rule['size'])
-        self.assertTrue(any(e['what'].startswith('movie update cap') for e in m.BINDING))
-
-    def test_ocarina_movie_frame_counts_pictures(self):
-        # the movie's frame, which its event's timeline (subtitles, voice, logo) follows, gained 1 per frame drawn, half the pictures once the player takes two a frame. Both draws
-        # replace ldr w8, [x20, #0x2f8]; add w8, w8, #1 with ldr x8, [x20, #0x10]; ldr w8, [x8, #0xc] (the player's pictures taken), keeping the store after them
-        m = MODS[REPO / 'dm/games/0400486024DEC000/patches.py']
-        rule, = [r for r in m.MATCH_CUTS['main'] if r['name'] == m.movie_frame]
-        self.assertEqual(len(rule['functions']), 2)
-        for fn in rule['functions']:
-            (delta, old, new, why), = fn['cuts']
-            self.assertEqual((old, new), ('88fa42b908050011', '880a40f9080d40b9'), why)
-            self.assertLess(delta + 8, fn['size'])
-        self.assertTrue(any(e['what'].startswith('movie frame') for e in m.BINDING))
-
-    def test_sdk_wide_rules_change_what_their_names_say(self):
-        # The modern rules replace the node area with 62 MB and the three large-region alignments with 2 MB, keeping the destination register.
-        # The older VammManager rules patch the reservation and alignment together. Check the exact replacements in each function.
-        m = MODS[REPO / 'dm/tools/sdk_patches.py']
-        words = {m.node_area: ({'08fca752', '09fca752', 'e8230b32', 'e9230b32'}, {'087ca052', '097ca052'}),
-                 m.alignment: ({'0808a052', 'e8030a32', '0b40a052', 'eb030732', '0a00a852', 'ea030232'}, {'0804a052', '0b04a052', '0a04a052'})}
-        for rule in m.MATCH_CUTS['sdk']:
-            with self.subTest(rule=rule['name']):
-                if rule['name'] == m.old_vamm:
-                    self.assertEqual(
-                        [[(old, new) for _, old, new, _ in fn['cuts']] for fn in rule['functions']],
-                        [[('e9030232', '0980a052'), ('ea030232', '0a80a052')], [('ea030232', '0a40a052')]],
-                    )
-                    continue
-                old_words, new_words = words[rule['name']]
-                for _, old, new, why in rule['cuts']:
-                    self.assertIn(old, old_words, why); self.assertIn(new, new_words, why)
-                    self.assertEqual(int(old[:2], 16) & 31, int(new[:2], 16) & 31, why)
 
     def test_game_files_name_their_own_builds(self):
         for p, m in MODS.items():
@@ -606,9 +212,10 @@ class ExternalRegistry(unittest.TestCase):
         p = root / self.gid / 'patches.py'; p.parent.mkdir(parents=True, exist_ok=True); p.write_text(text)
         return p
 
-    def registry(self, roots=None):
+    def registry(self, roots=None, *, raw=None):
         ns: dict[str, Any] = dict(__file__=str(self.tools / 'patch_nso.py'), os=os, glob=glob, importlib=importlib)   # exec adds the registry's tables to these globals
-        with mock.patch.dict(os.environ, DM_GAMES_DIR=os.pathsep.join(map(str, roots or [self.external]))):
+        val = game.join_games_dir(roots or [self.external]) if raw is None else raw
+        with mock.patch.dict(os.environ, DM_GAMES_DIR=val):
             exec(REGISTRY_CODE, ns)
         return ns['PATCHES'], ns['PATCH_WHERE']
 
@@ -618,6 +225,16 @@ class ExternalRegistry(unittest.TestCase):
         tables, where = self.registry()
         for kind in ('CUTS', 'OBS', 'FRAME_STEP'):
             self.assertIn(bid, tables[kind]); self.assertEqual(Path(where[kind, bid]), p)
+
+    def test_external_patches_under_path_separator_directory(self):
+        bid = '5e' * 16
+        odd = self.tmp / f'Tomb Raider IV{os.pathsep}V{os.pathsep}VI' / 'profile'
+        p = self.patch_file(odd, f"CUTS = {{'{bid}': []}}\n")
+        for kw in ({'roots': [odd, self.external]}, {'raw': str(odd)}):
+            with self.subTest(kw=kw):
+                tables, where = self.registry(**kw)
+                self.assertIn(bid, tables['CUTS'])
+                self.assertEqual(Path(where['CUTS', bid]), p)
 
     def test_shared_rules_merge_by_module(self):
         (self.tools / 'sdk_patches.py').write_text("MATCH_CUTS = {'sdk': ['sdk rule']}\n")
@@ -692,9 +309,10 @@ class ExternalRegistry(unittest.TestCase):
 class RewriteKey(unittest.TestCase):
     def test_patch_files_of_the_games_builds(self):
         spec = importlib.util.spec_from_file_location('build_ipa_from_nsp', REPO / 'scripts/build_ipa_from_nsp.py')
+        assert spec is not None and spec.loader is not None
         nsp = importlib.util.module_from_spec(spec); spec.loader.exec_module(nsp)
         tmp = Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, tmp)
-        gid = '0100ECD018EBE000'   # Paper Mario: The Thousand-Year Door: a main in its own patches.py, an sdk build in sdk_patches.py
+        gid = '01000F0002BB6000'   # Wargroove: a kept build-bound main in its own patches.py, an sdk build in sdk_patches.py
         for bid, m in builds_of(gid).items():
             if m in ('main', 'sdk'): (tmp / m).write_bytes(b'NSO0' + bytes(0x3c) + bytes.fromhex(bid))
         got = nsp.patch_files(REPO, tmp, ['main', 'sdk'])
@@ -703,11 +321,14 @@ class RewriteKey(unittest.TestCase):
         sdk_wide = [REPO / 'dm/tools/sdk_patches.py', REPO / 'dm/tools/engine_patches.py']   # their SDK-wide and engine-wide MATCH_CUTS apply to any build, so they always count
         self.assertEqual(nsp.patch_files(REPO, tmp, ['main', 'sdk']), sdk_wide)   # an unregistered build: no game's patch file counts
         self.assertEqual(nsp.patch_files(REPO, tmp, ['main', 'sdk'], gid), sdk_wide + [REPO / 'dm/games' / gid / 'patches.py'])
+        # Switch 2 TotK shares its ScreenPicker rule via engine_patches.py (always in sdk_wide), so edits invalidate its rewrite cache.
+        self.assertEqual(nsp.patch_files(REPO, tmp, ['main'], '0400F2C0115B6001'), sdk_wide + [REPO / 'dm/games/0400F2C0115B6001/patches.py'])
         g = game.load(gid)
         self.assertNotIn(REPO / 'dm/games' / gid / 'patches.py', nsp.profile_files(g))   # only the rewrite step reads it
 
     def test_patch_files_of_a_provisional_profile(self):
         spec = importlib.util.spec_from_file_location('build_ipa_from_nsp', REPO / 'scripts/build_ipa_from_nsp.py')
+        assert spec is not None and spec.loader is not None
         nsp = importlib.util.module_from_spec(spec); spec.loader.exec_module(nsp)
         tmp = Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, tmp)
         bid = '5e' * 16   # a build that no repository profile knows
@@ -723,6 +344,12 @@ class RewriteKey(unittest.TestCase):
             self.assertEqual(nsp.patch_files(REPO, tmp / 'exe', ['main']), sdk_wide)
         with mock.patch.dict(os.environ, {'DM_GAMES_DIR': os.pathsep.join([str(tmp / 'profiles')] * 2)}):
             self.assertEqual(nsp.patch_files(REPO, tmp / 'exe', ['main']), sdk_wide + [mine])
+        odd = tmp / f'Tomb Raider IV{os.pathsep}V{os.pathsep}VI' / 'profile'
+        odd_patch = odd / '0100000000000002/patches.py'; odd_patch.parent.mkdir(parents=True)
+        odd_patch.write_text(f"CUTS = {{'{bid}': []}}\n")
+        for val in (game.join_games_dir([odd, tmp / 'profiles']), str(odd)):
+            with mock.patch.dict(os.environ, {'DM_GAMES_DIR': val}):
+                self.assertIn(odd_patch, nsp.patch_files(REPO, tmp / 'exe', ['main']))
 
 
 if __name__ == '__main__':

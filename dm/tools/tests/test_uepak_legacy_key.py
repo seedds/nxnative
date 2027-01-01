@@ -83,7 +83,7 @@ class InlineShaderOodle(unittest.TestCase):
         false_frame = struct.pack('<QI', len(record), len(false_stream)) + false_stream
         frame = struct.pack('<QI', len(record), len(stream)) + stream
         out = []
-        with patch.object(ss, '_OODLE', object()), patch.object(ss, 'oodle_supposed', side_effect=[None, record]) as decode:
+        with patch.object(ss._comp, '_OODLE', object()), patch.object(ss._comp, 'oodle_supposed', side_effect=[None, record]) as decode:
             ss.ue_inline_shaders(false_frame + frame, '/Game.pak#M', out)
         self.assertEqual(decode.call_count, 2)
         self.assertEqual(out, [(f'/Game.pak#M#UE{len(false_frame) + 12:x}', 'vs', bytes(control), code)])
@@ -91,7 +91,7 @@ class InlineShaderOodle(unittest.TestCase):
     def test_frame_too_short_for_lslg_never_reaches_the_decoder(self):
         stream = b'\x8c\x06' + bytes(6)
         frame = struct.pack('<QI', 217, len(stream)) + stream
-        with patch.object(ss, '_OODLE', object()), patch.object(ss, 'oodle_supposed') as decode:
+        with patch.object(ss._comp, '_OODLE', object()), patch.object(ss._comp, 'oodle_supposed') as decode:
             out = []
             ss.ue_inline_shaders(frame, '/Game.pak#M', out)
         decode.assert_not_called()
@@ -147,7 +147,7 @@ class EncryptedLegacyPak(unittest.TestCase):
     def test_a_job_reads_the_encrypted_files_with_its_key(self):
         jobs, _ = self.jobs(['main'])
         seen = []
-        with patch.object(ss, 'ue_inline_shaders', side_effect=lambda d, label, out: seen.append((label, d))):
+        with patch.object(ss._eng, 'ue_inline_shaders', side_effect=lambda d, label, out: seen.append((label, d))):
             for path, rel, args in jobs: ss.scan_file((path, rel, args))
         self.assertEqual(sorted(seen), [('/Helios-Switch.pak#Engine/GlobalShaderCache-GLSL_SWITCH.bin', b'global shaders'), ('/Helios-Switch.pak#Helios/M_A.uexp', b'a material')])
 

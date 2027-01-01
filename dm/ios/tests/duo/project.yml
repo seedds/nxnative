@@ -2,21 +2,28 @@ name: DuoHarness
 options:
   deploymentTarget:
     iOS: "26.0"
+settings:
+  base:
+    "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64   # host headers (hle.h) are ARM64-only
 targets:
   DuoHarness:
     type: application
     platform: iOS
     sources:
       - path: Sources
+      - path: ../../../host/hle_swkbd.c
       - path: ../../Sources/DmHostingController.swift
       - path: ../../Sources/GameMenu.swift
       - path: ../../Sources/PrewarmUpload.swift
       - path: ../../Sources/LauncherSettings.swift
       - path: ../../Sources/DmGamepad.m
       - path: ../../Sources/front_ios.m
+      - path: ../../../host/haptics_apple.m
+      - path: ../../../host/hle_haptics.c
     dependencies:
       - sdk: UIKit.framework
       - sdk: GameController.framework
+      - sdk: CoreHaptics.framework
       - sdk: SwiftUI.framework
       - sdk: CoreMotion.framework
       - sdk: CoreText.framework

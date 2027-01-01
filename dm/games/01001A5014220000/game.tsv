@@ -1,0 +1,46 @@
+# Game profile of Atelier Lydie & Suelle: The Alchemists and the Mysterious Paintings DX (Switch, update v196608 = 1.0.3). Plays on the Mac
+# Format: see dm/games/README.md
+# Gust's engine on Koei Tecmo's KTGL (KtglFsThread_Host, KTSL audio), on NVN, SDK 10.6.0. Modules main + subsdk1 (NintendoSDK_movie) + sdk (subsdk0 is GLSLC, not loaded).
+# RomFS: loose files, 9.03 GB, 17,670 files: Data/NX (G1T textures, G1S shader files, 3,309 .gz archives, five MP4 movies), event scripts, XML tables, text
+
+# ---- Identity ----
+title_id	01001A5014220000
+program_id	01001A5014220000
+
+# ---- App ----
+# Game name: only a label for profile listings and the Mac window title; the iOS app name is the game name in the base NSP, and the bundle ID comes from the base game title ID
+name	Atelier Lydie & Suelle: The Alchemists and the Mysterious Paintings DX
+ipa	AtelierLydieSuelleTheAlchemistsAndTheMysteriousP.ipa
+app_category	public.app-category.role-playing-games
+# A 3D game: right stick for the camera, D-pad for menus/shortcuts. main reads no touch screen (no GetTouchScreenState import)
+pad_layout	full
+
+# ---- Versions ----
+build	v196608	1.0.3	main=32eb581c7d9be09427e27ce5b265d1de	subsdk1=c68642470498a189e65f3f745db5b502	sdk=bbc88b74cd99a89dda01ee7be4691612
+package	v196608
+shader_versions	v196608
+
+# ---- Files ----
+# load order as on Horizon: main, subsdk*, sdk (subsdk0 = GLSLC, unused at run time; subsdk1 = NintendoSDK_movie)
+modules	main subsdk1 sdk
+romfs_marker	Data/NX/Movie/ending.mp4
+zip_store	.atsls:.fp:.gz:.kno:.mp4:.wbd:.metallib
+
+# ---- Memory ----
+# The NPDM declares no system resource (META +0x14 = 0): no virtual address memory; nninitStartup sets a heap of 3.14 GB in the 3.25 GB heap region.
+# Mac, over the opening and into the first field: 3.85 to 3.89 GB resident, 1.20 to 1.23 GB of it Metal allocations.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Presentation ----
+# The game derives its update delta from nn::os::GetSystemTick / GetSystemTickFrequency (main+0x6bd450). Its two-refresh NVN interval caps cutscenes and the field at 30 fps,
+# so follow the display at 60 fps (verified 1x speed in a 2-second field walk against 30 fps).
+present_interval	display
+fps_target	60
+
+# ---- Shader split (shader_split.py; 1,054 GLSLC outputs in Data/NX/Shader/*.g1s, ShaderOriginal/*.fpo, the elixir archives, and main) ----
+shader_groups	/Data/=data /Event/=event /Saves/=saves /Script/=script /DLC/=dlc
+shader_note	Atelier Lydie & Suelle: The Alchemists and the Mysterious Paintings DX shaders

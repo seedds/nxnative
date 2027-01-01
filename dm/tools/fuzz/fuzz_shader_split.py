@@ -16,6 +16,7 @@ import fuzzlib
 import kpka
 
 ss = fuzzlib.import_shader_split()
+from split import compression as split_compression, nvn as split_nvn   # noqa: E402
 
 HARNESS = 'shader_split'
 fuzzlib.guard(ss, kpka)
@@ -198,9 +199,8 @@ def seeds():
 
 def check(data):
     # Fuzz the pure-Python Yaz0 fallback independently: Atheris instruments Python bytecode, while yaz0.c is tested under ASan/UBSan in the C sanitizer job.
-    state = vars(ss)
-    prev = state['_YAZ0_NATIVE']
-    state['_YAZ0_NATIVE'] = False
+    prev = split_compression._YAZ0_NATIVE
+    split_compression._YAZ0_NATIVE = False
     try:
         if data[:4] == b'SDF\0': found = kpka.sdf_shaders(data, '/fuzz.sdf')
         elif data[:4] == b'NXSD':
@@ -216,8 +216,8 @@ def check(data):
     except SystemExit as e:
         if not str(e).startswith('[RED] '): raise   # red(): the declared rejection
     finally:
-        state['_YAZ0_NATIVE'] = prev
-        ss.BAHS_VAR.clear()
+        split_compression._YAZ0_NATIVE = prev
+        split_nvn.BAHS_VAR.clear()
 
 
 if __name__ == '__main__':

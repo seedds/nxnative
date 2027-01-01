@@ -94,12 +94,28 @@ int main(void) {
     }
     Result (*fr_upd)(void *) = hook("_ZN2nn7friends6Friend6UpdateEv");
     if (fr_upd) CHECK(fr_upd(obj) == RES_FAIL, "Friend::Update fails");
+    Result (*prof_img_url)(const void *, char *, int) =
+        hook("_ZNK2nn7friends7Profile18GetProfileImageUrlEPNS0_3UrlENS0_9ImageSizeE");
+    if (prof_img_url) {
+        char url[160];
+        memset(url, 'x', sizeof url);
+        CHECK(prof_img_url(obj, url, 128) == RES_OK && url[0] == '\0', "Profile::GetProfileImageUrl succeeds with empty URL offline");
+        CHECK(prof_img_url(obj, NULL, 128) == RES_OK, "Profile::GetProfileImageUrl tolerates null output");
+    }
     Result (*nq_init_nouid)(void *) = hook("_ZN2nn7friends17NotificationQueue10InitializeEv");
     Result (*nq_clear)(void *) = hook("_ZN2nn7friends17NotificationQueue5ClearEv");
     void (*nq_fini)(void *) = hook("_ZN2nn7friends17NotificationQueue8FinalizeEv");
     if (nq_init_nouid) CHECK(nq_init_nouid(obj) == RES_OK, "NotificationQueue::Initialize without Uid succeeds");
     if (nq_clear) CHECK(nq_clear(obj) == RES_OK, "NotificationQueue::Clear succeeds on the empty queue");
     if (nq_fini) { nq_fini(obj); CHECK(!memcmp(obj, ctx, sizeof obj), "NotificationQueue::Finalize leaves cut object untouched"); }
+    Result (*fl_get_nouid)(int *, void *, int, int, const void *) =
+        hook("_ZN2nn7friends13GetFriendListEPiPNS0_6FriendEiiRKNS0_12FriendFilterE");
+    if (fl_get_nouid) {
+        int count = 7;
+        uint8_t filter[32] = {0};
+        CHECK(fl_get_nouid(&count, obj, 0, 1, filter) == RES_OK && count == 0, "GetFriendList without Uid succeeds empty");
+        CHECK(!memcmp(obj, ctx, sizeof obj), "empty GetFriendList leaves output untouched");
+    }
     Result (*fl_ensure_nouid)(void *) = hook("_ZN2nn7friends25EnsureFriendListAvailableEPNS0_12AsyncContextE");
     Result (*fl_avail_nouid)(uint8_t *) = hook("_ZN2nn7friends27CheckFriendListAvailabilityEPb");
     if (fl_ensure_nouid) CHECK(fl_ensure_nouid(ctx) == RES_FAIL, "EnsureFriendListAvailable without Uid fails");

@@ -7,6 +7,15 @@ static int checks, fails;
 #define CHECK(c, msg) do { checks++; if (!(c)) { fails++; fprintf(stderr, "FAIL: %s (line %d)\n", msg, __LINE__); } } while (0)
 
 int main(void) {
+    CHECK(front_mac_drawable_scale(1, 1, 5120, 2880, 3840, 2160) == 0.75, "scaled 4K desktop -> 4K fullscreen");
+    CHECK(front_mac_drawable_scale(0, 1, 5120, 2880, 3840, 2160) == 1, "window keeps its backing size");
+    CHECK(front_mac_drawable_scale(1, 0, 3840, 2160, 1920, 1080) == 1, "1x non-HiDPI mode keeps its backing size");
+    CHECK(front_mac_drawable_scale(1, 1, 5120, 2880, 5120, 2880) == 1, "native 5K stays 5K");
+    CHECK(front_mac_drawable_scale(1, 1, 2560, 1440, 3840, 2160) == 1, "smaller backing stays smaller");
+    CHECK(front_mac_drawable_scale(1, 1, 5120, 2880, 0, 0) == 1, "unknown native size keeps backing");
+    CHECK(front_mac_drawable_scale(1, 1, 5120, 2800, 3840, 2160) == 0.75, "shorter view fits by width");
+    CHECK(front_mac_drawable_scale(1, 1, 2800, 5120, 2160, 3840) == 0.75, "portrait view fits by height");
+
     // Environment variable parsing
     CHECK(front_mac_composited_mode(NULL) == FRONT_MAC_COMP_AUTO, "NULL -> auto");
     CHECK(front_mac_composited_mode("") == FRONT_MAC_COMP_AUTO, "empty -> auto");
@@ -58,19 +67,23 @@ int main(void) {
     CHECK(front_mac_keep_vrr(FRONT_MAC_MATCH_AUTO, 1, 0, 60, 1) == 0, "zero request -> not kept");
 
     // DM_WINDOW_TOP parsing and startup DM_FULLSCREEN suppression
-    CHECK(front_mac_window_top(NULL) == 0, "DM_WINDOW_TOP unset -> off");
-    CHECK(front_mac_window_top("") == 0, "DM_WINDOW_TOP empty -> off");
-    CHECK(front_mac_window_top("0") == 0, "DM_WINDOW_TOP=0 -> off");
-    CHECK(front_mac_window_top("bogus") == 0, "DM_WINDOW_TOP non-numeric -> off");
-    CHECK(front_mac_window_top("1") == 1, "DM_WINDOW_TOP=1 -> on");
-    CHECK(front_mac_window_top("2") == 1, "DM_WINDOW_TOP nonzero -> on");
+    CHECK(front_mac_window_top(NULL) == FRONT_MAC_TOP_OFF, "DM_WINDOW_TOP unset -> off");
+    CHECK(front_mac_window_top("") == FRONT_MAC_TOP_OFF, "DM_WINDOW_TOP empty -> off");
+    CHECK(front_mac_window_top("0") == FRONT_MAC_TOP_OFF, "DM_WINDOW_TOP=0 -> off");
+    CHECK(front_mac_window_top("bogus") == FRONT_MAC_TOP_OFF, "DM_WINDOW_TOP non-numeric -> off");
+    CHECK(front_mac_window_top("spaces1") == FRONT_MAC_TOP_OFF, "DM_WINDOW_TOP prefix of spaces -> off");
+    CHECK(front_mac_window_top("1") == FRONT_MAC_TOP_FLOAT, "DM_WINDOW_TOP=1 -> floating level only");
+    CHECK(front_mac_window_top("2") == FRONT_MAC_TOP_FLOAT, "DM_WINDOW_TOP nonzero -> floating level only");
+    CHECK(front_mac_window_top("spaces") == FRONT_MAC_TOP_SPACES, "DM_WINDOW_TOP=spaces -> on every Space");
 
-    CHECK(front_mac_want_fullscreen(NULL, 0) == 0, "DM_FULLSCREEN unset -> window");
-    CHECK(front_mac_want_fullscreen("0", 0) == 0, "DM_FULLSCREEN=0 -> window");
-    CHECK(front_mac_want_fullscreen("1", 0) == 1, "DM_FULLSCREEN=1 without top -> fullscreen");
-    CHECK(front_mac_want_fullscreen("yes", 0) == 1, "DM_FULLSCREEN non-zero string without top -> fullscreen");
-    CHECK(front_mac_want_fullscreen("1", 1) == 0, "DM_WINDOW_TOP=1 suppresses startup DM_FULLSCREEN=1");
-    CHECK(front_mac_want_fullscreen("yes", 1) == 0, "DM_WINDOW_TOP=1 suppresses any startup DM_FULLSCREEN");
+    CHECK(front_mac_want_fullscreen(NULL, FRONT_MAC_TOP_OFF) == 0, "DM_FULLSCREEN unset -> window");
+    CHECK(front_mac_want_fullscreen("0", FRONT_MAC_TOP_OFF) == 0, "DM_FULLSCREEN=0 -> window");
+    CHECK(front_mac_want_fullscreen("1", FRONT_MAC_TOP_OFF) == 1, "DM_FULLSCREEN=1 without top -> fullscreen");
+    CHECK(front_mac_want_fullscreen("yes", FRONT_MAC_TOP_OFF) == 1, "DM_FULLSCREEN non-zero string without top -> fullscreen");
+    CHECK(front_mac_want_fullscreen("1", FRONT_MAC_TOP_FLOAT) == 1, "DM_WINDOW_TOP=1 keeps startup DM_FULLSCREEN=1");
+    CHECK(front_mac_want_fullscreen("0", FRONT_MAC_TOP_FLOAT) == 0, "DM_WINDOW_TOP=1 with DM_FULLSCREEN=0 -> window");
+    CHECK(front_mac_want_fullscreen("1", FRONT_MAC_TOP_SPACES) == 0, "DM_WINDOW_TOP=spaces suppresses startup DM_FULLSCREEN=1");
+    CHECK(front_mac_want_fullscreen("yes", FRONT_MAC_TOP_SPACES) == 0, "DM_WINDOW_TOP=spaces suppresses any startup DM_FULLSCREEN");
 
     // DM_SCREEN selection: all-ASCII digits = CGDirectDisplayID (NSScreenNumber), #<n> = 0-based index, else case-insensitive substring
     const front_mac_screen_info screens[] = {
@@ -114,6 +127,37 @@ int main(void) {
     CHECK(front_mac_pick_screen("#foo", screens, nscreens) == -1, "non-digit '#foo' treated as name substring");
     CHECK(front_mac_pick_screen("\xff\xfe", screens, nscreens) == -1, "invalid UTF-8 -> none without crash");
     CHECK(front_mac_pick_screen("\xd9\xa1", screens, nscreens) == -1, "non-ASCII Unicode digit is not treated as index 0");
+
+    // DM_PRESENT_QUEUE parsing and auto policy (#2362)
+    CHECK(front_mac_present_queue_mode(NULL, 1) == FRONT_MAC_PQ_AUTO, "DM_PRESENT_QUEUE unset on Mac -> auto");
+    CHECK(front_mac_present_queue_mode("", 1) == FRONT_MAC_PQ_AUTO, "DM_PRESENT_QUEUE empty on Mac -> auto");
+    CHECK(front_mac_present_queue_mode(NULL, 0) == FRONT_MAC_PQ_OFF, "DM_PRESENT_QUEUE unset on iOS -> off");
+    CHECK(front_mac_present_queue_mode("auto", 1) == FRONT_MAC_PQ_AUTO, "DM_PRESENT_QUEUE=auto on Mac -> auto");
+    CHECK(front_mac_present_queue_mode("auto", 0) == FRONT_MAC_PQ_AUTO, "DM_PRESENT_QUEUE=auto on iOS -> auto");
+    CHECK(front_mac_present_queue_mode("0", 1) == FRONT_MAC_PQ_OFF, "DM_PRESENT_QUEUE=0 -> off");
+    CHECK(front_mac_present_queue_mode("1", 1) == FRONT_MAC_PQ_ON, "DM_PRESENT_QUEUE=1 -> on");
+    CHECK(front_mac_present_queue_mode("1", 0) == FRONT_MAC_PQ_ON, "DM_PRESENT_QUEUE=1 on iOS -> on");
+    CHECK(front_mac_present_queue_mode("2", 1) == FRONT_MAC_PQ_ON, "DM_PRESENT_QUEUE=2 -> on");
+    CHECK(front_mac_present_queue_mode("ab", 1) == FRONT_MAC_PQ_AB, "DM_PRESENT_QUEUE=ab -> ab");
+    CHECK(front_mac_present_queue_mode("ab:1/2", 0) == FRONT_MAC_PQ_AB, "DM_PRESENT_QUEUE=ab:1/2 -> ab");
+    CHECK(front_mac_present_queue_mode("bogus", 1) == FRONT_MAC_PQ_AUTO, "DM_PRESENT_QUEUE invalid on Mac -> auto");
+    CHECK(front_mac_present_queue_mode("bogus", 0) == FRONT_MAC_PQ_OFF, "DM_PRESENT_QUEUE invalid on iOS -> off");
+
+    // Auto mode enables g_pq4 only for Mac NVN opaque fullscreen on an external display
+    CHECK(front_mac_present_queue_want(FRONT_MAC_PQ_AUTO, 1, 1, 0, 1, 0, 0) == 1, "auto: Mac external opaque fullscreen NVN -> on");
+    CHECK(front_mac_present_queue_want(FRONT_MAC_PQ_AUTO, 1, 0, 0, 1, 0, 0) == 0, "auto: Mac external window -> off");
+    CHECK(front_mac_present_queue_want(FRONT_MAC_PQ_AUTO, 1, 1, 1, 1, 0, 0) == 0, "auto: Mac built-in opaque fullscreen -> off");
+    CHECK(front_mac_present_queue_want(FRONT_MAC_PQ_AUTO, 1, 1, 0, 0, 0, 0) == 0, "auto: Mac external composited fullscreen -> off");
+    CHECK(front_mac_present_queue_want(FRONT_MAC_PQ_AUTO, 1, 1, 0, 1, 1, 0) == 0, "auto: Mac external opaque fullscreen Vulkan/GL -> off");
+    CHECK(front_mac_present_queue_want(FRONT_MAC_PQ_AUTO, 0, 1, 0, 1, 0, 0) == 0, "auto: iOS -> off");
+    // Explicit overrides (0/1/ab), with external Vulkan/GL producers always staying on g_q4
+    CHECK(front_mac_present_queue_want(FRONT_MAC_PQ_OFF, 1, 1, 0, 1, 0, 1) == 0, "DM_PRESENT_QUEUE=0 -> always off");
+    CHECK(front_mac_present_queue_want(FRONT_MAC_PQ_ON, 1, 0, 1, 0, 0, 0) == 1, "DM_PRESENT_QUEUE=1 -> on for NVN in any window/screen");
+    CHECK(front_mac_present_queue_want(FRONT_MAC_PQ_ON, 0, 0, 1, 1, 0, 0) == 1, "DM_PRESENT_QUEUE=1 on iOS -> on for NVN");
+    CHECK(front_mac_present_queue_want(FRONT_MAC_PQ_ON, 1, 1, 0, 1, 1, 0) == 0, "DM_PRESENT_QUEUE=1 -> off for Vulkan/GL external producer");
+    CHECK(front_mac_present_queue_want(FRONT_MAC_PQ_AB, 1, 0, 1, 1, 0, 0) == 0, "DM_PRESENT_QUEUE=ab phase off -> off");
+    CHECK(front_mac_present_queue_want(FRONT_MAC_PQ_AB, 1, 0, 1, 1, 0, 1) == 1, "DM_PRESENT_QUEUE=ab phase on -> on");
+    CHECK(front_mac_present_queue_want(FRONT_MAC_PQ_AB, 1, 1, 0, 1, 1, 1) == 0, "DM_PRESENT_QUEUE=ab phase on, Vulkan/GL -> off");
 
     printf("front present policy: %d checks, %d failed\n", checks, fails);
     return fails != 0;

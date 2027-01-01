@@ -90,6 +90,7 @@ Raw-pointer discovery validation (2026-11-17, Apple M6, macOS 27.2): main `2925d
 - [The fragment's shading-rate size reads 1 x 1](../../../docs/reference/shaders.md#the-fragments-shading-rate-size-reads-1-x-1)
 - [A task shader's payload past Metal's 16 KB](../../../docs/reference/shaders.md#a-task-shaders-payload-past-metals-16-kb)
 - [A render-target view of another class: the texture is upgraded, not drawn in its base format](../../../docs/reference/rendering.md#a-render-target-view-of-another-class-the-texture-is-upgraded-not-drawn-in-its-base-format)
+- [Partial write mask on an `RGB9E5Float` render target](../../../docs/reference/rendering.md#partial-write-mask-on-an-rgb9e5float-render-target)
 - [A picture shown smaller than it is drawn: stair-stepped edges from the present's single tap](../../../docs/reference/rendering.md#a-picture-shown-smaller-than-it-is-drawn-stair-stepped-edges-from-the-presents-single-tap)
 - [Conditional rendering evaluated at replay](../../../docs/reference/rendering.md#conditional-rendering-evaluated-at-replay)
 - [The GPU's wait for the host's translation between submissions](../../../docs/reference/frame-rate.md#the-gpus-wait-for-the-hosts-translation-between-submissions)

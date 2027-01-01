@@ -21,6 +21,7 @@ There is no game-specific patch and no rewriter cut. The profile is the NSP scri
 
 - Resolved: 7,225 pixel shaders read an attribute at each vertex of the triangle ([LDTRAM](../../../docs/reference/shaders.md#ldtram-an-attribute-at-each-vertex-of-the-triangle)); before, 7,246 shaders did not build and the draws with them were skipped. In the first minutes of play 112 of them were used, and the forest path draws whole.
 - Resolved: 21 compute shaders with [YIELD](../../../docs/reference/shaders.md#yield).
+- Resolved: the SR M1903 scope magnified the scene but lost its crosshairs and red center mark at 1× and 2×. Pixel shader `7e387a93193f687d` at instruction offset `0x270` reads the scene and reticle texture IDs with [`ULDC.64 UR4, cx[UR4][0x20]`](../../../docs/reference/shaders.md#bindless-uldc64-overwrites-its-own-handle).
 
 ## Driving it on the Mac
 
@@ -34,6 +35,9 @@ Raw-pointer discovery validation (2026-11-18, Apple M6 16 GB, macOS 27.2, Xcode 
 
 ## Found on this game
 
+- [Bindless ULDC.64 overwrites its own handle](../../../docs/reference/shaders.md#bindless-uldc64-overwrites-its-own-handle) in the rifle scope shader.
+- On an M4 running macOS 27.2.1, a Bluetooth Pro Controller still sent left stick movement in report `0x30` while GameController read zero. Reconnecting restored movement. See [Switch Pro Controller stick stays zero in GameController](../../../docs/reference/services.md#switch-pro-controller-stick-stays-zero-in-gamecontroller) for the recovery test.
+- Turning the camera on the Chapter 1 forest path could stretch dark triangles across the screen ([sparse index buffer lookup](../../../docs/reference/memory.md#stretched-triangles-after-a-sparse-index-buffer-lookup)). On an M4 Mac with macOS 27.2.1 and update `v131072`, the corrected host drew the path and character through repeated turns with the original shader libraries. A separate trace of eight vertex shaders found no non-finite world positions over 2,442 consecutive gameplay frames.
 - The rewriter could not place patch areas for `main`, 185 MB of text with 90 MB of data after it ([Hops for sites neither patch area reaches](../../../docs/reference/rewriter.md#hops-for-sites-neither-patch-area-reaches)).
 - The shader split found no shaders: its SDF stage records have 0x60-byte headers ([SDF definitions in RE Engine PAKs](../../../docs/reference/shaders.md#sdf-definitions-in-re-engine-paks)).
 - A crash after graphics initialize, in `nn::vi::InitializeWithVrrLfcEnabled` ([`vi::InitializeWithVrrLfcEnabled`](../../../docs/reference/services.md#viinitializewithvrrlfcenabled)).
@@ -55,5 +59,4 @@ Raw-pointer discovery validation (2026-11-18, Apple M6 16 GB, macOS 27.2, Xcode 
 - Gameplay beyond the first minutes of the forest path: the village, combat, the menus in play, sound by ear.
 - The red line left in play, once: `nvnCommandBufferSetFloatBlendClamp 1` (as on [PRAGMATA](../0400C76024710000/README.md)), a platform limit that changes nothing drawn over the opening (above); a scene with very bright additive effects could still overflow a half-float target.
 - One run with the build's host froze at frame 5351 (93 s), as New Game loaded, under `DM_NVN_MAGSCAN` and a frame 0 pass dump; the next run with the same scan went through. Not reproduced.
-- The iPhone: no IPA has been built. Its 7,225 LDTRAM pixel shaders compile as MSL 4.0, which needs iOS 26.
-- The prewarm list (`pso_manifest.tsv`) is empty.
+- The iPhone / pre-Apple10 GPUs: no IPA has been built locally. Its 7,225 LDTRAM pixel shaders use MSL 4.0 `vertex_value<float4>` on Apple10+ GPUs (M5 / M6 / A19) and fall back to the MSL 3.2 single-pass mesh path (`<key>_bm` + `<key>_bpv`, [LDTRAM](../../../docs/reference/shaders.md#ldtram-an-attribute-at-each-vertex-of-the-triangle); [#3102](https://github.com/seedds/nxnative/issues/3102), [#4199](https://github.com/seedds/nxnative/issues/4199)) on Apple7–9 GPUs (M1–M4, A14–A18). The M4 Mac retest is described [above](#found-on-this-game). A retest on iPad remains open.

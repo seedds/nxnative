@@ -70,20 +70,12 @@ enum AccountUsers {
         name.withCString { dm_account_nick_valid($0) != 0 }
     }
 
-    /// Effective 0-based preselected user slot (0..7): DM_USER from env/env.txt wins, else account.user preference;
-    /// invalid or unregistered slots fall back to User 1 (0).
+    /// A nonempty DM_USER overrides the saved choice. Invalid or unregistered slots fall back to User 1 (0).
     static func effectiveSlot(defaults: UserDefaults = .standard) -> Int {
         let mask = dm_account_users_reload()
-        guard mask != 0 else { return 0 }
-        if let env = getenv("DM_USER") {
-            let slot = Int(dm_account_parse_user_env(env))
-            return (slot >= 0 && (mask & (1 << slot)) != 0) ? slot : 0
-        }
-        if let saved = defaults.string(forKey: prefKey) {
-            let slot = Int(saved.withCString { dm_account_parse_user_env($0) })
-            return (slot >= 0 && (mask & (1 << slot)) != 0) ? slot : 0
-        }
-        return 0
+        guard mask != 0, let value = fixedEnvValue() ?? defaults.string(forKey: prefKey) else { return 0 }
+        let slot = Int(value.withCString { dm_account_parse_user_env($0) })
+        return (slot >= 0 && (mask & (1 << slot)) != 0) ? slot : 0
     }
 
     static func select(_ slot: Int, defaults: UserDefaults = .standard) {
@@ -91,15 +83,12 @@ enum AccountUsers {
         else { defaults.set("\(slot + 1)", forKey: prefKey) }
     }
 
-    /// Applies the resolved user slot to DM_USER in the current process if not already set in the environment.
     @discardableResult
     static func applyToEnv(defaults: UserDefaults = .standard) -> Int {
         let slot = effectiveSlot(defaults: defaults)
-        if getenv("DM_USER") == nil {
-            if slot > 0 {
-                setenv("DM_USER", "\(slot + 1)", 0)
-                fputs("launcher: user \(slot + 1) (\(nickname(slot: slot)))\n", stderr)
-            }
+        if slot > 0 && fixedEnvValue() == nil {
+            setenv("DM_USER", "\(slot + 1)", 1)
+            fputs("launcher: user \(slot + 1) (\(nickname(slot: slot)))\n", stderr)
         }
         return slot
     }

@@ -1,0 +1,38 @@
+# STREET FIGHTER 6 (Switch 2), Capcom's RE Engine on SDK 20.5.15 and NVN2.
+
+# ---- Identity ----
+title_id	040078001CCF6000
+program_id	040078001CCF6000
+
+# ---- App ----
+name	STREET FIGHTER 6
+ipa	StreetFighter6.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+# The tested NUP stores display version 1.0.17 (in-game Ver.2.0510.000) as v0 with 9 licence-only DLCs (040078001CCF7001..009).
+build	v0	1.0.17	main=faba45b8f2817e968f036338175a158f	sdk=820cd7d096aac448693f504400cc2375
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# The loaded modules, host hooks, and RomFS nro/Party.nro (registered by .nrr/Party.nrr and loaded via nn::ro) supply all of main's imports; subsdk0 (CUDA) and subsdk1 (NGX/DLSS) are unused.
+modules	main sdk
+romfs_marker	re_chunk_000.pak
+zip_store	.nro:.pak:.metallib
+
+# ---- Memory ----
+# Startup reservations reach 37.91 GiB into the alias region (32.00 GiB at main+0x8b097c8 with 1.72 GiB mapped at startup, and 5.77 GiB at main+0xaaf03a4).
+# Keep 640 MiB outside the 40 GiB alias region for stack and heap (heap check measured 0.07 GiB).
+mem_reserve	0xA28000000
+mem_alias	0xA00000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x1400000
+
+# ---- Shader split ----
+shader_groups	re_chunk=sdf
+shader_note	STREET FIGHTER 6 shaders
+
+# ---- Graphics ----
+depth_mode	zero

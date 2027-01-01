@@ -1,0 +1,26 @@
+# Child of Light Ultimate Edition + Valiant Hearts: The Great War (collection launcher)
+
+title_id	01006C70146A2000
+program_id	01006C70146A2000
+programs	1=01006C70146A2001 2=01006C70146A2002
+name	Child of Light Ultimate Edition + Valiant Hearts: The Great War
+ipa	ChildOfLightAndValiantHearts.ipa
+app_category	public.app-category.games
+
+build	v0	1.0	main=464840ad54c7ab4bbd30f839565cd408	subsdk0=84e50460493a12f26100e5150fbff271	sdk=d9add76fc264863d85fbbd1d70076c76
+package	v0
+shader_versions	v0
+
+modules	main subsdk0 sdk
+romfs_marker	Data/sharedassets0.assets.resS
+zip_store	.dat:.ress:.metallib
+
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+shader_groups	/Data/=data
+shader_note	Child of Light Ultimate Edition + Valiant Hearts: The Great War shaders
+depth_mode	zero

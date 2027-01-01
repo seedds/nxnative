@@ -1,0 +1,40 @@
+# Double Dragon Gaiden: Rise of the Dragons 1.0.15 (Switch, update v983040), Unity 2021.3.16f1 IL2CPP, FMOD, SDK 14.3.1, NVN 55.15.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	01005D001AE48000
+program_id	01005D001AE48000
+
+# ---- App ----
+name	Double Dragon Gaiden: Rise of the Dragons
+ipa	DoubleDragonGaidenRiseOfTheDragons.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v983040	1.0.15	main=5623f2ffe87922d804d8ce88fcc36d57	subsdk0=75c83c09e25f9a4e60bd960815722e86	sdk=2587a39ac2547a780ec0e4b77e22afab
+package	v983040
+shader_versions	v983040
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie, imported by main.
+modules	main subsdk0 sdk
+romfs_marker	Data/resources.assets.resS
+zip_store	.assets:.dat:.nro:.png:.resource:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource (virtual address memory). Unity reserves its own address regions beside StandardAllocator.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+# Cap StandardAllocator's virtual address reservation so Unity's pools fit in unentitled iOS's 4.375 GiB alias limit (Mac uses 64 GiB; entitled iOS expands to 16 GiB).
+stdalloc_cap	0x40000000
+
+# ---- Graphics ----
+# The game sets NVN depth mode near = 0 (confirmed in the heap check and runtime log); offline pipeline bases use main0_z.
+depth_mode	zero
+
+# ---- Shader split ----
+shader_groups	/Data/=data /.nrr/=nrr /Plugins/=plugins
+shader_note	Double Dragon Gaiden: Rise of the Dragons shaders

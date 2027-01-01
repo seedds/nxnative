@@ -59,40 +59,53 @@ def fixups_keys(path):   # '# KEY<TAB>value' header rows of a rewriter table, as
 UNKNOWN_LANGUAGES = 'This game\'s files do not list its languages, so some of these may not be in the game. It may then show another one.'
 
 
+def _module_image(folder, name):   # rewritten ARM64 or translated ARM32 guest image in a patched folder
+    for ext in ('.patched.bin', '.bin'):
+        p = folder / f'{name}{ext}'
+        if p.is_file(): return p
+    return None
+
+
 def game_modules(folder):   # main and the NROs nro.tsv lists, the modules loader.c dm_game_imports reads
     folder = Path(folder)
     names, table = ['main'], folder / 'nro.tsv'
     if table.is_file():
         names += [w[0] for w in (l.split() for l in table.read_text(encoding='utf-8').splitlines()) if w and not w[0].startswith('#') and w[0] != 'refused']
-    return [p for p in (folder / f'{n}.patched.bin' for n in names) if p.is_file()]
+    return [p for n in names if (p := _module_image(folder, n)) is not None]
 
 
 def sdk_modules(folder):   # sdk and subsdk<N> modules, as loader.c dm_sdk_modules reads them
     folder = Path(folder)
-    mods = [p for p in folder.glob('*.patched.bin') if re.fullmatch(r'(?:sdk|subsdk\d+)\.patched\.bin', p.name)]
-    return sorted(mods, key=lambda p: (0 if p.name == 'sdk.patched.bin' else 1, 0 if p.name == 'sdk.patched.bin' else int(p.name[6:-12])))
+    mods = []
+    for p in folder.glob('*.bin'):
+        m = re.fullmatch(r'(sdk|subsdk(\d+))\.(?:patched\.)?bin', p.name)
+        if m: mods.append((0 if m[1] == 'sdk' else 1, int(m[2]) if m[2] else 0, p))
+    return [p for _, _, p in sorted(mods)]
 
 
 def build(gid, patched, control, other_programs=()):
     platform = os.environ.get('SETTINGS_PLATFORM') or 'ios'
     if platform not in ('ios', 'mac'): sys.exit(f'SETTINGS_PLATFORM must be ios or mac: {platform}')
     g = game.load(gid)
-    macros = dict(re.findall(r'^#define (DM_GAME_\w+) (.*)$', game.header_one(g), re.M))   # the host's own defaults, as it is compiled for this game
+    prof = game.resolve_profile(g)   # the host's own validated defaults, directly from game.py (no C-macro round-trip)
     keys = fixups_keys(Path(patched) / 'main.fixups.tsv')
-    mac_mic = platform == 'mac' and nso_syms.audio_input_capable(
-        p for folder in (patched, *other_programs) for p in Path(folder).glob('*.patched.bin'))
+    audio_mic = nso_syms.audio_input_capable(
+        p for folder in (patched, *other_programs) for p in Path(folder).glob('*.bin') if not p.name.endswith('.tr.bin'))
     vi_hdr, vi_res = [], []   # read once, when a row asks: main is large
     have = nacp.languages(control)
     langs = [(c, n) for c, n in nacp.LANGUAGES if not have or c in have]   # no list (a dump or a NUP has no control data, none of its packages may): any language may be the game's, as DM_LANG and the NSP script's check take it
 
     def macro(name, n):
-        if name not in macros: sys.exit(f'settings.tsv:{n}: no {name} in the game profile header (game.py header)')
-        return macros[name].strip('"')
+        field = name[len('DM_GAME_'):].lower() if name.startswith('DM_GAME_') else ''
+        val = prof.get(field) if field in prof else None
+        if val is None or isinstance(val, (list, dict)):
+            sys.exit(f'settings.tsv:{n}: no {name} in the resolved game profile (game.py resolve_profile)')
+        return str(val)
 
     def shown(cond, n):
         if '&' in cond: return all(shown(c, n) for c in cond.split('&'))
         if cond == 'always': return True
-        if cond == 'mac-mic': return mac_mic
+        if cond == 'audio-mic': return audio_mic
         if cond == 'vi-hdr':
             if not vi_hdr: vi_hdr.append(nso_syms.imports_prefix((m for folder in (patched, *other_programs) for m in game_modules(folder)), '_ZN2nn2vi21QueryDisplayHdrStatus'))
             return vi_hdr[0]
@@ -166,7 +179,7 @@ def build(gid, patched, control, other_programs=()):
             s.update(on=on_off[0], off=on_off[1], default=on_off[0] if s['default'] == '1' else on_off[1])   # the default as the value the variable takes
         else: sys.exit(f'settings.tsv:{n}: unknown kind {kind}')
         out.append(s)
-    return {'schema': SCHEMA, 'game': g.id, 'settings': out}
+    return {'schema': SCHEMA, 'game': prof['title_id'], 'settings': out}
 
 
 if __name__ == '__main__':

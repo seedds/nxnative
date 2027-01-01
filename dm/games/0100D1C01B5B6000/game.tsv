@@ -1,0 +1,34 @@
+# The Case of the Golden Idol 1.0.4, Godot 3.5, Nintendo SDK 14.3.1.
+
+# ---- Identity ----
+title_id	0100D1C01B5B6000
+program_id	0100D1C01B5B6000
+
+# ---- App ----
+name	The Case of the Golden Idol
+ipa	TheCaseOfTheGoldenIdol.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v262144	1.0.4	main=177dc423e51ba7c95ab9833a6b449ad6	sdk=2587a39ac2547a780ec0e4b77e22afab
+package	v262144
+shader_versions	v262144
+
+# ---- Files ----
+# The host supplies EGL and GL, so subsdk0 (NintendoSDK_OpenGL) stays unloaded.
+modules	main sdk
+romfs_marker	project.pck
+zip_store	.pck:.metallib
+
+# ---- Memory ----
+# The 3.14 GiB startup heap fits the 3.25 GiB heap region.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# The NPDM declares no system resource.
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/=romfs
+shader_note	The Case of the Golden Idol GLSL captured at runtime

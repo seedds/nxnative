@@ -21,11 +21,11 @@ import dmsh_chain  # noqa: E402
 import tool_lock  # noqa: E402
 
 
-def fake_run(sdk_rc=0, devdir='/Applications/Xcode.app/Contents/Developer', xlate=(0, 'f21af1efa737a270\n', ''), translated='0', calls=None):
+def fake_run(sdk_rc=0, sdk='27.1', devdir='/Applications/Xcode.app/Contents/Developer', xlate=(0, 'f21af1efa737a270\n', ''), translated='0', calls=None):
     def run(cmd, **kw):
         cmd = [str(c) for c in cmd]
         if calls is not None: calls.append(cmd)
-        if cmd[:2] == ['xcrun', '--sdk']: return subprocess.CompletedProcess(cmd, sdk_rc, '' if sdk_rc else '27.1\n', 'xcrun: error: SDK "iphoneos" cannot be located' if sdk_rc else '')
+        if cmd[:2] == ['xcrun', '--sdk']: return subprocess.CompletedProcess(cmd, sdk_rc, '' if sdk_rc else sdk + '\n', 'xcrun: error: SDK "iphoneos" cannot be located' if sdk_rc else '')
         if cmd[0] == 'xcode-select': return subprocess.CompletedProcess(cmd, 0, devdir + '\n', '')
         if cmd[0] == 'sysctl': return subprocess.CompletedProcess(cmd, 0, translated + '\n', '')
         if cmd[-1] == '--source-sha':
@@ -77,6 +77,23 @@ class Prereqs(unittest.TestCase):
     def test_mac_build_does_not_ask_for_the_ios_sdk(self):   # own_compilers.py lets a Mac-only shader build go on without the iOS compiler
         self.check(mac=True, sdk_rc=1)
         self.assertFalse(any('iphoneos' in c for c in self.calls))
+
+    def test_old_sdk_stops_before_the_metal_check(self):   # Xcode 26.3: the host's compile would fail on MetalFX properties, after the whole extraction
+        for mac, sdk in ((True, 'macosx'), (False, 'iphoneos')):
+            with self.subTest(sdk=sdk):
+                with self.assertRaisesRegex(nsp.BuildError, rf'{sdk} SDK is 26\.2\).*Xcode 27\.0 or later'): self.check(mac=mac, sdk='26.2')
+                self.assertFalse(any('metal' in c for c in self.calls))
+                self.assertEqual(sum(1 for c in self.calls if '--show-sdk-version' in c), 1)
+
+    def test_minimum_newer_or_unreadable_sdk_goes_on(self):
+        for sdk in ('27', '27.0', '27.2', '28.0', ''):
+            with self.subTest(sdk=sdk):
+                self.check(mac=False, sdk=sdk)
+                self.assertEqual(sum(1 for c in self.calls if '--show-sdk-version' in c), 1)
+
+    def test_sdk_check_uses_min_sdk_not_minor_xcode(self):   # Xcode minor releases may ship the previous minor SDK (e.g. Xcode 26.3 -> SDK 26.2)
+        with mock.patch.object(nsp.own_compilers, 'MIN_XCODE_VERSION', '27.2'), mock.patch.object(nsp.own_compilers, 'MIN_SDK_VERSION', '27.0'):
+            self.check(mac=True, sdk='27.1')
 
     def test_translator_runs_once_with_the_scripts_environment(self):
         run = mock.Mock(side_effect=fake_run())

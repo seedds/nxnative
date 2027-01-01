@@ -25,6 +25,7 @@ ALLOC_SLOTS = {17: (3, 5), 19: (3, 7), 22: (6, 10), 23: (3, 7), 26: (6, 10)}   #
 TLS_SET_ALLOC = '_ZN2nn2os32SetMemoryAllocatorForThreadLocalEPFPvmmEPFvS1_mE'
 TYPE_NAME = b'14FMallocBinned3\0'
 RET, NOP = 0xD65F03C0, 0xD503201F
+RETS = (RET, 0xD65F0BFF, 0xD65F0FFF)   # ret, retaa, retab (pointer authentication)
 
 def relocated(img):
     """{offset: value} of the image's relative relocations (RELA R_AARCH64_RELATIVE and RELR, whose addend is in place); a word not in it holds its value in place"""
@@ -41,7 +42,7 @@ def is_adrp(w, rd=None): return (w & 0x9F000000) == 0x90000000 and (rd is None o
 def publication(word, ctor, text_end, data_off, data_end, rel):
     """Match the constructor's final stores: global = this; **got_slot = &global."""
     from loader_census import addimm, adrp, ldr64
-    end = next((p for p in range(ctor, min(text_end, ctor + 0x1000), 4) if word(p) == RET), None)
+    end = next((p for p in range(ctor, min(text_end, ctor + 0x1000), 4) if word(p) in RETS), None)
     if end is None: return None
     # The object is copied from x0 to a callee-saved register in the prologue.
     saved = {w & 31 for p in range(ctor, min(end, ctor + 64), 4) if (w := word(p)) & 0xffffffe0 == 0xaa0003e0 and 19 <= w & 31 <= 28}
@@ -151,7 +152,7 @@ def tls_virtual_calls(img, text_end, calls, slot):
                 if _plt_symbol(img, text_end, dst) == TLS_SET_ALLOC and 0 in post and 1 in post:
                     cbs = (post[0], post[1])
                 break
-            if w == RET or (w & 0xFFFFFC1F) == 0xD61F0000: break
+            if w in RETS or (w & 0xFFFFFC1F) == 0xD61F0000: break
             _track_addr(w, p, post)
         if cbs is None: continue
         for cb, vslot in ((cbs[0], malloc_slot), (cbs[1], free_slot)):
@@ -165,7 +166,7 @@ def tls_virtual_calls(img, text_end, calls, slot):
                     if 0 <= dst < text_end and not (cb <= dst < cb + 0x80) and st.get(0) == obj:
                         out.append((p, vslot))
                     break
-                if w == RET or (w & 0xFFFFFC1F) == 0xD61F0000 or w == 0: break
+                if w in RETS or (w & 0xFFFFFC1F) == 0xD61F0000 or w == 0: break
                 _track_addr(w, p, st)
     return tuple(out)
 
@@ -235,9 +236,14 @@ def find(img, text_end, ro_off, data_off, data_end=None):
         if (w >> 10) & 0xFFF != lo: continue
         n, d = (w >> 5) & 31, w & 31
         if not any(is_adrp(word(p), n) and adrp_page(word(p), p) == vt & ~0xFFF for p in range(max(0, a - 32), a, 4)): continue
-        if not any((word(q) & 0xFFFFFC1F) == 0xF9000000 | d for q in range(a + 4, min(text_end, a + 48), 4)): continue   # str xD, [xM]
+        stored = False
+        for q in range(a + 4, min(text_end, a + 128), 4):
+            wq = word(q)
+            if (wq & 0xFFFFFC1F) == 0xF9000000 | d: stored = True; break   # str xD, [xM]
+            if wq in RETS: break
+        if not stored: continue
         start = max((t for t in list(bl) + list(b) + list(dtors) if t <= a), default=None)
-        if start is None or any(word(q) == RET for q in range(start, a, 4)): return None, None, None, None, f'[RED] FMallocBinned3 vtable at {vt:#x}: no function start for its store at {a:#x}'
+        if start is None or any(word(q) in RETS for q in range(start, a, 4)): return None, None, None, None, f'[RED] FMallocBinned3 vtable at {vt:#x}: no function start for its store at {a:#x}'
         if start not in dtors: ctors.add(start)
     if len(ctors) != 1: return None, None, None, None, f'[RED] FMallocBinned3 vtable at {vt:#x}: {len(ctors)} constructors (' + ', '.join(f'{x:#x}' for x in sorted(ctors)) + ')'
     c = ctors.pop()
@@ -247,6 +253,84 @@ def find(img, text_end, ro_off, data_off, data_end=None):
     detail = f', publishes the allocator at {publish[0]:#x} and its address through GOT slot {publish[1]:#x}' if publish else ''
     return tuple(calls), vt, slot, publish, f'FMallocBinned3 ({LAYOUTS[slot]}): its constructor at {c:#x}, called at {", ".join(f"{x:#x}" for x in calls)}; its vtable {vt:#x}, the name getter slot {slot}{detail}'
 
+
+def find_ue3(img, text_end, ro_off, data_off, data_end=None):
+    """Find UE3's inlined FMallocBinned constructor setup guarded by __cxa_guard_acquire/release.
+
+    Returns ((obj, vtable, cut_site, cut_insn), reason) on a unique verified match,
+    or (None, '') / (None, '[RED] ...').
+    """
+    pool_37gb = bytes.fromhex('0100a8d22101c0f2')  # mov x1, #0x40000000; movk x1, #0x9, lsl #32
+    if img.find(pool_37gb, 0, text_end) < 0:
+        return None, ''
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import nso_match
+    from nso_asm import B
+
+    try:
+        module = nso_match.Image(img, text_end)
+    except nso_match.MatchError:
+        return None, ''
+    acq = module.callers('__cxa_guard_acquire')
+    rel_callers = module.callers('__cxa_guard_release')
+    hits = [s for s in acq if s in rel_callers and img.find(pool_37gb, s, module.functions[s]) >= 0]
+    if not hits:
+        return None, ''
+    if len(hits) != 1:
+        return None, f'[RED] UE3 GMalloc: expected 1 guarded 37 GB pool setup, found {len(hits)}'
+    start = hits[0]
+    end = module.functions[start]
+    if len(acq[start]) != 1 or len(rel_callers[start]) != 1:
+        return None, f'[RED] UE3 GMalloc: expected 1 __cxa_guard acquire/release pair inside {start:#x}'
+
+    acq_bl = start + acq[start][0]
+    rel_bl = start + rel_callers[start][0]
+    if acq_bl < start + 8 or rel_bl < start + 8 or acq_bl >= rel_bl:
+        return None, f'[RED] UE3 GMalloc: unexpected __cxa_guard order inside {start:#x}'
+    guard_ptr = nso_match.adrp_add_target(img, acq_bl - 8)
+    rel_setup = rel_bl - 8
+    if guard_ptr is None or nso_match.adrp_add_target(img, rel_setup) != guard_ptr:
+        return None, f'[RED] UE3 GMalloc: __cxa_guard address mismatch inside {start:#x}'
+
+    word = lambda a: struct.unpack_from('<I', img, a)[0]
+    cbz_hits = [p for p in range(acq_bl + 4, min(acq_bl + 20, end), 4) if (word(p) & 0xff00001f) == 0x34000000]
+    if len(cbz_hits) != 1:
+        return None, f'[RED] UE3 GMalloc: expected 1 cbz guard check after {acq_bl:#x}'
+    site = cbz_hits[0] + 4
+    if site >= rel_setup or (word(site) & 0x9f000000) != 0x90000000:
+        return None, f'[RED] UE3 GMalloc: expected adrp at constructor start {site:#x}'
+    vt_reg = word(site) & 31
+
+    state = {}
+    for p in range(acq_bl + 4, site, 4):
+        w = word(p)
+        if _b_target(w, p) is None:
+            _track_addr(w, p, state)
+    obj = vt = None
+    for p in range(site, min(site + 32, rel_setup), 4):
+        w = word(p)
+        _track_addr(w, p, state)
+        if (w & 0xffe0fc00) == 0xf9000000 and (w & 31) == vt_reg:  # str xVt, [xBase]
+            base_reg = (w >> 5) & 31
+            vt = state.get(vt_reg)
+            obj = state.get(base_reg)
+            break
+    if obj is None or vt is None:
+        return None, f'[RED] UE3 GMalloc: missing vtable store from {site:#x}'
+    obj_end = len(img) if data_end is None else data_end
+    if not (data_off <= obj <= obj_end - 8):
+        return None, f'[RED] UE3 GMalloc: allocator object {obj:#x} outside writable data'
+    if not (ro_off <= vt <= len(img) - 25 * 8) or (vt & 7) != 0:
+        return None, f'[RED] UE3 GMalloc: vtable {vt:#x} out of range'
+
+    relmap = relocated(img)
+    slots = [relmap.get(vt + 8 * k, struct.unpack_from('<Q', img, vt + 8 * k)[0]) for k in range(25)]
+    if not all(0 < t < text_end for t in slots):
+        return None, f'[RED] UE3 GMalloc: vtable {vt:#x} lacks 25 text slots'
+    cut_insn = B(site, rel_setup) & 0xffffffff
+    return (obj, vt, site, cut_insn), f'UE3 GMalloc at {obj:#x}, vtable {vt:#x}, cut {site:#x}'
+
+
 if __name__ == '__main__':
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import nso
@@ -254,4 +338,8 @@ if __name__ == '__main__':
         try: m = nso.read(path)
         except nso.Error as e: print(f'{path}\t-\t{e}'); continue
         call, vt, slot, publish, why = find(bytes(m.image), m.text_end, m.segments[1][0], m.segments[2][0], len(m.image) + m.bss)
+        if not call and not why.startswith('[RED] '):
+            ue3, ue3_why = find_ue3(bytes(m.image), m.text_end, m.segments[1][0], m.segments[2][0], len(m.image) + m.bss)
+            if ue3_why:
+                why = ue3_why
         print(f'{path}\t{m.build_id[:16].hex()}\t{why}')

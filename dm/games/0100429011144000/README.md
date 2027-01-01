@@ -54,3 +54,7 @@ Update 1.23.83358 (v458752) over the base game, SDK 13.3.5. Unity 2019.4.36f1 IL
 
 - The `sdk` cuts and the ALLOC_BUCKET cut are Below Zero's, now SDK-wide and engine-wide rules.
 - **Offline depth metadata:** [Offline pipeline archive and profile depth disagree](../../../docs/reference/shaders.md#offline-pipeline-archive-and-profile-depth-disagree).
+
+## iPad community report
+
+[Discussion #4230](https://github.com/seedds/nxnative/discussions/4230) reports a ~5-minute check of unregistered build `v327680` on an 11-inch M4 iPad Pro (`iPad16,3`, 8 GB, iPadOS 27.2.1) from Dec 12–18 `main`: **60 fps** in gameplay. Longer play remains untested.

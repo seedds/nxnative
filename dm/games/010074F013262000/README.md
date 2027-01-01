@@ -21,7 +21,7 @@ integrated into the base/update shader census, so DLC rendering is unvalidated.
 - The NPDM declares a 32 MB system resource. Memory is committed through address
   regions, without `SetHeapSize`. The profile uses a 5 GB guest block, including
   a 4.375 GB alias region, and the Switch application pool of `0xCD500000` bytes.
-- `mem_map_limit on`: startup attempts 1 MB physical commits until allocation
+- Horizon pool limit (`hle_svc.c` `mem_map_limit_on()`, default for every game, formerly `mem_map_limit on`): startup attempts 1 MB physical commits until allocation
   fails, then frees its probe. An unlimited host lets it map all 60 GB; enforcing
   the hardware pool makes that probe stop at the expected physical limit.
 - **Address-space adaptation:** `nninitStartup` calls `main+0x128e58c`, reserving 60 GB.
@@ -161,9 +161,9 @@ its elapsed time. The host continues to use the game's engine clock.
 The game's event player checks completion in two places, both against the
 authored timeline end plus a fixed 1/30 s margin. At the one-vsync step the
 clamped timeline can stop short of that margin and leave an event waiting
-forever. The [matched correction](patches.py) uses 1/60 s in one-vsync mode
-and keeps 1/30 s otherwise. Both complete functions and the engine interval
-setter must match before the rewriter installs either site or enables native
+forever. The [structurally matched correction](patches.py) uses 1/60 s in one-vsync mode
+and keeps 1/30 s otherwise. Both completion checks (`b.mi` and `b.ge` sharing `get_end_time`) and the engine interval
+setter must match structurally before the rewriter installs either site or enables native
 frame targets. Both builds resolve without fixed offsets. The two check
 sequences are absent from Xenoblade Chronicles 2 2.1.0 and Xenoblade Chronicles:
 Definitive Edition 1.1.2, so this correction belongs to XC3's event player.

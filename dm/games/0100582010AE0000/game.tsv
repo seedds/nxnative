@@ -1,0 +1,28 @@
+# Crysis 2 Remastered 1.3.0, CryEngine, SDK 10.8.0.
+# Format: see dm/games/README.md
+
+title_id	0100582010AE0000
+program_id	0100582010AE0000
+name	Crysis 2 Remastered
+ipa	Crysis2Remastered.ipa
+app_category	public.app-category.games
+
+build	v196608	1.3.0	main=b3967105033acc08a1860971b3a914b2	sdk=2f08862a30911f87a13b11f7dd0f509d
+package	v196608
+shader_versions	v196608
+
+modules	main sdk
+romfs_marker	gamecrysis2/videos.pak
+zip_store	.bmp:.nro:.pak:.tga:.metallib
+
+# A 2.625 GiB heap region for the 2.60 GiB request. CryEngine tags pointers above bit 38.
+mem_reserve	0x140000000
+mem_alias	0x78000000
+mem_stack	0x10000000
+mem_39bit	on
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+depth_mode	zero
+shader_groups	/engine/=engine /gamecrysis2/=gamecrysis2 /patch/=patch
+shader_note	Crysis 2 Remastered shaders

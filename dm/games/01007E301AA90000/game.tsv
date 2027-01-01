@@ -8,6 +8,9 @@ program_id	01007E301AA90000
 name	Professor Layton and the New World of Steam
 ipa	ProfessorLaytonAndTheNewWorldOfSteam.ipa
 app_category	public.app-category.games
+# Handheld: the puzzles are played on the touch screen, and the host reports touch points only in handheld mode, as a docked
+# Switch has none (hle_hid.c); the Mac's mouse and the iPhone's taps reach the game only then. Handheld also renders at 720p
+op_mode	handheld
 
 # ---- Versions ----
 build	v65536	1.0.1	main=cfeb7d84b13a6ab5c49ad4eb4ab2ce3a	subsdk0=070207ee2e345e1d67a6dcb30aacd4d9	sdk=a54aeb48bc09ad696a3eca7e7da37105

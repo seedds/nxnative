@@ -10,13 +10,23 @@ public struct QueuedBuild: Identifiable, Equatable, Sendable {
     public let remember: BuildJobConfig?
     /// The app a Rebuild writes over, in place; nil for a build from the builder.
     public let appPath: String?
+    /// Expected 16-hex title ID for an in-place rebuild (`--expect-title-id`); never persisted in build history.
+    public let expectedTitleID: String?
 
-    public init(id: UUID = UUID(), title: String, config: BuildJobConfig, remember: BuildJobConfig? = nil, appPath: String? = nil) {
+    public init(
+        id: UUID = UUID(),
+        title: String,
+        config: BuildJobConfig,
+        remember: BuildJobConfig? = nil,
+        appPath: String? = nil,
+        expectedTitleID: String? = nil
+    ) {
         self.id = id
         self.title = title
         self.config = config
         self.remember = remember
         self.appPath = appPath
+        self.expectedTitleID = expectedTitleID
     }
 
     private static let packageExtensions: Set<String> = ["nup", "nsp", "xci", "nsz", "xcz"]
@@ -31,13 +41,58 @@ public struct QueuedBuild: Identifiable, Equatable, Sendable {
         return QueuedBuild(title: name.isEmpty ? "Build" : name, config: config)
     }
 
+    /// Standardized `.app` bundle path when `raw` names a macOS app bundle (ignoring whitespace, `~`, and trailing `/`).
+    public static func normalizedAppBundlePath(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let expanded = (trimmed as NSString).expandingTildeInPath
+        let url = URL(fileURLWithPath: expanded).standardizedFileURL
+        guard url.pathExtension.lowercased() == "app" else { return nil }
+        return url.path
+    }
+
+    /// Standardized `.app` bundle path targeted by this job when known ahead of time:
+    /// an in-place Rebuild's `appPath`, or a macOS builder job with an explicit `.app` output path.
+    public var targetAppPath: String? {
+        if let appPath {
+            let trimmed = appPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            let expanded = (trimmed as NSString).expandingTildeInPath
+            return URL(fileURLWithPath: expanded).standardizedFileURL.path
+        }
+        guard config.platform == .macApp else { return nil }
+        return Self.normalizedAppBundlePath(config.outputPath)
+    }
+
+    /// Returns the matching standardized `.app` path if this job (or its late-resolved `detectedOutPath`)
+    /// targets a currently running app bundle.
+    public func targetsRunningApp(runningPaths: Set<String>, detectedOutPath: String? = nil) -> String? {
+        guard !runningPaths.isEmpty else { return nil }
+        let normalizedRunning = Set(runningPaths.compactMap { raw -> String? in
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            let expanded = (trimmed as NSString).expandingTildeInPath
+            return URL(fileURLWithPath: expanded).standardizedFileURL.path
+        })
+        if let known = targetAppPath, normalizedRunning.contains(known) {
+            return known
+        }
+        if config.platform == .macApp,
+           let detected = Self.normalizedAppBundlePath(detectedOutPath),
+           normalizedRunning.contains(detected) {
+            return detected
+        }
+        return nil
+    }
+
     /// Two jobs that would do the same work: the same app rebuilt, or the same input built to the same place.
     var sameWorkKey: String {
         if let appPath { return "app\u{0}" + appPath }
         let c = config
         let trim: (String) -> String = { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
         let output = trim(c.outputPath)
-        var parts = ["build", trim(c.inputPath), output, trim(c.workDir), c.platform.rawValue, trim(c.titleID), trim(c.packageVersion)]
+        var parts = ["build", trim(c.inputPath), output, trim(c.workDir), c.platform.rawValue, trim(c.titleID), c.program.map(String.init) ?? "", trim(c.packageVersion)]
         if c.platform == .macApp && Self.usesImplicitMacProductName(outputPath: output) {
             parts.append(Self.normalizedMacAppName(c.appName))
         }

@@ -1,0 +1,38 @@
+# DUSK 1.02 (v131072), Unity 2020.2.0f1 IL2CPP, SDK 10.4.1, NVN 53.313.
+# Format: see dm/games/README.md.
+
+# ---- Identity ----
+title_id	01007740160D4000
+program_id	01007740160D4000
+
+# ---- App ----
+name	DUSK
+ipa	Dusk.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v131072	1.02	main=1dece71187a25909e86495a122c5550f	subsdk0=84e50460493a12f26100e5150fbff271	sdk=d9add76fc264863d85fbbd1d70076c76
+package	v131072
+shader_versions	v131072
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/resources.resource
+zip_store	.assets:.dat:.resource:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource. Unity allocates its own address regions.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# Leave room for Unity's 1.17 GiB of later regions and 256 MiB of headroom at level load.
+stdalloc_cap	0xb8000000
+sys_resource	0x1000000
+
+# ---- Graphics ----
+# Match the near depth the game sets when prebuilding pipeline bases.
+depth_mode	zero
+shader_groups	/Data/=data
+shader_note	DUSK shaders

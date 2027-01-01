@@ -1,29 +1,8 @@
 # tool	file	rule	count	message   (dm/tools/lint_python.py; shrink with --update, never edit by hand to add)
 pyright	dm/games/profile_guess.py	reportArgumentType	1	Argument of type "set[Unknown]" cannot be assigned to parameter "nro_imports" of type "frozenset[Unknown]" in function "shader_sources" "set[Unknown]" is not assignable to "frozenset[Unknown]"
-pyright	dm/gfx/tools/c1_guard.py	reportOptionalMemberAccess	1	"startswith" is not a known attribute of "None"
-pyright	dm/gfx/tools/c1_guard.py	reportOptionalOperand	1	Operator "+" not supported for "None"
-pyright	dm/gfx/tools/c1_guard.py	reportOptionalOperand	1	Operator "-" not supported for "None"
-pyright	dm/gfx/tools/c1_guard.py	reportOptionalOperand	2	Operator ">=" not supported for "None"
-pyright	dm/gfx/tools/cb_extent.py	reportArgumentType	1	Argument of type "Unknown | None" cannot be assigned to parameter "arg2" of type "SupportsRichComparisonT@max" in function "max" Type "Unknown | None" is not assignable to type "SupportsRichComparison" Type "Unknown | None" is not assignable to type "SupportsRichComparison" Type "None" is not assignable to type "SupportsRichComparison" "None" is incompatible with protocol "SupportsDunderLT[Any]" "__lt__" is not present "None" is incompatible with protocol "SupportsDunderGT[Any]" "__gt__" is not present
-pyright	dm/gfx/tools/cb_extent.py	reportArgumentType	1	Argument of type "Unknown | None" cannot be assigned to parameter "arg2" of type "SupportsRichComparisonT@max" in function "max" Type "Unknown | None" is not assignable to type "int" "None" is not assignable to "int"
-pyright	dm/gfx/tools/cb_extent.py	reportOptionalOperand	1	Operator "<" not supported for "None"
 pyright	dm/gfx/tools/dmsh_build.py	reportArgumentType	1	Argument of type "str | None" cannot be assigned to parameter "file" of type "FileDescriptorOrPath" in function "open" Type "str | None" is not assignable to type "FileDescriptorOrPath" Type "None" is not assignable to type "FileDescriptorOrPath" "None" is not assignable to "int" "None" is not assignable to "str" "None" is not assignable to "bytes" "None" is incompatible with protocol "PathLike[str]" "__fspath__" is not present "None" is incompatible with protocol "PathLike[bytes]" ...
 pyright	dm/gfx/tools/dmsh_build.py	reportAttributeAccessIssue	1	Cannot access attribute "items" for class "str" Attribute "items" is unknown
 pyright	dm/gfx/tools/dmsh_build.py	reportCallIssue	1	No overloads for "open" match the provided arguments
-pyright	dm/gfx/tools/shader_split.py	reportArgumentType	1	Argument of type "Literal['m_Name']" cannot be assigned to parameter "s" of type "slice[SupportsIndex | None, SupportsIndex | None, SupportsIndex | None]" in function "__getitem__" "Literal['m_Name']" is not assignable to "slice[SupportsIndex | None, SupportsIndex | None, SupportsIndex | None]"
-pyright	dm/gfx/tools/shader_split.py	reportArgumentType	1	Argument of type "Literal['m_ParsedForm']" cannot be assigned to parameter "s" of type "slice[SupportsIndex | None, SupportsIndex | None, SupportsIndex | None]" in function "__getitem__" "Literal['m_ParsedForm']" is not assignable to "slice[SupportsIndex | None, SupportsIndex | None, SupportsIndex | None]"
-pyright	dm/gfx/tools/shader_split.py	reportArgumentType	1	Argument of type "Literal['variants']" cannot be assigned to parameter "s" of type "slice[SupportsIndex | None, SupportsIndex | None, SupportsIndex | None]" in function "__getitem__" "Literal['variants']" is not assignable to "slice[SupportsIndex | None, SupportsIndex | None, SupportsIndex | None]"
-pyright	dm/gfx/tools/shader_split.py	reportArgumentType	1	Argument of type "bytes | None" cannot be assigned to parameter "buffer" of type "ReadableBuffer" in function "unpack_from" Type "bytes | None" is not assignable to type "ReadableBuffer" "None" is incompatible with protocol "Buffer" "__buffer__" is not present
-pyright	dm/gfx/tools/shader_split.py	reportArgumentType	2	Argument of type "Unknown | int | None" cannot be assigned to parameter "offset" of type "int" in function "unpack_from" Type "Unknown | int | None" is not assignable to type "int" "None" is not assignable to "int"
-pyright	dm/gfx/tools/shader_split.py	reportAttributeAccessIssue	1	Cannot access attribute "get" for class "list[Any]" Attribute "get" is unknown
-pyright	dm/gfx/tools/shader_split.py	reportCallIssue	3	No overloads for "__getitem__" match the provided arguments
-pyright	dm/gfx/tools/shader_split.py	reportOperatorIssue	1	Operator "<=" not supported for types "int" and "Any | tuple[Any, ...]" Operator "<=" not supported for types "int" and "tuple[Any, ...]"
-pyright	dm/gfx/tools/shader_split.py	reportOptionalIterable	4	Object of type "None" cannot be used as iterable value
-pyright	dm/gfx/tools/shader_split.py	reportOptionalMemberAccess	1	"flush" is not a known attribute of "None"
-pyright	dm/gfx/tools/shader_split.py	reportOptionalMemberAccess	2	"read" is not a known attribute of "None"
-pyright	dm/gfx/tools/shader_split.py	reportOptionalMemberAccess	2	"write" is not a known attribute of "None"
-pyright	dm/gfx/tools/shader_split.py	reportOptionalSubscript	1	Object of type "None" is not subscriptable
-pyright	dm/gfx/tools/shader_split.py	reportSelfClsParameterName	5	Instance methods should take a "self" parameter
 pyright	dm/gfx/tools/uepak.py	reportArgumentType	6	Argument of type "tuple[Any, Any, *tuple[Any, ...]] | Any" cannot be assigned to parameter "stop" of type "SupportsIndex" in function "__new__" Type "tuple[Any, Any, *tuple[Any, ...]] | Any" is not assignable to type "SupportsIndex" "tuple[Any, Any, *tuple[Any, ...]]" is incompatible with protocol "SupportsIndex" "__index__" is not present
 pyright	dm/gfx/tools/uepak.py	reportGeneralTypeIssues	1	Index 0 is out of range for type tuple[()]
 pyright	dm/gfx/tools/uepak.py	reportOperatorIssue	1	Operator "+" not supported for types "tuple[Any, Any, *tuple[Any, ...]] | Any" and "Literal[15]" Operator "+" not supported for types "tuple[Any, Any, *tuple[Any, ...]]" and "Literal[15]"
@@ -144,17 +123,11 @@ pyright	dm/tools/tests/test_nsp_mac_app.py	reportCallIssue	1	No overloads for "c
 pyright	dm/tools/tests/test_nsp_mac_app.py	reportOptionalMemberAccess	2	"exec_module" is not a known attribute of "None"
 pyright	dm/tools/tests/test_nsp_mac_app.py	reportOptionalMemberAccess	2	"loader" is not a known attribute of "None"
 pyright	dm/tools/tests/test_nsp_mac_app.py	reportOptionalSubscript	4	Object of type "None" is not subscriptable
-pyright	dm/tools/tests/test_nsp_nsz.py	reportArgumentType	1	Argument of type "ModuleSpec | None" cannot be assigned to parameter "spec" of type "ModuleSpec" in function "module_from_spec" Type "ModuleSpec | None" is not assignable to type "ModuleSpec" "None" is not assignable to "ModuleSpec"
 pyright	dm/tools/tests/test_nsp_nsz.py	reportArgumentType	2	Argument of type "Unknown | None" cannot be assigned to parameter "args" of type "StrPath" in function "__init__" Type "Unknown | None" is not assignable to type "StrPath" Type "None" is not assignable to type "StrPath" "None" is not assignable to "str" "None" is incompatible with protocol "PathLike[str]" "__fspath__" is not present
 pyright	dm/tools/tests/test_nsp_nsz.py	reportArgumentType	2	Argument of type "Unknown | None" cannot be assigned to parameter "args" of type "StrPath" in function "__new__" Type "Unknown | None" is not assignable to type "StrPath" Type "None" is not assignable to type "StrPath" "None" is not assignable to "str" "None" is incompatible with protocol "PathLike[str]" "__fspath__" is not present
-pyright	dm/tools/tests/test_nsp_nsz.py	reportOptionalMemberAccess	1	"exec_module" is not a known attribute of "None"
-pyright	dm/tools/tests/test_nsp_nsz.py	reportOptionalMemberAccess	1	"loader" is not a known attribute of "None"
 pyright	dm/tools/tests/test_nsp_progress.py	reportArgumentType	1	Argument of type "ModuleSpec | None" cannot be assigned to parameter "spec" of type "ModuleSpec" in function "module_from_spec" Type "ModuleSpec | None" is not assignable to type "ModuleSpec" "None" is not assignable to "ModuleSpec"
 pyright	dm/tools/tests/test_nsp_progress.py	reportOptionalMemberAccess	1	"exec_module" is not a known attribute of "None"
 pyright	dm/tools/tests/test_nsp_progress.py	reportOptionalMemberAccess	1	"loader" is not a known attribute of "None"
-pyright	dm/tools/tests/test_patches.py	reportArgumentType	3	Argument of type "ModuleSpec | None" cannot be assigned to parameter "spec" of type "ModuleSpec" in function "module_from_spec" Type "ModuleSpec | None" is not assignable to type "ModuleSpec" "None" is not assignable to "ModuleSpec"
-pyright	dm/tools/tests/test_patches.py	reportOptionalMemberAccess	3	"exec_module" is not a known attribute of "None"
-pyright	dm/tools/tests/test_patches.py	reportOptionalMemberAccess	3	"loader" is not a known attribute of "None"
 pyright	dm/tools/tests/test_pso_offline.py	reportArgumentType	1	Argument of type "ModuleSpec | None" cannot be assigned to parameter "spec" of type "ModuleSpec" in function "module_from_spec" Type "ModuleSpec | None" is not assignable to type "ModuleSpec" "None" is not assignable to "ModuleSpec"
 pyright	dm/tools/tests/test_pso_offline.py	reportOptionalMemberAccess	1	"exec_module" is not a known attribute of "None"
 pyright	dm/tools/tests/test_pso_offline.py	reportOptionalMemberAccess	1	"loader" is not a known attribute of "None"
@@ -172,20 +145,12 @@ pyright	scripts/build_ipa_from_nsp.py	reportArgumentType	1	Argument of type "str
 pyright	scripts/build_ipa_from_nsp.py	reportCallIssue	1	Argument expression after ** must be a mapping with a "str" key type
 pyright	scripts/build_ipa_from_nsp.py	reportCallIssue	1	No overloads for "__init__" match the provided arguments Argument types: (Unknown, str, str, str, str, **dict[str | ((n: Unknown) -> (Unknown | None)), str])
 pyright	scripts/build_ipa_from_nsp.py	reportOptionalOperand	1	Operator "-" not supported for "None"
-ruff	dm/gfx/tools/shader_split.py	B023	1	Function definition does not bind loop variable `c`
-ruff	dm/gfx/tools/shader_split.py	B023	1	Function definition does not bind loop variable `order`
-ruff	dm/gfx/tools/shader_split.py	B023	1	Function definition does not bind loop variable `tab`
-ruff	dm/gfx/tools/shader_split.py	B023	3	Function definition does not bind loop variable `r`
-ruff	dm/gfx/tools/shader_split.py	B023	3	Function definition does not bind loop variable `sec`
-ruff	dm/gfx/tools/shader_split.py	B023	3	Function definition does not bind loop variable `secs`
-ruff	dm/gfx/tools/shader_split.py	F841	1	Local variable `pre` is assigned to but never used
 ruff	dm/gfx/tools/unityfs.py	B023	2	Function definition does not bind loop variable `buf`
 ruff	dm/tools/patch_nso.py	PIE808	1	Unnecessary `start` argument in `range`
 ruff	dm/tools/sdis.py	F841	1	Local variable `lo` is assigned to but never used
 ruff	dm/tools/tests/test_gpuprof.py	F401	1	`os` imported but unused
 ruff	dm/tools/tests/test_gpuprof.py	F401	1	`sys` imported but unused
 ruff	dm/tools/tests/test_image_atomic_bounds.py	B023	1	Function definition does not bind loop variable `dependencies`
-ruff	dm/tools/tests/test_nsp_nsz.py	F401	1	`sys` imported but unused
 ruff	dm/tools/tests/test_spin_waits.py	F401	1	`sys` imported but unused
 ruff	scripts/bench.py	B023	1	Function definition does not bind loop variable `ok`
 ruff	scripts/build_ipa_from_nsp.py	B020	1	Loop control variable `note` overrides iterable it iterates

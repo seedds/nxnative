@@ -1,0 +1,38 @@
+# Alan Wake Remastered 1.0.1, Nintendo SDK 13.3.0, Remedy engine on NVN.
+
+# ---- Identity ----
+title_id	0100623017A58000
+program_id	0100623017A58000
+
+# ---- App ----
+name	Alan Wake Remastered
+ipa	AlanWakeRemastered.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v65536	1.0.1	main=6520258d00aea915839f16acdcf00682	sdk=2bf3519216f5b9d3e8ce26863c2e98b6
+package	v65536
+shader_versions	v65536
+
+# ---- Files ----
+modules	main sdk
+romfs_marker	data/ep999-000.rmdp
+zip_store	.bik:.rmdp:.shaderbin:.metallib
+
+# ---- Memory ----
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# The NPDM declares no system resource.
+sys_resource	0x0
+
+# ---- Shader split ----
+depth_mode	zero
+shader_groups	/shaders/=shaders
+shader_note	Alan Wake Remastered shaders
+
+# ---- Frame rate ----
+# The game requests interval 2 and advances by elapsed time. See the timing comparison in README.md.
+fps_target	60
+present_interval	display

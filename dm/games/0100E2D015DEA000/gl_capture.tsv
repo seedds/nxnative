@@ -1,0 +1,12 @@
+# GLSL shader stages captured at boot (dm/gfx/tools/gl_shaders.py)
+# <key>.vert / <key>.frag, key = sha256(GLSL)[:16]
+082ed4e0c59c4377.frag
+23fde16317cb25a6.frag
+56f6dc783fe2c0c0.frag
+5af104ec5292c8b1.vert
+7f4e253f68fa8ed5.vert
+8d00e43bde0f99e7.frag
+b415201fc53812c3.frag
+ea35c5a77ef61daf.frag
+f888b0f554a4ebdc.frag
+fa99e9bde142340b.vert

@@ -96,6 +96,8 @@ def write_launcher(path, build, extracted, out):
     for file in (host, shader_map):
         if not file.is_file():
             raise FileNotFoundError(f'{file} is missing. Finish the --platform mac build first.')
+    for name in ('save', 'temp'):
+        (run / name).mkdir(parents=True, exist_ok=True)
     env = dict(DM_ROOT=build, DM_ROMFS=extracted / 'RomFS.img', DM_ROMFS_OVERLAY=out / 'romfs',
                DM_SAVE=run / 'save', DM_TEMP=run / 'temp', DM_SAVE_SYNC=0, DM_OBSOLETE=build / 'obsolete',
                DM_MSL_DIR=build / 'shader/cache', DM_FONT_DIR=build / 'font', DM_AOC_DIR=build / 'aoc',

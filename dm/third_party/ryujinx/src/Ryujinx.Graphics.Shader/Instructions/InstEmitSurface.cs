@@ -217,7 +217,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             bool wide = metalAtomics && size == SuatomSize.U64;
             if (wide &&
                 (compareAndSwap || hasPredicateResult || dest != RegisterConsts.RegisterZeroIndex || atomicOp is not (SuatomOp.Max or SuatomOp.Min) ||
-                 isBindless || (dimensions != SuDim._2d && dimensions != SuDim._2dArray && dimensions != SuDim._3d)))
+                 (dimensions != SuDim._2d && dimensions != SuDim._2dArray && dimensions != SuDim._3d)))
             {
                 throw new NotSupportedException($"Metal 64-bit image atomics: only a 2D / 2D-array / 3D U64 max or min with no result ({atomicOp}, {dimensions}).");
             }
@@ -653,9 +653,9 @@ namespace Ryujinx.Graphics.Shader.Instructions
             TextureFormat? forcedFormat = null,
             RegisterType handleType = RegisterType.Gpr)
         {
-            if (context.TranslatorContext.RayTracingProgram != null && !forcedFormat.HasValue)
+            if (context.TranslatorContext.RayTracingProgram != null && !forcedFormat.HasValue && !isBindless)
             {
-                if (!useComponents || isBindless || byteAddress || componentMask is not (SuRgba.R or SuRgba.Rg or SuRgba.Rgba))
+                if (!useComponents || byteAddress || componentMask is not (SuRgba.R or SuRgba.Rg or SuRgba.Rgba))
                     throw new InvalidOperationException("RT surface stores support only bound, formatted R/RG/RGBA operations.");
                 RayTracingSurfaces.EmitFormattedStore(context, imm, cbufSlot, format =>
                     EmitSust(context, cacheOp, dimensions, size, imm, componentMask, srcA, srcB, srcC,

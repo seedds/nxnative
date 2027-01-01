@@ -17,23 +17,24 @@ import gzip, os, sys, ast, hashlib
 from pathlib import Path
 DM_ROOT = os.environ.get('DM_ROOT') or os.path.expanduser('~/dm-work')   # Workspace root (game files, build outputs and run artifacts are all under it)
 HERE = os.path.dirname(os.path.abspath(__file__)); GFX = os.path.dirname(HERE); HOME = os.path.expanduser('~')
-FILES = ['tools/dmsh_chain.py', 'tools/dmsh_build.py', 'tools/dmsh_atomic.py', 'tools/dmsh_wide.py', 'tools/dmsh_fetch.py', 'tools/dmsh_vin.py', 'tools/dmsh_pull.py', 'tools/dmsh_pull.metal', 'tools/dmsh_alpha.py', 'tools/dmsh_logic.py', 'tools/dmsh_side.py', 'tools/dmsh_rewrite.py', 'tools/dmsh_reflect.py', 'tools/dmsh_entry.py', 'tools/dmsh_geometry.py', 'tools/dmsh_tess.py', 'tools/dmsh_mesh.py', 'tools/dmsh_meshstage.py', 'tools/dmsh_facts.py', 'tools/dmsh_ampere.py', 'tools/dmsh_metalwa.py', 'nvn/dmsh_abi.h', 'tools/dmsh_abi.py', 'tools/dmsh_xlate/Program.cs', 'tools/dmsh_xlate/dmsh_xlate.csproj', '../ios/tools/ios_metal.py', 'tools/dmsh_chain.lock']
+FILES = ['tools/dmsh_chain.py', 'tools/c1_guard.py', 'tools/dmsh_build.py', 'tools/dmsh_atomic.py', 'tools/dmsh_wide.py', 'tools/dmsh_fetch.py', 'tools/dmsh_vin.py', 'tools/dmsh_pull.py', 'tools/dmsh_pull.metal', 'tools/dmsh_alpha.py', 'tools/dmsh_logic.py', 'tools/dmsh_side.py', 'tools/dmsh_rewrite.py', 'tools/dmsh_reflect.py', 'tools/dmsh_entry.py', 'tools/dmsh_geometry.py', 'tools/dmsh_tess.py', 'tools/dmsh_mesh.py', 'tools/dmsh_pvm.py', 'tools/dmsh_meshstage.py', 'tools/dmsh_facts.py', 'tools/dmsh_ampere.py', 'tools/dmsh_metalwa.py', 'nvn/dmsh_abi.h', 'tools/dmsh_abi.py', 'tools/dmsh_xlate/Program.cs', 'tools/dmsh_xlate/dmsh_xlate.csproj', '../ios/tools/ios_metal.py', 'tools/dmsh_chain.lock']
 # This target-specific lowering lives in the vendored translator. Include its
 # sources as well as the rebuilt translator's fingerprint; no old shader cache can bypass it.
 FILES += ['../third_party/ryujinx/src/Ryujinx.Graphics.Shader/' + f for f in (
-    'Instructions/InstEmitMemory.cs', 'Instructions/InstEmitSurface.cs', 'IntermediateRepresentation/TextureFlags.cs',
+    'Instructions/InstEmitAluHelper.cs', 'Instructions/InstEmitMemory.cs', 'Instructions/InstEmitPermute.cs', 'Instructions/InstEmitSurface.cs', 'Instructions/InstEmitTexture.cs', 'IntermediateRepresentation/TextureFlags.cs', 'IntermediateRepresentation/TextureOperation.cs',
     'Translation/TranslationFlags.cs', 'Translation/HostCapabilities.cs', 'Translation/ResourceManager.cs',
     'Translation/Transforms/GeometryToCompute.cs', 'Translation/ResourceReservations.cs', 'Translation/TranslatorContext.cs', 'Translation/Translator.cs', 'Translation/EmitterContext.cs', 'Translation/ShaderDefinitions.cs', 'CodeGen/Spirv/Instructions.cs',
     'StructuredIr/ShaderProperties.cs', 'StructuredIr/AstOperand.cs', 'StructuredIr/AstOptimizer.cs', 'StructuredIr/StructuredProgram.cs', 'StructuredIr/FirstStoreHoist.cs',
     'Constants.cs', 'ShaderProgramInfo.cs', 'TextureDescriptor.cs',
     'Translation/Optimizations/BindlessElimination.cs', 'Translation/Optimizations/Optimizer.cs',
-    'Translation/Optimizations/GlobalToStorage.cs', 'CodeGen/Spirv/SpirvGenerator.cs')]
-FILES += ['tools/' + f for f in ('dmsh_rt.py', 'dmsh_rt_build.py', 'dmsh_rt_compile.py', 'shader_split.py', 'shader_binary.py', 'dmsh_wrap.py', 'visual_concepts.py', 'spelunky_assets.py', 'halley_pack.py', 'vfs3.py', 'drp.py', 'parc.py', 'iga.py', 'diesel_bundle.py')]
+    'Translation/Optimizations/GlobalToStorage.cs', 'Translation/Optimizations/GlobalToStorage.UnifiedGmem.cs', 'CodeGen/Spirv/SpirvGenerator.cs')]
+FILES += ['tools/' + f for f in ('dmsh_rt.py', 'dmsh_rt_build.py', 'dmsh_rt_compile.py', 'idcl.py', 'shader_split.py', 'split/__init__.py', 'split/blob.py', 'split/compression.py', 'split/containers.py', 'split/engines.py', 'split/formats.py', 'split/glslc.py', 'split/mgfx.py', 'split/nvn.py', 'split/records.py', 'split/scan.py', 'shader_binary.py', 'dmsh_wrap.py', 'visual_concepts.py', 'spelunky_assets.py', 'halley_pack.py', 'vfs3.py', 'drp.py', 'parc.py', 'iga.py', 'diesel_bundle.py', 'dxlib_shaders.py')]
 FILES += ['../tools/decomp.py']
 FILES += ['../third_party/ryujinx/src/Ryujinx.Graphics.Shader/' + f for f in (
-    'IGpuAccessor.cs', 'Decoders/DecoderAmpere.cs', 'Instructions/InstEmitAmpere.cs',
+    'IGpuAccessor.cs', 'ShaderProgram.cs', 'Decoders/DecoderAmpere.cs', 'Instructions/InstEmitAmpere.cs',
     'Instructions/InstEmitAmpereAlu.cs', 'Instructions/InstEmitAmpereMem.cs',
-    'IntermediateRepresentation/Instruction.cs', 'StructuredIr/InstructionInfo.cs',
+    'Instructions/InstEmitAmpereTensor.cs', 'Instructions/InstEmitFloatArithmetic.cs', 'Instructions/InstEmitMove.cs',
+    'IntermediateRepresentation/Instruction.cs', 'IntermediateRepresentation/Operation.cs', 'StructuredIr/InstructionInfo.cs',
     'StructuredIr/GotoElimination.cs', 'CodeGen/Spirv/CodeGenContext.cs', 'CodeGen/Spirv/Declarations.cs',
     'CodeGen/Spirv/RayQuery.cs', 'Translation/NativeFunctionState.cs',
     'Translation/RayTracingControlFlow.cs', 'Translation/RayTracingDriver.cs',

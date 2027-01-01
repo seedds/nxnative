@@ -76,6 +76,26 @@ int main(int argc, char **argv) {
     int fail = 0, live, peak, cap; nvn_dirty_stat(&live, &peak, &cap);
     if (live) { printf("pools left registered: %d\n", live); fail++; }
     for (size_t o = 0; o < PAGES * g_pg; o += g_pg) g_arena[o] = 1;   // every page writable again: no fault reaches the hook now, so a protected one would crash here
+    // Per-range generation (nvn_dirty_span_gen): moves on stamps/retirement/touch of its own range, not on stamps in another range
+    {
+        uint8_t *pa = g_arena, *pb = g_arena + 4 * g_pg;
+        nvn_dirty_add_range(pa, 2 * g_pg); nvn_dirty_add_range(pb, 2 * g_pg);
+        const void *sa = nvn_dirty_span(pa, g_pg), *sb = nvn_dirty_span(pb, g_pg);
+        nvn_dirty_protect(pa, g_pg); nvn_dirty_protect(pb, g_pg);
+        uint64_t ga0 = nvn_dirty_span_gen(sa), gb0 = nvn_dirty_span_gen(sb), gn0 = nvn_dirty_now();
+        if (!sa || !sb || !ga0 || !gb0 || nvn_dirty_span_gen(NULL) != 0) { printf("span_gen init failed\n"); fail++; }
+        dm_guest_write_prepare(pb, g_pg); pb[0] = 2;
+        if (nvn_dirty_now() == gn0 || nvn_dirty_span_gen(sb) == gb0 || nvn_dirty_span_gen(sa) != ga0) { printf("span_gen cross-pool isolation failed\n"); fail++; }
+        dm_guest_write_prepare(pa, g_pg); pa[0] = 3;
+        uint64_t ga1 = nvn_dirty_span_gen(sa);
+        if (ga1 == ga0) { printf("span_gen own write did not advance\n"); fail++; }
+        nvn_dirty_touch();
+        uint64_t ga2 = nvn_dirty_span_gen(sa);
+        if (ga2 == ga1) { printf("span_gen touch did not advance\n"); fail++; }
+        nvn_dirty_remove_range(pa);
+        if (nvn_dirty_span_gen(sa) == ga2) { printf("span_gen remove did not advance\n"); fail++; }
+        nvn_dirty_remove_range(pb);
+    }
     printf("t_dirty_reuse: %d rounds, %llu writes, %llu host writes, %llu checks, %d failed\n", rounds, (unsigned long long)g_writes, (unsigned long long)g_preps,
            (unsigned long long)g_checks, fail);
     return fail != 0;

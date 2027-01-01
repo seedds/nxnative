@@ -32,24 +32,53 @@ supplies both sticks and the D-pad.
 
 The profile defaults to 60 fps. Select **30 fps** in the launcher or use
 `DM_FPS_TARGET=30` with the Mac host. `DM_FPS_TARGET=0` leaves the interval to
-the game. Monolith's native interval controls both the frame wait and the
-nominal simulation step. The shared matcher finds the wait, duration getter
-and setter at different addresses in 1.0.0 and 2.1.0. [Monolith's native frame interval](../../../docs/reference/frame-rate.md#monoliths-native-frame-interval)
+the game. Monolith's native interval paces the frame-end wait (`ml::DevGraph::wait`);
+the shared matcher finds the wait, duration getter and setter at different
+addresses in 1.0.0 and 2.1.0. [Monolith's native frame interval](../../../docs/reference/frame-rate.md#monoliths-native-frame-interval)
 
-The player camera adds a fixed 1/30-second stick turn once per update. The
-same correction used by standalone Torna halves that turn at the engine's
-one-vsync interval, after the stick response curve and sensitivity. It
-matches the two camera functions and their direct call in both builds.
-The rewriter keeps stock timing when it cannot install the required
-correction. [Camera timing rule](patches.py)
+Unlike Xenoblade Chronicles 3 and Xenoblade Chronicles X: Definitive Edition,
+BF2 does not derive its simulation step from the interval ([#4277](https://github.com/seedds/nxnative/issues/4277)):
+`FieldManager::preUpdate` keeps a fixed `30.0f` nominal rate (`dt = 1/30 s`)
+and skips recomputing `UpdateInfo` unless time-scale changes,
+`SceneView::setTimeScale` feeds renderer/effect consumers on a 30 Hz basis,
+the player camera adds a fixed 1/30-second stick turn once per update, the
+real-time `evt::` cutscene player advances by integer 30 Hz frames, and the
+Tiger! Tiger! minigame updates once per frame. Without scaling those sites,
+running the wait at one vsync doubled gameplay speed at 60 fps.
 
-On an Apple M6 Mac running macOS 27.2.1, a 15-second window in the King
-Crustip tutorial on 2.1.0 went from 30.1 fps at stock timing to 59.9 fps at
-the profile default. Median frame time went from 33.24 ms to 16.63 ms.
-After the King Crustip fight, a full right-stick hold turned the camera
-3° per update at 30 fps and 1.5° at 60 fps, preserving the 90°/s turn rate.
-Both runs logged the existing title-screen texture type warning described
-below. The 1.0.0 base executable was checked offline.
+Two required structural rules shared with standalone Torna fix this at a
+one-vsync interval while leaving `DM_FPS_TARGET=30` / `0` bit-identical to
+stock 30 fps ([timing rules](patches.py)):
+
+- **Simulation, renderer, cutscene and minigame timing (`bf2_simulation_step`):**
+  updates `[FieldManager + 0x14]` to `60.0f` (`30.0f` at 30 fps or during active
+  `EventManager` scenes), refreshes `UpdateInfo` (`raw_dt` / `scaled_dt`) every
+  frame while preserving pause and slow-motion time-scale, halves
+  `SceneView::setTimeScale` (`+0x1c84`, feeding `+0x1c8c` and direct readers),
+  holds active `EventManager` scenes (`[EventManager + 0x1c] & 1`) at two vsyncs
+  (30 fps) in `ml::DevGraph::wait` to keep real-time cutscenes and audio in sync
+  without rewriting 24 `evt::` functions (a deliberate workaround for the
+  game's integer 30 Hz cutscene player), and throttles Tiger! Tiger! to every
+  second frame (matching Switch 2 Edition 3.0.1).
+- **Player camera orbit (`bf2_camera_step`):** halves yaw and pitch after the
+  stick response curve and sensitivity at a one-vsync interval.
+
+Both rules match structurally in 1.0.0 and 2.1.0; if either fails to match a
+build, the rewriter keeps stock timing.
+
+On an Apple M6 Mac (2026-12-21, 2.1.0), live Mac runs verified both modes:
+at `DM_FPS_TARGET=60`, active `EventManager` scenes (title-screen flyover and
+opening cutscene, `EventManager +0x1c = 1`) held 33.23 ms median frame time
+(30.1 fps) with `FieldManager` at `30.0` (`dt = 0.0333333`) and `SceneView`
+`+0x1c84/+0x1c8c` at `1.0/1.0`, then transitioned on gameplay entry
+(`EventManager +0x1c = 0`, King Crustip tutorial) to 16.62 ms median frame time
+(60.1 fps) with `FieldManager` at `60.0` (`dt = 0.0166667`) and `SceneView`
+`+0x1c84/+0x1c8c` at `0.5/0.5`; at `DM_FPS_TARGET=30`, all phases stayed at
+33.24 ms median (`30.0`, `dt = 0.0333333`, `SceneView 1.0/1.0`). Earlier M6
+checks after the King Crustip fight confirmed a full right-stick hold turned
+the camera 3° per update at 30 fps and 1.5° at 60 fps (90°/s). The 1.0.0 base
+executable was verified offline; extended field/town/combat, Tiger! Tiger! and
+later cutscene playtests remain open.
 
 ## Files and shaders
 

@@ -1,0 +1,36 @@
+# Life is Strange: Before the Storm Remastered 1.0 (v0), Nintendo SDK 13.3.5, NVN.
+# Format: see dm/games/README.md.
+
+# ---- Identity ----
+title_id	010008501186E000
+program_id	010008501186E000
+
+# ---- App ----
+name	Life is Strange: Before the Storm Remastered
+ipa	LifeIsStrangeBeforeTheStormRemastered.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v0	1.0	main=30b812ab1ba3d4479297523c4277c8e5	subsdk0=d0f13015e5badf2243d60a2bc9b978dd	sdk=3644a6760469451cabc99f00c540acc2
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# subsdk0 provides NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/Bundles/e2_s02_c_loc.bytes
+zip_store	.acb:.assets:.awb:.bytes:.dat:.png:.ress:.usm:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource. Startup regions reached alias +3.80 GiB.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Graphics ----
+shader_groups	/Data/=data
+shader_note	Life is Strange: Before the Storm Remastered shaders
+# Match the near depth Unity sets at startup when prebuilding pipelines.
+depth_mode	zero

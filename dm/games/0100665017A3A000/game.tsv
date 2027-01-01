@@ -1,0 +1,34 @@
+# The Room 2 1.0.0 (v0), Unity 2020.3.34f1 IL2CPP, FMOD, Nintendo SDK 14.3.0, NVN 55.15.
+title_id	0100665017A3A000
+program_id	0100665017A3A000
+
+name	The Room 2
+ipa	TheRoom2.ipa
+app_category	public.app-category.games
+# Docked TV mode requires a single Joy-Con gyro pointer; handheld mode plays directly by touch (mouse on Mac, touchscreen on iPhone).
+op_mode	handheld
+# Start the iPhone virtual gamepad in Tap layout so every touch goes to the game's touchscreen.
+pad_layout	touch
+
+build	v0	1.0.0	main=6c6206050603d49782564597a19141f1	subsdk0=c781dd63daf0ddcdb9975da50a198f93	sdk=2aef2cffb104ee7c9e212fd2f4c731e9
+package	v0
+shader_versions	v0
+
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/sharedassets2.assets.resS
+zip_store	.assets:.dat:.mp4:.resource:.ress:.metallib
+
+# The NPDM declares 32 MiB of system resources. Unity uses SDK address regions and leaves the conventional heap unset.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x2000000
+# Cap StandardAllocator's 3.14 GiB address-space reservation to 1 GiB so Unity's own regions stay well within iOS's 4.375 GiB alias region (reached +4.369 GiB uncapped in the tutorial).
+stdalloc_cap	0x40000000
+
+# Match the game's nvnDeviceSetDepthMode(near = 0) call during offline pipeline preparation.
+depth_mode	zero
+shader_groups	/Data/=data
+shader_note	The Room 2 shaders

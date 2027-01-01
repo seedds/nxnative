@@ -289,6 +289,10 @@ int main(void) {
         for (int i = 0; i < 0x10; i++) ok &= g[i] == 0xa5 && g[0x30 + i] == 0xa5;
         CHECK(ok, ctx_hooks[h]);
     }
+    void (*adj_user_adjust)(void) = hook("_ZN2nn4time25AdjustableUserSystemClock6AdjustEv");
+    void (*adj_net_adjust)(void) = hook("_ZN2nn4time28AdjustableNetworkSystemClock6AdjustEv");
+    if (adj_user_adjust) adj_user_adjust();
+    if (adj_net_adjust) adj_net_adjust();
     Result (*adj_net)(int64_t *) = hook("_ZN2nn4time28AdjustableNetworkSystemClock14GetCurrentTimeEPNS0_9PosixTimeE");
     nt = -1; CHECK(adj_net && adj_net(&nt) == RES_OK && nt == 1700000000, "the adjustable network clock reads the host clock");
     int64_t (*adj_now)(void) = hook("_ZN2nn4time25AdjustableUserSystemClock3nowEv");

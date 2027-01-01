@@ -54,6 +54,19 @@ class Ndve(unittest.TestCase):
         ss.scan_blob(d, '/x', found)
         self.assertEqual(len(found), 4)
 
+    def test_two_ndsr_packs_and_networks(self):
+        # Mario Kart 8 Deluxe Switch 2 (UI/cmn/rouleau/Ndve-Nvn2-Legacy-vid_seq4.dat): +0x08 holds the first NDSR pack's length, +0x0c the second's, then +0x10 the networks
+        pack0 = ndsr()
+        pack1 = bytearray(ndsr())
+        pack1[0x300:0x304] = b'cod3'; pack1[0x500:0x504] = b'cod4'
+        pack1 = bytes(pack1)
+        net = ctl(0x100, own=0x770) + b'net1'.ljust(0x100, b'\0') + bytes(0x10) + ctl(0x80, own=0xf18) + b'net2'.ljust(0x80, b'\0')
+        d = b'NDVE' + struct.pack('<IIIII', 0x0ff00005, len(pack0), len(pack1), len(net), 2) + struct.pack('<IfIf', 0x1010003, 2.0, 0x10002, 2.0) + pack0 + pack1 + net
+        out = ss.ndve_shaders(d, '/x')
+        self.assertEqual([st for _, st, _, _ in out], ['cs'] * 6)
+        self.assertEqual([code[:4] for _, _, _, code in out], [b'code', b'cod2', b'cod3', b'cod4', b'net1', b'net2'])
+        self.assertEqual([len(c) for _, _, c, _ in out], [0xe0, 0xe0, 0xe0, 0xe0, 0x770, 0xf18])
+
     def test_short_file(self):
         self.assertEqual(ss.ndve_shaders(b'NDVE', '/x'), [])
 
@@ -79,6 +92,22 @@ class Ndve(unittest.TestCase):
             p = Path(t, 'rouleau_resource.sarc'); p.write_bytes(arc)
             rel, keys, _, _ = ss.scan_file((str(p), 'Lib/Rouleau/rouleau_resource.sarc'))
         self.assertEqual(len(loose_keys), 2)
+        self.assertEqual(len(keys), 4)
+
+    def test_roul_pack_and_networks(self):
+        # Metroid Prime 4 Switch 2 Edition (RouleauForCinematics-Nvn2-*.dat): 'ROUL', u32 version, u32 NDSR length, NDSR pack at +0x0c, then roulibr networks
+        pack = ndsr()
+        net = ctl(0x100, own=0x770) + b'net1'.ljust(0x100, b'\0') + bytes(0x10) + ctl(0x80, own=0xf18) + b'net2'.ljust(0x80, b'\0')
+        d = b'ROUL' + struct.pack('<II', 0x0ff00001, len(pack)) + pack + net
+        out = ss.roul_shaders(d, '/x')
+        self.assertEqual([st for _, st, _, _ in out], ['cs'] * 4)
+        self.assertEqual([code[:4] for _, _, _, code in out], [b'code', b'cod2', b'net1', b'net2'])
+        found = []
+        ss.scan_blob(d, '/x', found)
+        self.assertEqual(len(found), 4)
+        with tempfile.TemporaryDirectory() as t:
+            p = Path(t, 'RouleauForCinematics-Nvn2-vid_seq_2.dat'); p.write_bytes(d)
+            _, keys, _, _ = ss.scan_file((str(p), 'RouleauForCinematics-Nvn2-vid_seq_2.dat'))
         self.assertEqual(len(keys), 4)
 
     def test_ndsr_terminator(self):   # the walk ends at a zero entry pair

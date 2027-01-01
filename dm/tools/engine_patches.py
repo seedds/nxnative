@@ -3,719 +3,133 @@
 # sdk_patches.py's MATCH_CUTS (and engine-wide MATCH_STUBS): with a plain line (no red) where nothing matches, as most games ship other engines. A game's own
 # patches.py holds what only that game needs; sdk_patches.py holds Nintendo's SDK. Profiles can also import a shared rule to opt in.
 
-import struct
-
-import nso_asm
-from loader_census import adrp, got_values, ldr64
-from monolith_fps import REVIEWED as monolith_intervals
-from nso_match import MatchError
-
-
-def check_redengine_va_reserve(module, start):
-    # Verify the bl at +0x14 targets the PLT stub for nn::os::AllocateAddressRegion(uintptr_t*, size_t).
-    call_pc = start + 0x14
-    w = struct.unpack_from('<I', module.image, call_pc)[0]
-    if (w & 0xfc000000) != 0x94000000:
-        raise MatchError('virtual-address initializer does not call at +0x14')
-    imm26 = w & 0x3ffffff
-    if imm26 & (1 << 25): imm26 -= 1 << 26
-    plt = call_pc + imm26 * 4
-    if not 0 <= plt <= module.text_end - 16:
-        raise MatchError('virtual-address initializer call target is outside text')
-    w0, w1, _, w3 = struct.unpack_from('<IIII', module.image, plt)
-    page = adrp(w0, plt)
-    load = ldr64(w1)
-    if page is None or load is None or page[0] != 16 or load[:2] != (17, 16) or w3 != 0xd61f0220:
-        raise MatchError('virtual-address initializer does not target a standard PLT stub')
-    got = page[1] + load[2]
-    img = module.image
-    mod0 = struct.unpack_from('<I', img, 4)[0]
-    if img[mod0:mod0 + 4] != b'MOD0':
-        raise MatchError('missing MOD0 header')
-    dyn = mod0 + struct.unpack_from('<i', img, mod0 + 4)[0]
-    tags = {}
-    for k in range(4096):
-        t, v = struct.unpack_from('<qQ', img, dyn + k * 16)
-        if t == 0: break
-        tags.setdefault(t, v)
-    if not {2, 5, 6, 23} <= tags.keys():
-        raise MatchError('missing dynamic relocation tables')
-    symtab, strtab, jmprel, pltrelsz = tags[6], tags[5], tags[23], tags[2]
-    for off in range(jmprel, jmprel + pltrelsz, 24):
-        r_off, r_info, _ = struct.unpack_from('<QQq', img, off)
-        if r_off == got:
-            name_off = struct.unpack_from('<I', img, symtab + (r_info >> 32) * 24)[0]
-            end = img.index(b'\0', strtab + name_off)
-            sym = bytes(img[strtab + name_off:end]).decode('latin1')
-            if sym != '_ZN2nn2os21AllocateAddressRegionEPmm':
-                raise MatchError(f'virtual-address initializer calls {sym}, not nn::os::AllocateAddressRegion')
-            return
-    raise MatchError('virtual-address initializer PLT slot has no JMPREL entry')
-
-
-def check_lets_go_period_table(module, start):
-    # Match the relocated table behind the constructor's ADRP/LDR, whose
-    # address the fingerprint normalizes across builds.
-    page_word, load_word = struct.unpack_from('<II', module.image, start + 0xc0)
-    page = adrp(page_word, start + 0xc0)
-    load = ldr64(load_word)
-    if page is None or load is None or page[0] != load[1]:
-        raise MatchError('the frame-period table load does not match')
-    table = got_values(module.image).get(page[1] + load[2])
-    periods = struct.pack('<QQ', 16_666_667, 33_333_334)
-    if table is None or table < module.text_end or module.image[table:table + len(periods)] != periods:
-        raise MatchError('the first two frame periods are not 16,666,667 and 33,333,334 ns')
-
-
-# Both Let's Go profiles import this rule through their MATCH_CUTS. The framework constructor initializes the
-# periods that drive presentation and simulation. Their application override
-# resets the simulation period every update, so the two cuts apply together.
-lets_go_frame_periods = {
-    'name': 'one-tick render and simulation periods',
-    'functions': [
-        {'size': 0x224,
-         'fingerprints': ['2ceb7798508227178c3b40a4a1cab7d56793ccedf9727f84185b533edc596b94'],
-         'check': check_lets_go_period_table,
-         'cuts': [(0xc8, '080540f9', '080140f9', 'initialize both frame periods from the one-tick entry')]},
-        {'size': 0x18,
-         'fingerprints': ['81673279c08d7094e975f22e4d974b45e6b994714cb3257a3ff11ccb06bba883'],
-         'cuts': [(0x10, 'e2030032', '02008052', 'select the one-tick simulation period on every update')]},
-    ],
-}
-
-lets_go_frame_period_binding = [{
-    'what': 'one-tick render and simulation periods',
-    'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
-    'why': "the profiles choose a faster default and the game's application override sets the simulation period. Both functions and the relocated period table must match",
-    'checked': 'Pikachu and Eevee 1.0.0 and 1.0.2 match both functions and the period table offline',
-}]
-
-
-def check_sword_shield_period_table(module, start):
-    image = module.image
-    pointers = got_values(image)
-
-    def relocated_load(pc, register):
-        page_word, load_word = struct.unpack_from('<II', image, pc)
-        page = adrp(page_word, pc)
-        load = ldr64(load_word)
-        if page is None or load is None or page[0] != register or load[:2] != (register, register):
-            return 0
-        return pointers.get(page[1] + load[2], 0)
-
-    # The constructor installs the scheduler vtable at +0x118, and both app
-    # selectors dispatch through its second entry. Code fingerprints alone
-    # cannot check indirect callees or the relocated table they read.
-    vtable = relocated_load(start + 0x140, 9)
-    setter = pointers.get(vtable + 0x18, 0)
-    store = pointers.get(vtable + 0x20, 0)
-    # The setter indexes the table by w2 and dispatches to the store, which
-    # writes x2 into the slot selected by w1 (16-byte stride).
-    if (not module.text_end <= vtable <= len(image) - 0x28
-            or not 0 < setter <= module.text_end - 24
-            or not 0 < store <= module.text_end - 12
-            or image[setter + 8:setter + 24] != bytes.fromhex('02d962f8 080040f9 030940f9 60001fd6')
-            or image[store:store + 12] != bytes.fromhex('08d0218b 020900f9 c0035fd6')):
-        raise MatchError('the scheduler period setter or its store does not match')
-    table = relocated_load(setter, 8)
-    periods = struct.pack('<QQ', 16_666_667, 33_333_334)
-    if table < module.text_end or image[table:table + len(periods)] != periods:
-        raise MatchError('the first two scheduler periods are not 16,666,667 and 33,333,334 ns')
-
-
-# Both profiles opt in. Initialize both periods before the app can select
-# them again, then select the existing 60 Hz entry for each slot when
-# DM_FPS_TARGET=60 (the profile default); 30 or 0 runs the original 30 Hz code.
-sword_shield_scheduler = {
-    'name': 'Pokémon Sword and Shield 60 Hz scheduler',
-    'fps_60': True,
-    'functions': [
-        {
-            'size': 0x3d8,
-            'fingerprints': ['bba2a1a33bbf5132b3399a5af36ff789bae05dc21b802bb57fb4320c06235460'],
-            'check': check_sword_shield_period_table,
-            'cuts': [(0x104, 'c90a9452893fa072', '69058a52c91fa072', 'initialize both scheduler periods to 16,666,667 ns')],
-        },
-        {
-            # Slot 0 determines the requested NVN present interval.
-            'size': 0x18,
-            'fingerprints': ['17049856cc31953040a4ccaa7b9b1748f10c1bc2ad398056b5e876c873b7a23d'],
-            'cuts': [(0xc, 'e2030032', '02008052', 'select the 60 Hz period for presentation')],
-        },
-        {
-            # Slot 1 supplies the update period in the existing 30 Hz animation units.
-            'size': 0x18,
-            'fingerprints': ['d7d4852003ea66eec39133cff3488bc94c596299dea9741185c9ad59d9b57515'],
-            'cuts': [(0x10, 'e2030032', '02008052', 'select the 60 Hz period for updates')],
-        },
-    ],
-}
-
-sword_shield_scheduler_binding = [{
-    'what': sword_shield_scheduler['name'], 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
-    'checked': 'Sword and Shield 1.0.0 and 1.3.2 match all three functions and both period table entries. Let’s Go, Pikachu! 1.0.2 has different app selectors and a different presentation routine',
-    'why': 'The two games select both periods in their application code. Their engine uses the existing table to pace presentation and scale updates. The three changes apply together.',
-}]
-
-
-# Trinity's refreshRate default is FPS30 (1) when the configuration has no
-# value. Select FPS60 (0) on that path. The game uses the same setting for the
-# initial NVN interval and its frame clocks. Explicit config values take the
-# other branch. Both parser layouts have the same fallback instruction.
-trinity_refresh_rate = [
-    {'name': 'Trinity 60 fps refresh rate', 'size': size, 'fingerprints': [fingerprint],
-     'cuts': [(0x3e0, '28008052', '08008052', 'default refreshRate to FPS60')]}
-    for size, fingerprint in (
-        (2824, '895e8ea3bfca304a45d6c32dc8fa6e0d3fa7a89e4cc5d1f3fe6401675f863eaa'),
-        (2768, 'acc4988bc1d3552528238b5c3054e43d41a968f151b2841067c7f807e3d43637'),
-    )
-]
-
-
-# Both SONIC FORCES profiles opt in. Select divisor 1 at startup and on the
-# loading event to render after each 1/60 s update. Keep the engine's clock
-# and its scene rate setter.
-sonic_forces_render_divisor = {
-    'name': 'SONIC FORCES 60 fps render cadence',
-    'functions': [
-        {'size': 0x190,
-         'fingerprints': ['2d5627557df471674b783c04ea9a975b80ec0d5b1d608ed554044243ff3d0805',
-                          'd07fad55c21b4af52ce8a564de98abb8b7e00ed55668a2b37b84d5123ef5ae8c'],
-         'cuts': [(0xe4, 'e8031f32', 'e8030032', 'Start with one update per render')]},
-        {'size': 0xb4,
-         'fingerprints': ['d698a698b2dd9e8f066e5019a2d22f410c5ff98639876d870425a000ffa7854e'],
-         'cuts': [(0x48, 'e1031f32', 'e1030032', 'Keep one update per render at load')]},
-    ],
-}
-
-sonic_forces_render_binding = [{
-    'what': sonic_forces_render_divisor['name'], 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
-    'checked': 'Both functions matched in 1.0.0 and 1.1.0. The call sites, divisor stores and 1.1.0 runtime cadence were checked on release 0100111004460000',
-    'why': 'The title selects the render divisor in its own startup and loading event. The host already honors its one-refresh present interval.',
-}]
-
-
-# Both METAL GEAR SOLID: Peace Walker - Master Collection Version Program 1 profiles (Western 010099801C4FA001 and Japanese 0100C6F01C4F8001)
-# import this rule through their MATCH_STUBS.
-#
-# The renderer manager drives a dedicated RenderThread (core 2, priority 58) with two manual-clear nn::os events:
-#   +0x470 (kick): initialized 0; kick_render (main+0x8ba40 on 1.3.0) signals it; RenderThread (main+0x8bca0) waits and clears it.
-#   +0x480 (done): initialized 1; RenderThread signals it after EndFrame (main+0x8bd04); wait_render (main+0x8bbe4) waits and clears it.
-#
-# Two data races in kick_render / wait_render break on Apple Silicon:
-# 1. Premature kick before set_resolve: kick_render signals +0x470 at +0x1c..+0x20, then takes ~90 instructions before calling set_resolve
-#    (main+0x9dcc1c at +0x18c) to populate the non-double-buffered MSAA resolve target at [renderer + 0x1210..0x1224], which EndFrame (main+0x9dc694)
-#    clears to NULL after every frame. When RenderThread on another core reaches main+0x9d9f08 before set_resolve runs, it dereferences NULL
-#    in main+0xf28c (SIGSEGV at addr=0x20). Core preemption does not prevent this because producer (core 0) and RenderThread (core 2) run on different cores.
-# 2. Stale done event at boot: +0x480 starts signaled (1), and startup calls kick_render twice without an intervening wait_render (main+0x1f4ae8,
-#    then main+0x1f4858). The first wait_render (main+0x1f4864) consumes the stale signal immediately, shifting +0x480 one frame ahead of RenderThread
-#    so main+0x1f5e28 returns while RenderThread is still inside frame 4; main thread then enters BeginFrame/EndFrame (main+0x1f863c..+0x1f866c)
-#    concurrently with RenderThread, hitting NVN command-buffer re-entry ([RED] BeginRecording re-entered) and concurrent WindowAcquireTexture.
-#
-# Root-cause synchronization fix (three sites, all position-independent):
-# Maintain the invariant "+0x480 == 1 iff RenderThread is idle":
-# - wait_render (+0x60..+0x68): return after WaitEvent(+0x480) without clearing +0x480, so repeated waits stay idempotent and +0x480 reflects idle state.
-# - kick_render (+0x18): wait for +0x480 (RenderThread idle), clear +0x480 (RenderThread busy), store the do_render flag ([mgr + 0x454]),
-#   and skip the premature SignalEvent(+0x470) at +0x1c..+0x20.
-# - kick_render (+0x190, after set_resolve and the cbz bypass): signal +0x470 through callee-saved x23 (mgr + 0x180, so [x23, #0x2f0] == mgr + 0x470)
-#   so RenderThread only wakes after set_resolve has published [renderer + 0x1210..0x1224].
-def peace_walker_render_thread_sync_stub(ctx):
-    wait_fn = ctx.others.get('wait_render')
-    render_fn = ctx.others.get('render_thread')
-    sig_ev = ctx.others.get('nn_signal_event')
-    wait_ev = ctx.others.get('nn_wait_event')
-    clr_ev = ctx.others.get('nn_clear_event')
-    if None in (wait_fn, render_fn, sig_ev, wait_ev, clr_ev):
-        return
-    kick = ctx.base
-    ctx.site(kick + 0x18, '01501139')                       # strb w1, [x0, #0x454]
-    ctx.site(kick + 0x190, 'f44f43a9')                      # ldp x20, x19, [sp, #0x30]
-    ctx.site(wait_fn + 0x60, 'e00313aaf44f41a9fd7bc2a8')    # mov x0, x19; ldp x20, x19, [sp, #0x10]; ldp x29, x30, [sp], #0x20
-
-    begin = ctx.here()
-    ctx.emit(nso_asm.MOVX(20, 1))                                   # save do_render flag (x20 is callee-saved, dead until kick + 0x2c)
-    ctx.emit(nso_asm.LDRX(0, 19, 0x480 // 8))                       # ldr x0, [x19, #0x480] (done EventType*)
-    ctx.emit(nso_asm.BL(ctx.here(), wait_ev))                       # wait until RenderThread is idle (+0x480 == 1)
-    ctx.emit(nso_asm.LDRX(0, 19, 0x480 // 8))                       # ldr x0, [x19, #0x480]
-    ctx.emit(nso_asm.BL(ctx.here(), clr_ev))                        # mark RenderThread busy (+0x480 = 0)
-    ctx.emit(0x39115274)                                            # strb w20, [x19, #0x454] (original instruction while RenderThread is idle)
-    ctx.emit(nso_asm.B(ctx.here(), kick + 0x24))                    # skip original add x0, x0, #0x470; bl SignalEvent
-
-    end = ctx.here()
-    ctx.emit(nso_asm.LDRX(0, 23, 0x2f0 // 8))                       # ldr x0, [x23, #0x2f0] (x23 == mgr + 0x180 -> kick EventType* at +0x470)
-    ctx.emit(nso_asm.BL(ctx.here(), sig_ev))                        # wake RenderThread after set_resolve has published resolve target
-    ctx.emit(nso_asm.LDP(20, 19, 31, 0x30))                         # ldp x20, x19, [sp, #0x30] (original instruction)
-    ctx.emit(nso_asm.B(ctx.here(), kick + 0x194))
-
-    ctx.put(kick + 0x18, [nso_asm.B(kick + 0x18, begin)], 'kick_render: wait+clear done event (+0x480) before writing frame state, defer kick (+0x470)')
-    ctx.put(kick + 0x190, [nso_asm.B(kick + 0x190, end)], 'kick_render: signal RenderThread (+0x470) after set_resolve')
-    ctx.put(wait_fn + 0x60, [nso_asm.LDP(20, 19, 31, 0x10), nso_asm.LDP_POST(29, 30, 31, 0x20), 0xD65F03C0],
-            'wait_render: keep done event (+0x480) signaled while RenderThread is idle')
-
-
-peace_walker_render_thread_sync = {
-    'name': 'render-thread synchronization',
-    'size': 0x1a4,
-    'fingerprints': ['2784f9a010822523817f5275051321a25e2c39726a8eb29234607c718a4ad0bf'],
-    'stub': peace_walker_render_thread_sync_stub,
-    'others': {
-        'wait_render': {'size': 0x70, 'fingerprints': ['056a63c16f229c5deb43f2d94e33129a54436e7c7caed748206575279030bc08']},
-        'render_thread': {'size': 0xa4, 'fingerprints': ['25ba2e18e9ae036f75d547cd9c5abdbff1b808f9fd1f1b18ab733112274587a2']},
-        'nn_signal_event': {'size': 0x4, 'fingerprints': ['bfe9eaa0c2306b5d6587fd01d26d9973b0ea716c9d567f46c5a561bebe4b4556']},
-        'nn_wait_event': {'size': 0x4, 'fingerprints': ['31dfee1fbfc85e7c39007e4fe42e9f5421efbf4f37a1bf5afcac7902077e04fd']},
-        'nn_clear_event': {'size': 0x4, 'fingerprints': ['955a92d0347d4ef7fc50ddcf472976c4985cc68888fee32c659c0a11f15f8cde']},
-    },
-}
-
-peace_walker_render_thread_sync_binding = [{
-    'what': 'render-thread synchronization (defer kick past set_resolve, track idle state in done event)', 'now': 'game', 'goal': 'game', 'purpose': 'race',
-    'checked': '1.3.0 (v131072) main bca1a793…: complete kick_render/wait_render/RenderThread disassembly, DM_PROBE happens-before trace, 10/10 Western CPU-loaded Mac runs (2026-11-23), and 6/6 JP Mac runs plus campaign and A17 Pro validation (2026-11-24)',
-    'why': "two data races in the game's own render-thread handshake (premature SignalEvent before set_resolve and unwaited startup kick leaving the done event stale), not a host or SDK bug; function-matched (MATCH_STUBS) across updates",
-}]
-
-peace_walker_60_fps = {
-    'name': 'Peace Walker native 60 Hz timing',
-    # Mode 0 waits one display VBlank and advances the game clock by one 60 Hz tick.
-    # Use it for the ordinary frame path. Explicit scene rates still come from w8.
-    'size': 0x570,
-    'fingerprints': [
-        '2e0fa526f37d582172896856ec47952c63ff38bd8288b3864d4f7558c46f6f96',  # 1.3.0
-        '970495664cab082e26d582c9a0109642841c130e06a62b12e87a0125d93d9832',  # base
-    ],
-    'cuts': [(0xb8, '13159f1a', '13119f1a', 'select one VBlank for ordinary game frames')],  # csinc → csel w19, w8, wzr, ne
-}
-
-peace_walker_60_fps_binding = [{
-    'what': 'Peace Walker native 60 Hz timing', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
-    'checked': 'base and 1.3.0 timing selector disassembly and 1.3.0 stock and patched Mac campaign runs',
-    'why': "Peace Walker selects its display VBlank count and simulation step together. NVN already accepts one refresh per present, and the SDK supplies each VBlank.",
-}]
-
-
-def _bf2_camera_step(ctx):
-    """Keep the 30 Hz stick sensitivity at the native 60 Hz interval."""
-    setter = ctx.others['Monolith interval setter']
-    if setter is None:
-        return
-    interval = ctx.address(setter)  # GOT slot for the live interval
-    assert interval % 8 == 0
-    angular_step = ctx.base + 0x8b4
-    ctx.site(angular_step, '2909201e')  # fmul s9, s9, s0
-
-    # The camera still uses a 1/30 s step after applying its stick curve and gain.
-    # x9, s2 and the condition flags are dead here. x8 must keep its page.
-    step = ctx.here()
-    ctx.emit(0x1e200929)  # fmul s9, s9, s0
-    ctx.emit(nso_asm.ADRP(9, ctx.here(), interval))
-    ctx.emit(nso_asm.LDRX(9, 9, (interval & 0xfff) // 8))
-    ctx.emit(0xb9400129)  # ldr w9, [x9]
-    ctx.emit(0x7100053f)  # cmp w9, #1
-    ctx.emit(nso_asm.BEQ(ctx.here(), ctx.here() + 16) | 1)  # b.ne to the return branch
-    ctx.emit(0x1e2c1002)  # fmov s2, #0.5
-    ctx.emit(0x1e220908)  # fmul s8, s8, s2
-    ctx.emit(0x1e220929)  # fmul s9, s9, s2
-    ctx.emit(nso_asm.B(ctx.here(), angular_step + 4))
-    ctx.put(angular_step, [nso_asm.B(angular_step, step)], 'player camera: scale yaw and pitch for a one-vsync interval')
-    ctx.fps_ready = True
-
-
-_bf2_interval_setter = next(impl.setter for impl in monolith_intervals if impl.name == 'Monolith 2')
-
-# The orbit routine has one direct caller in each reviewed build. The camera is BF2 game code,
-# so the Xenoblade Chronicles 2 and standalone Torna profiles opt in to this rule.
-bf2_camera_step = {
-    'name': 'player camera angular step follows the native interval', 'size': 0xa34,
-    'fingerprints': ['04a145b5853efe2040c4dcb9fb5c741ea10f6d10fbcbd398867e4c9568a8702e',
-                     'b47e67d45060ecbebb27a7153f59fcb0da35cca81684a7c0a0e8eb215447bd14',
-                     '758916545f0c04b13cc101de759bc20ef19bc5421a5475bbf7c5db34e107b001',
-                     '9717027db79c45a8bec9e2e7c9d7238bef4c7a70c76783df00c1339ec56a368f'],
-    'stub': _bf2_camera_step, 'fps_required': True,
-    'called_by': {'size': 0x984, 'call': 0x1b8,
-                  'fingerprints': ['e5a39964238bf0f62bac60f46fd528b2cd23df00d4b38e066da1a1aa2fcdd5b5',
-                                   '1c973ce2414271e2f8653713ca148fc801eea8337704259aa95c45540b98ce99',
-                                   'bb539f22f8095c1dbdf9f8f3a31627cd808abffe0a1043520307b1ae94467705',
-                                   '2f3f27cca5de3f79f0f863293700570ede9ff55fca500f8fa86a0c2147157330']},
-    'others': {'Monolith interval setter': {'size': _bf2_interval_setter.size,
-                                           'fingerprints': [_bf2_interval_setter.fingerprint]}},
-}
-bf2_camera_binding = [
-    {'what': 'player camera angular step follows the native interval', 'now': 'game', 'goal': 'game',
-     'purpose': 'frame rate',
-     'why': 'The BF2 player camera adds its stick turn once per update using a fixed 1/30 s step. Halve yaw and pitch at a one-vsync interval.',
-     'checked': 'unique camera call, angular updates and interval setter checked in Xenoblade Chronicles 2 1.0.0/2.1.0 and Torna 1.0.0/2.0.1'},
-]
-
-
-def find_sora_allocator_multiplier(fn):
-    """Locate the SORA allocator's 10.0x reservation multiplier before nn::os::AllocateAddressRegion.
-
-    Verifies the straight-line computation before the sole AllocateAddressRegion call
-    (64 KiB capacity align, ucvtf, fmov #10.0, fmul, fcvtzu, +0x1fffff, 2 MiB align into a
-    callee-saved size register passed in x1, stack slot &out_base in x0) and verifies that
-    after the call the size register is used only once (sub x2, xSize, xCap feeding a call)
-    besides epilogue stack restores, so lowering 10.0 -> 2.75 keeps capacity and tail bounds in sync.
-    """
-    from capstone.arm64_const import ARM64_OP_IMM, ARM64_OP_MEM, ARM64_OP_REG
-    if len(fn.calls) != 1:
-        raise MatchError(f'expected 1 AllocateAddressRegion call in initializer, got {len(fn.calls)}')
-    call_idx = fn.calls[0] // 4
-    ins = fn._decoded()
-    targets = fn.branch_targets()
-
-    def base_reg(name):
-        if name in ('fp', 'x29', 'w29'): return 'x29'
-        if name in ('lr', 'x30', 'w30'): return 'x30'
-        if len(name) >= 2 and name[0] in 'wx' and name[1:].isdigit(): return 'x' + name[1:]
-        if len(name) >= 2 and name[0] in 'bhsdqv' and name[1:].isdigit(): return 'v' + name[1:]
-        return name
-
-    def reg_num(op, idx, prefix):
-        if idx >= len(op.operands) or op.operands[idx].type != ARM64_OP_REG:
-            return None
-        name = op.reg_name(op.operands[idx].reg)
-        if name.startswith(prefix) and name[len(prefix):].isdigit():
-            return int(name[len(prefix):])
-        return None
-
-    def last_write(reg, before, start):
-        want = base_reg(reg)
-        for i in range(before - 1, start - 1, -1):
-            _, writes = ins[i].regs_access()
-            if any(base_reg(ins[i].reg_name(r)) == want for r in writes):
-                return i
-        return None
-
-    def is_sp_restore(op):
-        if op.mnemonic not in ('ldr', 'ldp') or not op.operands:
-            return False
-        mem = op.operands[-1]
-        return mem.type == ARM64_OP_MEM and op.reg_name(mem.mem.base) == 'sp'
-
-    blk_start = call_idx
-    while blk_start > max(0, call_idx - 16):
-        if fn.start + 4 * blk_start in targets:
-            break
-        prev = ins[blk_start - 1]
-        if prev.mnemonic.startswith(('b', 'cb', 'tb')) or prev.mnemonic == 'ret':
-            break
-        blk_start -= 1
-
-    # arg0: &out_base on stack (add x0, sp, #imm)
-    x0_idx = last_write('x0', call_idx, blk_start)
-    if (x0_idx is None or ins[x0_idx].mnemonic != 'add' or len(ins[x0_idx].operands) != 3
-            or reg_num(ins[x0_idx], 0, 'x') != 0
-            or ins[x0_idx].operands[1].type != ARM64_OP_REG or ins[x0_idx].reg_name(ins[x0_idx].operands[1].reg) != 'sp'
-            or ins[x0_idx].operands[2].type != ARM64_OP_IMM):
-        raise MatchError('AllocateAddressRegion arg0 is not a stack slot address')
-    out_slot = ins[x0_idx].operands[2].imm
-
-    # arg1: mov x1, xSize (callee-saved x19..x28)
-    x1_idx = last_write('x1', call_idx, blk_start)
-    if x1_idx is None or ins[x1_idx].mnemonic != 'mov' or reg_num(ins[x1_idx], 0, 'x') != 1:
-        raise MatchError('AllocateAddressRegion arg1 is not mov x1, xSize')
-    size_reg = reg_num(ins[x1_idx], 1, 'x')
-    if size_reg is None or not 19 <= size_reg <= 28:
-        raise MatchError('AllocateAddressRegion size is not held in a callee-saved register')
-    if last_write(f'x{size_reg}', call_idx, x1_idx + 1) is not None:
-        raise MatchError('reservation size register overwritten before AllocateAddressRegion')
-
-    # xSize = xTmp & ~0x1fffff (2 MiB alignment)
-    align_idx = last_write(f'x{size_reg}', x1_idx, blk_start)
-    if (align_idx is None or ins[align_idx].mnemonic != 'and' or len(ins[align_idx].operands) != 3
-            or reg_num(ins[align_idx], 0, 'x') != size_reg
-            or ins[align_idx].operands[2].type != ARM64_OP_IMM
-            or (ins[align_idx].operands[2].imm & 0xffffffffffffffff) != 0xffffffffffe00000):
-        raise MatchError('reservation size is not aligned to 2 MiB')
-    tmp_reg = reg_num(ins[align_idx], 1, 'x')
-    if tmp_reg is None:
-        raise MatchError('unexpected source register for 2 MiB alignment')
-
-    # xTmp = xCvt + xMask, with wMask = 0x1fffff
-    add_idx = last_write(f'x{tmp_reg}', align_idx, blk_start)
-    if (add_idx is None or ins[add_idx].mnemonic != 'add' or len(ins[add_idx].operands) != 3
-            or reg_num(ins[add_idx], 0, 'x') != tmp_reg
-            or ins[add_idx].operands[2].shift.value != 0 or ins[add_idx].operands[2].ext != 0):
-        raise MatchError('2 MiB round-up add not found')
-    lhs, rhs = reg_num(ins[add_idx], 1, 'x'), reg_num(ins[add_idx], 2, 'x')
-    if lhs is None or rhs is None:
-        raise MatchError('2 MiB round-up add operands are not registers')
-
-    cvt_idx = None
-    for a, b in ((lhs, rhs), (rhs, lhs)):
-        ia, ib = last_write(f'x{a}', add_idx, blk_start), last_write(f'x{b}', add_idx, blk_start)
-        if (ia is not None and ib is not None
-                and ins[ia].mnemonic == 'fcvtzu' and reg_num(ins[ia], 0, 'x') == a
-                and ins[ib].mnemonic == 'mov' and reg_num(ins[ib], 0, 'w') == b
-                and ins[ib].operands[1].type == ARM64_OP_IMM and ins[ib].operands[1].imm == 0x1fffff):
-            cvt_idx = ia
-            break
-    if cvt_idx is None:
-        raise MatchError('expected fcvtzu + 0x1fffff round-up before 2 MiB alignment')
-
-    prod_fp = reg_num(ins[cvt_idx], 1, 'd')
-    if prod_fp is None:
-        raise MatchError('fcvtzu input is not a double register')
-
-    # dProd = dCap * dMul, with fmov dMul, #10.0 and ucvtf dCap, xCap
-    fmul_idx = last_write(f'd{prod_fp}', cvt_idx, blk_start)
-    if fmul_idx is None or ins[fmul_idx].mnemonic != 'fmul' or reg_num(ins[fmul_idx], 0, 'd') != prod_fp:
-        raise MatchError('expected fmul feeding fcvtzu')
-    fa, fb = reg_num(ins[fmul_idx], 1, 'd'), reg_num(ins[fmul_idx], 2, 'd')
-    if fa is None or fb is None:
-        raise MatchError('fmul operands are not double registers')
-
-    fmov_idx = ucvtf_idx = None
-    for ma, ca in ((fa, fb), (fb, fa)):
-        im, ic = last_write(f'd{ma}', fmul_idx, blk_start), last_write(f'd{ca}', fmul_idx, blk_start)
-        if (im is not None and ic is not None
-                and (fn.words[im] & 0xffffffe0) == 0x1e649000 and (fn.words[im] & 31) == ma
-                and ins[ic].mnemonic == 'ucvtf' and reg_num(ins[ic], 0, 'd') == ca):
-            fmov_idx, ucvtf_idx = im, ic
-            break
-    if fmov_idx is None:
-        raise MatchError('expected fmov d*, #10.0 and ucvtf d*, xCap feeding fmul')
-    if sum(1 for i in range(blk_start, call_idx) if (fn.words[i] & 0xffffffe0) == 0x1e649000) != 1:
-        raise MatchError('multiple fmov d*, #10.0 instructions in pre-call block')
-
-    cap_reg = reg_num(ins[ucvtf_idx], 1, 'x')
-    if cap_reg is None or not 19 <= cap_reg <= 28 or cap_reg == size_reg:
-        raise MatchError('allocator capacity is not in a distinct callee-saved register')
-    cap_align = last_write(f'x{cap_reg}', ucvtf_idx, blk_start)
-    if (cap_align is None or ins[cap_align].mnemonic != 'and' or len(ins[cap_align].operands) != 3
-            or reg_num(ins[cap_align], 0, 'x') != cap_reg or reg_num(ins[cap_align], 1, 'x') != cap_reg
-            or ins[cap_align].operands[2].type != ARM64_OP_IMM
-            or (ins[cap_align].operands[2].imm & 0xffffffffffffffff) != 0xffffffffffff0000):
-        raise MatchError('allocator capacity is not 64 KiB aligned before ucvtf')
-    if last_write(f'x{cap_reg}', call_idx, cap_align + 1) is not None:
-        raise MatchError('allocator capacity register modified before AllocateAddressRegion')
-
-    # Post-call check: cbz w0, ok; ok loads out_base from [sp, #out_slot]; xSize is only read by one `sub x2, xSize, xCap` feeding a call.
-    if (call_idx + 1 >= len(ins) or ins[call_idx + 1].mnemonic != 'cbz'
-            or reg_num(ins[call_idx + 1], 0, 'w') != 0
-            or len(ins[call_idx + 1].operands) != 2 or ins[call_idx + 1].operands[1].type != ARM64_OP_IMM):
-        raise MatchError('expected cbz w0 after AllocateAddressRegion')
-    ok_addr = ins[call_idx + 1].operands[1].imm
-    if not (fn.start + 4 * (call_idx + 1) < ok_addr < fn.end) or (ok_addr - fn.start) % 4:
-        raise MatchError('cbz w0 success target is outside the function')
-    ok_idx = (ok_addr - fn.start) // 4
-    ok_op = ins[ok_idx]
-    if (ok_op.mnemonic != 'ldr' or len(ok_op.operands) != 2 or reg_num(ok_op, 0, 'x') is None
-            or ok_op.operands[1].type != ARM64_OP_MEM
-            or ok_op.reg_name(ok_op.operands[1].mem.base) != 'sp'
-            or ok_op.operands[1].mem.disp != out_slot):
-        raise MatchError('AllocateAddressRegion success path does not load returned base from stack slot')
-    size_base, cap_base = f'x{size_reg}', f'x{cap_reg}'
-    sub_idx = None
-    for i in range(call_idx + 1, len(ins)):
-        op = ins[i]
-        reads, writes = op.regs_access()
-        rset = {base_reg(op.reg_name(r)) for r in reads}
-        wset = {base_reg(op.reg_name(r)) for r in writes}
-        if size_base in wset and not is_sp_restore(op):
-            raise MatchError(f'unexpected write to {size_base} at +{i * 4:#x}')
-        if size_base in rset:
-            if (sub_idx is not None or i <= ok_idx or op.mnemonic != 'sub' or len(op.operands) != 3
-                    or reg_num(op, 0, 'x') != 2
-                    or reg_num(op, 1, 'x') != size_reg or reg_num(op, 2, 'x') != cap_reg
-                    or op.operands[2].shift.value != 0 or op.operands[2].ext != 0):
-                raise MatchError(f'unexpected use of {size_base} at +{i * 4:#x}')
-            sub_idx = i
-    if sub_idx is None:
-        raise MatchError(f'tail range sub x2, {size_base}, {cap_base} not found after AllocateAddressRegion')
-    for i in range(ok_idx, sub_idx):
-        _, writes = ins[i].regs_access()
-        if any(base_reg(ins[i].reg_name(r)) == cap_base for r in writes):
-            raise MatchError(f'capacity register {cap_base} overwritten before tail range calculation at +{i * 4:#x}')
-    fed_call = False
-    for i in range(sub_idx + 1, min(sub_idx + 7, len(ins))):
-        op = ins[i]
-        if op.mnemonic == 'bl':
-            fed_call = True
-            break
-        if op.mnemonic.startswith(('b', 'cb', 'tb')) or op.mnemonic == 'ret':
-            break
-        _, writes = op.regs_access()
-        if any(base_reg(op.reg_name(r)) == 'x2' for r in writes):
-            break
-    if not fed_call:
-        raise MatchError('tail range size in x2 does not feed a direct call')
-
-    old_word = fn.words[fmov_idx]
-    rd = old_word & 31
-    new_word = 0x1e60d000 | rd  # fmov d<rd>, #2.75
-    return [(fmov_idx * 4,
-             struct.pack('<I', old_word).hex(),
-             struct.pack('<I', new_word).hex(),
-             f'SORA allocator: fmov d{rd},#10.0 → fmov d{rd},#2.75')]
-
-
-# Trails in the Sky 1st Chapter profiles (international 01002C9022770000 and Asian 01001E9023920000)
-# import this rule through their MATCH_CUTS. SORA's allocator multiplies its 64 KiB-aligned capacity
-# (0x48200000 = 1.13 GiB) by 10.0, rounds up to 2 MiB (11.27 GiB), and uses that size for both
-# nn::os::AllocateAddressRegion and the tail free-range end (size - capacity). Lowering 10.0 -> 2.75
-# yields a 3.10 GiB region that fits the 3.375 GiB iPhone alias region; alias_only restores 10.0 on Mac.
-sora_allocator_reservation = {
-    'name': 'SORA allocator reservation multiplier for the iPhone alias region',
-    'calls': '_ZN2nn2os21AllocateAddressRegionEPmm',
-    'find': find_sora_allocator_multiplier,
-    'alias_only': True,
-}
-
-sora_allocator_reservation_binding = [{
-    'what': sora_allocator_reservation['name'],
-    'now': 'game', 'goal': 'engine', 'purpose': 'address space',
-    'why': 'the import-anchored SORA initializer computes both the SDK reservation and its tail free range from this multiplier',
-    'blocked': 'sharing the cut requires checking the resulting address layout on other SORA titles',
-    'checked': '1st Chapter 1.0.0/1.0.6 and 2nd Chapter 1.0.0/1.0.4 match offline; 1.0.6 iPhone-layout boot on Mac; Asian 1.0.6.1 (01001E9023920000, main 6656ba1b…) Mac region check and iPhone 18 Pro Max playtest through Rolent and beyond (2026-12-02)',
-}]
-
-
-def _find_cstring(image, text_end, text):
-    """Unique offset of NUL-terminated ASCII string `text` at or after text_end."""
-    needle = text + b'\0'
-    hits = []
-    pos = text_end
-    while True:
-        idx = image.find(needle, pos)
-        if idx < 0:
-            break
-        if idx == text_end or image[idx - 1] == 0:
-            hits.append(idx)
-        pos = idx + 1
-    if len(hits) != 1:
-        raise MatchError(f'{len(hits)} {text.decode("ascii")!r} strings (need exactly one)')
-    return hits[0]
-
-
-def _bl_target(w, pc):
-    if (w & 0xfc000000) != 0x94000000:
-        return None
-    imm = w & 0x3ffffff
-    if imm & (1 << 25):
-        imm -= 1 << 26
-    return pc + imm * 4
-
-
-def _find_x2_string_refs(words, start_word, end_word, target_va):
-    """[(adrp_pc, add_pc), ...] for adrp xR, page; ... add x2, xR, #lo loading target_va into x2."""
-    page, lo = target_va & ~0xfff, target_va & 0xfff
-    refs = []
-    for i in range(start_word, end_word):
-        p = adrp(words[i], i * 4)
-        if p is None or p[1] != page:
-            continue
-        rd = p[0]
-        for j in range(i + 1, min(i + 9, end_word)):
-            u = words[j]
-            if (u & 0xffc00000) == 0x91000000 and ((u >> 5) & 31) == rd and (u & 31) == 2 and ((u >> 10) & 0xfff) == lo:
-                refs.append((i * 4, j * 4))
-                break
-            # Stop at direct branches / calls or overwrites of the base register.
-            if (u & 0x7c000000) == 0x14000000 or (u & 0xff000010) == 0x54000000 or (u & 0x7e000000) in (0x34000000, 0x36000000):
-                break
-            if u == 0xd65f03c0 or (u & 0xfffffc1f) in (0xd61f0000, 0xd63f0000):
-                break
-            if adrp(u, j * 4) is not None and (u & 31) == rd:
-                break
-    return refs
-
-
-def locate_monolith_region_lock(module):
-    """Enable the recursive mutex on Monolith's ml::Memory::Region heaps.
-
-    Monolith creates several regions (including CloudData and LayerData) through its
-    Region::create wrapper with isThreadSafe=0 (w3=wzr), then immediately queues multiple
-    concurrent async DevFileThread loads into them (five cloud assets into CloudData;
-    shd_layout.wishp, layer_lut.witx and lay_noise.witx into LayerData). On Horizon OS
-    all four DevFileThread workers share Core 1 at equal priority 46 and never preempt
-    each other during mspace_malloc; on nxnative they run on separate cores and corrupt
-    dlmalloc's treebin or loaded buffers (GitHub issue #796; 9/25 unpatched XCDE 1.1.2
-    Mac boots crashed: 2/25 in CloudData mspace_malloc, 7/25 in LayerData FlushDataCache).
-    Every ml::Memory::Region slot already initializes its recursive nn::os::MutexType, so
-    rewriting `and w3, w3, #1` to `mov w3, #1` in Region::create's wrapper serializes
-    Region::allocate and Region::free across all regions created through it (0/30 crashes).
-    """
-    img, text_end = module.image, module.text_end
-    data_va = _find_cstring(img, text_end, b'CloudData')
-    top_va = _find_cstring(img, text_end, b'CloudTop')
-    work_va = _find_cstring(img, text_end, b'CloudWork')
-
-    words = memoryview(bytes(img[:text_end // 4 * 4])).cast('I')
-    data_refs = _find_x2_string_refs(words, 0, len(words), data_va)
-    if len(data_refs) != 1:
-        raise MatchError(f'{len(data_refs)} x2 references to CloudData (need exactly one)')
-    data_adrp, data_add = data_refs[0]
-    owners = [(s, e) for s, e in module.functions.items() if s <= data_adrp and data_add < e]
-    if len(owners) != 1:
-        raise MatchError(f'{len(owners)} unwind functions own CloudData reference at {data_adrp:#x}')
-    start, end = owners[0]
-
-    top_refs = _find_x2_string_refs(words, start // 4, end // 4, top_va)
-    work_refs = _find_x2_string_refs(words, start // 4, end // 4, work_va)
-    if len(top_refs) != 1 or len(work_refs) != 1:
-        raise MatchError(f'expected unique CloudTop/CloudWork refs in {start:#x} (got {len(top_refs)}/{len(work_refs)})')
-    if not (top_refs[0][1] < data_adrp and data_add < work_refs[0][0]):
-        raise MatchError(f'CloudTop/CloudData/CloudWork order mismatch in {start:#x}')
-
-    def next_bl_after(add_pc):
-        for pc in range(add_pc + 4, min(add_pc + 68, end), 4):
-            w = words[pc // 4]
-            target = _bl_target(w, pc)
-            if target is not None:
-                return pc, target
-            if (w & 0xfc000000) == 0x14000000 or (w & 0xff000010) == 0x54000000 or (w & 0x7e000000) in (0x34000000, 0x36000000) or w == 0xd65f03c0:
-                break
-        raise MatchError(f'no straight-line bl after string load at {add_pc:#x}')
-
-    _, top_callee = next_bl_after(top_refs[0][1])
-    _, wrap = next_bl_after(data_add)
-    _, work_callee = next_bl_after(work_refs[0][1])
-    if not (top_callee == wrap == work_callee):
-        raise MatchError(f'CloudTop/CloudData/CloudWork call different functions ({top_callee:#x}, {wrap:#x}, {work_callee:#x})')
-    if wrap not in module.functions:
-        raise MatchError(f'Region::create wrapper at {wrap:#x} has no unwind entry')
-
-    wrap_end = module.functions[wrap]
-    wrap_size = wrap_end - wrap
-    if not (0x20 <= wrap_size <= 0x80):
-        raise MatchError(f'Region::create wrapper at {wrap:#x} has unexpected size {wrap_size:#x}')
-    wrap_pcs = list(range(wrap, wrap_end, 4))
-    wrap_words = [words[pc // 4] for pc in wrap_pcs]
-    and_pcs = [pc for pc, w in zip(wrap_pcs, wrap_words) if w == 0x12000063]  # and w3, w3, #1
-    if len(and_pcs) != 1:
-        raise MatchError(f'Region::create wrapper at {wrap:#x} has {len(and_pcs)} `and w3, w3, #1` instructions (need 1)')
-    if not any(w in (0x320003e4, 0x52800024) for w in wrap_words):  # mov w4, #1
-        raise MatchError(f'Region::create wrapper at {wrap:#x} does not set w4=#1')
-    if not any(w in (0x321c03e5, 0x52800205) for w in wrap_words):  # mov w5, #0x10
-        raise MatchError(f'Region::create wrapper at {wrap:#x} does not set w5=#0x10')
-    wrap_bls = [(pc, t) for pc, w in zip(wrap_pcs, wrap_words) if (t := _bl_target(w, pc)) is not None]
-    if len(wrap_bls) != 1 or wrap_bls[0][1] not in module.functions:
-        raise MatchError(f'Region::create wrapper at {wrap:#x} does not call a single unwind function')
-    and_pc, bl_pc = and_pcs[0], wrap_bls[0][0]
-    if not (and_pc < bl_pc):
-        raise MatchError(f'Region::create wrapper `and w3, w3, #1` at {and_pc:#x} is not before bl at {bl_pc:#x}')
-
-    # Confirm no branch or later write to w3/x3 occurs between `and w3, w3, #1` and `bl`.
-    between = bytes(img[and_pc + 4:bl_pc])
-    ins = list(module.md.disasm(between, and_pc + 4))
-    if len(ins) * 4 != len(between):
-        raise MatchError(f'undecodable instruction in Region::create wrapper at {wrap:#x}')
-    for op in ins:
-        if op.mnemonic in ('b', 'bl', 'br', 'blr', 'ret', 'cbz', 'cbnz', 'tbz', 'tbnz') or op.mnemonic.startswith('b.'):
-            raise MatchError(f'branch {op.mnemonic} inside Region::create wrapper at {op.address:#x}')
-        _, written = op.regs_access()
-        if {'x3', 'w3'} & {op.reg_name(r) for r in written}:
-            raise MatchError(f'w3 overwritten at {op.address:#x} before Region::create bl')
-
-    return wrap, [(
-        and_pc - wrap,
-        '63000012',  # and w3, w3, #1
-        '23008052',  # mov w3, #1
-        'Monolith ml::Memory::Region: enable recursive mutex (and w3, w3, #1 → mov w3, #1) for concurrent DevFileThread loads',
-    )]
+import os
+import sys
+
+_tools_dir = os.path.dirname(os.path.abspath(__file__))
+if _tools_dir not in sys.path:
+    sys.path.insert(0, _tools_dir)
+
+from patches.engine_hal_basil import (
+    _hal_basil_add_hash as _hal_basil_add_hash,
+    _hal_basil_create_master_hash as _hal_basil_create_master_hash,
+    _hal_basil_exec_hash as _hal_basil_exec_hash,
+    _hal_basil_onsetup_fmt as _hal_basil_onsetup_fmt,
+    _locate_hal_basil_init,
+    hal_basil_initialize_base_system,
+)
+from patches.engine_idtech import (
+    _locate_idtech_adaptive_present,
+    _locate_idtech_immediate_tick_scale,
+    _locate_idtech_offline_blas,
+    idtech_adaptive_present,
+    idtech_immediate_tick_scale,
+)
+from patches.engine_ktgl import (
+    _boot_sysload_hold,
+    _ktgl_upload_retry_tries as _ktgl_upload_retry_tries,
+    _locate_boot_sysload_hold,
+    _locate_ktgl_batch_inflate_tasks,
+    _locate_ktgl_kids_read_ahead,
+    _locate_ktgl_upload_buffer,
+    ktgl_batch_inflate_tasks,
+    ktgl_kids_read_ahead_reserve,
+    ktgl_upload_buffer_retry,
+)
+from patches.engine_misc import (
+    _locate_anvil_indirect_count_barrier,
+    _locate_gsys_model_cmd_pool,
+    _locate_saber_visibility_barrier,
+    _locate_unreal_movie_end_marker,
+    anvil_indirect_count_barrier,
+    gsys_model_cmd_pool_round,
+    saber_visibility_barrier,
+    trinity_refresh_rate as trinity_refresh_rate,
+    unreal_movie_end_marker,
+)
+from patches.engine_monolith import (
+    locate_monolith_region_lock,
+    locate_monolith_region_lock_s2,
+)
+from patches.engine_redengine import (
+    _locate_redengine_histogram_clear_barrier_3x,
+    _locate_redengine_histogram_clear_barrier_404,
+    _locate_redengine_va_reserve,
+    redengine_histogram_clear_barrier_37,
+    redengine_histogram_clear_barrier_404,
+)
+from patches.engine_snowdrop import (
+    _locate_snowdrop_histogram_clear_barrier,
+    _locate_snowdrop_unused_slot_pool,
+    snowdrop_histogram_clear_barrier,
+)
+from patches.engine_unity import (
+    _locate_unity_fmod_output_stream_double_start,
+    _locate_unity_renderer_cleanup,
+    _unity_fmod_double_start,
+    _unity_srp_recursive_str as _unity_srp_recursive_str,
+    locate_unity_2018_threaded_stream_buffer,
+    unity_wait_before_renderer_release,
+)
+from patches.game_bf2 import (
+    bf2_camera_binding as bf2_camera_binding,
+    bf2_camera_step as bf2_camera_step,
+    bf2_simulation_binding as bf2_simulation_binding,
+    bf2_simulation_step as bf2_simulation_step,
+)
+from patches.game_misc import (
+    _locate_lunar_control_buffer as _locate_lunar_control_buffer,
+    _locate_peace_walker_60_fps as _locate_peace_walker_60_fps,
+    _locate_peace_walker_render_thread_sync as _locate_peace_walker_render_thread_sync,
+    lets_go_frame_period_binding as lets_go_frame_period_binding,
+    lets_go_frame_periods as lets_go_frame_periods,
+    lunar_control_buffer_cursor as lunar_control_buffer_cursor,
+    lunar_control_buffer_cursor_binding as lunar_control_buffer_cursor_binding,
+    peace_walker_60_fps as peace_walker_60_fps,
+    peace_walker_60_fps_binding as peace_walker_60_fps_binding,
+    peace_walker_render_thread_sync as peace_walker_render_thread_sync,
+    peace_walker_render_thread_sync_binding as peace_walker_render_thread_sync_binding,
+    sonic_forces_render_binding as sonic_forces_render_binding,
+    sonic_forces_render_divisor as sonic_forces_render_divisor,
+    sora_allocator_reservation as sora_allocator_reservation,
+    sora_allocator_reservation_binding as sora_allocator_reservation_binding,
+)
+from patches.game_smo import (
+    smo_opening_init_order as smo_opening_init_order,
+    smo_opening_init_order_binding as smo_opening_init_order_binding,
+)
+from patches.game_swsh import (
+    sword_shield_battle_timing as sword_shield_battle_timing,
+    sword_shield_path_binding as sword_shield_path_binding,
+    sword_shield_path_lifetime as sword_shield_path_lifetime,
+    sword_shield_scheduler as sword_shield_scheduler,
+    sword_shield_scheduler_binding as sword_shield_scheduler_binding,
+    sword_shield_timing_binding as sword_shield_timing_binding,
+    sword_shield_ui_and_curves as sword_shield_ui_and_curves,
+)
+from patches.game_totk import (
+    totk_screen_pick_finalization as totk_screen_pick_finalization,
+    totk_screen_pick_finalization_binding as totk_screen_pick_finalization_binding,
+)
 
 
 MATCH_CUTS = {'main': [
+    # Unity 6000.0's Switch 2 FMOD backend (OutputAudioStream::init) calls GetOutputStreamState / StartOutputStream / OutputPolled::start before returning, and
+    # FMOD::SystemI::init then calls OutputAudioStream::startCallback() which calls OutputPolled::start() a second time on the same OutputPolled object. Both
+    # 'FMOD mixer thread's are pinned to Horizon core 1 at priority 30, so Horizon serializes them; on Darwin pthreads they race in OutputPolled::mixThread,
+    # sharing one mix buffer and dropping ~50% of 1024-frame blocks in WriteOutputStream (constant 46.875 Hz static with 0 underruns; GitHub issue #4617).
+    # NOPping those 7 instructions in OutputAudioStream::init matches Unity 6000.3.7f1's upstream fix (Harvest Moon: Echoes of Teradea).
+    # Checked: Dave the Diver Switch 2 v1.0.5.1111 (Unity 6000.0.52f1, main+0x1e1a4ec) and Overcooked 2 Switch 2 1.0.19 (Unity 6000.0.46f1, main+0x234502c);
+    # Harvest Moon: Echoes of Teradea 1.1.0 (Unity 6000.3.7f1) has no premature start in init and is cleanly skipped.
+    {'name': _unity_fmod_double_start, 'locate': _locate_unity_fmod_output_stream_double_start},
+
+    # Gust's Atelier Lydie & Suelle boot scene (original and DX) stalls in state 2 waiting on the 1.0 s "Loading System Data" banner timer when SaveLoadNX_ExecuteSystemLoad
+    # finishes reading SYSTEM_DATA in under one 60 Hz frame on fast storage so the banner never opens. NOPping the timer-wait cbnz lets state 2 run dialog->Close() (a no-op
+    # when unopened) and advance to state 3.
+    # Checked: Atelier Lydie & Suelle DX 1.0.0 (main+0x132620) and 1.0.3 (main+0x1329b0; 5/5 Mac boots), original 1.0.0 (main+0x115fb0) and 1.0.7 (main+0x121840; 6/6 Mac boots);
+    # no match on Atelier Ryza, Atelier Ryza 2, Atelier Lulua, or Layton's Mystery Journey.
+    {'name': _boot_sysload_hold, 'locate': _locate_boot_sysload_hold},
+
     # Unity 2018's ThreadedStreamBuffer, the ring buffer every Unity worker thread is fed through (UnityGfxDeviceWorker, BatchDeleteObjects, ...), wakes a sleeping side with a Dekker
     # handshake on two words. The reader that finds nothing to read sets its "reader sleeping" flag (+0x118) with a store-release and loads the write position (+0x80) again before
     # sleeping on its semaphore; a writer stores the write position with a store-release and then checks that flag. The mirror pair: a writer short of space sets "writer sleeping"
@@ -725,32 +139,14 @@ MATCH_CUTS = {'main': [
     # the main thread posts a command to UnityGfxDeviceWorker and waits on that command's semaphore while the worker sleeps on its own with the command in the buffer, every other
     # thread then waits on the main thread and the game never presents a frame. Each of those plain loads becomes a load-acquire (ldar), which a store-release before it orders after
     # the store: 14 of 14 runs booted and kept presenting (the game's note). The cause is in the engine's code, which the rewriter changes deliberately.
-    # Checked 2026-11-09: FINAL FANTASY CRYSTAL CHRONICLES Remastered Edition 1.0.3 (Unity 2018.4.2f1, the registered cuts until then; rewritten byte-identical) and 1.0.0 (the
-    # same eight sites 0x25380 earlier, which no cut covered), and Raging Loop 1.0.0 (Unity 2018.3.10f1): the same four functions, instruction for instruction; the fourth calls a log
-    # helper of another body in the other two builds, hence its three fingerprints.
-    # Checked 2026-11-20: Untitled Goose Game 1.1.2 (Unity 2018.4.1f1): the first three functions match at main+0x182ed20, +0x182f310 and +0x182f650. The fourth
-    # (main+0x182fa50) calls a different log helper and keeps the stlr w25 to +0xd8 and the ldr of +0x40 at +0x168. Unity 2017.4 (Cuphead, AI: THE SOMNIUM FILES) has other code there, not reviewed.
-    # Thronebreaker 1.0.2 (Unity 2018.4.2f1) keeps the same writer-sleep handshake and the plain load at +0x168. Its game note records the ordering test.
-    {'name': 'Unity 2018 ThreadedStreamBuffer: load-acquires after its store-releases', 'functions': [
-        # the reader going to sleep (FINAL FANTASY CRYSTAL CHRONICLES 1.0.3 main+0x1e67930)
-        {'size': 528, 'fingerprints': ['6b48e9a19281a61d041d534127efd9514bcfd37c971463d342ed1ffe3bde0630'], 'cuts': [
-            (0x120, '080140b9', '08fddf88', 'stream reader going to sleep: ldr w8,[x8] → ldar (write position after the store-release of "reader sleeping")')]},
-        # the reader (main+0x1e67f20)
-        {'size': 824, 'fingerprints': ['ee4b0475ad2c62eb78283eaac6b27c094b08fe8542f906fe02ad25c68944204b'], 'cuts': [
-            (0x13c, '080140b9', '08fddf88', 'stream reader: ldr w8,[x8] → ldar ("writer sleeping" after the store-release of the read position)'),
-            (0x234, '080140b9', '08fddf88', 'stream reader: ldr w8,[x8] → ldar ("writer sleeping" after the store-release of the read position)'),
-            (0x2b8, '080140b9', '08fddf88', 'stream reader: ldr w8,[x8] → ldar ("writer sleeping" after the store-release of the read position)')]},
-        # the writer (main+0x1e68260)
-        {'size': 828, 'fingerprints': ['e2c1c6cb95191a9a2a7694e03f0f6304a9b54058d92795c5a25b3e56d7da0a2e'], 'cuts': [
-            (0x148, '080140b9', '08fddf88', 'stream writer: ldr w8,[x8] → ldar ("reader sleeping" after the store-release of the write position)'),
-            (0x238, '080140b9', '08fddf88', 'stream writer: ldr w8,[x8] → ldar ("reader sleeping" after the store-release of the write position)'),
-            (0x2bc, '080140b9', '08fddf88', 'stream writer: ldr w8,[x8] → ldar ("reader sleeping" after the store-release of the write position)')]},
-        # the writer going to sleep (main+0x1e68660; Raging Loop's and FINAL FANTASY CRYSTAL CHRONICLES 1.0.0's call a log helper of another body)
-        {'size': 576, 'fingerprints': ['aa8a3dc16b30ea6c510161b632162019a41a95b81a71ccf909d439a08691b1b6', '57a283d159be07dc3178d4158ddecd7c4ebb34e6631a7965111c38c02724b2f2',
-                                     'eb41f41ceeffc7e1428740e81625bc7b8aa12aa6823cf1fd4152e50e752e2d4f', '1ef244e58a3747e8662a00de83267f6eb3add6bdc8bb0f93639f08eada3e74bb',
-                                     'e1bff2e6d23005e70825edfaa2b79abb67f475c3615a6d364cebc76befd49815'], 'cuts': [
-            (0x168, '290140b9', '29fddf88', 'stream writer going to sleep: ldr w9,[x9] → ldar (read position after the store-release of "writer sleeping")')]},
-    ]},
+    # Checked 2026-11-09: FINAL FANTASY CRYSTAL CHRONICLES Remastered Edition 1.0.3 (Unity 2018.4.2f1) and 1.0.0, and Raging Loop 1.0.0 (Unity 2018.3.10f1).
+    # Checked 2026-11-20: Untitled Goose Game 1.1.2 (Unity 2018.4.1f1) and Thronebreaker 1.0.2 (Unity 2018.4.2f1).
+    # Checked 2026-12-23: Katamari Damacy REROLL 1.2 (Unity 2018.1.2f1): the same four functions with other registers, the two stack slots swapped and a spin limit of 1,000; without
+    # the load-acquires it stopped before its first frame in 3 of 6 starts on an M2 Max, with them it started 4 of 4 times. The same rule finds all eight loads in R-Type Dimensions EX 1.2.0
+    # (Unity 2018.1.9f1) and Bad North 2.00 (Unity 2018.4.0f1), which the earlier instruction words missed too; those two were not seen to stop.
+    # Unity 2017.4 (Cuphead, AI: THE SOMNIUM FILES, RS3) and Ori 1.2.1 have other code there, cleanly skipped (MatchError).
+    {'name': 'Unity 2018 ThreadedStreamBuffer: load-acquires after its store-releases',
+     'locate': locate_unity_2018_threaded_stream_buffer},
 
     # REDengine 3 (The Witcher 3: Wild Hunt) reserves a 48 GiB address region in DT_INIT_ARRAY[0] without checking the result, then bumps four sub-ranges sequentially out of it:
     # 8 GiB for the small-block slab allocator (which pre-commits exactly 340 x 1 MiB slabs = 340 MiB once and recycles them), 32 GiB for the main TLSF heap (initial commit
@@ -759,24 +155,15 @@ MATCH_CUTS = {'main': [
     # traps with 0xe03. Shrinking the reservation to 2.75 GiB (384 MiB small-block + 2.25 GiB TLSF + 73.7 MiB fixed pools = 2.697 GiB) leaves >530 MiB of TLSF growth headroom
     # (more than the Switch's 3.21 GiB app pool can physically commit beside the fixed and GPU pools) and ~615 MiB of room for separate regions inside the standard 4.375 GiB iPhone
     # alias region. Marked alias_only so the Mac loader restores the original 48 / 8 / 32 GiB instructions under its 64 GiB alias region (GitHub issue #3384).
-    {'name': 'REDengine 3 virtual address reservation: 48 GiB → 2.75 GiB for iOS alias region', 'alias_only': True, 'functions': [
-        # 4.04b (0100E67012924000 v262144: main+0x89d8, main+0x4db0)
-        {'size': 40, 'fingerprints': ['cf21ec09194b61c5ab5089baa0e6828d81e59b53fc934b7ae717abf9e0e8c05a'],
-         'check': check_redengine_va_reserve, 'cuts': [
-            (0x10, '8101c0d2', '0100b6d2', 'REDengine 3 VA reservation: mov x1,#0xc00000000 (48 GiB) → #0xb0000000 (2.75 GiB)')]},
-        {'size': 104, 'fingerprints': ['7234b1b192c7cd2c2e41d3de09ed19705e1e99c341cbc0b4dc9e0918ffb9cf35'], 'cuts': [
-            (0x0c, '4900c0d2', '0900a3d2', 'REDengine 3 small-block VA range: mov x9,#0x200000000 (8 GiB) → #0x18000000 (384 MiB)'),
-            (0x30, '0901c0d2', '0900b2d2', 'REDengine 3 TLSF heap VA range: mov x9,#0x800000000 (32 GiB) → #0x90000000 (2.25 GiB)')]},
-    ]},
-    {'name': 'REDengine 3 virtual address reservation: 48 GiB → 2.75 GiB for iOS alias region', 'alias_only': True, 'functions': [
-        # 3.7 (0100E67012924000 v0: main+0x350f80, main+0x34dff0)
-        {'size': 40, 'fingerprints': ['43e8e08ff50941a5a62ab644eb293732d0b1bc859d50efabef60dd7e1fd50342'],
-         'check': check_redengine_va_reserve, 'cuts': [
-            (0x10, 'e1075eb2', '0100b6d2', 'REDengine 3 VA reservation: mov x1,#0xc00000000 (48 GiB) → #0xb0000000 (2.75 GiB)')]},
-        {'size': 124, 'fingerprints': ['22b574f20fe0a891908c0e2659d6cc43232ee8d851e5d9afe01995480e2b2170'], 'cuts': [
-            (0x14, 'e9035fb2', '0900a3d2', 'REDengine 3 small-block VA range: mov x9,#0x200000000 (8 GiB) → #0x18000000 (384 MiB)'),
-            (0x40, 'e8035db2', '0800b2d2', 'REDengine 3 TLSF heap VA range: mov x8,#0x800000000 (32 GiB) → #0x90000000 (2.25 GiB)')]},
-    ]},
+    # Motor / id Tech 7+ on Switch 2 ("Kiwi") ships pre-baked compressed NVIDIA hardware BVH BLASes (r_accelerationStructureEnableOfflineKiwi=1),
+    # decompressed on CPU and relocated via nvnCommandBufferRelocateAccelerationStructure. Opaque NVIDIA BVH blobs cannot run on Apple Silicon Metal GPUs;
+    # forcing the CVar's GetBool() readers to 0 falls back to the engine's own runtime nvnCommandBufferBuildAccelerationStructures path from model geometry.
+    {'name': 'Motor/id Tech offline NVIDIA BLAS disable (build Metal BLASes at runtime)',
+     'locate': _locate_idtech_offline_blas},
+
+    {'name': 'REDengine 3 virtual address reservation: 48 GiB → 2.75 GiB for iOS alias region',
+     'alias_only': True,
+     'locate': _locate_redengine_va_reserve},
 
     # Snowdrop's memory-system startup in Mario + Rabbids Sparks of Hope (main+0x94260 in 1.6.2225577, main+0x940b0 in 1.0.2011220) reserves a pool of
     # 4,194,304 272-byte slots (1.0625 GiB) before Snowdrop's three-pool page allocator runs. No code allocates from it (only startup and teardown reference
@@ -786,466 +173,148 @@ MATCH_CUTS = {'main': [
     # page pools and UI contexts across updates and regional SKUs. Marked alias_only so 64 GiB Mac hosts restore the original instruction at load.
     {'name': 'Snowdrop unused 272-byte slot pool: 4,194,304 → 65,536 slots for iOS alias region',
      'alias_only': True,
-     'size': 0x168,
-     'fingerprints': ['fbdd5e03b2b3efd6558df12bfddad8ec015d50ac92c2e0dd46f27a6285a5fb9d'],
-     'cuts': [
-         (0xf4, '0108a052', '2100a052', 'Snowdrop unused 272-byte slot pool: 4,194,304 → 65,536 slots, 1.06 GiB → 17 MiB (mov w1,#0x10000)'),
-     ]},
+     'locate': _locate_snowdrop_unused_slot_pool},
 
     # Monolith creates several ml::Memory::Region heaps (including CloudData and LayerData) through Region::create's wrapper with isThreadSafe=0 (w3=wzr) and immediately
     # queues concurrent async DevFileThread loads into them. On Switch all four DevFileThread workers share Core 1 at equal priority 46 so mspace_malloc never overlaps; on
     # nxnative they run on separate cores, corrupting CloudData's dlmalloc treebin at startup, shd_cloud.wishp for a delayed CLD_MDL_CALC null dereference, or LayerData's
     # shader/texture buffers for a FlushDataCache SIGBUS (GitHub issue #796; 9/25 unpatched XCDE 1.1.2 Mac boots crashed → 0/30 patched). Checked offline on Xenoblade
     # Chronicles: Definitive Edition 1.1.2 (main+0x6f6758) and Xenoblade Chronicles 2: Torna 1.0.0 (main+0x893c20) and 2.0.1 (main+0x6e8eec).
+    # Switch 2 Monolith builds (Xenoblade Chronicles 2 – Nintendo Switch 2 Edition 3.0.1, main+0xbd8a6c and main+0xbd8470) strip all region debug names, expand Region::create
+    # for the 60 GB virtual allocator, and have 15+ unlocked callers call Region::create_impl directly; implementation 2 anchors on /monolib/shader/cloud/shd_cloud.wishp and
+    # enables bit 1 in both Region::create_impl and Region::register atomically.
     {'name': 'Monolith ml::Memory::Region: enable recursive mutex for concurrent DevFileThread loads',
      'locate': locate_monolith_region_lock},
+    {'name': 'Monolith ml::Memory::Region: enable recursive mutex for concurrent DevFileThread loads',
+     'locate': locate_monolith_region_lock_s2},
 ]}
 
 
-# REDengine 3 (The Witcher 3: Wild Hunt) clears its 256-bin (1,024-byte) luminance histogram SSBO with a compute shader and immediately dispatches the atomic fill into
-# the same SSBO with no nvnCommandBufferBarrier between them (it only records barrier 0x21 = ORDER_PRIMITIVES | INVALIDATE_SHADER between fill and reduce). Under NVN's
-# barrier model, Metal 4's concurrent compute encoder can overlap clear and fill, dropping histogram counts until the reducer writes NaN and eye adaptation latches max
-# exposure permanently (GitHub issue #3048, docs/reference/rendering.md#compute-histogram-clear-races-its-atomic-fill).
-# - 4.04 (0100E67012924000 v262144): ClearBuffer (0xf58c9c, size 0xbc) is a standalone void helper whose sole caller is eye adaptation (0xfe1880), and Barrier0x21
-#   (0x864d80, size 0x28) is a 0-arg void tail-call wrapper for nvnCommandBufferBarrier(cmd, 0x21). Replacing ClearBuffer's final ret (+0xb8) with b Barrier0x21 emits the
-#   missing barrier right after the compute clear with zero trampoline overhead.
-# - 3.7 (0100E67012924000 v0 main+0x1c46e70; 0100BFE00E9CA000 3.7 main+0x1c50800): ClearBuffer and the barrier call are inlined into the 0xd42c-byte eye-adaptation
-#   function. The trampoline calls nvnCommandBufferBarrier(cmd, 0x21) before dispatching the fill at +0x6f4 using the same command-buffer lookup the game uses at +0x798..+0x7cc.
-def redengine_histogram_clear_barrier_404(ctx):
-    barrier = ctx.others.get('barrier')
-    if barrier is None:
-        return
-    ctx.site(ctx.base + 0xac, 'f44f43a9fe5742a9ff030191c0035fd6')
-    ctx.site(barrier + 0x0c, '2104805200010191')
-    ctx.site(barrier + 0x1c, '020140f9fe0741f840001fd6')
-    ret_off = ctx.base + 0xb8
-    ctx.put(ret_off, [nso_asm.B(ret_off, barrier)],
-            'REDengine 3 ClearBuffer: tail-call nvnCommandBufferBarrier(0x21) after compute clear')
-
-
-def redengine_histogram_clear_barrier_37(ctx):
-    base = ctx.base
-    fill_call = base + 0x6f4
-    ctx.site(base + 0x6dc, '00555af9080040f9083540f9e1031b2ae2030032e303003200013fd6')
-    ctx.site(base + 0x798, '09e386522900a0720a5e8452096969b8290500512821aa9b096c9e52c90ea072086969f800010191')
-    ctx.site(base + 0x7c8, '2104805200013fd6')
-    device_state = ctx.address(base + 0x708)
-    barrier = ctx.address(base + 0x7c0)
-    start = ctx.here()
-    emit = ctx.emit
-
-    emit(nso_asm.STP_PRE(0, 1, 31, -0x30))
-    emit(nso_asm.STP(2, 3, 31, 0x10))
-    emit(nso_asm.STP(8, 30, 31, 0x20))
-
-    # The same current-command-buffer lookup the game uses after the fill.
-    emit(nso_asm.ADRP(8, ctx.here(), device_state))
-    emit(nso_asm.LDRX(8, 8, (device_state & 0xFFF) // 8))
-    for word in (
-        0x5286E309,  # mov w9, #0x3718
-        0x72A00029,  # movk w9, #1, lsl #16
-        0x52845E0A,  # mov w10, #0x22f0
-        0xB8696909,  # ldr w9, [x8, x9]
-        0x51000529,  # sub w9, w9, #1
-        0x9BAA2128,  # umaddl x8, w9, w10, x8
-        0x529E6C09,  # mov w9, #0xf360
-        0x72A00EC9,  # movk w9, #0x76, lsl #16
-        0xF8696908,  # ldr x8, [x8, x9]
-    ):
-        emit(word)
-    emit(nso_asm.ADDI(0, 8, 0x40))
-    emit(nso_asm.ADRP(8, ctx.here(), barrier))
-    emit(nso_asm.LDRX(8, 8, (barrier & 0xFFF) // 8))
-    emit(0x52800421)  # mov w1, #0x21
-    emit(nso_asm.BLR(8))
-
-    emit(nso_asm.LDP(8, 30, 31, 0x20))
-    emit(nso_asm.LDP(2, 3, 31, 0x10))
-    emit(nso_asm.LDP_POST(0, 1, 31, 0x30))
-    emit(nso_asm.BR(8))  # Original fill call with its arguments and return address.
-    ctx.put(fill_call, [nso_asm.BL(fill_call, start)],
-            'REDengine 3 histogram: wait for luminance histogram clear before dispatching fill')
-
-
-# Anvil's indirect culling initializer clears the instance counts through an R32F buffer image.
-# The next dispatch uses R32UI atomics on the same words. The pass records its first barrier
-# after both dispatches, so a late clear can erase the entries the culling pass appended.
-# The clear binder serves other shaders too. Patch its caller in the culling pass,
-# reusing the engine's own NVN barrier entry and command buffer immediately after the clear.
-def anvil_indirect_count_barrier(ctx):
-    clear = ctx.others['clear']
-    cull = ctx.others['cull']
-    if clear is None or cull is None:
-        return
-    clear_call = ctx.base + 0x4c
-    cull_call = ctx.base + 0x7c
-    barrier_path = clear + 0x7a0
-    ctx.site(clear_call - 0x10, 'e10313aae5031faae6031faaf70300aa')  # x19 holds the clear binder's second argument
-    ctx.site(clear_call, nso_asm.BL(clear_call, clear).to_bytes(4, 'little').hex())
-    ctx.site(cull_call, nso_asm.BL(cull_call, cull).to_bytes(4, 'little').hex())
-    ctx.site(clear + 0x590, '682e41f9150140f9')  # the binder takes x21 from *[x19 + 0x258]
-    ctx.site(barrier_path + 4, 'a00e40f908cd47f900013fd6')  # x0 = [x21 + 0x18], then load and call the barrier entry
-    barrier = ctx.address(barrier_path, barrier_path + 8)
-    entry = ctx.here()
-    ctx.emit(nso_asm.STP_PRE(31, 30, 31, -16))
-    ctx.emit(nso_asm.BL(ctx.here(), clear))
-    ctx.emit(nso_asm.LDRX(8, 19, 0x258 // 8))
-    ctx.emit(nso_asm.LDRX(8, 8))
-    ctx.emit(nso_asm.LDRX(0, 8, 0x18 // 8))
-    ctx.emit(0x52800221)  # mov w1, #0x11 (ORDER_PRIMITIVES | INVALIDATE_TEXTURE)
-    ctx.emit(nso_asm.ADRP(8, ctx.here(), barrier))
-    ctx.emit(nso_asm.LDRX(8, 8, (barrier & 0xfff) // 8))
-    ctx.emit(nso_asm.BLR(8))
-    ctx.emit(nso_asm.LDP_POST(31, 30, 31, 16))
-    ctx.emit(nso_asm.BR(30))
-    ctx.put(clear_call, [nso_asm.BL(clear_call, entry)], 'Anvil: order the indirect count clear before culling')
-
-
-def unity_wait_before_renderer_release(ctx):
-    render = ctx.others['render cameras']
-    release = ctx.others['release renderers']
-    cleanup = ctx.others['cleanup frame']
-    free_results = ctx.others['free cull results']
-    destroy = ctx.others['destroy cull state']
-    wait = ctx.others['wait for culling']
-    if None in (render, release, cleanup, free_results, destroy, wait):
-        return
-
-    site = ctx.base + 0x14
-    ctx.site(cleanup + 0x2c, '082780522800a0727402088b082980522800a0727602088bc80240f9')
-    for call, target in ((site, render), (ctx.base + 0x40, release), (cleanup + 0x7c, free_results),
-                         (free_results + 0x5c, destroy), (destroy + 0x1c, wait)):
-        ctx.site(call, nso_asm.BL(call, target).to_bytes(4, 'little').hex())
-
-    # Rendering queues culling jobs in this frame context. Drain the whole
-    # results array before the first camera trim can release their renderers.
-    entry = ctx.here()
-    ctx.emit(nso_asm.STP_PRE(21, 30, 31, -32))
-    ctx.emit(nso_asm.STP(22, 23, 31, 16))
-    ctx.emit(nso_asm.ADDI(21, 0, 0x10, sh=1))  # frame context + 0x10000
-    ctx.emit(nso_asm.BL(ctx.here(), render))
-    ctx.emit(nso_asm.LDRX(22, 21, 0x138 // 8))  # results array
-    ctx.emit(nso_asm.LDRX(23, 21, 0x148 // 8))  # results count
-    ctx.emit(nso_asm.MOVX(21, 0))              # preserve render call's return value
-    loop = ctx.here()
-    ctx.emit(nso_asm.CMPR(23, 31))
-    ctx.emit(nso_asm.BEQ(ctx.here(), ctx.here() + 0x18))  # skip the five loop-body instructions
-    ctx.emit(nso_asm.LDRX(0, 22))
-    ctx.emit(nso_asm.BL(ctx.here(), wait))
-    ctx.emit(nso_asm.ADDI(22, 22, 8))
-    ctx.emit(nso_asm.SUBI(23, 23, 1))
-    ctx.emit(nso_asm.B(ctx.here(), loop))
-    ctx.emit(nso_asm.MOVX(0, 21))
-    ctx.emit(nso_asm.LDP(22, 23, 31, 16))
-    ctx.emit(nso_asm.LDP_POST(21, 30, 31, 32))
-    ctx.emit(0xD65F03C0)  # ret
-    ctx.put(site, [nso_asm.BL(site, entry)], 'Unity: join camera culling jobs before releasing renderer caches')
-
-
-# HAL Laboratory's Basil engine (Kirby and the Forgotten Land, Kirby's Dream
-# Buffet): Scn.Step.Modules.Initialize queues InitializeBaseSystem,
-# InitializeInfo and InitializeDecor in one parallel batch. InitializeInfo
-# dereferences managers that InitializeBaseSystem creates (_sfxManager,
-# GamePauseManager, etc.) without a barrier. Wrap Parallel.Manager.Add so that
-# adding Scn.Step.Modules.InitializeBaseSystem immediately drains the queue via
-# ExecuteAndWait before the caller queues Info and Decor (which still run in
-# parallel). Complete-function fingerprints locate Add, ExecuteAndWait and the
-# task runner that proves the instance/type-name layout.
-def _hal_basil_initialize_base_system(ctx, args_offset, execute_prologue):
-    """Complete BaseSystem before the caller queues dependent Info setup."""
-    execute = ctx.others.get('execute and wait')
-    if execute is None or ctx.others.get('task runner') is None:
-        return  # The matcher already reported the missing companion; install nothing.
-    add = ctx.base
-    ctx.site(add, 'ff0302d1')       # sub sp,sp,#0x80
-    ctx.site(execute, execute_prologue)
-    start, words, labels = ctx.here(), [], {}
-
-    def label(name):
-        labels[name] = start + 4 * len(words)
-
-    def address(register, name):
-        words.append(lambda pc: nso_asm.ADRP(register, pc, labels[name]))
-        words.append(lambda pc: nso_asm.ADDI(register, register, labels[name] & 0xfff))
-
-    def match_string(name):
-        address(10, name)
-        label(name + ' loop')
-        words.extend((0x3840152b, 0x3840154c, 0x6b0c017f))  # ldrb w11,[x9],#1; ldrb w12,[x10],#1; cmp w11,w12
-        words.append(lambda pc: nso_asm.BEQ(pc, labels['return']) | 1)  # b.ne return
-        words.append(lambda pc: nso_asm.CBNZW(11, pc, labels[name + ' loop']))
-
-    # Keep the original native-call context across Add, whose x0 result is not
-    # the context. Its argument slots remain {queue, instance, method name}.
-    words.extend((nso_asm.STP_PRE(29, 30, 31, -0x20), 0x910003fd, nso_asm.STRX(0, 31, 2)))
-    words.append(lambda pc: nso_asm.BL(pc, labels['original']))
-    words.extend((nso_asm.LDRX(0, 31, 2), nso_asm.LDRX(8, 0), nso_asm.LDRX(8, 8, args_offset // 8), nso_asm.LDRX(9, 8, 2)))
-    # Null names/instances are not the Modules task; compare the full names,
-    # including NUL, so unrelated tasks and similarly named classes keep Add.
-    words.append(lambda pc: nso_asm.CBNZW(9, pc, labels['return']) ^ 0x81000000)  # cbz x9,return
-    match_string('method')
-    words.append(nso_asm.LDRX(9, 8, 1))
-    words.append(lambda pc: nso_asm.CBNZW(9, pc, labels['return']) ^ 0x81000000)  # cbz x9,return
-    words.extend((nso_asm.LDUR(9, 9, -8), nso_asm.LDRX(9, 9, 1)))
-    match_string('class')
-    words.append(nso_asm.LDRX(0, 31, 2))
-    words.append(lambda pc: nso_asm.ADRP(16, pc, execute))
-    words.extend((nso_asm.ADDI(16, 16, execute & 0xfff), nso_asm.BLR(16)))
-    label('return')
-    words.extend((nso_asm.LDP_POST(29, 30, 31, 0x20), 0xd65f03c0))
-    label('original')
-    words.append(0xd10203ff)  # original sub sp,sp,#0x80
-    words.append(lambda pc: nso_asm.B(pc, add + 4))
-    for name, value in [('method', b'InitializeBaseSystem\0'), ('class', b'Scn.Step.Modules\0')]:
-        label(name)
-        value += b'\0' * (-len(value) % 4)
-        words.extend(struct.unpack('<' + 'I' * (len(value) // 4), value))
-    for word in words:
-        ctx.emit(word(ctx.here()) if callable(word) else word)
-    ctx.put(add, [nso_asm.B(add, start)], 'HAL Basil: complete Modules.InitializeBaseSystem before Info/Decor are added')
-
-
-def hal_basil_initialize_base_system_80(ctx):
-    _hal_basil_initialize_base_system(ctx, 0x80, 'f657bda9')  # stp x22,x21,[sp,#-0x30]!
-
-
-def hal_basil_initialize_base_system_88(ctx):
-    _hal_basil_initialize_base_system(ctx, 0x88, 'fd7bbda9')  # stp x29,x30,[sp,#-0x30]!
-
-
-# Koei Tecmo's KTGL compressed stream reader splits reads into 16 KiB chunks and
-# enqueues every CInflateTask up front before entering its work-stealing drain
-# loop. All tasks share a fixed 16,000-slot slab allocator (0x1f4000 / 0x80)
-# whose callers do not null-check the result. On fast host storage (NVMe or warm
-# page cache) with all six Switch 2 cores active, two concurrent ~140-153 MB
-# shader-package loads request 9,330 + 8,531 = 17,861 slots in one dispatch
-# batch and dereference NULL at CInflateTask construction. Cap each parallel
-# batch to 512 chunks (8 MiB, <= 2,560 slots across 5 workers) and loop back to
-# the parallel dispatch after draining while full 16 KiB chunks remain.
-def ktgl_batch_inflate_tasks(ctx):
-    cap_site = ctx.base + 0x84    # lsr x26, x24, #14
-    loop_entry = ctx.base + 0x140 # ldr x24, [x20, #0x4030]
-    next_site = ctx.base + 0x2a0  # subs x23, x23, x19
-    ctx.site(cap_site, '1aff4ed3')
-    ctx.site(loop_entry, '981a60f9')
-    ctx.site(next_site, 'f70213eb')
-
-    batch = 512
-    lsr_x26_x24_14 = 0xd34eff1a
-    cmp_x26_batch = 0xf100001f | (batch << 10) | (26 << 5)  # cmp x26, #512
-    bls_skip_mov = 0x54000049                                # b.ls +8
-    mov_w26_batch = 0x52800000 | (batch << 5) | 26           # mov w26, #512
-    sub_x24_x23_x19 = 0xcb1302f8                             # sub x24, x23, x19
-    subs_x23_x23_x19 = 0xeb1302f7                            # subs x23, x23, x19
-
-    # Cap the initial batch size before deciding between 0, 1, or parallel chunks.
-    cap_stub = ctx.here()
-    ctx.emit(lsr_x26_x24_14)
-    ctx.emit(cmp_x26_batch)
-    ctx.emit(bls_skip_mov)
-    ctx.emit(mov_w26_batch)
-    ctx.emit(nso_asm.B(ctx.here(), cap_site + 4))
-
-    # After draining a batch, loop while at least one full 16 KiB chunk remains.
-    next_stub = ctx.here()
-    ctx.emit(sub_x24_x23_x19)
-    ctx.emit(lsr_x26_x24_14)
-    cbz_at = ctx.here()
-    ctx.emit(0xb4000000 | (5 << 5) | 26)  # cbz x26, +20 (done)
-    ctx.emit(cmp_x26_batch)
-    ctx.emit(bls_skip_mov)
-    ctx.emit(mov_w26_batch)
-    ctx.emit(nso_asm.B(ctx.here(), loop_entry))
-    assert ctx.here() == cbz_at + 20
-    ctx.emit(subs_x23_x23_x19)
-    ctx.emit(nso_asm.B(ctx.here(), next_site + 4))
-
-    ctx.put(cap_site, [nso_asm.B(cap_site, cap_stub)], 'KTGL: cap parallel CInflateTask batch to 512 chunks')
-    ctx.put(next_site, [nso_asm.B(next_site, next_stub)], 'KTGL: loop remaining 16 KiB chunks after draining CInflateTask batch')
-
-
-def gsys_model_cmd_pool_round(ctx):
-    """Round gsys::ModelResource::create's one-shot command-memory pool request up to the
-    backing pool size so agl::GPUMemMgr does not allocate unused sub-allocator free-list
-    metadata when compact host NVN recordings are smaller than Switch NVN1 pushbuffers.
-
-    agl::GPUMemMgr::createPool sizes a new pool to pool_size = max(align4K(req), min_pool_size)
-    (min_pool_size at [GPUMemMgr + 0x78], 0x4000 in Breath of the Wild) and allocates
-    32 * min(pool_size >> 9, 0x80) + 0x240 bytes of sub-allocator metadata before the 4 KB-aligned
-    pool whenever pool_size - req >= 0x200, against 0x260 bytes (1 node) when slack < 0x200.
-    Compact host records are smaller than Switch NVN1's fixed 16-slot vertex attrib/stream writes
-    (0x2678 vs 0x3e54 on BotW's FldObj_RuinStatueKnight_A-03), turning slack < 0x200 into
-    slack >= 0x200 in the same 0x4000 pool and jumping metadata 0x260 -> 0x640 (+0x3e0 B), which
-    pushes the 4 KB-aligned pool up a page and overflows the model's RSTB resource heap.
-    ModelResource::create allocates this mem_type=1 command pool once right before the model's
-    FrameHeap is sealed (x19 for recording is untouched), so rounding req to pool_size uses zero
-    extra GPU memory and keeps metadata at 0x260 without changing GPUMemPool's lifetime.
-    """
-    alloc_impl = ctx.others['GPUMemBlockBase::allocImpl']
-    if alloc_impl is None or ctx.others['GPUMemMgr::alloc'] is None:
-        return
-    gpumem_got = ctx.address(alloc_impl + 0x2c, alloc_impl + 0x34)
-    assert gpumem_got % 8 == 0
-    site = ctx.base + 0xc1c
-    ctx.site(site, '01f57e92')  # and x1, x8, #0xfffffffffffffffc
-
-    # x8 holds x19 + 0x203; x8, x9, x10 and NZCV are dead before bl GPUMemBlockBase::alloc at +0xc30.
-    start = ctx.here()
-    ctx.emit(0x927ef501)  # and  x1, x8, #~3 (original req_size; kept if mgr is null or single-block mode)
-    ctx.emit(0x913ffc28)  # add  x8, x1, #0xfff
-    ctx.emit(0x9274cd08)  # and  x8, x8, #~0xfff (align4K(req_size))
-    ctx.emit(nso_asm.ADRP(9, ctx.here(), gpumem_got))
-    ctx.emit(nso_asm.LDRX(9, 9, (gpumem_got & 0xfff) // 8))
-    ctx.emit(0xf9400129)  # ldr  x9, [x9] (agl::GPUMemMgr::sInstance)
-    cbz_at = ctx.here()
-    ctx.emit(0xb4000109)  # cbz  x9, done (+32)
-    ctx.emit(0x3942012a)  # ldrb w10, [x9, #0x80] (GPUMemMgr flags)
-    tbnz_at = ctx.here()
-    ctx.emit(0x370000ca)  # tbnz w10, #0, done (+24: single-block pool mode uses align4K(req) + 0x108)
-    ctx.emit(0xf9403d29)  # ldr  x9, [x9, #0x78] (GPUMemMgr min_pool_size)
-    ctx.emit(0x913ffd29)  # add  x9, x9, #0xfff
-    ctx.emit(0x9274cd29)  # and  x9, x9, #~0xfff (align4K(min_pool_size))
-    ctx.emit(0xeb09011f)  # cmp  x8, x9
-    ctx.emit(0x9a898101)  # csel x1, x8, x9, hi (max(align4K(req_size), align4K(min_pool_size)))
-    assert ctx.here() == cbz_at + 32 and ctx.here() == tbnz_at + 24
-    ctx.emit(nso_asm.B(ctx.here(), site + 4))
-    ctx.put(site, [nso_asm.B(site, start)],
-            'gsys::ModelResource::create: round one-shot command pool request to pool size to avoid unused GPUMemMgr free-list metadata')
-
-
-def find_idtech_adaptive_present(fn):
-    module = fn.module
-    clock = module.locate(0xa88, ['23fc73b11f406acc55ed8f4d23e6f6de8301da3a8eeb1ea7fb6b4debc7dc0601'])
-    getter = module.locate(0x30, ['4511499b7c620e17d9ab4427b66705f94cc46cb6b78648ac8f52c9c947dee319'])
-    # The clock uses the session getter's translated state 6 for live play.
-    # Read its table so the renderer can check that same state without a call.
-    page_word, low = struct.unpack_from('<II', module.image, getter + 0xc)
-    page = adrp(page_word, getter + 0xc)
-    if page is None or page[0] != 9 or low & 0xffc003ff != 0x91000129:
-        raise MatchError('id Tech session-state table load does not match')
-    table = page[1] + ((low >> 10) & 0xfff)
-    if not module.text_end <= table <= len(module.image) - 21 * 4:
-        raise MatchError('id Tech session-state table is outside the data segments')
-    states = struct.unpack_from('<21I', module.image, table)
-    if states.count(6) != 1:
-        raise MatchError('id Tech session-state table has no unique live-play state')
-    return states.index(6), {'clock': clock, 'session getter': getter}
-
-
-def idtech_adaptive_present(ctx):
-    clock, getter = ctx.others['clock'], ctx.others['session getter']
-    fixed_tic = ctx.address(clock + 0x11c)
-    adaptive_tick = ctx.address(clock + 0x130)
-    session = ctx.address(clock + 0x140)
-    timing = ctx.address(clock + 0x160)
-    site = ctx.base + 0xf4
-    ctx.site(site, 'e8031f32')  # mov w8, #2, the present floor after tst w20, #1
-    start = ctx.here()
-    words, branches = [], []
-
-    def keep_floor_if(condition):
-        branches.append((len(words), condition))
-        words.append(0)
-
-    def load_got(address):
-        words.append(nso_asm.ADRP(10, start + 4 * len(words), address))
-        words.append(nso_asm.LDRX(10, 10, (address & 0xfff) // 8))
-
-    words.append(0x52800048)  # mov w8, #2, the original floor
-    keep_floor_if(0)  # EQ from the original tst: the floor is already off
-    words.append(0x7100053f)  # cmp w9, #1, the requested r_swapInterval
-    keep_floor_if(1)  # NE
-    for setting in (fixed_tic, adaptive_tick):
-        load_got(setting)
-        words.extend((0xb940314a, 0x7100015f))  # ldr w10, [x10, #0x30]; cmp w10, #0
-        keep_floor_if(0)
-    load_got(timing)
-    words.extend((nso_asm.LDRX(10, 10), 0x3940914a, 0x7100015f))  # clock pointer, adaptive flag at +0x24
-    keep_floor_if(0)
-    load_got(session)
-    words.extend((nso_asm.LDRX(10, 10), 0xf100015f))  # cmp x10, #0
-    keep_floor_if(0)
-    words.extend((nso_asm.LDRX(11, 10), nso_asm.LDRX(11, 11, 0x60 // 8)))
-    words.append(nso_asm.ADRP(12, start + 4 * len(words), getter))
-    words.extend((nso_asm.ADDI(12, 12, getter & 0xfff), nso_asm.CMPR(11, 12)))
-    keep_floor_if(1)  # only the verified getter uses this field and table
-    words.append(0xb940f14a)  # ldr w10, [x10, #0xf0], the session's raw state
-    words.append(0x7100015f | (ctx.found << 10))  # cmp w10, #live_play
-    keep_floor_if(1)
-    words.append(0x52800008)  # mov w8, #0: let the native one-refresh request through
-    done = start + 4 * len(words)
-    words.extend((0x7200029f, nso_asm.B(done + 4, site + 4)))  # restore tst w20, #1 and resume at csel
-    for index, condition in branches:
-        words[index] = nso_asm.BEQ(start + 4 * index, done) | condition
-    for word in words:
-        ctx.emit(word)
-    ctx.put(site, [nso_asm.B(site, start)], 'id Tech: honor one refresh only while the gameplay clock is adaptive')
-
-
 MATCH_STUBS = {'main': [
+    {'name': 'Unreal movie end marker timing',
+     'anchor': 'UE4 Switch movie::Decoder::AcquireOutputBufferIndex handler with shared video interval and EOS check',
+     'locate': _locate_unreal_movie_end_marker,
+     'stub': unreal_movie_end_marker,
+     'reviewed': [
+         {'site_off': 0x78, 'raw_off': 0x70, 'flags_sp': 0xc, 'scratch_reg': 9, 'site_word': 0x3954daa9},  # Travis Strikes Again 0.1 & 1.2.1
+     ]},
+    {'name': 'Saber visibility barrier',
+     'anchor': 'Saber visibility pass-6/0/2/3 dispatches and NVN command-buffer barrier GOT',
+     'locate': _locate_saber_visibility_barrier,
+     'stub': saber_visibility_barrier,
+     'others': ['direct', 'indirect', 'barrier'],
+     'reviewed': [
+         {'clear_off': 0x40c, 'pass0_off': 0x44c, 'test_off': 0x4b8, 'renderer_off': 0x638, 'barrier_off': 0x70},  # WWZ 1.0.8
+         {'clear_off': 0x40c, 'pass0_off': 0x44c, 'test_off': 0x4b8, 'renderer_off': 0xe68, 'barrier_off': 0x70},  # WWZ 1.0.0
+     ]},
     {'name': 'id Tech adaptive gameplay present interval',
-     'size': 0x224,
-     'fingerprints': ['ac7d0bf422079b7b8ce6631b4955f074c6ff285092042e388288ce626b3f8c08'],
-     'find': find_idtech_adaptive_present, 'stub': idtech_adaptive_present,
+     'anchor': 'id Tech 6 CVar GOTs (r_swapInterval, com_fixedTic, com_adaptiveTick) and idSessionLocal::GetState',
+     'locate': _locate_idtech_adaptive_present,
+     'stub': idtech_adaptive_present,
      'others': ['clock', 'session getter'],
-     'reviewed': [('DOOM (2016) 1.4.1', 0x1c06590)]},
+     'reviewed': [
+         {
+             'site_off': 0xf4, 'orig_word': 'e8031f32', 'tst_word': 0x7200029f,
+             'r_floor': 8, 'r_req': 9, 'r_flag': 20, 'scratch': (10, 11, 12),
+             'fixed_tic': 0x4882c78, 'adaptive_tick': 0x48817d8, 'session': 0x487c830, 'timing': 0x487cad0,
+             'cvar_val_off': 0x30, 'timing_flag_off': 0x24, 'vtable_off': 0x60, 'state_off': 0xf0, 'live_play': 20,
+         },  # DOOM (2016) 1.4.1
+     ]},
+    {'name': 'id Tech immediate adaptive tick scale',
+     'anchor': 'id Tech 6 com_adaptiveTickMaxHz microsecond immediate ticker and 0.96f fmadd literal',
+     'locate': _locate_idtech_immediate_tick_scale,
+     'stub': idtech_immediate_tick_scale,
+     'reviewed': [
+         {'site_off': 0x78, 'orig_word': '013d4ebd', 's_reg': 1},  # DOOM (2016) 1.4.1
+         {'site_off': 0xac, 'orig_word': '22194bbd', 's_reg': 2},  # DOOM (2016) 1.0
+     ]},
     {'name': 'gsys ModelResource command pool request rounded to backing pool size',
-     'size': 0xd6c,
-     'fingerprints': ['9dec09fa1d9b6807a6c4ea1e37e802c5bc5342a359f18543e31b9d8b909cee99'],
+     'anchor': 'gsys::ModelResource::create +0x203 align-4 command-pool alloc -> GPUMemBlockBase::allocImpl -> agl::GPUMemMgr::alloc',
+     'locate': _locate_gsys_model_cmd_pool,
      'stub': gsys_model_cmd_pool_round,
-     'others': {
-         'GPUMemBlockBase::allocImpl': {'size': 0x7c, 'fingerprints': ['2d46d09ee232269116e4c7052a7c1e6d8a7dcb74684caf7b9d17d6bd36a5586a']},
-         'GPUMemMgr::alloc': {'size': 0x2fc, 'fingerprints': ['fa7cdd275d4a39761ffee799722db81ede03e5cf5e76613cfaf1c2c0c8d2ad75']},
-     }},
+     'others': ['GPUMemBlockBase::allocImpl', 'GPUMemMgr::alloc'],
+     'reviewed': [
+         {'site_off': 0xc1c, 'src_reg': 8, 'adrp_off': 0x2c, 'ldr_off': 0x34, 'flags_off': 0x80, 'min_pool_off': 0x78},  # BotW 1.9.0
+     ]},
     {'name': 'KTGL compressed stream parallel inflate batching',
-     'size': 0x3b8,
-     'fingerprints': ['79a55be4347acec26cd30842488e21ede0edb52068d8f4cf06493df296c2c1dc'],
-     'stub': ktgl_batch_inflate_tasks},
+     'anchor': 'KTGL unbatched 16 KiB parallel compressed-stream inflate reader',
+     'locate': _locate_ktgl_batch_inflate_tasks,
+     'stub': ktgl_batch_inflate_tasks,
+     'reviewed': [
+         {'cap_off': 0x84, 'loop_off': 0x140, 'next_off': 0x2a0, 'r_chunks': 26, 'r_rem': 24, 'r_total': 23, 'r_done': 19, 'loop_word': '981a60f9'},  # Hyrule Warriors: Age of Imprisonment v0 / v196608
+     ]},
+    {'name': 'KIDS resource scheduler read-ahead heap reserve',
+     'anchor': 'KIDSResourceScheduler async read-ahead atomic limit check and heap->Allocate(vtable +0x30)',
+     'locate': _locate_ktgl_kids_read_ahead,
+     'stub': ktgl_kids_read_ahead_reserve,
+     'reviewed': [
+         {'call_off': 0x26c, 'alloc_reg': 8},  # Hyrule Warriors: Age of Calamity 1.4.1 (v458752)
+         {'call_off': 0x168, 'alloc_reg': 8},  # Atelier Yumia v0 / v327680
+         {'call_off': 0x164, 'alloc_reg': 8},  # DYNASTY WARRIORS: ORIGINS v0
+         {'call_off': 0x144, 'alloc_reg': 8},  # Wo Long: Fallen Dynasty Complete Edition v0
+     ]},
+    {'name': 'KTGL texture upload buffer OOM retry',
+     'anchor': 'KTGL NVN upload buffer allocation (size + 0x1c8, pool flags 0x22) and nn::os::SleepThread PLT',
+     'locate': _locate_ktgl_upload_buffer,
+     'others': ('SleepThread',),
+     'stub': ktgl_upload_buffer_retry,
+     'reviewed': [
+         {'call_off': 0x118, 'alloc_reg': 8},  # Hyrule Warriors: Age of Calamity 1.4.1 (v458752)
+         {'call_off': 0xac, 'alloc_reg': 8},   # Atelier Lydie & Suelle DX v0 / v196608
+         {'call_off': 0xb8, 'alloc_reg': 8},   # Atelier Yumia v0 / v327680
+         {'call_off': 0xbc, 'alloc_reg': 8},   # DYNASTY WARRIORS: ORIGINS v0
+         {'call_off': 0xc8, 'alloc_reg': 9},   # Wo Long: Fallen Dynasty Complete Edition v0
+     ]},
     {'name': 'HAL Basil BaseSystem initialization precedes Info setup',
-     'size': 224,
-     'fingerprints': ['aaf9960da3bd195612fbdff97c220b53274c9d02fbd997e51b686f27a5c5ce45'],
-     'stub': hal_basil_initialize_base_system_80,
-     'others': {
-         'execute and wait': {'size': 200, 'fingerprints': ['e8b8e3105dea93c52f04056b5225bff69087ab699767cb6b1e52a20572356408']},
-         'task runner': {'size': 312, 'fingerprints': ['73e310e7c4768c5fe396cd324cd76a1a3adf54804c9249b16e4a142b7958985a']},
-     }},
-    {'name': 'HAL Basil BaseSystem initialization precedes Info setup',
-     'size': 248,
-     'fingerprints': ['0904214804ff466cc9a0d9911656bb8888f89d08a9b5819b4709f696b8bdceca'],
-     'stub': hal_basil_initialize_base_system_88,
-     'others': {
-         'execute and wait': {'size': 208, 'fingerprints': ['436e2422d30d906519630af2c9f3da3e7019c30f23d692d5246b39d5f6217494']},
-         'task runner': {'size': 672, 'fingerprints': ['6d177ae833a2260661809aeee11c69454659857235deed9000bfc44a9ec33913']},
-     }},
+     'anchor': 'HAL Basil Parallel.Manager Add/ExecuteAndWait registration hashes, task runner, and UiSys.Master OnSetup',
+     'locate': _locate_hal_basil_init,
+     'stub': hal_basil_initialize_base_system,
+     'others': ['execute and wait', 'task runner', 'create master', 'ui onsetup'],
+     'scratch': 128,
+     'reviewed': [
+         {'args_offset': 0x80, 'add_prologue': 'ff0302d1', 'execute_prologue': 'f657bda9', 'runner_prologue': 'ff4307d1', 'onsetup_call_off': 0x98},  # Kirby and the Forgotten Land
+         {'args_offset': 0x88, 'add_prologue': 'ff0302d1', 'execute_prologue': 'fd7bbda9', 'runner_prologue': 'ff4307d1', 'onsetup_call_off': 0x98},  # Kirby's Dream Buffet / RTDLD
+     ]},
     {'name': 'Unity renderer cleanup after culling',
-     'size': 0x5c,
-     'fingerprints': ['ff15e164b3e4e6ec40eec4a116e572808624e0f4dab9c1c4f8fa96a2dfcc4125'],
+     'anchor': 'Unity 2019.3 SRP render-cameras wrapper, cleanup_frame cull-results array, and fence drain',
+     'locate': _locate_unity_renderer_cleanup,
      'stub': unity_wait_before_renderer_release,
-     'others': {
-         'render cameras': {'size': 0x168, 'fingerprints': ['060a0390990d451061d151c7c8a81c3ec8bf8dde5dc45190e61d584bf3f60a2c']},
-         'release renderers': {'size': 0x100, 'fingerprints': ['9b2118ad9c15b97b9ba78124d6e1448c81707a3d30c79ef4f9ffd7ffdf779c60']},
-         'cleanup frame': {'size': 0x194, 'fingerprints': ['3c3ba482be7d019822ea0fc69572989c991e359cceb76a6dd1fa821f3eaa4d45']},
-         'free cull results': {'size': 0x80, 'fingerprints': ['251ccc2a1ff8a3b2bc3959e6eb4741447ff944c5799ea7f3f70c9936c7d430eb']},
-         'destroy cull state': {'size': 0x2f4, 'fingerprints': ['88f284a83208e67dc6d47fda9d5c82046d63023435b41372814702eda5a6488e']},
-         'wait for culling': {'size': 0x148, 'fingerprints': ['494132dfe344420be44d328e041d028a4202361c79fb5e94d5dbccc41326896d']},
-     }},
+     'others': ['render cameras', 'release renderers', 'cleanup frame', 'free cull results', 'destroy cull state', 'wait for culling'],
+     'reviewed': [
+         {'render_call_off': 0x14, 'arr_off': 0x10138, 'cnt_off': 0x10148},  # Fitness Boxing 2 1.0.0 & 1.2.0 (2019.3.2f1), Cultist Simulator (2019.3.15f1)
+     ]},
     {'name': 'Anvil indirect culling count barrier',
-     'size': 0x184,
-     'fingerprints': ['fcb56ad3ad144d1872e7934bae9e844c402ff0c0bd318de2829bc5bf11cfca4c'],
+     'anchor': 'FillBatchInstanceBufferLayout clear binder and cull binder in Anvil culling pass',
+     'locate': _locate_anvil_indirect_count_barrier,
      'stub': anvil_indirect_count_barrier,
-     'others': {
-         'clear': {'size': 0xba0, 'fingerprints': ['0a537a1205bc70d5bd9701778ee0b03935d24db8434c40e7f8b6b94ae603c5f4']},
-         'cull': {'size': 0xdd8, 'fingerprints': ['58e0b10bebc2b59cfe1b78381ecb87aa306b8d34fdc3098d964181a2ed669ba7']},
-     }},
+     'others': ('clear', 'cull'),
+     'reviewed': [
+         {'clear_call': 0x4c, 'cull_call': 0x7c, 'ctx_reg': 19, 'cmd_off': 0x258, 'cbuf_off': 0x18, 'barrier': 0x8c53978},  # Immortals Fenyx Rising 1.3.4
+     ]},
     {'name': 'REDengine 3 luminance histogram clear barrier',
-     'size': 0xbc,
-     'fingerprints': ['2180401065dc03ef72323e0503097ece2383ccd168dea21ab0a6c351805b5fa6'],
+     'anchor': 'REDengine 3 4.04 ClearBuffer helper and nvnCommandBufferBarrier(0x21) tail-call wrapper',
+     'locate': _locate_redengine_histogram_clear_barrier_404,
      'stub': redengine_histogram_clear_barrier_404,
-     'others': {
-         'barrier': {'size': 0x28, 'fingerprints': ['5e351f6eddbbb4a8f79ce2033578d4321cbe59fe3e156f2132a456a27528fb7e']},
-     }},
+     'others': ('barrier',),
+     'reviewed': [
+         {'ret_off': 0xb8},  # The Witcher 3: Wild Hunt 4.04b (0100E67012924000 v262144)
+     ]},
     {'name': 'REDengine 3 luminance histogram clear barrier',
-     'size': 0xd42c,
-     'fingerprints': ['fa6f9beb157e4152707c57e81bc38ae38085a05b465fc36b1e2dea1176a8155a'],
-     'stub': redengine_histogram_clear_barrier_37},
+     'anchor': 'REDengine 3.x inlined histogram fill dispatch and post-fill nvnCommandBufferBarrier(0x21)',
+     'locate': _locate_redengine_histogram_clear_barrier_3x,
+     'stub': redengine_histogram_clear_barrier_37,
+     'reviewed': [
+         {'fill_off': 0x6f4, 'dev_off': 0x708, 'lookup_off': 0x798, 'barrier_off': 0x7c0,
+          'lookup': (0x5286e309, 0x72a00029, 0x52845e0a, 0xb8696909, 0x51000529, 0x9baa2128, 0x529e6c09, 0x72a00ec9, 0xf8696908)},
+     ]},
+    {'name': 'Snowdrop luminance histogram clear barrier',
+     'anchor': 'Gfx_Histogram::Compute histogram_compute_clear -> histogram_compute dispatch pair and NVN barrier GOT',
+     'locate': _locate_snowdrop_histogram_clear_barrier,
+     'stub': snowdrop_histogram_clear_barrier,
+     'reviewed': [
+         {'clear_call': 0x1a4, 'fill_call': 0x1f4, 'ctx_reg': 20, 'disp_reg': 8, 'fill_disp_reg': 8,
+          'cbuf_off': 0x2828, 'bar_got': 0x73b98ac},  # Mario + Rabbids Sparks of Hope 1.6.2225577 (v393216)
+         {'clear_call': 0x1a4, 'fill_call': 0x1f4, 'ctx_reg': 20, 'disp_reg': 8, 'fill_disp_reg': 8,
+          'cbuf_off': 0x2828, 'bar_got': 0x6af55e4},  # Mario + Rabbids Sparks of Hope 1.0.2011220 (v0)
+     ]},
 ]}

@@ -55,4 +55,4 @@ Played on an iPhone 16 Pro: the opening movie, the first town, dialogue, the fie
 
 ## Open
 
-- Re-verifying a `v131072` pack against the registered build row on current `main`, Mac gameplay, and recording `pso_manifest.tsv`.
+- Re-verifying a `v131072` pack against the registered build row on current `main`, and Mac gameplay.

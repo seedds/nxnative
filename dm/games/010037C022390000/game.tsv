@@ -1,0 +1,40 @@
+# Hitman: Absolution 1.4_107768 (Switch, update v131072), IO Interactive's Glacier 2 engine (Feral Interactive Switch port), FMOD, SDK 22.2.0, NVN 55.15.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	010037C022390000
+program_id	010037C022390000
+
+# ---- App ----
+name	Hitman: Absolution
+ipa	HitmanAbsolution.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v131072	1.4_107768	main=b4e146e7d1541f153265c1b43a28fe19	subsdk0=bc030a2c67ad37b2fb03b9c19bcdb2d6	subsdk1=b7cd844b92107128da2a86562b6131df	sdk=fed212d6e0963706f9f4b16ea5d65879
+package	v131072
+shader_versions	v131072
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie and subsdk1 is GLSLC.
+modules	main subsdk0 subsdk1 sdk
+romfs_marker	resources/nvn_shader_cache
+zip_store	.db:.pc_resourcelib:.png:.ttf:.webm:.metallib
+
+# ---- Memory ----
+# The NPDM declares 32 MiB of system resource (virtual address memory).
+# StandardAllocator (main+0xab9a70) reserves 6.23 GiB and SwitchFeralPOSIXVirtualMemory (main+0x2036af4) reserves 4.00 GiB + 64 KiB,
+# reaching alias +11.00 GiB in gameplay (1.53 GiB mapped). Mac uses 64 GiB and entitled iOS expands to 16 GiB automatically.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x2000000
+
+# ---- Graphics ----
+# The game calls nvnDeviceSetDepthMode with near = 0; offline pipeline bases use main0_z.
+depth_mode	zero
+
+# ---- Shader split ----
+shader_groups	/data/=data /resources/=resources
+shader_note	Hitman: Absolution shaders

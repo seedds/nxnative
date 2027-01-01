@@ -25,6 +25,7 @@ namespace Ryujinx.Graphics.Shader.Translation
         private uint _sbSlotWritten;
         private uint _sbSlotBounded;   // nxnative: TranslationFlags.MetalStorageBounds
         private int _textureQueryBinding = -1;
+        private int _ttuStateMemoryId = -1;
 
         private readonly Dictionary<int, int> _sbSlots;
         private readonly Dictionary<int, int> _sbSlotsReverse;
@@ -454,6 +455,8 @@ namespace Ryujinx.Graphics.Shader.Translation
         // nxnative: the shader's raw pointer sources (GlobalToStorage.FindPointerSite), by (storage buffer cb slot, cb word, byte offset of the pointer word); the value is the site number
         public readonly Dictionary<(int, int, int), int> PointerSites = new();
 
+        private readonly Dictionary<int, int> _slotTextureQueryBindings = new();
+
         public int GetTextureQueryBinding()
         {
             if (_textureQueryBinding < 0)
@@ -464,6 +467,43 @@ namespace Ryujinx.Graphics.Shader.Translation
             }
 
             return _textureQueryBinding;
+        }
+
+        // nxnative: per-slot descriptor metadata (DMSH_TEX_QUERY_WORDS) for an untyped static TXQ on c[2] slot (combined 0..31, image 32..39, separate 128..255)
+        public int GetSlotTextureQueryBinding(int slot)
+        {
+            if (!_slotTextureQueryBindings.TryGetValue(slot, out int bindingNumber))
+            {
+                SetBindingPair binding = _gpuAccessor.CreateStorageBufferBinding(0);
+                AddNewStorageBuffer(binding.SetIndex, binding.Binding, $"nvn_texq_{slot.ToString(CultureInfo.InvariantCulture)}");
+                bindingNumber = binding.Binding;
+                _slotTextureQueryBindings.Add(slot, bindingNumber);
+            }
+
+            return bindingNumber;
+        }
+
+        // nxnative: private state array for Ampere TTU inline RayQuery (48 u32 words: inputs, flags, candidate tracking, outputs).
+        public int GetTtuStateMemoryId()
+        {
+            if (_ttuStateMemoryId < 0)
+            {
+                _ttuStateMemoryId = Properties.AddLocalMemory(new MemoryDefinition("ttu_state", AggregateType.Array | AggregateType.U32, 48, zeroInit: true));
+            }
+
+            return _ttuStateMemoryId;
+        }
+
+        // nxnative: register an NVN2 stage acceleration structure binding (0..31) read from c[0][0x900 + 8*slot].
+        public void EnsureAccelerationStructureBinding(int slot)
+        {
+            if (slot < 0 || slot >= 32 || Properties.AccelerationStructures.ContainsKey(slot))
+            {
+                return;
+            }
+
+            SetBindingPair binding = _gpuAccessor.CreateAccelerationStructureBinding(slot);
+            Properties.AddOrUpdateAccelerationStructure(slot, binding, $"{_stagePrefix}_as_{slot.ToString(CultureInfo.InvariantCulture)}");
         }
 
         public bool TryGetStorageBufferBinding(int sbCbSlot, int sbCbOffset, bool write, out int binding)
@@ -1004,7 +1044,8 @@ namespace Ryujinx.Graphics.Shader.Translation
                     info.ArrayLength,
                     info.Separate,
                     meta.UsageFlags,
-                    bufferBias?.Invoke(meta) ?? -1));
+                    bufferBias?.Invoke(meta) ?? -1,
+                    accurateType: meta.AccurateType));
             }
 
             if (hasAnyArray && includeArrays)
@@ -1027,7 +1068,8 @@ namespace Ryujinx.Graphics.Shader.Translation
                         info.Separate,
                         meta.UsageFlags,
                         bufferBias?.Invoke(meta) ?? -1,   // nxnative: an array of buffer textures' first entry in the offset table
-                        c2SlotArray?.Invoke(meta) ?? false));
+                        c2SlotArray?.Invoke(meta) ?? false,
+                        meta.AccurateType));
                 }
             }
 

@@ -168,6 +168,7 @@ int main(void) {
     id<MTLTexture> base = [g_dev newTextureWithDescriptor:d];
     uint8_t bytes[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
     id<MTLBuffer> src = [g_dev newBufferWithBytes:bytes length:sizeof bytes options:MTLResourceStorageModeShared];
+    if (!base || !src) abort();
     mtl_sub_begin();
     res_add(src); res_add(base);   // Metal 4: both ends of a copy must be in the residency set
     id fill = blit();   // copies on the main command buffer go through the host wrapper (which carries its own barrier)
@@ -182,7 +183,7 @@ int main(void) {
     if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
     id<MTLTexture> view = [upgraded newTextureViewWithPixelFormat:MTLPixelFormatR32Uint];
     id<MTLBuffer> dst = [g_dev newBufferWithLength:sizeof bytes options:MTLResourceStorageModeShared];
-    if (!dst) abort();
+    if (!view || !dst) abort();
     res_add(dst);
     id read = blit();
     [read copyFromTexture:view sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(4, 1, 1)
@@ -191,6 +192,26 @@ int main(void) {
     mtl_sub_commit(); mtl_drain();
     failed += memcmp(dst.contents, bytes, sizeof bytes) != 0;
     failed += rt_view_class_change();
+    // img_fit_upgrade latches (pixelFormat, textureType) so subsequent textures of that pair are born with PixelFormatView.
+    {
+        tex_t u1 = {.magic = MAGIC('T', 'E', 'X', 0), .serial = 70020};
+        u1.d.width = 4; u1.d.height = 1; u1.d.depth = 1; u1.d.levels = 1; u1.d.target = NVN_TEXTURE_TARGET_2D; u1.d.format = NVN_FORMAT_RG32UI;
+        MTLTextureDescriptor *d1 = tex_desc(&u1, 0);
+        failed += (d1.usage & MTLTextureUsagePixelFormatView) != 0;
+        serial_put(u1.serial, [g_dev newTextureWithDescriptor:d1]);
+        mtl_reg_tex(1020, &u1, NULL);
+        mtl_sub_begin();
+        g_imfit_pend[0] = 1020; g_imfit_npend = 1;
+        img_fit_upgrade();
+        if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
+        mtl_sub_commit(); mtl_drain();
+        tex_t u2 = u1; u2.serial = 70021;
+        MTLTextureDescriptor *d2 = tex_desc(&u2, 0);
+        failed += (d2.usage & MTLTextureUsagePixelFormatView) == 0;
+        tex_t other = u1; other.serial = 70022; other.d.format = NVN_FORMAT_RGBA32UI;
+        MTLTextureDescriptor *d_other = tex_desc(&other, 0);
+        failed += (d_other.usage & MTLTextureUsagePixelFormatView) != 0;
+    }
     printf("pfv predicate failed=%d\n", failed);
     return failed != 0;
 }

@@ -204,11 +204,11 @@ int main(void) { @autoreleasepool {
         CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "the offset input submission completes");
         CHECK(alpha_flat(tex_mtl(&out4), b[3]), "offset input alpha clamps to all four content edges");
     }
-    // NetworkResize leaves the original builder size in the record; RGB follows the actual output texture (Star Fox's 1920x1080 network resized to 960x540).
+    // An out-of-bounds ow/oh (larger than the output texture) safely falls back to the texture's extent.
     c4.ow = 3072; c4.oh = 1728; c4.reset = 1;
     mtl_sub_begin(); dlss_eval(&c4);
-    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "the submission with the original builder size completes");
-    CHECK(alpha_flat(tex_mtl(&out4), b[3]), "alpha follows the scaler's output extent rather than the original builder size");
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "the submission with out-of-bounds ow/oh completes");
+    CHECK(alpha_flat(tex_mtl(&out4), b[3]), "alpha follows the scaler's output extent when ow/oh exceeds the output texture");
     tex_t col5 = texture(105, 640, 360, NVN_FORMAT_RGBA16F), dep5 = texture(106, 640, 360, NVN_FORMAT_DEPTH32F),
           mot5 = texture(107, 640, 360, NVN_FORMAT_RG16F);
     mtl_tex_init(&col5); mtl_tex_init(&dep5); mtl_tex_init(&mot5);
@@ -299,6 +299,117 @@ int main(void) { @autoreleasepool {
     free(dref); free(dnat);
     printf("dynamic-res split board (360x202 -> 960x540): native output-size motion vs input-size (L %.4f R %.4f)\n", dd_l, dd_r);
     CHECK(dd_l < 0.01f && dd_r < 0.01f, "output-size motion vectors match input-size vectors at dynamic resolution");
+    // Output subrectangle smaller than the backing output texture (Elden Ring handheld: 1024x576 content in 1920x1080 inputs → 1536x864 network in 1920x1080 output).
+    // Verify spatial mapping across the subrectangle, alpha preservation inside it, and untouched sentinel pixels outside it — for native macOS 27+, the pre-27 staged-output
+    // fallback (g_dlss_no_native_subout), and the bilinear fallback (no depth).
+    {
+        enum { TW = 960, TH = 540, IW = 512, IH = 288, OW = 768, OH = 432 };
+        tex_t scol = texture(800, TW, TH, NVN_FORMAT_RGBA16F), sdep = texture(801, TW, TH, NVN_FORMAT_DEPTH32F),
+              smot = texture(802, TW, TH, NVN_FORMAT_RG16F), sout = texture(803, TW, TH, NVN_FORMAT_RGBA16F);
+        mtl_tex_init(&scol); mtl_tex_init(&sdep); mtl_tex_init(&smot); mtl_tex_init(&sout);
+        __fp16 *gpx = malloc((size_t)TW * TH * 8);
+        for (unsigned y = 0; y < TH; y++) for (unsigned x = 0; x < TW; x++) {
+            __fp16 *q = gpx + 4 * ((size_t)y * TW + x);
+            if (x < IW && y < IH) { q[0] = (float)x / (float)IW; q[1] = (float)y / (float)IH; q[2] = 0.25f; q[3] = 0.5f; }
+            else { q[0] = 0.0f; q[1] = 0.0f; q[2] = 1.0f; q[3] = 1.0f; }
+        }
+        upload(tex_mtl(&scol), gpx, 8); free(gpx);
+        fill(tex_mtl(&sdep), MTLClearColorMake(0, 0, 0, 0), 1);
+        fill(tex_mtl(&smot), MTLClearColorMake(0, 0, 0, 0), 0);
+        const float sent[4] = {0.9f, 0.1f, 0.2f, 0.75f};
+        for (int mode = 0; mode < 3; mode++) {
+            // mode 0: native sub-output at (0,0); mode 1: pre-27 staged output at (64,32); mode 2: bilinear fallback at (0,0)
+            const int dx = mode == 1 ? 64 : 0, dy = mode == 1 ? 32 : 0;
+            fill(tex_mtl(&sout), MTLClearColorMake(sent[0], sent[1], sent[2], sent[3]), 0);
+            p_dlss sc_sub = {.tex = {&scol, mode == 2 ? NULL : &sdep, mode == 2 ? NULL : &smot, &sout, NULL},
+                             .net = (uint64_t)(30 + mode), .iw = IW, .ih = IH, .ow = OW, .oh = OH,
+                             .mv = {1, 1}, .pre_exposure = 1, .flags = DLSS_F_MV_LOWRES | DLSS_F_DEPTH_INVERTED, .reset = 1};
+            sc_sub.base[DLSS_OUTPUT][0] = dx; sc_sub.base[DLSS_OUTPUT][1] = dy;
+            if (mode == 1) g_dlss_no_native_subout = 1;
+            mtl_sub_begin(); dlss_eval(&sc_sub);
+            CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(),
+                  mode == 0 ? "native sub-output submission completes" : mode == 1 ? "staged sub-output submission completes" : "bilinear sub-output submission completes");
+            if (mode == 1) g_dlss_no_native_subout = 0;
+            float *outp = readback(tex_mtl(&sout));
+            // Check 3 interior points in the output subrectangle (25%, 50%, 75%) and 1 outside point (past right/bottom edge)
+            const unsigned mx = (unsigned)dx + OW / 2, my = (unsigned)dy + OH / 2;
+            const unsigned qx = (unsigned)dx + OW * 3 / 4, qy = (unsigned)dy + OH * 3 / 4;
+            const unsigned ox = (unsigned)dx + OW + 8, oy = (unsigned)dy + OH + 8;
+            const float *pm = outp + 4 * ((size_t)my * TW + mx);
+            const float *pq = outp + 4 * ((size_t)qy * TW + qx);
+            const float *po = outp + 4 * ((size_t)oy * TW + ox);
+            const int mid_ok = fabsf(pm[0] - 0.50f) < 0.03f && fabsf(pm[1] - 0.50f) < 0.03f && fabsf(pm[2] - 0.25f) < 0.03f && fabsf(pm[3] - 0.50f) < 0.01f;
+            const int q3_ok = fabsf(pq[0] - 0.75f) < 0.03f && fabsf(pq[1] - 0.75f) < 0.03f && fabsf(pq[2] - 0.25f) < 0.03f && fabsf(pq[3] - 0.50f) < 0.01f;
+            const int out_ok = fabsf(po[0] - sent[0]) < 0.01f && fabsf(po[1] - sent[1]) < 0.01f && fabsf(po[2] - sent[2]) < 0.01f && fabsf(po[3] - sent[3]) < 0.01f;
+            int top_ok = 1;
+            if (mode == 1) {
+                const float *pt = outp + 4 * ((size_t)10 * TW + 10);
+                top_ok = fabsf(pt[0] - sent[0]) < 0.01f && fabsf(pt[1] - sent[1]) < 0.01f && fabsf(pt[2] - sent[2]) < 0.01f && fabsf(pt[3] - sent[3]) < 0.01f;
+            }
+            if (!(mid_ok && q3_ok && out_ok && top_ok))
+                fprintf(stderr, "sub-output mode %d: mid=(%.3f,%.3f,%.3f,%.3f) q3=(%.3f,%.3f,%.3f,%.3f) outside=(%.3f,%.3f,%.3f,%.3f)\n",
+                        mode, pm[0], pm[1], pm[2], pm[3], pq[0], pq[1], pq[2], pq[3], po[0], po[1], po[2], po[3]);
+            CHECK(mid_ok && q3_ok, mode == 0 ? "native sub-output maps gradient and alpha across ow x oh" : mode == 1 ? "staged sub-output maps gradient and alpha across offset ow x oh" : "bilinear fallback maps gradient and alpha across ow x oh");
+            CHECK(out_ok && top_ok, mode == 0 ? "native sub-output leaves pixels outside ow x oh untouched" : mode == 1 ? "staged sub-output leaves pixels outside offset ow x oh untouched" : "bilinear fallback leaves pixels outside ow x oh untouched");
+            if (mode == 2) {
+                const unsigned ex = (unsigned)dx + OW - 1, ey = (unsigned)dy + OH - 1;
+                const float *pr = outp + 4 * ((size_t)my * TW + ex);
+                const float *pb = outp + 4 * ((size_t)ey * TW + mx);
+                const float *pc = outp + 4 * ((size_t)ey * TW + ex);
+                const int edge_ok = fabsf(pr[2] - 0.25f) < 0.01f && fabsf(pr[3] - 0.50f) < 0.01f &&
+                                    fabsf(pb[2] - 0.25f) < 0.01f && fabsf(pb[3] - 0.50f) < 0.01f &&
+                                    fabsf(pc[2] - 0.25f) < 0.01f && fabsf(pc[3] - 0.50f) < 0.01f;
+                if (!edge_ok)
+                    fprintf(stderr, "bilinear cropped edges: right=(%.3f,%.3f) bottom=(%.3f,%.3f) corner=(%.3f,%.3f)\n",
+                            pr[2], pr[3], pb[2], pb[3], pc[2], pc[3]);
+                CHECK(edge_ok, "bilinear fallback clamps right, bottom and corner samples to the input subrectangle");
+            }
+            if (mode == 1) {
+                const dlss_scaler *s31 = NULL;
+                for (int i = 0; i < DLSS_KEEP; i++) if (g_dlss[i].sc && g_dlss[i].net == 31) s31 = &g_dlss[i];
+                CHECK(s31 && s31->staged && s31->out_stage && s31->out_stage.width == OW && s31->out_stage.height == OH, "pre-27 fallback stages oversized inputs and ow x oh output");
+            }
+            free(outp);
+        }
+        // Offset input and output subrectangle in the bilinear fallback: verify all four edges and corners clamp to the input content without blending surrounding padding.
+        {
+            enum { SX = 17, SY = 9, DX = 64, DY = 32 };
+            __fp16 *opx = malloc((size_t)TW * TH * 8);
+            for (unsigned y = 0; y < TH; y++) for (unsigned x = 0; x < TW; x++) {
+                __fp16 *q = opx + 4 * ((size_t)y * TW + x);
+                if (x >= SX && x < SX + IW && y >= SY && y < SY + IH) {
+                    q[0] = (float)(x - SX) / (float)IW; q[1] = (float)(y - SY) / (float)IH; q[2] = 0.25f; q[3] = 0.5f;
+                } else {
+                    q[0] = 0.0f; q[1] = 0.0f; q[2] = 1.0f; q[3] = 1.0f;
+                }
+            }
+            upload(tex_mtl(&scol), opx, 8); free(opx);
+            fill(tex_mtl(&sout), MTLClearColorMake(sent[0], sent[1], sent[2], sent[3]), 0);
+            p_dlss sc_off = {.tex = {&scol, NULL, NULL, &sout, NULL}, .net = 33, .iw = IW, .ih = IH, .ow = OW, .oh = OH,
+                             .mv = {1, 1}, .pre_exposure = 1, .flags = DLSS_F_MV_LOWRES | DLSS_F_DEPTH_INVERTED, .reset = 1};
+            sc_off.base[DLSS_COLOR][0] = SX; sc_off.base[DLSS_COLOR][1] = SY;
+            sc_off.base[DLSS_OUTPUT][0] = DX; sc_off.base[DLSS_OUTPUT][1] = DY;
+            mtl_sub_begin(); dlss_eval(&sc_off);
+            CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "bilinear offset sub-output submission completes");
+            float *outp = readback(tex_mtl(&sout));
+            const unsigned xs[3] = {DX, DX + OW / 2, DX + OW - 1}, ys[3] = {DY, DY + OH / 2, DY + OH - 1};
+            int all_ok = 1;
+            for (int j = 0; j < 3 && all_ok; j++) for (int i = 0; i < 3; i++) {
+                const float *q = outp + 4 * ((size_t)ys[j] * TW + xs[i]);
+                if (!(fabsf(q[2] - 0.25f) < 0.01f && fabsf(q[3] - 0.50f) < 0.01f)) {
+                    fprintf(stderr, "bilinear offset sample (%u,%u): b=%.3f a=%.3f (expected 0.250, 0.500)\n", xs[i], ys[j], q[2], q[3]);
+                    all_ok = 0; break;
+                }
+            }
+            const float *pt = outp + 4 * ((size_t)10 * TW + 10);
+            const float *po = outp + 4 * ((size_t)(DY + OH + 8) * TW + (DX + OW + 8));
+            const int ext_ok = fabsf(pt[0] - sent[0]) < 0.01f && fabsf(pt[3] - sent[3]) < 0.01f &&
+                               fabsf(po[0] - sent[0]) < 0.01f && fabsf(po[3] - sent[3]) < 0.01f;
+            CHECK(all_ok, "bilinear fallback clamps all four edges and corners of an offset input");
+            CHECK(ext_ok, "bilinear fallback with offset output leaves surrounding pixels untouched");
+            free(outp);
+        }
+    }
     printf("t_dlss_mfx (encoding thread %s): %d checks, %d failed\n", rec_on() ? "on" : "off", checks, failed);
     return failed != 0;
 }}

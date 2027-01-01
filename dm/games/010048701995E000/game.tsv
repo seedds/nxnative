@@ -1,0 +1,28 @@
+# Luigi's Mansion 2 HD, 32-bit ARM, NVN
+title_id	010048701995E000
+program_id	010048701995E000
+arch	32
+name	Luigi's Mansion 2 HD
+ipa	LuigisMansion2HD.ipa
+app_category	public.app-category.action-games
+pad_layout	full
+
+build	v0	1.0.0	main=a71ec0b9ff4f54cb41a5de4cf7472d89	subsdk0=858b30ecef7cb7fb0336e40900df1f69	subsdk1=4377f17bc39385ddc4f8d4edad2eaaa5	sdk=3ba78c255c852d696bbc18c221eb9b31
+package	v0
+shader_versions	v0
+modules	main subsdk0 subsdk1 sdk
+romfs_marker	filemap.txt
+zip_store	.data:.metallib
+
+mem_reserve	0x100000000
+mem_alias	0x100000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# The game advances by elapsed time. See "Frame rate" in README.md.
+present_interval	display
+fps_target	60
+
+shader_groups	/=root
+shader_note	Luigi's Mansion 2 HD shaders

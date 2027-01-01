@@ -1,0 +1,38 @@
+# Disco Elysium - The Final Cut 1.0.13, Unity 2020.3.12f1 IL2CPP, FMOD, Nintendo SDK 11.4.9.
+
+# ---- Identity ----
+title_id	01006C5015E84000
+program_id	01006C5015E84000
+
+# ---- App ----
+name	Disco Elysium - The Final Cut
+ipa	DiscoElysiumTheFinalCut.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v851968	1.0.13	main=7c463c12553bab2d98dd6d579d60af07	subsdk0=cc5159d2f4b4d255a387f1411abb5807	sdk=5bb30f7980902b19b8babdc891061ef2
+package	v851968
+shader_versions	v851968
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	Data/AmplifyTexture/0d06445cc08e1d1a9a28ab04e56a8e48.vtc2_nx
+zip_store	.assets:.bundle:.dat:.json:.nro:.png:.resource:.ress:.vtc2_nx:.metallib
+
+# ---- Memory ----
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+# Cap StandardAllocator's virtual reservation at 2.25 GiB so Unity's own pools fit inside the 4.375 GiB unentitled iPhone alias region with headroom on both sides (StandardAllocator mapped 1.75 GiB in gameplay).
+stdalloc_cap	0x90000000
+
+# ---- Graphics ----
+depth_mode	zero
+shader_groups	/Data/=data /.nrr/=nrr /Plugins/=plugins
+shader_note	Disco Elysium - The Final Cut shaders
+
+# ---- Frame rate ----
+# Native Switch rate is 30 fps (vSyncCount 2, targetFrameRate 30). Unity's internal-call patch (unity_fps.py) unlocks 60 fps at normal 1x game speed.
+fps_target	60

@@ -34,8 +34,8 @@ The unsigned IPA builds with all 19,913 shaders, the RomFS image and the 13 add-
 
 - The shader split stalled on large audio entries while checking for zlib-compressed shader records. [Unreal inline shader scan stalls on large pak entries](../../../docs/reference/shaders.md#unreal-inline-shader-scan-stalls-on-large-pak-entries)
 - The pak reader skipped the trueSKY plugin's GLSLC outputs. [Standalone GLSLC outputs inside Unreal paks](../../../docs/reference/shaders.md#standalone-glslc-outputs-inside-unreal-paks)
+- trueSKY coarse cloud raytrace shaders `1ab0afe629408955` and `47617f333997d188` queried only Z on 3D separate texture slot 131 (`256×256×32`), fell back to a 1×1 2D dummy, and clipped upper clouds into 40×23 mosaic tiles (GitHub issue #4313). [A query-only texture slot with no other instruction gets a 2D binding](../../../docs/reference/shaders.md#a-query-only-texture-slot-with-no-other-instruction-gets-a-2d-binding)
 
 ## Open
 
 - Later missions and iPhone and iPad gameplay await verification.
-- Both frame-rate runs log a texture-type mismatch when Mission 1 loads. Shader `1ab0afe629408955_b` expects Metal texture type 2 at slot 131 and receives type 7. The cause and visual impact are unconfirmed.

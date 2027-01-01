@@ -12,6 +12,7 @@ enum { INPUT_MAX = 8, INPUT_CLOSED = DM_AUDIO_INPUT_CLOSED, INPUT_STOPPED = DM_A
 
 struct dm_audio_input_stream {
     int16_t *samples;
+    int muted;   // dm_audio_input_open_muted: starts and stops without capture, never fills
     uint32_t capacity, sample_mask;
     _Atomic uint32_t head, tail;
     _Atomic uint32_t gain_bits, user_gain_bits;
@@ -29,6 +30,7 @@ static _Atomic uint32_t input_writers;
 static _Atomic int input_ready;
 static pthread_mutex_t input_lock = PTHREAD_MUTEX_INITIALIZER;
 static unsigned input_started_count;
+static int input_suspended;
 
 // Resampler state belongs to the single AUHAL producer callback.
 static double input_rate, input_next_output;
@@ -100,9 +102,22 @@ void dm_audio_input_device_name(char out[DM_AUDIO_INPUT_NAME_SIZE]) {
     memcpy(out, DM_AUDIO_INPUT_DEVICE, sizeof DM_AUDIO_INPUT_DEVICE);
 }
 
-dm_audio_input_stream *dm_audio_input_open(int format, int channels, int rate, int capacity_frames) {
+static dm_audio_input_stream *input_open(int format, int channels, int rate, int capacity_frames, int muted) {
     if (format != DM_AUDIO_INPUT_PCM16 || channels != DM_AUDIO_INPUT_CHANNELS || rate != DM_AUDIO_INPUT_RATE ||
-        capacity_frames <= 0 || capacity_frames > INPUT_MAX_FRAMES || !dm_audio_input_available()) return NULL;
+        capacity_frames <= 0 || capacity_frames > INPUT_MAX_FRAMES || (!muted && !dm_audio_input_available())) return NULL;
+
+    if (muted) {
+        dm_audio_input_stream *s = calloc(1, sizeof *s);
+        if (!s) return NULL;
+        s->muted = 1;
+        s->capacity = (uint32_t)capacity_frames;
+        atomic_init(&s->head, 0); atomic_init(&s->tail, 0);
+        atomic_init(&s->gain_bits, float_bits(1.0f));
+        atomic_init(&s->user_gain_bits, float_bits(input_user_gain()));
+        atomic_init(&s->state, INPUT_STOPPED);
+        atomic_init(&s->notify, NULL);
+        return s;
+    }
 
     pthread_mutex_lock(&input_lock);
     int free_slot = -1;
@@ -134,6 +149,8 @@ dm_audio_input_stream *dm_audio_input_open(int format, int channels, int rate, i
     pthread_mutex_unlock(&input_lock);
     return s;
 }
+dm_audio_input_stream *dm_audio_input_open(int format, int channels, int rate, int capacity_frames) { return input_open(format, channels, rate, capacity_frames, 0); }
+dm_audio_input_stream *dm_audio_input_open_muted(int format, int channels, int rate, int capacity_frames) { return input_open(format, channels, rate, capacity_frames, 1); }
 
 static void input_close_capture_locked(void) {
     atomic_store_explicit(&input_ready, 0, memory_order_release);
@@ -158,22 +175,51 @@ void dm_audio_input_watch(void) { dm_audio_input_platform_listen(); }
 
 void dm_audio_input_route_changed(void) {
     pthread_mutex_lock(&input_lock);
-    if (input_started_count && dm_audio_input_platform_route_changed()) input_start_capture_locked();
+    if (!input_suspended && input_started_count && dm_audio_input_platform_route_changed()) input_start_capture_locked();
     pthread_mutex_unlock(&input_lock);
     const char *enabled = getenv("DM_MIC");
     if (enabled && !strcmp(enabled, "1")) dm_audio_input_device_changed();
 }
 
+void dm_audio_input_suspend(int on) {
+    int want = on ? 1 : 0;
+    pthread_mutex_lock(&input_lock);
+    if (input_suspended != want) {
+        input_suspended = want;
+        if (want) input_close_capture_locked();
+        else if (input_started_count) input_start_capture_locked();
+    } else if (!want && input_started_count && (!atomic_load_explicit(&input_ready, memory_order_acquire) || dm_audio_input_platform_failed())) {
+        input_start_capture_locked();
+    }
+    pthread_mutex_unlock(&input_lock);
+}
+
+void dm_audio_input_reset(void) {
+    pthread_mutex_lock(&input_lock);
+    if (!input_suspended && input_started_count) input_start_capture_locked();
+    else input_close_capture_locked();
+    pthread_mutex_unlock(&input_lock);
+}
+
 static void input_stop_locked(dm_audio_input_stream *s) {
     if (atomic_load_explicit(&s->state, memory_order_relaxed) != INPUT_STARTED) return;
     atomic_store_explicit(&s->state, INPUT_STOPPED, memory_order_release);
-    if (!--input_started_count) input_close_capture_locked();
+    if (s->muted) return;
+    if (!--input_started_count) {
+        input_close_capture_locked();
+        dm_audio_input_platform_session_release();
+    }
 }
 
 void dm_audio_input_close(dm_audio_input_stream *s) {
     if (!s) return;
     pthread_mutex_lock(&input_lock);
     input_stop_locked(s);
+    if (s->muted) {
+        pthread_mutex_unlock(&input_lock);
+        free(s);
+        return;
+    }
     for (int i = 0; i < INPUT_MAX; i++) {
         if (atomic_load_explicit(&input_streams[i], memory_order_relaxed) == s) {
             atomic_store_explicit(&input_streams[i], NULL, memory_order_seq_cst);
@@ -192,14 +238,23 @@ void dm_audio_input_close(dm_audio_input_stream *s) {
 int dm_audio_input_start(dm_audio_input_stream *s) {
     if (!s) return -1;
     pthread_mutex_lock(&input_lock);
+    if (s->muted) {
+        atomic_store_explicit(&s->state, INPUT_STARTED, memory_order_release);
+        pthread_mutex_unlock(&input_lock);
+        return 0;
+    }
     int was_started = atomic_load_explicit(&s->state, memory_order_relaxed) == INPUT_STARTED;
     if (!was_started) atomic_store_explicit(&s->state, INPUT_STARTED, memory_order_release);
     int result = 0;
-    if (!atomic_load_explicit(&input_ready, memory_order_acquire) || dm_audio_input_platform_failed())
+    if (!input_suspended && (!atomic_load_explicit(&input_ready, memory_order_acquire) || dm_audio_input_platform_failed()))
         result = input_start_capture_locked();
     if (!was_started) {
-        if (result) atomic_store_explicit(&s->state, INPUT_STOPPED, memory_order_release);
-        else input_started_count++;
+        if (result) {
+            atomic_store_explicit(&s->state, INPUT_STOPPED, memory_order_release);
+            if (!input_started_count) dm_audio_input_platform_session_release();
+        } else {
+            input_started_count++;
+        }
     }
     pthread_mutex_unlock(&input_lock);
     return result;
@@ -221,7 +276,7 @@ void dm_audio_input_purge(dm_audio_input_stream *s) {
 int dm_audio_input_state(const dm_audio_input_stream *s) {
     if (!s) return INPUT_CLOSED;
     int state = atomic_load_explicit(&s->state, memory_order_acquire);
-    if (state == INPUT_STARTED && (!atomic_load_explicit(&input_ready, memory_order_acquire) || dm_audio_input_platform_failed())) return INPUT_STOPPED;
+    if (state == INPUT_STARTED && !s->muted && (!atomic_load_explicit(&input_ready, memory_order_acquire) || dm_audio_input_platform_failed())) return INPUT_STOPPED;
     return state;
 }
 
@@ -256,7 +311,7 @@ static void input_report_if_due(dm_audio_input_stream *s) {
 }
 
 int dm_audio_input_filled(const dm_audio_input_stream *s) {
-    if (!s || dm_audio_input_state(s) != INPUT_STARTED) return 0;
+    if (!s || s->muted || dm_audio_input_state(s) != INPUT_STARTED) return 0;
     uint32_t tail = atomic_load_explicit(&s->tail, memory_order_acquire);
     uint32_t head = atomic_load_explicit(&s->head, memory_order_acquire);
     uint32_t n = tail - head;
@@ -274,7 +329,7 @@ int dm_audio_input_read(dm_audio_input_stream *s, void *dst, int frames) {
     if (!s || !dst || frames <= 0) return 0;
     if (frames > (int)s->capacity) frames = (int)s->capacity;
     memset(dst, 0, (size_t)frames * sizeof(int16_t));
-    if (dm_audio_input_state(s) != INPUT_STARTED) return 0;
+    if (s->muted || dm_audio_input_state(s) != INPUT_STARTED) return 0;
     uint32_t head = atomic_load_explicit(&s->head, memory_order_relaxed);
     uint32_t tail = atomic_load_explicit(&s->tail, memory_order_acquire);
     uint32_t available = tail - head;
@@ -306,7 +361,7 @@ void dm_audio_input_set_gain(dm_audio_input_stream *s, float gain) {
 }
 
 void dm_audio_input_set_notify(dm_audio_input_stream *s, dm_audio_input_notify_fn fn, void *ctx) {
-    if (!s) return;
+    if (!s || s->muted) return;
     if (atomic_load_explicit(&s->notify, memory_order_relaxed)) {
         atomic_store_explicit(&s->notify, NULL, memory_order_seq_cst);
         while (atomic_load_explicit(&input_writers, memory_order_seq_cst)) sched_yield();

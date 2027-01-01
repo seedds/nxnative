@@ -1,0 +1,34 @@
+# Hyper Light Drifter - Special Edition 1.3.1, GameMaker, Nintendo SDK 4.5.0, OpenGL ES.
+
+# ---- Identity ----
+title_id	01003B200B372000
+program_id	01003B200B372000
+
+# ---- App ----
+name	Hyper Light Drifter - Special Edition
+ipa	HyperLightDrifterSpecialEdition.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v262144	1.3.1	main=410ff5167bf6389285c54673dd775ec9	subsdk1=73f98f5f7a34d4c520bda7c1a19cd9bd	sdk=d95547528dcd684e2813ec83d338a472
+package	v262144
+shader_versions	v262144
+
+# ---- Files ----
+# The host supplies EGL and OpenGL ES. subsdk1 supplies NintendoSDK_movie.
+modules	main subsdk1 sdk
+romfs_marker	game.win
+zip_store	.mp4:.ogg:.png:.win:.metallib
+
+# ---- Memory ----
+# The 3.14 GiB startup heap fits the 3.25 GiB heap region.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# The NPDM declares no system resource.
+sys_resource	0x0
+
+# ---- Shaders ----
+shader_groups	/=romfs
+shader_note	GameMaker GLSL from game.win and the startup capture

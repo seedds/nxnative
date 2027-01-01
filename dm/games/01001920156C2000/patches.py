@@ -2,20 +2,59 @@
 # The host does not promise that feature level. Preserve the other predicates.
 # The game uses triangle tessellation, which the Vulkan layer executes, while the
 # core tessellation feature also promises paths beyond the checked route.
-CUTS = {'98e40ed2f1636e1012850145fda41100': [
-    (0x14acc0, '28200035', '1f2003d5', 'DXVK feature check: geometryShader'),
-    (0x14acd0, 'a81f0035', '1f2003d5', 'DXVK feature check: tessellationShader'),
-    (0x14ad00, '281e0035', '1f2003d5', 'DXVK feature check: logicOp'),
-    (0x14ae10, 'a8150035', '1f2003d5', 'DXVK feature check: vertexPipelineStoresAndAtomics'),
-    (0x14ae80, '28120035', '1f2003d5', 'DXVK feature check: shaderStorageImageWriteWithoutFormat'),
-    (0x14aee0, '280f0035', '1f2003d5', 'DXVK feature check: shaderCullDistance'),
-    (0x14afd0, 'a8070035', '1f2003d5', 'DXVK feature check: variableMultisampleRate'),
-    (0x14aff0, 'a8060035', '1f2003d5', 'DXVK feature check: shaderDrawParameters'),
-    (0x14b0b0, 'a8000035', '1f2003d5', 'DXVK feature check: transformFeedback'),
+import struct
+from nso_match import MatchError, _signed
+
+_unsupported_dxvk_features = (
+    (0x20, 'geometryShader'),
+    (0x24, 'tessellationShader'),
+    (0x30, 'logicOp'),
+    (0x74, 'vertexPipelineStoresAndAtomics'),
+    (0x90, 'shaderStorageImageWriteWithoutFormat'),
+    (0xa8, 'shaderCullDistance'),
+    (0xe4, 'variableMultisampleRate'),
+    (0x100, 'shaderDrawParameters'),
+    (0x1e0, 'transformFeedback'),
+)
+
+
+def _locate_dxvk_feature_predicates(module):
+    img = module.image
+    want = {off: name for off, name in _unsupported_dxvk_features}
+    hits = []
+    for start, end in module.functions.items():
+        if end - start < 0x300:
+            continue
+        by_off = {}
+        fail_targets = set()
+        for p in range(start, end - 16, 4):
+            w0, w1, w2, w3 = struct.unpack_from('<4I', img, p)
+            if ((w0 & 0xffc003ff) == 0xb9400008
+                    and w1 == 0x35000068
+                    and (w2 & 0xffc003ff) == 0xb9400028
+                    and (w3 & 0xff00001f) == 0x35000008):
+                tgt = p + 12 + _signed((w3 >> 5) & 0x7ffff, 19) * 4
+                if start <= tgt < end:
+                    fail_targets.add(tgt)
+                    off = ((w2 >> 10) & 0xfff) * 4
+                    by_off.setdefault(off, []).append((p + 12, w3))
+        if len(by_off) >= 50 and len(fail_targets) == 1 and 0x14 in by_off and 0x18 in by_off:
+            if all(len(by_off.get(off, ())) == 1 for off in want):
+                hits.append((start, [(by_off[off][0][0] - start, by_off[off][0][1].to_bytes(4, 'little').hex(), '1f2003d5',
+                                      f'DXVK feature check: {want[off]}') for off, _ in _unsupported_dxvk_features]))
+    if len(hits) != 1:
+        raise MatchError(f'expected 1 DXVK feature predicate table, found {len(hits)}')
+    return hits[0]
+
+
+MATCH_CUTS = {'main': [
+    {'name': 'DXVK D3D11 feature-level predicates', 'locate': _locate_dxvk_feature_predicates},
 ]}
 
 BINDING = [
-    {'what': 'DXVK D3D11 feature-level predicates', 'now': 'build', 'goal': 'engine',
-     'purpose': 'runtime', 'checked': 'disassembled the DXVK 1.9.1 feature checker and compared its requested and reported features for 1.5.8',
-     'why': 'DXVK requests whole feature levels, including features absent from the Metal backend and unused on the checked route; the fixed branches apply only to this main build'},
+    {'what': 'DXVK D3D11 feature-level predicates', 'now': 'game', 'goal': 'engine',
+     'purpose': 'runtime',
+     'blocked': 'only Trails from Zero 1.5.8 verified so far (1.0.2 predates this DXVK checker); moving to engine_patches.py requires checking another DXVK title',
+     'checked': 'disassembled the DXVK 1.9.1 feature checker and compared its requested and reported features for 1.5.8; 1.5.8 structural match and rewrite parity verified offline',
+     'why': 'DXVK requests whole feature levels, including features absent from the Metal backend and unused on the checked route; structural matching skips unsupported predicates without hardcoding main offsets'},
 ]

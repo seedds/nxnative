@@ -15,7 +15,5 @@ mem_alias	0x10000000
 mem_stack	0x10000000
 app_pool	0xCD500000
 sys_resource	0x0
-tex_flush_upload	on
-tex_dirty_upload	on
 shader_groups	/sysdat.cpk/=sysdat
 shader_note	Persona 3 Portable shaders

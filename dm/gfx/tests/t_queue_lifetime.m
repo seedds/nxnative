@@ -8,14 +8,7 @@
 #undef g_ft
 #define P(name) ((NVNT_##name)nvn_lookup(#name))
 void *front_metal_layer(void) { return NULL; }
-static int staged_call;
-module_t *module_of(const void *p) {
-    static module_t main = {.name = "main"};
-    if (!staged_call) return NULL;
-    main.base = (uint8_t *)((uintptr_t)p - DM_GAME_TEX_COPY_STAGING_PC);
-    snprintf(main.build_id, sizeof main.build_id, "%s", DM_GAME_TEX_COPY_STAGING_BUILD);
-    return &main;
-}
+module_t *module_of(const void *p) { (void)p; return NULL; }
 module_t *g_mod; int g_nmod;
 void svc_thread_dump(void) {}
 uint64_t now_ns(void) { return bp_now(); }
@@ -151,6 +144,58 @@ int main(void) { @autoreleasepool {
     submit(1, record(&target, &stable_green, 0, 1, 0), &sync); finish(&sync); CHECK(pixels(0, 0, 255, 0), "another queue binds and draws green after job A retires");
     submit(0, record(&target, NULL, 0, 1, 0), &sync); finish(&sync); CHECK(pixels(0, 255, 0, 0), "job B draws with its queue's red program without another bind");
 
+    puts("CASE cross-queue coalescing preserves bound program and target across retired jobs");
+    {
+        NVNsync sync_ab, sync_bc, sync_done;
+        P(nvnSyncInitialize)(&sync_ab, &device); P(nvnSyncInitialize)(&sync_bc, &device); P(nvnSyncInitialize)(&sync_done, &device);
+        memset(memory + OUTPUT, 0x5a, BYTES * 2);
+        park();
+        P(nvnCommandBufferBeginRecording)(&command);
+        P(nvnCommandBufferWaitEvent)(&command, &event, NVN_EVENT_WAIT_MODE_EQUAL, 1);
+        const NVNtexture *ca[] = {&target}; const float vp[] = {0, 0, W, H}, blue[] = {0, 0, 1, 1};
+        P(nvnCommandBufferSetRenderTargets)(&command, 1, ca, NULL, NULL, NULL);
+        P(nvnCommandBufferSetViewports)(&command, 0, 1, vp); P(nvnCommandBufferSetScissor)(&command, 0, 0, W, H);
+        P(nvnCommandBufferClearColor)(&command, 0, blue, 15);
+        P(nvnCommandBufferBindProgram)(&command, &stable_red, 3);
+        P(nvnCommandBufferDrawArrays)(&command, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+        P(nvnCommandBufferFenceSync)(&command, &sync_ab, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
+        NVNcommandHandle h_a = P(nvnCommandBufferEndRecording)(&command);
+
+        P(nvnCommandBufferBeginRecording)(&command);
+        P(nvnCommandBufferWaitSync)(&command, &sync_ab);
+        const NVNtexture *cb[] = {&replacement};
+        P(nvnCommandBufferSetRenderTargets)(&command, 1, cb, NULL, NULL, NULL);
+        P(nvnCommandBufferSetViewports)(&command, 0, 1, vp); P(nvnCommandBufferSetScissor)(&command, 0, 0, W, H);
+        P(nvnCommandBufferClearColor)(&command, 0, blue, 15);
+        P(nvnCommandBufferBindProgram)(&command, &stable_green, 3);
+        P(nvnCommandBufferDrawArrays)(&command, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+        P(nvnCommandBufferCopyTextureToBuffer)(&command, &replacement, NULL, &region, output + BYTES, 0);
+        P(nvnCommandBufferFenceSync)(&command, &sync_bc, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
+        NVNcommandHandle h_b = P(nvnCommandBufferEndRecording)(&command);
+
+        P(nvnCommandBufferBeginRecording)(&command);
+        P(nvnCommandBufferWaitSync)(&command, &sync_bc);
+        P(nvnCommandBufferDrawArrays)(&command, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+        P(nvnCommandBufferCopyTextureToBuffer)(&command, &target, NULL, &region, output, 0);
+        NVNcommandHandle h_c = P(nvnCommandBufferEndRecording)(&command);
+
+        P(nvnQueueSubmitCommands)(&queues[0], 1, &h_a);
+        P(nvnQueueSubmitCommands)(&queues[1], 1, &h_b);
+        P(nvnQueueSubmitCommands)(&queues[0], 1, &h_c);
+        P(nvnQueueFenceSync)(&queues[0], &sync_done, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
+        release();
+        finish(&sync_done);
+        CHECK(pixels(0, 255, 0, 0) && pixels(BYTES, 0, 255, 0), "cross-queue coalesced fence/sync handoffs preserve both queues' bindings");
+        // Verify queues[0]'s preserved program and target also survive after all coalesced jobs are freed.
+        memset(memory + OUTPUT, 0x5a, BYTES);
+        P(nvnCommandBufferBeginRecording)(&command);
+        P(nvnCommandBufferDrawArrays)(&command, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+        P(nvnCommandBufferCopyTextureToBuffer)(&command, &target, NULL, &region, output, 0);
+        submit(0, P(nvnCommandBufferEndRecording)(&command), &sync); finish(&sync);
+        CHECK(pixels(0, 255, 0, 0), "queue 0 still draws with its preserved red program after coalesced jobs retire");
+        P(nvnSyncFinalize)(&sync_ab); P(nvnSyncFinalize)(&sync_bc);
+    }
+
     puts("CASE submitted texture object reused behind an event");
     submit(0, record(&replacement, NULL, 0, 0, BYTES), &sync); finish(&sync); CHECK(pixels(BYTES, 0, 0, 255), "replacement texture backing starts blue");
     park(); submit(0, record(&target, &stable_red, 1, 1, 0), &sync);
@@ -162,30 +207,16 @@ int main(void) { @autoreleasepool {
     submit(0, P(nvnCommandBufferEndRecording)(&command), &sync); finish(&sync);
     CHECK(pixels(BYTES, 0, 0, 255), "queued draw did not write the replacement texture's backing");
 
-    if (DM_GAME_TEX_COPY_STAGING_PC) {
-        puts("CASE staging source reused before the command is submitted");
-        const size_t source = EVENT + 0x1000;
-        for (size_t i = 0; i < BYTES; i += 4) memcpy(memory + source + i, (uint8_t[]){255, 0, 0, 255}, 4);
-        P(nvnCommandBufferBeginRecording)(&command);
-        staged_call = 1;
-        P(nvnCommandBufferCopyBufferToTexture)(&command, (uintptr_t)(memory + source), &target, NULL, &region, 0);
-        staged_call = 0;
-        P(nvnCommandBufferCopyTextureToBuffer)(&command, &target, NULL, &region, output, 0);
-        NVNcommandHandle staged = P(nvnCommandBufferEndRecording)(&command);
-        memset(memory + source, 0, BYTES);
-        submit(0, staged, &sync); finish(&sync);
-        CHECK(pixels(0, 255, 0, 0), "staged upload uses record-time bytes after the resource thread reuses them");
-        submit(0, staged, &sync); finish(&sync);
-        CHECK(pixels(0, 255, 0, 0), "staged upload survives resubmitting the same handle");
-
-        P(nvnCommandBufferBeginRecording)(&command);
-        P(nvnCommandBufferCopyBufferToTexture)(&command, (uintptr_t)(memory + source), &target, NULL, &region, 0);
-        P(nvnCommandBufferCopyTextureToBuffer)(&command, &target, NULL, &region, output, 0);
-        NVNcommandHandle ordinary = P(nvnCommandBufferEndRecording)(&command);
-        for (size_t i = 0; i < BYTES; i += 4) memcpy(memory + source + i, (uint8_t[]){0, 0, 255, 255}, 4);
-        submit(0, ordinary, &sync); finish(&sync);
-        CHECK(pixels(0, 0, 0, 255), "an ordinary upload still reads the live buffer in command order");
-    }
+    puts("CASE buffer-to-texture upload overwritten before submit reads live bytes");
+    const size_t source = EVENT + 0x1000;
+    for (size_t i = 0; i < BYTES; i += 4) memcpy(memory + source + i, (uint8_t[]){255, 0, 0, 255}, 4);
+    P(nvnCommandBufferBeginRecording)(&command);
+    P(nvnCommandBufferCopyBufferToTexture)(&command, (uintptr_t)(memory + source), &target, NULL, &region, 0);
+    P(nvnCommandBufferCopyTextureToBuffer)(&command, &target, NULL, &region, output, 0);
+    NVNcommandHandle ordinary = P(nvnCommandBufferEndRecording)(&command);
+    for (size_t i = 0; i < BYTES; i += 4) memcpy(memory + source + i, (uint8_t[]){0, 0, 255, 255}, 4);
+    submit(0, ordinary, &sync); finish(&sync);
+    CHECK(pixels(0, 0, 0, 255), "an ordinary upload still reads the live buffer in command order");
 
     P(nvnQueueFinish)(&queues[0]); P(nvnQueueFinish)(&queues[1]);
     P(nvnProgramFinalize)(&reused); P(nvnProgramFinalize)(&stable_red); P(nvnProgramFinalize)(&stable_green);

@@ -5,8 +5,8 @@ name	DOOM
 ipa	Doom.ipa
 app_category	public.app-category.games
 
-# One refresh during adaptive gameplay. Give the engine room to track short and long frames.
-game_args	+set r_swapInterval 1 +set com_adaptiveTickMaxHz 90 +set com_adaptiveTickMinHz 15
+# One refresh during adaptive gameplay. Use the microsecond immediate ticker so game time tracks wall time.
+game_args	+set r_swapInterval 1 +set com_adaptiveTickMaxHz 90 +set com_adaptiveTickMinHz 15 +set com_adaptiveTickImmediateMode 1
 
 build	v327680	1.4.1	main=c638a0730217792b1ceaecf0d635f410	sdk=e29be8ad6778527aa248310d0c71a8a5
 package	v327680

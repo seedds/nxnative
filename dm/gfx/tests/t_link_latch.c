@@ -58,6 +58,13 @@ int main(void) {
     CHECK(NEAR(nvn_link_tick_period(60, 0, 144, 1), T60), "VRR non-multiple screen without virtual ticks keeps 1/rate");
     CHECK(nvn_link_tick_period(0, 0, 60, 0) == 0, "zero rate returns 0");
 
+    // Slow-screen decoupling predicate (nvn_screen_too_slow, nvn_period_hz)
+    CHECK(!nvn_screen_too_slow(60, 0) && !nvn_screen_too_slow(60, 60) && !nvn_screen_too_slow(60, 120), "unknown, 60 Hz, and 120 Hz screens are not too slow for 60 fps");
+    CHECK(!nvn_screen_too_slow(60, 48) && !nvn_screen_too_slow(60, 50), "48 Hz and 50 Hz screens keep 1:1 display-link pacing");
+    CHECK(nvn_screen_too_slow(60, 30) && nvn_screen_too_slow(60, 24), "30 Hz and 24 Hz screens are too slow for 60 fps");
+    CHECK(!nvn_screen_too_slow(30, 30) && !nvn_screen_too_slow(30, 24), "30 fps games keep 1:1 pacing on 30 Hz and 24 Hz screens");
+    CHECK(nvn_period_hz(1.0 / 60) == 60 && nvn_period_hz(16666666 / 1e9) == 60 && nvn_period_hz(33333333 / 1e9) == 30 && nvn_period_hz(0) == 0, "nvn_period_hz rounds ns periods cleanly");
+
     printf("t_link_latch: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 }

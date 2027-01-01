@@ -10,7 +10,7 @@ Do this before touching the host. Every item answers "what will break, and how m
 - program ID;
 - SDK version and components, the Unity version;
 - engine / API markers (NVN, Vulkan, EGL, IL2CPP, sead / agl, Wwise, CRIWARE, …);
-- RomFS folders, header magics and extensions;
+- RomFS folders, header magics and extensions, and the largest files whose header it does not know (size, name, first 16 bytes): a container with no reader yet is likely one of them. The build error `the shader split found no shaders in main or the RomFS` lists the first five non-media groups;
 - the `insn_census.py` counts per module;
 - `nso_syms.py` imports vs. host hooks;
 - a short list of what that means for a port;
@@ -44,7 +44,7 @@ The tables below are what to check by hand afterwards.
 
 - `dm/tools/insn_census.py <module.nso> [--sites tsv]` counts every site the rewriter must handle: `svc`, `mrs/msr tpidr*`, `x18` use, exclusive windows (`ldxr`/`stxr`), timers (`cntpct`, `cntfrq`), cache maintenance, and system registers.
 - Run `python3 dm/tools/patch_nso.py <nso> <out dir> <name>` and check that its counts match the census. New system registers appear with new SDKs: SDK 16 reads `CTR_EL0` (macOS traps it), now rewritten to a constant.
-- Mario's SVC set was a subset of D2R's. A new SVC needs a case in `hle_svc.c` / `hle_thread.c`; the default case logs `SVC %#x … (placeholder returns success)` once and returns success, which is wrong for anything that returns data.
+- Mario's SVC set was a subset of D2R's. A new SVC needs a case in `hle_svc.c` / `hle_thread.c`; the default case logs `[RED] SVC %#x … (placeholder returns success)` once and returns success, which is wrong for anything that returns data.
 
 ## NVN surface
 

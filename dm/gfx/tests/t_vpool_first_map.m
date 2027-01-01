@@ -111,6 +111,20 @@ int main(void) { @autoreleasepool {
     CHECK("sampler ID 4095 an empty slot, not red", s_oob == nil && g_stat_samp_oob == 1);
     CHECK("unregistered sampler ID 300 inside the pool red", s_in == nil && g_red_once[12] == 1 && g_stat_samp_oob == 1);
 
+    // Full-capacity pools (GOD EATER 3: 1048576 textures, 4096 samplers) still bind the all-ones sentinel 0xFFFFFFFF
+    // (tid 0xFFFFF, sid 0xFFF) to unused slots without registering them: treat unregistered all-ones IDs as empty, not red.
+    mtl_set_tex_pool_n(1 << 20);
+    mtl_set_samp_pool_n(4096);
+    os_unfair_lock_lock(&g_rmu);
+    void *t_sent = tex_by_id_ref(0xfffff);
+    int red10_after_sent = g_red_once[10];
+    void *t_in = tex_by_id_ref(300);
+    id<MTLSamplerState> s_sent = samp_by_id(4095);
+    os_unfair_lock_unlock(&g_rmu);
+    CHECK("all-ones texture ID 1048575 in full pool empty, not red", t_sent == NULL && g_stat_tex_oob == 1 && red10_after_sent == 0);
+    CHECK("unregistered texture ID 300 in full pool red", t_in == NULL && g_red_once[10] == 1);
+    CHECK("all-ones sampler ID 4095 in full pool empty, not red", s_sent == nil && g_stat_samp_oob == 2 && g_red_once[12] == 1);
+
     h_nvnTextureFinalize(&tx);
     h_nvnMemoryPoolFinalize((NVNmemoryPool *)&vd); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&vc);
     h_nvnMemoryPoolFinalize((NVNmemoryPool *)&vb); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&va);

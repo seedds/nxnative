@@ -125,4 +125,51 @@ final class BuildQueueTests: XCTestCase {
         XCTAssertTrue(queue.enqueue(r1))
         XCTAssertFalse(queue.enqueue(r2))
     }
+
+    func testBuilderQueueDistinguishesProgramIndex() {
+        var queue = BuildQueue()
+        var autoCfg = BuildJobConfig()
+        autoCfg.inputPath = "/Volumes/One/Edition.nup"
+        var p0Cfg = autoCfg
+        p0Cfg.program = 0
+        var p1Cfg = autoCfg
+        p1Cfg.program = 1
+
+        XCTAssertTrue(queue.enqueue(.fromBuilder(autoCfg)))
+        XCTAssertTrue(queue.enqueue(.fromBuilder(p0Cfg)))
+        XCTAssertTrue(queue.enqueue(.fromBuilder(p1Cfg)))
+        XCTAssertFalse(queue.enqueue(.fromBuilder(p0Cfg)))
+        XCTAssertEqual(queue.pending.count, 3)
+    }
+
+    func testRunningAppGuardCoversRebuildExplicitBuilderAndLateDetectedOutput() {
+        let running: Set<String> = ["/Volumes/Two/Apps/Star Fox.app"]
+
+        // 1. In-place Rebuild job matches before start.
+        let r = rebuild("Star Fox")
+        XCTAssertEqual(r.targetAppPath, "/Volumes/Two/Apps/Star Fox.app")
+        XCTAssertEqual(r.targetsRunningApp(runningPaths: running), "/Volumes/Two/Apps/Star Fox.app")
+
+        // 2. Builder job with explicit .app output (even with trailing slash / whitespace / relative segments) matches before start.
+        let explicitBuilder = builder("/Volumes/One/Star Fox.nup", out: " /Volumes/Two/Apps/sub/../Star Fox.app/ ")
+        XCTAssertEqual(explicitBuilder.targetAppPath, "/Volumes/Two/Apps/Star Fox.app")
+        XCTAssertEqual(explicitBuilder.targetsRunningApp(runningPaths: running), "/Volumes/Two/Apps/Star Fox.app")
+
+        // 3. Builder job with directory or blank output has no upfront targetAppPath, but matches once `.game` reports `outPath`.
+        let implicitBuilder = builder("/Volumes/One/Star Fox.nup", out: "/Volumes/Two/Apps")
+        XCTAssertNil(implicitBuilder.targetAppPath)
+        XCTAssertNil(implicitBuilder.targetsRunningApp(runningPaths: running))
+        XCTAssertEqual(
+            implicitBuilder.targetsRunningApp(runningPaths: running, detectedOutPath: "/Volumes/Two/Apps/Star Fox.app"),
+            "/Volumes/Two/Apps/Star Fox.app"
+        )
+        XCTAssertNil(
+            implicitBuilder.targetsRunningApp(runningPaths: running, detectedOutPath: "/Volumes/Two/Apps/Other.app")
+        )
+
+        // 4. iOS builds never conflict with running macOS apps.
+        let iosBuild = builder("/Volumes/One/Star Fox.nup", out: "/Volumes/Two/Apps/Star Fox.app", platform: .ios)
+        XCTAssertNil(iosBuild.targetAppPath)
+        XCTAssertNil(iosBuild.targetsRunningApp(runningPaths: running, detectedOutPath: "/Volumes/Two/Apps/Star Fox.app"))
+    }
 }

@@ -1,0 +1,32 @@
+# Timespinner 1.0.2, FNA on .NET NativeAOT, SDL GPU over Vulkan, Nintendo SDK 19.3.3.
+
+# ---- Identity ----
+title_id	0100DD300CF3A000
+program_id	0100DD300CF3A000
+
+# ---- App ----
+name	Timespinner
+ipa	Timespinner.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v131072	1.0.2	main=08790f50dc7f9d9e17602ae4e5134828	sdk=a65883c2863f42f93e0f43f2d7aba0e8
+package	v131072
+shader_versions	v131072
+
+# ---- Files ----
+# The host answers Vulkan calls. The Switch Vulkan and OpenGL modules stay unloaded.
+modules	main sdk
+romfs_marker	Content/Audio/BGM.xwb
+zip_store	.dat:.png:.xwb:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resources. The game reserves address regions through the SDK.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+# Fit the game's 40 GiB malloc and 20 GiB GC requests inside the 4.375 GiB compact alias region.
+stdalloc_cap	0xa0000000
+game_env	DOTNET_GCRegionRange=60000000

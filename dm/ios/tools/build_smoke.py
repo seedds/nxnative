@@ -23,6 +23,7 @@ import game
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', required=True, type=Path, help='new scratch directory for inputs and build products')
+    parser.add_argument('-j', '--jobs', type=int, default=os.cpu_count() or 3, help='parallel build jobs for xcodebuild')
     args = parser.parse_args()
     profile = game.load(os.environ.get('GAME') or os.environ.get('DM_GAME'))
     root = args.output.resolve()
@@ -55,7 +56,7 @@ def main():
     env = dict(os.environ, GAME=profile.id, DM_GAME=profile.id,
                DM_BUNDLE_ID='org.nxnative.ci', DM_DISPLAY_NAME='CI build fixture',
                DM_APP_VERSION='1.0', DM_APP_CATEGORY=profile.get('app_category'),
-               DM_TEAM_ID='', DM_SCHEME_NAME='DmIOS', DM_APPICON='',
+               DM_TEAM_ID='', DM_SCHEME_NAME='DmIOS',
                DM_SHOW_FPS='NO', DM_LANG='en-US')
 
     def run(*command, capture=False):
@@ -83,7 +84,7 @@ def main():
         shaders, f'b-{chain}', '', derived, chain_h)
     run('xcodebuild', '-project', project / 'DmIOS.xcodeproj', '-scheme', 'DmIOS',
         '-configuration', 'Release', '-destination', 'generic/platform=iOS',
-        '-derivedDataPath', derived, '-jobs', '3',
+        '-derivedDataPath', derived, '-jobs', str(max(1, args.jobs)),
         'CODE_SIGNING_ALLOWED=NO', 'CODE_SIGNING_REQUIRED=NO', 'CODE_SIGN_IDENTITY=',
         f'DM_XCODE_OUTPUT_ROOT={derived}', f'SYMROOT={derived}/Build/Products',
         f'OBJROOT={derived}/Build/Intermediates.noindex', 'build')

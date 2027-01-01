@@ -93,6 +93,14 @@ static void offset_case(unsigned offset) {
     if (!(offset%alignment)) CHECK((g_tbs_copies + g_tb2_copy)==copies,"aligned public BUFFER path performs no snapshot copies");
     P(nvnTextureFinalize)(&texture);
 }
+// NvShader owns its reflection arrays. Set up each reader without changing the saved buffer reader's bindings.
+static void reader_bindings(NvShader *shader, int rows) {
+    shader->rf.nb = 3; shader->rf.tbias_n = 4; shader->rf.tg[0] = shader->rf.tg[1] = shader->rf.tg[2] = 1;
+    shader->rf.b[0] = (nvn_rbind){.kind = rows ? NVN_RB_TEX : NVN_RB_TBUF, .reg = 0, .aid = 0,
+        .dtt = rows ? MTLTextureType2D : MTLTextureTypeTextureBuffer, .dpf = NVN_DPF_UINT, .tbx = 1, .f1d = rows};
+    shader->rf.b[1] = (nvn_rbind){.kind = NVN_RB_SBUFP, .reg = 0, .aid = 1, .rw = 1};
+    shader->rf.b[2] = (nvn_rbind){.kind = NVN_RB_TBIAS, .aid = 2, .n = 4};
+}
 static void row_case(id<MTLLibrary> library) {
     NvProg *compiled = (NvProg *)serial_get(((prog_t *)&program)->serial);
     NvShader *saved = compiled->sh[5], *shader = [NvShader new]; shader->stage = 5;
@@ -100,7 +108,7 @@ static void row_case(id<MTLLibrary> library) {
     shader->fn = [library newFunctionWithName:@"sample_rows"];
     require(shader->fn != nil, "row shader exists");
     shader->ae = [shader->fn newArgumentEncoderWithBufferIndex:0]; shader->arg_len = shader->ae.encodedLength;
-    shader->rf = saved->rf; shader->rf.b[0].kind = NVN_RB_TEX; shader->rf.b[0].dtt = MTLTextureType2D; shader->rf.b[0].f1d = 1;
+    reader_bindings(shader, 1);
     strcpy(shader->key, "feed00000000caff"); compiled->sh[5] = shader;
     uint64_t copies = g_tb2_copy;
     offset_case(4);
@@ -109,7 +117,7 @@ static void row_case(id<MTLLibrary> library) {
     edge->fn = [library newFunctionWithName:@"sample_rows_edge"];
     require(edge->fn != nil, "row-boundary shader exists");
     edge->ae = [edge->fn newArgumentEncoderWithBufferIndex:0]; edge->arg_len = edge->ae.encodedLength;
-    edge->rf = shader->rf; strcpy(edge->key, "feed00000000caf0"); compiled->sh[5] = edge;
+    reader_bindings(edge, 1); strcpy(edge->key, "feed00000000caf0"); compiled->sh[5] = edge;
     NVNtexture texture; texture_init_n(&texture, &pool, 0x80004, 16384 + COUNT);
     P(nvnCommandBufferBeginRecording)(&command);
     for (int v = 0; v < 2; v++) {
@@ -122,6 +130,38 @@ static void row_case(id<MTLLibrary> library) {
         CHECK(good, "live row addressing carries the offset across the 16384-texel boundary");
     }
     P(nvnTextureFinalize)(&texture);
+    // A tightly sized pool whose last 2D row overhangs the pool buffer (nvn_rows_alias): intra-submission GPU writes into the pool must be visible through the aliased row view
+    {   size_t page = (size_t)getpagesize(), tail_len = (0x14000 + page - 1) & ~(page - 1);
+        uint8_t *tail_mem = mmap(NULL, tail_len, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        require(tail_mem != MAP_FAILED, "overhanging row pool storage allocates");
+        NVNmemoryPool tail_pool; NVNmemoryPoolBuilder tpb = {0};
+        P(nvnMemoryPoolBuilderSetDefaults)(&tpb); P(nvnMemoryPoolBuilderSetDevice)(&tpb, &device);
+        P(nvnMemoryPoolBuilderSetStorage)(&tpb, tail_mem, tail_len);
+        P(nvnMemoryPoolBuilderSetFlags)(&tpb, 0x24);
+        require(P(nvnMemoryPoolInitialize)(&tail_pool, &tpb), "overhanging row pool initializes");
+        NVNbufferAddress tail_base = P(nvnMemoryPoolGetBufferAddress)(&tail_pool);
+        texture_init_n(&texture, &tail_pool, 0, (unsigned)(tail_len / 4));
+        memset(memory + OUTPUT, 0xcd, COUNT * 8);
+        P(nvnMemoryPoolFlushMappedRange)(&pool, OUTPUT, COUNT * 8);
+        P(nvnCommandBufferBeginRecording)(&command);
+        for (int v = 0; v < 2; v++) {
+            P(nvnCommandBufferCopyBufferToBuffer)(&command, base + (v ? SECOND : FIRST), tail_base + 4 * 16380, COUNT * 4, 0);
+            bind_reader(v * COUNT * 4);
+        }
+        gated_submit(P(nvnCommandBufferEndRecording)(&command));
+        CHECK(atomic_load(&g_rows_alias_n) > 0, "overhanging last row created a live row-alias buffer");
+        for (int v = 0; v < 2; v++) {
+            int good = 1; for (int i = 0; i < COUNT; i++) good &= ((uint32_t *)(memory + OUTPUT))[v * COUNT + i] == literal(v, i);
+            CHECK(good, v ? "aliased last row sees later intra-submission GPU writes" : "aliased last row reads initial intra-submission GPU writes");
+        }
+        P(nvnTextureFinalize)(&texture); P(nvnMemoryPoolFinalize)(&tail_pool);
+        P(nvnCommandBufferBeginRecording)(&command);
+        P(nvnCommandBufferCopyBufferToBuffer)(&command, base + FIRST, base + OUTPUT, 4, 0);
+        gated_submit(P(nvnCommandBufferEndRecording)(&command));
+        defer_drain_wait(); res_commit();
+        CHECK(atomic_load(&g_rows_alias_n) == 0, "finalizing overhanging row pool releases its alias buffer");
+        munmap(tail_mem, tail_len);
+    }
     compiled->sh[5] = shader;
     NVNmemoryPool private_pool; NVNmemoryPoolBuilder pb = {0};
     P(nvnMemoryPoolBuilderSetDefaults)(&pb); P(nvnMemoryPoolBuilderSetDevice)(&pb, &device);
@@ -336,10 +376,7 @@ int main(void) { @autoreleasepool {
     NvShader *shader=[NvShader new]; shader->stage=5; shader->fn=[library newFunctionWithName:@"sample_buffer"];
     shader->ae=[shader->fn newArgumentEncoderWithBufferIndex:0]; shader->arg_len=shader->ae.encodedLength;
     require(shader->fn&&shader->ae,"real shader reflection encoder exists"); strcpy(shader->key,"feed00000000cafe");
-    shader->rf.nb=3; shader->rf.tbias_n=4; shader->rf.tg[0]=shader->rf.tg[1]=shader->rf.tg[2]=1;
-    shader->rf.b[0]=(nvn_rbind){.kind=NVN_RB_TBUF,.reg=0,.aid=0,.dtt=MTLTextureTypeTextureBuffer,.dpf=NVN_DPF_UINT,.tbx=1};
-    shader->rf.b[2]=(nvn_rbind){.kind=NVN_RB_TBIAS,.aid=2,.n=4};
-    shader->rf.b[1]=(nvn_rbind){.kind=NVN_RB_SBUFP,.reg=0,.aid=1,.rw=1};
+    reader_bindings(shader, 0);
     NvProg *compiled=[NvProg new]; compiled->sh[5]=shader;
     prog_t *p=(prog_t *)&program; p->serial=nvn_new_serial(); serial_put(p->serial,compiled);
     const unsigned offsets[]={4,8,12,16};

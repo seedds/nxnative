@@ -23,7 +23,7 @@ from unittest.mock import patch
 TOOLS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOLS))
 from nso_asm import ADRP, ADDI, B, NOP
-from nso_match import Image, MatchError, resolve, validate
+from nso_match import Image, MatchError, locator_searches, resolve, validate
 
 MOV = 0xaa1703e0  # mov x0, x23
 ADD = 0x914012e0  # add x0, x23, #0x4000
@@ -100,6 +100,14 @@ class Matching(unittest.TestCase):
     def setUp(self):
         self.original = image({0x100: caller(0x100, 0x500), 0x500: [0xd2800020, RET]})
         self.rule = Image(self.original, 0x2000).recipe(0x108, 'e00317aa', 'e0124091', 'heap')
+
+    def test_locator_searches(self):
+        module = SimpleNamespace(image=b'\xff' + bytes(23), text_end=20, functions={12: 20, 4: 8})
+        fn_of, scan_words = locator_searches(module)
+        # The first byte match is unaligned. Aligned matches overlap, including one in the unwind gap.
+        self.assertEqual(scan_words((0, 0)), [4, 8, 12])
+        self.assertEqual([fn_of(pc) for pc in (0, 4, 8, 12, 16, 20)],
+                         [None, (4, 8), None, (12, 20), (12, 20), None])
 
     def test_relocated_function_callee_and_data_addresses(self):
         new = image({0x800: caller(0x800, 0x1200, 0x2980), 0x1200: [0xd2800020, RET]})
@@ -473,7 +481,7 @@ class Matching(unittest.TestCase):
         rule, = totk.MATCH_FRAME_STEP['main']
         base = imported(rule['calls'])
 
-        def build(fade_base=24, fade_dst=10, *, r1=19, r2=22, extra_view=(), step_touch_24=False, fade_branch_mid=False, drop_r2=False, v100_anchor=False):
+        def build(fade_base=24, fade_dst=10, *, r1=19, r2=22, extra_view=(), step_touch_24=False, fade_branch_mid=False, drop_r2=False, v100_anchor=False, fade_copy=None, fade_copy_swap_cmp=False):
             step_at, read1_at, read2_at, fade_at, swap_at, view_at = 0x300, 0x100, 0x500, 0x700, 0x900, 0xb00
             setter_at, iv_at = 0xd00, 0xd40
             # step: sub sp,#0x60; stp x29,x30,[sp,#0x20]; stp x20,x19,[sp,#0x50]; add x29,sp,#0x20; ldrb w9,[x0,#0x58]; mov x19,x1; mov x20,x0; ldr x8,[x1,#0x118]; ...
@@ -513,17 +521,23 @@ class Matching(unittest.TestCase):
                 0xbd402906, 0x1e2608a5, 0x1e260884, B(view_at + 40, view_at),
                 *extra_view, RET,
             ]
-            img = image({read1_at: read1_w, step_at: step_w, read2_at: read2_w, fade_at: fade_w, swap_at: swap_w, view_at: view_w, setter_at: setter_w, iv_at: iv_w})
+            functions = {read1_at: read1_w, step_at: step_w, read2_at: read2_w, fade_at: fade_w, swap_at: swap_w, view_at: view_w, setter_at: setter_w, iv_at: iv_w}
+            if fade_copy is not None:   # 1.5.0: a second copy of the fade in its caller (x25/s9), after adrp x10; add x10,x10,#fade_copy; cmp x8,x10 (or cmp x10,x8)
+                cmp_w = 0xeb08015f if fade_copy_swap_cmp else 0xeb0a011f
+                functions[0xe00] = [0x9000000a, 0x9100014a | fade_copy << 10, cmp_w, 0xbc5e0321, 0x1e202008, 0x1f080409, 0x79402b28, 0x121c6d08, 0x79002b28, 0xbc1e0329, NOP, RET]
+            img = image(functions)
             img[0x2000:0x3000] = base[0x2000:0x3000]; img[0x1800:0x1810] = base[0x1800:0x1810]
             struct.pack_into('<i', img, 0x24, 0x2100 - 0x20)
             return img
 
-        for label, fade_base, fade_dst, want_words in (
-            ('1.4.3', 24, 10, (0x785fa308, 0x785f8308, 0x1f08040a)),
-            ('1.4.2', 25, 9,  (0x785fa328, 0x785f8328, 0x1f080409)),
+        for label, fade_base, fade_dst, fade_copy, swap_cmp, want_words in (
+            ('1.4.3', 24, 10, None, False, (0x785fa308, 0x785f8308, 0x1e21280a, 0x1f08040a)),
+            ('1.4.2', 25, 9, None, False, (0x785fa328, 0x785f8328, 0x1e212809, 0x1f080409)),
+            ('1.5.0', 24, 10, 0x700, False, (0x785fa308, 0x785f8308, 0x1e21280a, 0x1f08040a, 0x785fa328, 0x785f8328, 0x1e212809, 0x1f080409)),
+            ('1.5.0-cmp-swapped', 24, 10, 0x700, True, (0x785fa308, 0x785f8308, 0x1e21280a, 0x1f08040a, 0x785fa328, 0x785f8328, 0x1e212809, 0x1f080409)),
         ):
             with self.subTest(build=label):
-                img = build(fade_base, fade_dst)
+                img = build(fade_base, fade_dst, fade_copy=fade_copy, fade_copy_swap_cmp=swap_cmp)
                 messages = []
                 got = locate_stub(img, 0x2000, [rule], messages.append)
                 assert got is not None, messages
@@ -537,19 +551,436 @@ class Matching(unittest.TestCase):
                 ctx = SimpleNamespace(here=_here, emit=_emit, site=_site, put=_put, state=0x20000, render_scale=0, step_max=0,
                                       base=start, others=others, found=found, capabilities=set())
                 totk.stub(ctx)
-                self.assertEqual(len(puts), 9)
+                self.assertEqual(others['menu fade'], 0x700)
+                self.assertEqual(len(puts), 10 if fade_copy else 9)
+                self.assertEqual(0xe10 in puts, bool(fade_copy))
                 self.assertEqual(ctx.render_scale, 1)
+                self.assertNotIn(0x1e2e1008, emitted)   # fade stub must not clobber callee-saved s8
                 for w in want_words: self.assertIn(w, emitted)
 
         for bad_img, why in (
             (build(drop_r2=True), 'second fps-reader'),
             (build(fade_branch_mid=True), 'D-pad menu fade'),
+            (build(fade_copy=0x704), 'inlined copies'),   # a second fade that is not a copy of the first
             (build(extra_view=[0x1e2e1010]), 'v7/v16'),
             (build(step_touch_24=True), 'timing +0x24'),
             (build(v100_anchor=True), 'step-call + fps-reader'),
         ):
             messages = []
             self.assertIsNone(locate_stub(bad_img, 0x2000, [rule], messages.append))
+            self.assertIn(why, messages[0])
+
+    def test_totk_screen_pick_finalization(self):
+        # Tears of the Kingdom's structural screen-pick finalization stub matches both default and reallocated registers and fails closed on broken assumptions.
+        from nso_asm import ADRP, ADDI, BL, BLR, LDRX, MOVX, STRX
+        from nso_match import locate_stubs
+        spec = importlib.util.spec_from_file_location('totk_patches', TOOLS.parent / 'games/0100F2C0115B6000/patches.py'); assert spec and spec.loader
+        totk = importlib.util.module_from_spec(spec); spec.loader.exec_module(totk)
+        rule, = totk.MATCH_STUBS['main']
+        spec2 = importlib.util.spec_from_file_location('totk_sw2_patches', TOOLS.parent / 'games/0400F2C0115B6001/patches.py'); assert spec2 and spec2.loader
+        totk_sw2 = importlib.util.module_from_spec(spec2); spec2.loader.exec_module(totk_sw2)
+        self.assertEqual(totk_sw2.MATCH_STUBS['main'], [rule])
+        self.assertFalse(hasattr(totk_sw2, 'MATCH_FRAME_STEP'))
+
+        def build(*, mc_m=9, mc_f=8, mu_m=8, mu_f=9, im_m=8, im_f=9, im_r=21, im_use_got=True,
+                  spr_s=21, reg_r=8, reg_c=1, gmc_s=0, gmc_d=8, gmc_mgr=20, gmc_use_got=True,
+                  ren_off=0x128, spm_off=0xb00, fw_h=19, fw_w=20,
+                  view_stride=0x158, spu_view_stride=None, mutex_off=0x28, vcnt_off=8, views_off=0x10,
+                  list_off=0x120, head_off=0x128, noff_off=0x134, slot_cap_off=0x24,
+                  rbbuf_off=0x98, ub_off=0x80, stride_off=0xc0, align_vt_off=0x28, tbl_off=0x10, field0_off=4,
+                  spr_add_ub=False, spr_cse_align=False,
+                  mu_global=0x3820, mc_branch_bhs=False, drop_mu=False, drop_im=False,
+                  drop_spr=False, bad_spr_layout=False, drop_spr_tbl=False, bad_spr_tbl_base=False,
+                  drop_spr_deref=False, drop_spr_f0=False, bad_spr_add=False, bad_spr_tbnz=False,
+                  bad_spr_align_vcall=False, bad_spr_stride_math=False, bad_spr_stride_src=False, bad_spr_ub=False,
+                  drop_reg=False, bad_reg_cap=False, reg_late_mov=False, reg_branch_mov=False,
+                  reg_merge_mov=False, reg_xzr_sp=False, reg_post_clobber=False, reg_saved_callee=False,
+                  reg_ind_br_merge=False, spr_late_mov=False, bad_spu_layout=False, bad_spu_clobber=False,
+                  bad_spm_off=False, bad_gmc_skip=False, bad_gmc_prefix=False, bad_gmc_mgr=False,
+                  drop_fw=False, dup_mc=False, mc_split=None):
+            mc_at, mu_at, gmc_at, im_at, spr_at = 0x100, 0x300, 0x500, 0x700, 0x900
+            reg_at, spu_at, spm_upd_at, ren_upd_at, fw_at = 0xa80, 0xb80, 0xd00, 0xe00, 0xe80
+            lock_at, unlock_at = 0xf00, 0xf20
+            mc_global, im_got, mgr_global, mgr_got = 0x3820, 0x2800, 0x3880, 0x2880
+            if spu_view_stride is None: spu_view_stride = view_stride
+
+            def make_mc(at):
+                a, b_reg, c_reg = 11, 10, 12
+                loop = [
+                    0xf8408400 | (b_reg << 5) | a,                       # ldr xA, [xB], #8
+                    0xf9400000 | (a << 5) | a,                           # ldr xA, [xA]
+                    0xb9401800 | (a << 5) | a,                           # ldr wA, [xA, #0x18]
+                    0x6b00001f | (a << 16) | (mc_m << 5),                # cmp wM, wA
+                    0x1a808000 | (a << 16) | (mc_m << 5) | mc_m,         # csel wM, wM, wA, hi
+                    0xf1002000 | (c_reg << 5) | c_reg,                   # subs xC, xC, #8
+                    0x54ffff41,                                          # b.ne -24
+                ]
+                if mc_split: loop[-1:] = [mc_split, 0x17fffff9, 0x2a1f03e0 | mc_m]   # 1.5.0: b.eq out; b -28; mov wM, wzr
+                adrp_pc = at + len(loop) * 4
+                return loop + [
+                    ADRP(mc_f, adrp_pc, mc_global),
+                    ADDI(mc_f, mc_f, mc_global & 0xfff),
+                    LDRX(mc_f, mc_f, 0),
+                    0xb9400c00 | (mc_f << 5) | mc_f,                     # ldr wF, [xF, #0xc]
+                    0x6b00001f | (mc_f << 16) | (mc_m << 5),             # cmp wM, wF  (+44)
+                    0x54000062,                                          # b.hs +12 -> wait_bb (+48 -> +60)
+                    0x52800020,                                          # mov w0, #1 (+52)
+                    RET,                                                 # ret (+56)
+                    0x2a1f03e0,                                          # wait_bb: mov w0, wzr (+60)
+                    B(at + 64, at + 48) if mc_branch_bhs else RET,
+                ]
+
+            def make_mu(at):
+                if drop_mu: return [NOP, RET]
+                a, b_reg, c_reg = 11, 10, 12
+                loop = [
+                    0xf8408400 | (b_reg << 5) | a,
+                    0xf9400000 | (a << 5) | a,
+                    0xb9401800 | (a << 5) | a,
+                    0x6b00001f | (a << 16) | (mu_m << 5),
+                    0x1a808000 | (a << 16) | (mu_m << 5) | mu_m,
+                    0xf1002000 | (c_reg << 5) | c_reg,
+                    0x54ffff41,
+                    B(at + 28, at + 36),
+                    0x2a1f03e0 | mu_m,
+                ]
+                adrp_pc = at + len(loop) * 4
+                return loop + [
+                    ADRP(mu_f, adrp_pc, mu_global),
+                    ADDI(mu_f, mu_f, mu_global & 0xfff),
+                    LDRX(mu_f, mu_f, 0),
+                    0xb9400c00 | (mu_f << 5) | mu_f,
+                    0x6b00001f | (mu_f << 16) | (mu_m << 5),
+                    0x1a9f27e0,                                          # cset w0, lo
+                    RET,
+                ]
+
+            def make_im(at):
+                if drop_im: return [NOP, RET]
+                return [
+                    ADRP(im_f, at, im_got if im_use_got else mc_global),
+                    NOP,
+                    LDRX(im_f, im_f, (im_got & 0xfff) // 8) if im_use_got else ADDI(im_f, im_f, mc_global & 0xfff),
+                    LDRX(im_f, im_f, 0),
+                    0xb9400c00 | (im_f << 5) | im_f,
+                    0x6b00001f | (im_f << 16) | (im_m << 5),
+                    0x1a9f27e0 | im_r,                                   # cset wR, lo
+                    RET,
+                ]
+
+            def make_spr(at):
+                if drop_spr: return [NOP, RET]
+                a_reg, c_reg = 8, 22
+                ub_reg = spr_s
+                rb_reg, view_reg, st_reg = 19, 20, 25
+                ins = [
+                    0xb9400000 | ((vcnt_off // 4) << 10) | (0 << 5) | 8,               # ldr w8, [x0, #vcnt_off]
+                    LDRX(10, 12 if spr_late_mov else 0, (0x48 if spr_late_mov else views_off) // 8),  # ldr x10, [xSp, #views_off]
+                    *( [MOVX(12, 0)] if spr_late_mov else [] ),                        # late mov x12, x0 after views load
+                    0x52800000 | (view_stride << 5) | 9,                               # mov w9, #view_stride
+                    0x9b200000 | (9 << 16) | (10 << 10) | (8 << 5) | view_reg,         # smaddl xView, w8, w9, x10
+                ]
+                if bad_spr_ub:
+                    ins += [MOVX(ub_reg, 10), NOP]
+                elif spr_add_ub:
+                    ins += [ADDI(ub_reg, view_reg, ub_off), NOP]
+                else:
+                    ins += [
+                        MOVX(ub_reg, view_reg),
+                        0xf8400c00 | ((ub_off & 0x1ff) << 12) | (ub_reg << 5) | 8,     # ldr x8, [xUb, #ub_off]!
+                    ]
+                if spr_add_ub:
+                    # Direct stride load from xView, no pre-indexed xSt.
+                    ins.append(NOP)
+                else:
+                    ins += [
+                        MOVX(st_reg, view_reg),
+                        0xb8400c00 | ((stride_off & 0x1ff) << 12) | (st_reg << 5) | 11,  # ldr w11, [xSt, #stride_off]!
+                    ]
+                # Readback slot calculation block:
+                if spr_add_ub:
+                    ins.append(NOP if bad_spr_stride_src else (0xb9400000 | ((stride_off // 4) << 10) | (view_reg << 5) | 24))
+                    ins.append(NOP if bad_spr_layout else LDRX(rb_reg, view_reg, rbbuf_off // 8))
+                else:
+                    ins += [
+                        0x52800000 | (view_stride << 5) | 8,                           # mov w8, #view_stride
+                        NOP if bad_spr_stride_src else (0xb9400000 | (st_reg << 5) | 24),  # ldr w24, [xSt]
+                        0x9b200000 | (8 << 16) | (10 << 10) | (2 << 5) | 8,            # smaddl x8, w2, w8, x10
+                        NOP if bad_spr_layout else LDRX(rb_reg, 8, rbbuf_off // 8),    # ldr xRb, [x8, #rbbuf_off]
+                    ]
+                # First getAlign() vtable call on xUb:
+                ins += [
+                    MOVX(0, ub_reg),
+                    LDRX(8, ub_reg, 0),
+                    LDRX(8, 8, align_vt_off // 8),
+                    BLR(8),
+                ]
+                if spr_cse_align:
+                    ins += [
+                        0x2a0003e0 | (0 << 16) | 26,                                   # mov w26, w0
+                        0x0b000000 | (26 << 16) | (24 << 5) | 8,                       # add w8, w24, w26
+                        0x51000400 | (8 << 5) | 24,                                    # sub w24, w8, #1
+                        NOP if bad_spr_stride_math else (0x4b0003e0 | (26 << 16) | 8), # neg w8, w26
+                    ]
+                else:
+                    vt2 = align_vt_off + 8 if bad_spr_align_vcall else align_vt_off
+                    ins += [
+                        0x0b000000 | (0 << 16) | (24 << 5) | 8,                        # add w8, w24, w0
+                        MOVX(0, ub_reg),
+                        0x51000400 | (8 << 5) | 24,                                    # sub w24, w8, #1
+                        LDRX(8, ub_reg, 0),
+                        LDRX(8, 8, vt2 // 8),
+                        BLR(8),
+                        NOP if bad_spr_stride_math else (0x4b0003e0 | (0 << 16) | 8),  # neg w8, w0
+                    ]
+                ins += [
+                    0x0a000000 | (8 << 16) | (24 << 5) | 8,                            # and w8, w24, w8
+                    0x9ba00000 | (8 << 16) | (rb_reg << 10) | (9 << 5) | rb_reg,       # umaddl xRb, w9, w8, xRb
+                    # Member-table dereference chain feeding xS:
+                    NOP if drop_spr_tbl else LDRX(8, view_reg if bad_spr_tbl_base else ub_reg, tbl_off // 8),
+                    NOP if drop_spr_deref else LDRX(8, 8, 0),
+                    NOP if drop_spr_f0 else (0xb9400000 | ((field0_off // 4) << 10) | (8 << 5) | 8),
+                    0x8b000000 | (rb_reg << 16) | (8 << 5) | (12 if bad_spr_add else spr_s),
+                    0x39402000 | (c_reg << 5) | 8,                                     # ldrb w8, [xC, #8]
+                ]
+                tbnz_idx = len(ins)
+                cb_idx = tbnz_idx + 2
+                tbnz_delta = 1 if bad_spr_tbnz else (cb_idx - tbnz_idx)
+                ins += [
+                    0x37080000 | ((tbnz_delta & 0x3fff) << 5) | 8,                     # tbnz w8, #1, cb_idx
+                    RET,
+                    # Pointer-callback dispatch:
+                    LDRX(a_reg, c_reg, 0),
+                    MOVX(0, c_reg),
+                    LDRX(1, spr_s, 2),                                                 # ldr x1, [xS, #0x10]
+                    LDRX(a_reg, a_reg, 3),                                             # ldr xA, [xA, #0x18]
+                    BLR(a_reg),
+                    0x39402000 | (c_reg << 5) | 8,                                     # ldrb w8, [xC, #8]
+                    B(at + (cb_idx + 6) * 4, at + (cb_idx + 7) * 4),
+                    RET,
+                ]
+                return ins
+
+            def make_reg(at):
+                if drop_reg: return [NOP, RET]
+                cap_base = 12 if (bad_reg_cap or reg_late_mov or reg_branch_mov or reg_merge_mov or reg_ind_br_merge) else (
+                    31 if reg_xzr_sp else (19 if reg_saved_callee else 0))
+                cap_off = 0x48 if (reg_late_mov or reg_branch_mov or reg_merge_mov or reg_xzr_sp or reg_ind_br_merge) else slot_cap_off
+                prefix = []
+                if reg_branch_mov:
+                    # Sibling returning branch assigns mov x12, x0 without flowing to the load.
+                    prefix = [
+                        0xb4000041,                                                    # cbz x1, +8 (sibling)
+                        B(at + 4, at + 16),                                            # b body
+                        MOVX(12, 0),                                                   # mov x12, x0 (returning branch)
+                        RET,
+                    ]
+                elif reg_merge_mov:
+                    # Only one of two incoming paths assigns mov x12, x0 before merging at the load.
+                    prefix = [
+                        0xb4000041,                                                    # cbz x1, +8 (assign)
+                        B(at + 4, at + 12),                                            # b body
+                        MOVX(12, 0),                                                   # mov x12, x0 (one path only)
+                    ]
+                elif reg_ind_br_merge:
+                    # Unvisited switch case after br x8 merges into body without mov x12, x0.
+                    prefix = [
+                        0xb4000061,                                                    # cbz x1, +12 (default)
+                        0xd61f0100,                                                    # br x8 (jump table)
+                        B(at + 8, at + 16),                                            # case0 (unreachable directly) -> body
+                        MOVX(12, 0),                                                   # default: mov x12, x0 -> body
+                    ]
+                elif reg_xzr_sp:
+                    prefix = [0xaa0003ff]                                              # mov xzr, x0
+                elif reg_saved_callee:
+                    # Realistic prologue: save x0 in x19, call lock_fn (clobbering x0..x18), skip an early-return block.
+                    prefix = [
+                        MOVX(19, 0),                                                   # mov x19, x0
+                        BL(at + 4, lock_at),                                           # bl lock_fn
+                        0xb5000041,                                                    # cbnz x1, +8 (body)
+                        RET,
+                    ]
+                body = [
+                    0x3900d400 | (reg_c << 5) | 9,                                     # strb w9, [xC, #0x35] (slot[0])
+                    0xb9400000 | ((cap_off // 4) << 10) | (cap_base << 5) | 10,        # ldr w10, [xBase, #cap_off]
+                    0x1ac00800 | (10 << 16) | (9 << 5) | 11,                           # udiv w11, w9, w10
+                    0x1b008000 | (10 << 16) | (9 << 10) | (11 << 5) | reg_r,           # msub wR, w11, w10, w9
+                    0x3900d800 | (reg_c << 5) | reg_r,                                 # strb wR, [xC, #0x36] (slot[1])
+                ]
+                if reg_late_mov:
+                    body.append(MOVX(12, 0))                                           # late mov x12, x0 after capacity load
+                elif reg_post_clobber:
+                    body.append(MOVX(0, 1))                                            # clobber x0 after capacity load (still valid)
+                return prefix + body + [
+                    0x52800040 | reg_r,                                                # mov wR, #2
+                    0x3900dc00 | (reg_c << 5) | reg_r,                                 # strb wR, [xC, #0x37] (skip_frames)
+                    RET,
+                ]
+
+            def make_fw(at):
+                if drop_fw: return [NOP, RET]
+                return [
+                    LDRX(fw_w, fw_h, 1),                                 # ldr xW, [xH, #8]
+                    0x9100c000 | (fw_w << 5),                            # add x0, xW, #0x30
+                    0xaa1f03e1,                                          # mov x1, xzr
+                    BL(at + 12, lock_at),                                # bl dtor_30
+                    0x91002000 | (fw_w << 5),                            # add x0, xW, #8
+                    BL(at + 20, lock_at),                                # bl dtor_8
+                    MOVX(0, fw_w),                                       # mov x0, xW  (+24)
+                    BL(at + 28, unlock_at),                              # bl free
+                    STRX(31, fw_h, 1),                                   # str xzr, [xH, #8]
+                    RET,
+                ]
+
+            def make_spu(at):
+                sp_saved = 7 if bad_spu_clobber else 21
+                return [
+                    ADDI(19, 0, mutex_off),                                            # add x19, x0, #mutex_off
+                    MOVX(sp_saved, 0),                                                 # mov xSp, x0 (sp)
+                    MOVX(0, 19),                                                       # mov x0, x19
+                    BL(at + 12, lock_at),                                              # bl lock_fn (clobbers x0..x18)
+                    0xb9400000 | ((vcnt_off // 4) << 10) | (sp_saved << 5) | 9,        # ldr w9, [xSp, #vcnt_off]
+                    0x52800000 | (spu_view_stride << 5) | 10,                          # mov w10, #view_stride
+                    LDRX(8, sp_saved, views_off // 8),                                 # ldr x8, [xSp, #views_off]
+                    0x9b200000 | (10 << 16) | (8 << 10) | (9 << 5) | 10,               # smaddl x10, w9, w10, x8
+                    LDRX(12, 10, head_off // 8),                                       # ldr x12, [x10, #head_off]
+                    ADDI(11, 10, list_off),                                            # add x11, x10, #list_off
+                    0xeb00001f | (11 << 16) | (12 << 5),                               # cmp x12, x11
+                    NOP if bad_spu_layout else (0xb9800000 | ((noff_off // 4) << 10) | (10 << 5) | 13),  # ldrsw x13, [x10, #noff_off]
+                    0xcb000000 | (13 << 16) | (12 << 5) | 22,                          # sub x22, x12, x13
+                    0x8b000000 | (13 << 16) | (22 << 5) | 28,                          # add x28, x22, x13
+                    LDRX(28, 28, 1),                                                   # ldr x28, [x28, #8] (node->next)
+                    BL(at + 60, spr_at),                                               # bl ScreenPicker::read
+                    MOVX(0, 19),                                                       # mov x0, x19
+                    B(at + 68, unlock_at),                                             # b unlock_fn
+                ]
+
+            def make_gmc(at):
+                g_reg, a_reg, b_reg = 7, 9, 10
+                cbz_imm = -3                                             # +44 -> +32
+                bne_imm = (-8 if bad_gmc_skip else -9)                   # +68 -> +32 (or +36 when bad)
+                mgr_tgt = mgr_got if gmc_use_got else mgr_global
+                mgr_lo = LDRX(gmc_mgr, gmc_mgr, (mgr_got & 0xfff) // 8) if gmc_use_got else ADDI(gmc_mgr, gmc_mgr, mgr_global & 0xfff)
+                return [
+                    NOP if bad_gmc_mgr else ADRP(gmc_mgr, at, mgr_tgt),  # +0  adrp xMgr, page
+                    NOP if bad_gmc_mgr else mgr_lo,                      # +4  ldr/add xMgr
+                    NOP if drop_im else BL(at + 8, im_at),               # +8  call InstancedModel::isRenderFinished
+                    LDRX(g_reg, gmc_mgr, 0),                             # +12 ldr xG, [xMgr]
+                    LDRX(g_reg, g_reg, 0 if bad_gmc_prefix else ren_off // 8),  # +16 ldr xG, [xG, #ren_off]
+                    0xb4000000 | ((3 & 0x7ffff) << 5) | g_reg,           # +20 cbz xG, skip (+32)
+                    LDRX(g_reg, g_reg, 0xb70 // 8),                      # +24 ldr xG, [xG, #0xb70]
+                    0xb5000000 | ((3 & 0x7ffff) << 5) | g_reg,           # +28 cbnz xG, guard (+40)
+                    LDRX(gmc_d, gmc_s, 3),                               # +32 skip: ldr xD, [xS, #0x18]
+                    RET,                                                 # +36
+                    0xf9400400 | (g_reg << 5) | a_reg,                   # +40 guard: ldr xA, [xG, #8]
+                    0xb4000000 | ((cbz_imm & 0x7ffff) << 5) | a_reg,     # +44 cbz xA, skip (+32)
+                    0xf9400000 | (a_reg << 5) | a_reg,                   # +48 ldr xA, [xA]
+                    0xf240001f | (a_reg << 5),                           # +52 tst xA, #1
+                    0xf9400c00 | (gmc_s << 5) | b_reg,                   # +56 ldr xB, [xS, #0x18]
+                    0x9a9f0000 | (a_reg << 5) | a_reg,                   # +60 csel xA, xA, xzr, eq
+                    0xeb00001f | (a_reg << 16) | (b_reg << 5),           # +64 cmp xB, xA
+                    0x54000001 | ((bne_imm & 0x7ffff) << 5),             # +68 b.ne skip (+32)
+                    0x2a1f03e0,                                          # +72 mov w0, wzr
+                    0x3900001f | (g_reg << 5),                           # +76 strb wzr, [xG]
+                    RET,                                                 # +80
+                ]
+
+            fns = {
+                mc_at: make_mc(mc_at), mu_at: make_mu(mu_at), gmc_at: make_gmc(gmc_at),
+                im_at: make_im(im_at), spr_at: make_spr(spr_at), reg_at: make_reg(reg_at),
+                spu_at: make_spu(spu_at), fw_at: make_fw(fw_at),
+                spm_upd_at: [LDRX(0, 0, 1), BL(spm_upd_at + 4, spu_at), RET],
+                ren_upd_at: [LDRX(0, 19, 0 if bad_spm_off else spm_off // 8), BL(ren_upd_at + 4, spm_upd_at), RET],
+                lock_at: [RET], unlock_at: [RET],
+            }
+            if dup_mc: fns[0x1100] = make_mc(0x1100)
+            out = image(fns)
+            struct.pack_into('<Q', out, im_got, mc_global)
+            struct.pack_into('<Q', out, mgr_got, mgr_global)
+            return out
+
+        for img, want_words, want_reg_word, want_reg_off in (
+            (build(),
+             (0x34000069, 0x31000d29, 0x340000a8, 0x31000d08, 0x1a9f27f5, STRX(31, 21, 2),
+              LDRX(12, 12, (0x2880 & 0xfff) // 8), LDRX(12, 12, 0x128 // 8), LDRX(12, 12, 0xb00 // 8),
+              LDRX(23, 26, 0x98 // 8), ADDI(25, 26, 0x80), LDRX(8, 8, 0x28 // 8), LDRX(11, 25, 0x10 // 8),
+              STRX(31, 23, 2), LDRX(11, 0, 4), ADDI(0, 20, 0x40), BLR(8)),
+             0x52800068, 20),
+            (build(mc_m=13, mc_f=14, mu_m=15, mu_f=16, im_m=10, im_f=11, im_r=22, im_use_got=False,
+                   spr_s=23, reg_r=12, reg_c=2, gmc_s=19, gmc_d=20, gmc_mgr=24, gmc_use_got=False,
+                   ren_off=0x130, spm_off=0xb10, fw_h=21, fw_w=22,
+                   view_stride=0x160, mutex_off=0x30, slot_cap_off=0x28, rbbuf_off=0xa8, ub_off=0x88,
+                   stride_off=0xc8, align_vt_off=0x30, tbl_off=0x18, field0_off=8,
+                   list_off=0x128, head_off=0x130, noff_off=0x13c, spr_add_ub=True, spr_cse_align=True),
+             (0x3400006d, 0x31000dad, 0x340000af, 0x31000def, 0x31000d4a, 0x1a9f27f6, STRX(31, 23, 2),
+              ADDI(12, 12, 0x3880 & 0xfff), LDRX(12, 12, 0x130 // 8), LDRX(12, 12, 0xb10 // 8),
+              ADDI(0, 21, 0x30), LDRX(23, 26, 0xa8 // 8), ADDI(25, 26, 0x88), LDRX(8, 8, 0x30 // 8),
+              LDRX(11, 25, 0x18 // 8), 0xb9400800 | (11 << 5) | 11, ADDI(26, 26, 0x160),
+              STRX(31, 23, 2), LDRX(11, 19, 4), ADDI(0, 22, 0x40), BLR(8)),
+             0x5280006c, 20),
+            (build(mc_split=0x54000060), (0x34000069, 0x31000d29, 0x340000a8, 0x31000d08), 0x52800068, 20),   # b.eq +12, to the frame-counter load
+            (build(reg_post_clobber=True), (0xb94026b6,), 0x52800068, 24),   # x0 clobbered after valid [x0, #0x24] load
+            (build(reg_saved_callee=True), (0xb94026b6,), 0x52800068, 36),   # callee-saved x19 survives bl + branch to [x19, #0x24]
+        ):
+            matches = locate_stubs(img, 0x2000, [rule], lambda _: None)
+            self.assertEqual(len(matches), 1)
+            _, start, others, found = matches[0]
+            self.assertEqual(
+                (start, others['model unit render finished'], others['instanced model render finished'],
+                 others['screen picker read'], others['screen picker register callback'],
+                 others['game model controller try finalize'], others['pre actor model free wrapper']),
+                (0x100, 0x300, 0x700, 0x900, 0xa80, 0x500, 0xe80),
+            )
+            emitted, puts, pos = [], [], [0x10000]
+            def _emit(w, emitted=emitted, pos=pos): emitted.append(w); pos[0] += 4
+            def _site(off, orig, img=img): self.assertEqual(img[off:off + len(bytes.fromhex(orig))].hex(), orig)
+            def _put(off, words, why, puts=puts): puts.append((off, words))
+            def _here(pos=pos): return pos[0]
+            ctx = SimpleNamespace(here=_here, emit=_emit, site=_site, put=_put, base=start, others=others, found=found)
+            rule['stub'](ctx)
+            self.assertEqual(len(puts), 7)
+            for w in want_words: self.assertIn(w, emitted)
+            self.assertIn((0xa80 + want_reg_off, [want_reg_word]), puts)
+
+        for bad_img, why in (
+            (build(mu_global=0x3840), 'gsys frame counter global mismatch'),
+            (build(mc_branch_bhs=True), 'ModelComponent::tryFinalize'),
+            (build(mc_split=0x54000080), 'ModelComponent::tryFinalize'),   # b.eq past the start of the load
+            (build(drop_mu=True), 'ModelUnit::isRenderFinished'),
+            (build(drop_im=True), 'InstancedModel::isRenderFinished'),
+            (build(drop_spr=True), 'ScreenPicker::read'),
+            (build(bad_spr_layout=True), 'ScreenPicker::read'),
+            (build(drop_spr_tbl=True), 'ScreenPicker::read'),
+            (build(tbl_off=0x18), 'ScreenPicker::read'),                 # ub_off(0x80)+0x18 collides with rbbuf_off(0x98)
+            (build(bad_spr_tbl_base=True), 'ScreenPicker::read'),
+            (build(drop_spr_deref=True), 'ScreenPicker::read'),
+            (build(drop_spr_f0=True), 'ScreenPicker::read'),
+            (build(bad_spr_add=True), 'ScreenPicker::read'),
+            (build(bad_spr_tbnz=True), 'ScreenPicker::read'),
+            (build(bad_spr_align_vcall=True), 'ScreenPicker::read'),
+            (build(bad_spr_stride_math=True), 'ScreenPicker::read'),
+            (build(bad_spr_stride_src=True), 'ScreenPicker::read'),
+            (build(bad_spr_ub=True), 'ScreenPicker::read'),
+            (build(drop_reg=True), 'ScreenPicker::registerCallback'),
+            (build(bad_reg_cap=True), 'ScreenPicker::registerCallback'),
+            (build(reg_late_mov=True), 'ScreenPicker::registerCallback'),
+            (build(reg_branch_mov=True), 'ScreenPicker::registerCallback'),
+            (build(reg_merge_mov=True), 'ScreenPicker::registerCallback'),
+            (build(reg_ind_br_merge=True), 'ScreenPicker::registerCallback'),
+            (build(reg_xzr_sp=True), 'ScreenPicker::registerCallback'),
+            (build(spr_late_mov=True), 'ScreenPicker::read'),
+            (build(bad_spu_layout=True), 'ScreenPicker::update'),
+            (build(bad_spu_clobber=True), 'ScreenPicker::update'),
+            (build(spu_view_stride=0x160), 'view layout mismatch'),
+            (build(bad_spm_off=True), 'ScreenPickerMgr'),
+            (build(bad_gmc_skip=True), 'GameModelController::tryFinalize'),
+            (build(bad_gmc_prefix=True), 'GameModelController::tryFinalize'),
+            (build(bad_gmc_mgr=True), 'GameModelController::tryFinalize'),
+            (build(drop_fw=True), 'PreActorModelHandle::freeWrapper'),
+            (build(dup_mc=True), 'ModelComponent::tryFinalize'),
+        ):
+            messages = []
+            self.assertEqual(locate_stubs(bad_img, 0x2000, [rule], messages.append), [])
             self.assertIn(why, messages[0])
 
     def test_zero_site_frame_step_clears_state_page(self):
@@ -581,7 +1012,7 @@ class Matching(unittest.TestCase):
                 'def renderer(ctx):\n'
                 '    if ctx.state:\n'
                 '        ctx.render_scale = 1\n'
-                '        ctx.capabilities.add("SCREEN_ASPECT")\n'
+                '        ctx.capabilities.add("DYNAMIC_RESOLUTION")\n'
                 f'STUBS = {{{build_id!r}: renderer}}\n'
             )
             out = root / 'out'; out.mkdir()
@@ -591,7 +1022,7 @@ class Matching(unittest.TestCase):
             fixups = (out / 'main.fixups.tsv').read_text()
             self.assertNotIn('FPS_STATE_OFF', fixups)
             self.assertNotIn('RENDER_SCALE', fixups)
-            self.assertNotIn('SCREEN_ASPECT', fixups)
+            self.assertNotIn('DYNAMIC_RESOLUTION', fixups)
             self.assertIn('[RED] frame step', r.stdout + r.stderr)
 
     def test_profile_match_stubs_runs_multiple_named_groups(self):
@@ -1091,16 +1522,28 @@ class Patches(unittest.TestCase):
                 validate(dict(rule, calls=bad_calls))
 
     def test_image_anchored_cut_locate(self):
-        img = image({0x200: [MOV, RET]})
+        img = image({0x200: [MOV, RET], 0x300: [MOV, RET]})
         rule = {'name': 'located cut', 'locate': lambda m: (0x200, [(0, 'e00317aa', 'e0031faa', 'clear')])}
         got = resolve(img, 0x2000, [rule], lambda _: None)
         self.assertEqual([c[:3] for c in got], [(0x200, 'e00317aa', 'e0031faa')])
 
-        # Must return a verified unwind function start and a (start, cuts) pair.
+        # Multi-function list return applies all verified functions atomically.
+        multi = {'name': 'located pair', 'locate': lambda m: [
+            (0x200, [(0, 'e00317aa', 'e0031faa', 'clear 1')]),
+            (0x300, [(0, 'e00317aa', 'e0031faa', 'clear 2')]),
+        ]}
+        got_multi = resolve(img, 0x2000, [multi], lambda _: None)
+        self.assertEqual([c[:3] for c in got_multi], [(0x200, 'e00317aa', 'e0031faa'), (0x300, 'e00317aa', 'e0031faa')])
+
+        # Must return verified distinct unwind functions and valid cuts.
         for bad_fn, pat in (
             (lambda m: 0x200, 'must return'),
+            (lambda m: [], 'must return'),
             (lambda m: (0x204, [(0, 'c0035fd6', '1f2003d5', 'bad')]), 'not a verified unwind function'),
             (lambda m: (0x200, []), 'no cuts'),
+            (lambda m: [(0x200, [(0, 'e00317aa', 'e0031faa', 'a')]), (0x200, [(0, 'e00317aa', 'e0031faa', 'b')])], 'more than once'),
+            (lambda m: [(0x200, [(0, 'e00317aa', 'e0031faa', 'a')]), (0x304, [(0, 'c0035fd6', '1f2003d5', 'b')])], 'not a verified unwind function'),
+            (lambda m: [(0x200, [(0, 'e00317aa', 'e0031faa', 'a')]), (0x300, [(0, '1f2003d5', 'e0031faa', 'b')])], 'original bytes differ'),
         ):
             with self.assertRaisesRegex(MatchError, pat):
                 Image(img, 0x2000).match_patch({'name': 'bad', 'locate': bad_fn})
@@ -1113,6 +1556,49 @@ class Patches(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 validate(bad_rule)
+
+    def test_image_shares_lazy_text_view(self):
+        from nso_match import Function, locate_stub, locate_stubs
+        img = image({0x200: [MOV, RET], 0x300: [MOV, RET]})
+        mod = Image(img, 0x2000)
+        self.assertIsNone(mod._text)
+        fn1 = Function(mod, 0x200, [])
+        fn2 = Function(mod, 0x300, [])
+        # Constructing Function does not force a full .text copy until accessed.
+        self.assertIsNone(mod._text)
+        self.assertIs(fn1.text, mod.text)
+        self.assertIs(fn2.text, mod.text)
+        self.assertIs(fn1.text.obj, fn2.text.obj)
+        # Reusing an Image across resolve / locate_stub / locate_stubs shares mod._text.
+        got = resolve(mod, 0x2000, [{'name': 'located cut', 'locate': lambda m: (0x200, [(0, 'e00317aa', 'e0031faa', 'clear')])}], lambda _: None)
+        self.assertEqual([c[:3] for c in got], [(0x200, 'e00317aa', 'e0031faa')])
+        fs = locate_stub(mod, 0x2000, [{'name': 'step', 'locate': lambda m: (0x200, 'ok'), 'stub': lambda ctx: None, 'reviewed': ['ok']}], lambda _: None)
+        assert fs is not None
+        self.assertEqual(fs[1:], (0x200, {}, 'ok'))
+        st = locate_stubs(mod, 0x2000, [{'name': 'stub', 'locate': lambda m: (0x300, 'ok'), 'stub': lambda ctx: None, 'reviewed': ['ok']}], lambda _: None)
+        self.assertEqual(st[0][1:], (0x300, {}, 'ok'))
+        # Test helpers built via Image.__new__(Image) or duck-typed mocks lazily expose .text.
+        bare = Image.__new__(Image)
+        bare.image, bare.text_end, bare.functions = img, 0x2000, {0x200: 0x208}
+        self.assertEqual(Function(bare, 0x200, []).text[0x200 // 4], MOV)
+        mock = SimpleNamespace(image=img, text_end=0x2000, functions={0x200: 0x208})
+        self.assertEqual(Function(mock, 0x200, []).text[0x200 // 4], MOV)
+
+    def test_dynamic_multiword_cuts_refuse_interior_branch(self):
+        # Structural locate and calls multi-word cuts reject an interior branch target even when fps_60 is False.
+        b_to_mid = ((0x208 - 0x200) // 4) & 0x3ffffff | 0x14000000   # b 0x208 (interior of 0x204..0x20c cut)
+        img = image({0x200: [b_to_mid, MOV, NOP, RET]})
+        loc_rule = {'name': 'located 2w', 'locate': lambda m: (0x200, [(4, 'e00317aa1f2003d5', '1f2003d51f2003d5', 'two words')])}
+        with self.assertRaisesRegex(MatchError, 'branch targets interior of cut'):
+            Image(img, 0x2000).match_patch(loc_rule)
+        # Fingerprint-matched multi-word rules without fps_60 hash internal branches and may still span adjacent blocks.
+        fp_rule = Image(img, 0x2000).patch_recipe([(0x204, 'e00317aa1f2003d5', '1f2003d51f2003d5', 'two words')], 'fp 2w')
+        self.assertEqual([c[0] for c in Image(img, 0x2000).match_patch(fp_rule)], [0x204])
+        # Direct calls + find multi-word cut refuses interior branches as well.
+        calls_img = image_with(imported('_ZN1a1fEv'), 0x200, [B(0x200, 0x1800) | 0x80000000, B(0x204, 0x20c), MOV, NOP, RET])
+        calls_rule = {'name': 'calls 2w', 'calls': '_ZN1a1fEv', 'find': lambda fn: [(8, 'e00317aa1f2003d5', '1f2003d51f2003d5', 'two words')]}
+        with self.assertRaisesRegex(MatchError, 'branch targets interior of cut'):
+            Image(calls_img, 0x2000).match_patch(calls_rule)
 
 
 if __name__ == '__main__': unittest.main()

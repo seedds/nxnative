@@ -18,7 +18,7 @@ modules	main subsdk2 sdk
 romfs_marker	SB/Content/Paks/pakchunk0-Sage.ucas
 zip_store	.bk2:.pak:.png:.ucas:.utoc:.metallib
 
-# The Mac opens a 128 GiB alias region. The 4.375 GiB iPhone-sized layout aborts on the 62 GiB Unreal reservation.
+# 5 GiB block (4.375 GiB alias region); ue_region.py caps Unreal's 62 GiB reservation and ue_malloc.py replaces FMallocBinned3.
 mem_reserve	0x140000000
 mem_alias	0x118000000
 mem_stack	0x10000000

@@ -1,5 +1,6 @@
 // The launcher's storage (LauncherSettings.swift LauncherModel), run by test_launcher_storage.py on macOS: only choices that differ from the game's default are
-// stored, Reset to tested defaults followed by Play forgets the choices, an env file's values are kept. Arguments: the iOS and the Mac launcher.json of Breath of the Wild (settings.py, GFXAPI=nvn)
+// stored, Reset to tested defaults followed by Play forgets the choices, an env file's values are kept. Arguments: the iOS and the Mac launcher.json of Breath of the Wild (settings.py, GFXAPI=nvn), and a temporary folder;
+// or --cloud-saves, the Mac launcher.json and the folder (launcher_layout_check.swift checkCloudSavesDuringPlay)
 import CryptoKit
 import Foundation
 import zlib
@@ -44,12 +45,18 @@ private func gzipTest(_ text: String) -> Data {
 }
 @main struct Check {
     static func main() {
+        if CommandLine.arguments[1] == "--cloud-saves" {   // a run of its own: this one makes real cloud save checks
+            let mac = try! JSONDecoder().decode(SettingsFile.self, from: Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[2])))
+            let failed = checkCloudSavesDuringPlay(mac.settings, scratch: URL(fileURLWithPath: CommandLine.arguments[3], isDirectory: true))
+            print("launcher cloud saves: \(failed) failed")
+            exit(failed == 0 ? 0 : 1)
+        }
         var failed = 0
         func expect(_ c: Bool, _ what: String) { print((c ? "PASS " : "FAIL ") + what); if !c { failed += 1 } }
         let file = try! JSONDecoder().decode(SettingsFile.self, from: Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1])))
-        let suite = "nxnative.launcher-test." + UUID().uuidString
-        let d = UserDefaults(suiteName: suite)!
-        defer { d.removePersistentDomain(forName: suite) }
+        // The caller's temporary folder holds all this check writes, the defaults too: under a plain suite name they would stay in ~/Library/Preferences
+        let scratch = URL(fileURLWithPath: CommandLine.arguments[3], isDirectory: true)
+        let d = UserDefaults(suiteName: scratch.appendingPathComponent("launcher-test").path)!
         d.set("1", forKey: "launcher.DM_PRESENT_SNAP")   // stored by the old launcher, equal to the default
         d.set("30", forKey: "launcher.DM_FPS_TARGET")    // a changed game setting
         d.set("0", forKey: "launcher.DM_PSO_MTL4")       // a changed performance setting
@@ -160,14 +167,14 @@ private func gzipTest(_ text: String) -> Data {
         unsetenv("DM_LAUNCHER"); unsetenv("DM_MENU_BUTTON"); d.removeObject(forKey: "launcher.DM_MENU_BUTTON")
         expect(String(cString: getenv("DM_PRESENT_SNAP")) == snap.def && String(cString: getenv("DM_PSO_MTL4")) == mtl4.def && d.string(forKey: "launcher.DM_PSO_MTL4") == nil, "without the screen, launcher.json defaults go into the environment without writing UserDefaults")
         expect(String(cString: getenv("DM_METAL_HUD")) == "1", "without the screen, fixed env-file values are kept ahead of defaults")
-        let aspect = try! JSONDecoder().decode(Setting.self, from: Data(#"{"env":"DM_SCREEN_ASPECT","kind":"choice","label":"Picture shape","note":"","default":"auto","options":[["auto","Match screen"],["0","16:9"]]}"#.utf8))
-        unsetenv("DM_SCREEN_ASPECT")
-        LauncherModel([aspect], defaults: d).apply(persist: false)
-        expect(String(cString: getenv("DM_SCREEN_ASPECT")) == "auto" && d.string(forKey: "launcher.DM_SCREEN_ASPECT") == nil, "without the screen, an auto default (DM_SCREEN_ASPECT) is exported so front_ios.m resolves it")
-        setenv("DM_ENV_LAUNCH_KEYS", "DM_SCREEN_ASPECT", 1); setenv("DM_SCREEN_ASPECT", "0", 1)
-        LauncherModel([aspect], defaults: d).apply(persist: false)
-        expect(String(cString: getenv("DM_SCREEN_ASPECT")) == "0", "without the screen, a launch override wins over the launcher.json default")
-        unsetenv("DM_SCREEN_ASPECT"); setenv("DM_ENV_LAUNCH_KEYS", "", 1)
+        let rot = try! JSONDecoder().decode(Setting.self, from: Data(#"{"env":"DM_ROTATION","kind":"choice","label":"Rotation","note":"","default":"auto","options":[["auto","Automatic"],["landscape","Landscape"]]}"#.utf8))
+        unsetenv("DM_ROTATION")
+        LauncherModel([rot], defaults: d).apply(persist: false)
+        expect(String(cString: getenv("DM_ROTATION")) == "auto" && d.string(forKey: "launcher.DM_ROTATION") == nil, "without the screen, an auto default (DM_ROTATION) is exported so front_ios.m resolves it")
+        setenv("DM_ENV_LAUNCH_KEYS", "DM_ROTATION", 1); setenv("DM_ROTATION", "landscape", 1)
+        LauncherModel([rot], defaults: d).apply(persist: false)
+        expect(String(cString: getenv("DM_ROTATION")) == "landscape", "without the screen, a launch override wins over the launcher.json default")
+        unsetenv("DM_ROTATION"); setenv("DM_ENV_LAUNCH_KEYS", "", 1)
         setenv("DM_SAVED_CHOICES", "0", 1); unsetenv("DM_FPS_TARGET"); unsetenv("DM_PSO_MTL4")
         let plain = LauncherModel(file.settings, defaults: d)
         expect(plain.values["DM_FPS_TARGET"] == fps.def, "DM_SAVED_CHOICES=0 starts from the defaults")
@@ -252,6 +259,39 @@ private func gzipTest(_ text: String) -> Data {
         hm.apply()
         expect(d.object(forKey: "launcher.DM_HDR") == nil && String(cString: getenv("DM_HDR")) == "0", "Play forgets a saved value the game does not list and runs the default")
         d.removeObject(forKey: "launcher.DM_HDR"); unsetenv("DM_HDR")
+        // Mac microphone device picker: held in LauncherModel so DM_SAVED_CHOICES=0 and Quit keep launcher.DM_MIC_DEVICE intact while Play exports the chosen UID
+        let micToggle = try! JSONDecoder().decode(Setting.self, from: Data(#"{"env":"DM_MIC","kind":"toggle","label":"Microphone","note":"","default":"0","on":"1","off":"0"}"#.utf8))
+        unsetenv("DM_MIC"); unsetenv("DM_MIC_DEVICE"); unsetenv("DM_SAVED_CHOICES")
+        setenv("DM_ENV_LAUNCH_KEYS", "", 1); setenv("DM_ENV_FILE_KEYS", "", 1)
+        d.set("saved-mic-uid", forKey: "launcher.DM_MIC_DEVICE")
+        setenv("DM_SAVED_CHOICES", "0", 1)
+        let micIgnored = LauncherModel([micToggle], defaults: d)
+        expect(micIgnored.micDevice == "default" && !micIgnored.micDeviceFixed && !micIgnored.changed, "DM_SAVED_CHOICES=0 starts microphone input at System Default without mutating saved preference")
+        micIgnored.values["DM_MIC"] = "1"
+        micIgnored.micDevice = "temp-usb-uid"
+        expect(d.string(forKey: "launcher.DM_MIC_DEVICE") == "saved-mic-uid", "picking a microphone under DM_SAVED_CHOICES=0 keeps saved launcher.DM_MIC_DEVICE intact")
+        micIgnored.apply(persist: true)
+        expect(String(cString: getenv("DM_MIC_DEVICE")) == "temp-usb-uid" && d.string(forKey: "launcher.DM_MIC_DEVICE") == "saved-mic-uid", "DM_SAVED_CHOICES=0 Play exports temporary DM_MIC_DEVICE and leaves saved preference intact")
+        unsetenv("DM_SAVED_CHOICES"); unsetenv("DM_MIC_DEVICE"); unsetenv("DM_MIC")
+        let micNormal = LauncherModel([micToggle], defaults: d)
+        expect(micNormal.micDevice == "saved-mic-uid" && micNormal.changed, "normal launch loads saved launcher.DM_MIC_DEVICE")
+        micNormal.micDevice = "quit-unsaved-uid"
+        expect(d.string(forKey: "launcher.DM_MIC_DEVICE") == "saved-mic-uid", "changing microphone without Play leaves launcher.DM_MIC_DEVICE unchanged")
+        micNormal.values["DM_MIC"] = "1"
+        micNormal.micDevice = "chosen-usb-uid"
+        micNormal.apply(persist: true)
+        expect(String(cString: getenv("DM_MIC_DEVICE")) == "chosen-usb-uid" && d.string(forKey: "launcher.DM_MIC_DEVICE") == "chosen-usb-uid", "normal Play persists and exports chosen DM_MIC_DEVICE")
+        micNormal.reset()
+        expect(micNormal.micDevice == "default" && d.string(forKey: "launcher.DM_MIC_DEVICE") == "chosen-usb-uid", "Reset resets microphone to default without writing until Play")
+        micNormal.apply(persist: true)
+        expect(d.object(forKey: "launcher.DM_MIC_DEVICE") == nil, "Play after Reset removes launcher.DM_MIC_DEVICE")
+        d.set("saved-mic-uid", forKey: "launcher.DM_MIC_DEVICE")
+        setenv("DM_ENV_LAUNCH_KEYS", "DM_MIC_DEVICE", 1); setenv("DM_MIC_DEVICE", "fixed-env-uid", 1)
+        let micFixed = LauncherModel([micToggle], defaults: d)
+        expect(micFixed.micDeviceFixed && micFixed.micDevice == "fixed-env-uid", "explicit DM_MIC_DEVICE is locked")
+        micFixed.values["DM_MIC"] = "1"; micFixed.reset(); micFixed.apply(persist: true)
+        expect(String(cString: getenv("DM_MIC_DEVICE")) == "fixed-env-uid" && d.string(forKey: "launcher.DM_MIC_DEVICE") == "saved-mic-uid", "Play never overrides explicit DM_MIC_DEVICE or mutates saved preference")
+        unsetenv("DM_MIC"); unsetenv("DM_MIC_DEVICE"); setenv("DM_ENV_LAUNCH_KEYS", "", 1); d.removeObject(forKey: "launcher.DM_MIC_DEVICE")
         // Sync-off effective-folder resolution bypasses save_sync_report in the launchers
         expect(!SaveSyncReport.syncEnabled(nil) && !SaveSyncReport.syncEnabled("") && !SaveSyncReport.syncEnabled("0"), "nil, empty and 0 disable sync")
         expect(SaveSyncReport.syncEnabled("/tmp/cloud") && SaveSyncReport.syncEnabled("icloud"), "a folder path or icloud enables sync")
@@ -283,8 +323,7 @@ private func gzipTest(_ text: String) -> Data {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.protocolClasses = [StubManifestProtocol.self]
         let stubSession = URLSession(configuration: cfg)
-        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("prewarm-manifest-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let tmpDir = scratch.appendingPathComponent("prewarm-manifest")
         let dest = tmpDir.appendingPathComponent("pso_manifest.tsv.gz")
         let manifestURL = URL(string: "https://raw.githubusercontent.com/seedds/nxnative/main/dm/games/010015100B514000/pso_manifest.tsv.gz")!
         func runUpdate() -> PrewarmManifestUpdate.Result {
@@ -321,8 +360,7 @@ private func gzipTest(_ text: String) -> Data {
         expect(runUpdate() == .updated(pipelines: 2) && seenETag == nil, "missing local file drops stale If-None-Match and re-downloads")
         d.removeObject(forKey: "prewarm.manifest.etag"); d.removeObject(forKey: "prewarm.manifest.rows")
         // PrewarmUpload: download latest GitHub manifest before upload, compare (including legacy zero-extended R keys), and upload only added rows
-        let upDir = FileManager.default.temporaryDirectory.appendingPathComponent("prewarm-upload-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: upDir) }
+        let upDir = scratch.appendingPathComponent("prewarm-upload")
         try! FileManager.default.createDirectory(at: upDir, withIntermediateDirectories: true)
         let upMap = upDir.appendingPathComponent("shader_map.tsv")
         try! Data("# shader map\npackage\tindex\tstage\tkey\ns.bin\t0\tvertex\t0000000000000001\ns.bin\t1\tpixel\t0000000000000002\ns.bin\t2\tcompute\t0000000000000003\ns.bin\t3\tcompute\t0000000000000004\n".utf8).write(to: upMap)
@@ -371,8 +409,7 @@ private func gzipTest(_ text: String) -> Data {
         expect(upFetches == 4 && upPayloads.count == 2 && upPayloads.last == Data((PrewarmUpload.filteredHeader + "\n" + cNew).utf8), "PrewarmUpload uploads all filtered rows when GitHub has no manifest yet (HTTP 404)")
         d.removeObject(forKey: "prewarm.uploadedDigest")
         // Local account picker (AccountUsers): durable <DM_SAVE>.users, UTF-8 nicknames, DM_USER precedence, and per-user saveDir
-        let uTmp = FileManager.default.temporaryDirectory.appendingPathComponent("launcher-users-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: uTmp) }
+        let uTmp = scratch.appendingPathComponent("launcher-users")
         try! FileManager.default.createDirectory(at: uTmp.appendingPathComponent("save"), withIntermediateDirectories: true)
         let uSave = uTmp.appendingPathComponent("save").path
         setenv("DM_SAVE", uSave, 1); unsetenv("DM_USER"); unsetenv("DM_NICK")
@@ -400,6 +437,9 @@ private func gzipTest(_ text: String) -> Data {
         expect(AccountUsers.effectiveSlot(defaults: d) == 0, "unregistered DM_USER falls back to User 1")
         unsetenv("DM_USER")
         expect(AccountUsers.applyToEnv(defaults: d) == 1 && String(cString: getenv("DM_USER")) == "2", "applyToEnv sets DM_USER from saved account.user")
+        setenv("DM_USER", "", 1)
+        expect(AccountUsers.fixedEnvValue() == nil && AccountUsers.effectiveSlot(defaults: d) == 1, "empty DM_USER honors saved account.user")
+        expect(AccountUsers.applyToEnv(defaults: d) == 1 && String(cString: getenv("DM_USER")) == "2", "applyToEnv overwrites empty DM_USER from saved account.user")
         unsetenv("DM_USER")
         AccountUsers.select(0, defaults: d)
         expect(d.object(forKey: AccountUsers.prefKey) == nil && AccountUsers.effectiveSlot(defaults: d) == 0 && AccountUsers.saveDir(slot: 0) == uSave,

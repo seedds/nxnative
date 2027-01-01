@@ -1,0 +1,36 @@
+# Maid of Salvation 1.1.3, Unity 2022.3.62f2 IL2CPP, Nintendo SDK 19.3.14, NVN.
+
+# ---- Identity ----
+title_id	01002AA026586000
+program_id	01002AA026586000
+
+# ---- App ----
+name	Maid of Salvation
+ipa	MaidOfSalvation.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v65536	1.1.3	main=7bf2c9149cfe83d7866b6fd9d933a656	subsdk0=b94b22a35b112945c8a43e9c40a93821	sdk=871fb219c95d507fd5b45f667d51f9c1
+package	v65536
+shader_versions	v65536
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	Data/resources.assets
+zip_store	.assets:.dat:.ress:.metallib
+
+# ---- Memory ----
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+# Leave room for Unity allocations through Ruins of the Western Wind on smaller iOS layouts.
+stdalloc_cap	0x80000000
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	Maid of Salvation shaders
+
+# Match the near=0 depth mode Unity selects at startup.
+depth_mode	zero

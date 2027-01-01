@@ -35,8 +35,5 @@ sys_resource	0x2000000
 shader_groups	/movie/=movie /sound/=sound
 shader_note	Xenoblade Chronicles 3 shaders
 
-# The allocator probes the physical-memory budget by mapping until failure.
-mem_map_limit	on
-
 # Monolith's one-vsync interval updates both the wait and the simulation clock.
 fps_target	60

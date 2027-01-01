@@ -273,6 +273,65 @@ static void adjacent_pools(pool_t *virt) {
     h_nvnMemoryPoolFinalize((NVNmemoryPool *)&pb); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&pa);
     free(pair);
 }
+// One copy over four 4 KB textures of one host page, whose uploads are compared by their edge bytes (pkg_edges_clean). The GPU is held until all four are looked up, so memory still has
+// the old bytes: a lookup that does not find the copy under the texture's own address finds them as uploaded and keeps the old picture
+static void shared_page(pool_t *virt, pool_t *phys, uint8_t *pmem, uint8_t *cmem) {
+    const uint64_t vo = 0x700000, po = 0x140000, n = 0x4000;
+    CHECK(map(virt, phys, vo, po, n), "one host page of small textures mapped");
+    int uniforms = 0;
+    for (int k = 0; k < 8; k++) {
+        int by_virt = k & 1, later = k & 2, tex_virt = k & 4;
+        const uint32_t old = 0xff102030 + (uint32_t)k, copied = 0xff405060 + (uint32_t)k;   // colours of each round's own: its textures can take over the last round's uploads
+        dm_guest_write_prepare(pmem + po, n);
+        for (uint64_t i = 0; i < n; i += 4) { *(uint32_t *)(pmem + po + i) = old; *(uint32_t *)(cmem + 0x40000 + i) = copied; }
+        tex_t t[4]; id<MTLTexture> mt[4]; int before = 0, first = 0, after = 0;
+        for (int i = 0; i < 4; i++) {
+            t[i] = (tex_t){.magic = MAGIC('T', 'E', 'X', 0), .serial = nvn_new_serial(), .has_layout = 1, .pool = tex_virt ? virt : phys, .off = (int64_t)((tex_virt ? vo : po) + (uint64_t)i * 0x1000)};
+            t[i].mem = (tex_virt ? virt->mem : pmem) + t[i].off;
+            t[i].d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 32, .height = 32, .depth = 1, .levels = 1, .samples = 1};
+            nvn_tex_layout(&t[i].d, &t[i].L); mtl_tex_cpu_written(&t[i]);
+            before |= host_not(&t[i], 0, 32, old);
+        }
+        id<MTLSharedEvent> gate = [g_dev newSharedEvent]; if (!gate) abort();
+        rec_drain(); [g_q4 waitForEvent:gate value:1];
+        struct { op_hdr c; uint64_t a[3]; op_hdr end; } ops = {.c = {OP_COPY_B2B, sizeof(op_hdr) + 24},
+            .a = {(uintptr_t)(cmem + 0x40000), by_virt ? (uintptr_t)(virt->mem + vo) : (uintptr_t)(pmem + po), n}, .end = {OP_END, sizeof(op_hdr)}};
+        mtl_exec((const uint8_t *)&ops);
+        if (later) { mtl_sub_commit(); mtl_sub_begin(); }
+        for (int i = 0; i < 4; i++) mt[i] = tex_mtl_all(&t[i]);
+        uint64_t gpu; const uint8_t *cpu; uniforms += ubp_get((uintptr_t)(pmem + po), (uintptr_t)(pmem + po) + 256, &gpu, &cpu);
+        gate.signaledValue = 1;
+        next_sub();
+        for (int i = 0; i < 4; i++) { first |= texture_not(mt[i], 0, 32, copied); after |= host_not(&t[i], 0, 32, copied); }
+        char label[200]; snprintf(label, sizeof label, "four %s textures in one host page show a copy through the %s address, looked up in %s submission", tex_virt ? "virtual" : "ordinary",
+                                  by_virt ? "virtual" : "ordinary", later ? "the next" : "its");
+        CHECK(!before && !first && !after, label);
+        for (int i = 0; i < 4; i++) mtl_tex_release(&t[i]);
+    }
+    CHECK(!uniforms, "no uniform copy is made from memory a copy through either address has yet to write");
+    // A copy of 64 bytes, through either address: the rest of its 4 KB page is not written, and an index range kept for those bytes is not trusted again
+    for (int by_virt = 0; by_virt < 2; by_virt++) {
+        const uint64_t at = (uint64_t)by_virt * 0x1000 + 0x100;
+        uint16_t *ix = (uint16_t *)(pmem + po + at), *from = (uint16_t *)(cmem + 0x40000);
+        dm_guest_write_prepare(ix, 64);
+        for (int i = 0; i < 32; i++) { ix[i] = (uint16_t)i; from[i] = (uint16_t)(100 + i); }
+        p_draw_idx di = {.itype = 1, .count = 32, .instances = 1, .ibuf = (uintptr_t)ix};
+        uint32_t mn = 0, mx = 0; int kept = ix_range(&di, &mn, &mx) && mx == 31;
+        id<MTLSharedEvent> gate = [g_dev newSharedEvent]; if (!gate) abort();
+        rec_drain(); [g_q4 waitForEvent:gate value:1];
+        struct { op_hdr c; uint64_t a[3]; op_hdr end; } ops = {.c = {OP_COPY_B2B, sizeof(op_hdr) + 24},
+            .a = {(uintptr_t)from, (by_virt ? (uintptr_t)(virt->mem + vo) : (uintptr_t)(pmem + po)) + at, 64}, .end = {OP_END, sizeof(op_hdr)}};
+        mtl_exec((const uint8_t *)&ops);
+        uint64_t gpu; const uint8_t *cpu; int beside = ubp_get((uintptr_t)ix + 0x700, (uintptr_t)ix + 0x800, &gpu, &cpu);
+        mtl_sub_commit(); mtl_sub_begin();
+        int held = ix_range(&di, &mn, &mx);
+        gate.signaledValue = 1;
+        next_sub();
+        CHECK(ix[0] == 100 && beside, by_virt ? "a uniform beside a short copy through the virtual address is copied" : "a uniform beside a short copy through the ordinary address is copied");
+        CHECK(kept && !held && (!ix_range(&di, &mn, &mx) || mn == 100), by_virt ? "a kept index range ends with a copy through the virtual address" : "a kept index range ends with a copy through the ordinary address");
+    }
+    CHECK(map(virt, NULL, vo, 0, n), "the page of small textures unmapped");
+}
 void crash_install(void);
 int main(void) { @autoreleasepool {
     alarm(120); if (setvbuf(stdout, NULL, _IONBF, 0)) abort();
@@ -333,6 +392,7 @@ int main(void) { @autoreleasepool {
     trst_run(&sparse_indices);
     const trst_ent *compacted = trst_find(&sparse_indices, UINT16_MAX);
     CHECK(compacted && compacted->args, "the sparse indices compact on the GPU");
+    enc_close_blit();   // A draw closes the compaction encoder before these updates can defer.
     mtl_sub_update(&word, index.ibuf + alias_size, sizeof word);
     CHECK(g_nubd && !ubd_sbuf_addr_hit(virtual_index), "a deferred update beside the backing can stay deferred");
     CHECK(trst_find(&sparse_indices, UINT16_MAX) == compacted, "an unrelated write retains sparse compaction");
@@ -373,9 +433,9 @@ int main(void) { @autoreleasepool {
         }
         CHECK(init_ok, "16 small virtual pools initialize");
         int sorted_ok = 1, found_ok = 1;
-        pthread_mutex_lock(&g_vp_mu);
+        os_unfair_lock_lock(&g_vp_mu);
         for (int i = 1; i < g_nvp; i++) if (g_vp[i - 1]->base + g_vp[i - 1]->len > g_vp[i]->base) sorted_ok = 0;
-        pthread_mutex_unlock(&g_vp_mu);
+        os_unfair_lock_unlock(&g_vp_mu);
         for (int i = 0; i < NVP; i++) {
             if (!nvn_sparse_alias(vaddrs[i], vaddrs[i] + 64) || nvn_host_readable(vaddrs[i], 64)) found_ok = 0;
         }
@@ -384,14 +444,14 @@ int main(void) { @autoreleasepool {
         // Finalize odd-indexed pools (front/middle/back in address order) and verify remaining entries stay sorted and accurate.
         for (int i = 1; i < NVP; i += 2) h_nvnMemoryPoolFinalize((NVNmemoryPool *)&vps[i]);
         sorted_ok = 1; found_ok = 1;
-        pthread_mutex_lock(&g_vp_mu);
+        os_unfair_lock_lock(&g_vp_mu);
         for (int i = 1; i < g_nvp; i++) if (g_vp[i - 1]->base + g_vp[i - 1]->len > g_vp[i]->base) sorted_ok = 0;
-        pthread_mutex_unlock(&g_vp_mu);
+        os_unfair_lock_unlock(&g_vp_mu);
         for (int i = 0; i < NVP; i += 2) {
             if (!nvn_sparse_alias(vaddrs[i], vaddrs[i] + 64) || nvn_host_readable(vaddrs[i], 64)) found_ok = 0;
         }
         CHECK(sorted_ok && found_ok, "g_vp remains sorted and accurate after removing half the virtual pools");
-        // tex_storage_overlap: virtual texture vs unrelated physical render target must not false-alias; virtual vs sparse-backed physical or virtual vs virtual must still alias.
+        // tex_storage_overlap: checks exact physical-backing overlap for virtual pools (disjoint or unmapped ranges do not alias; shared physical pages do).
         tex_t tv0 = {0}, tv1 = {0}, tp_unrelated = {0}, tp_backed = {0};
         tv0.serial = 90001; tv0.mem = vps[0].mem; tv0.L.size = 0x10000;
         tv1.serial = 90002; tv1.mem = vps[2].mem; tv1.L.size = 0x10000;
@@ -399,9 +459,22 @@ int main(void) { @autoreleasepool {
         tp_backed.serial = 90004; tp_backed.mem = pmem + 0x1F0000; tp_backed.L.size = alias_size;
         CHECK(!tex_storage_overlap(&tv0, &tp_unrelated) && !tex_storage_overlap(&tp_unrelated, &tv0),
               "sparse texture does not alias an unrelated non-backing physical render target");
+        CHECK(!tex_storage_overlap(&tv0, &tp_backed) && !tex_storage_overlap(&tp_backed, &tv0),
+              "unmapped sparse texture does not alias a physical target mapped only into another pool");
+        CHECK(!tex_storage_overlap(&tv0, &tv1), "two unmapped sparse textures do not alias");
+        map(&vps[0], &phys, 0, 0x1F0000, alias_size);
+        map(&vps[2], &phys, 0, 0x1E0000, alias_size);
         CHECK(tex_storage_overlap(&tv0, &tp_backed) && tex_storage_overlap(&tp_backed, &tv0),
-              "sparse texture still aliases a physical target whose range backed a sparse mapping");
-        CHECK(tex_storage_overlap(&tv0, &tv1), "two sparse textures conservatively alias");
+              "mapped sparse texture aliases the physical target backing its pages");
+        CHECK(!tex_storage_overlap(&tv0, &tv1),
+              "two sparse textures mapped to disjoint physical ranges do not alias");
+        map(&vps[2], &phys, 0, 0x1F0000, alias_size);
+        CHECK(tex_storage_overlap(&tv0, &tv1),
+              "two sparse textures sharing physical backing pages alias");
+        map(&vps[0], NULL, 0, 0, alias_size);
+        map(&vps[2], NULL, 0, 0, alias_size);
+        CHECK(!tex_storage_overlap(&tv0, &tv1) && !tex_storage_overlap(&tv0, &tp_backed),
+              "unmapping sparse ranges invalidates the overlap cache");
         for (int i = 0; i < NVP; i += 2) h_nvnMemoryPoolFinalize((NVNmemoryPool *)&vps[i]);
     }
     run(1, &virt, &phys, pmem, &cpool, cmem, 0x100000, 0x000000, 0x040000);
@@ -413,6 +486,7 @@ int main(void) { @autoreleasepool {
     g_nvn_deswz_gpu = gpu;
     buffer_alias(&virt, &phys, pmem, cmem);
     adjacent_pools(&virt);
+    shared_page(&virt, &phys, pmem, cmem);
     sparse_pattern(&virt, &phys, pmem);
     initial_sparse_image(&gphys, gmem);
     h_nvnMemoryPoolFinalize((NVNmemoryPool *)&virt); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&cpool); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&phys);

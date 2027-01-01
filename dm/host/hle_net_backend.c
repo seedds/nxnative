@@ -53,6 +53,7 @@ typedef struct {
     uint16_t conn_port;
     unsigned scope;   // the interface IP_BOUND_IF pins in LAN mode, 0 for none
     int listener;
+    int no_offload;   // SO_NO_OFFLOAD (0x4000) | SO_NO_DDP (0x8000) as set: FreeBSD's offload hints, which macOS does not have (dm_net_sockopt)
 } net_slot;
 typedef struct { int fd, slot, nonblock, type; uint64_t generation; int64_t send_ms, recv_ms; } net_ref;
 static net_slot g_net[NET_SLOTS];
@@ -540,7 +541,7 @@ int dm_net_accept(int guest, void *addr, unsigned *len) {
         net_slot *s = net_lock_slot(&r);
         if (!s) break;
         net_slot child = {.type = 1, .nonblock = s->nonblock, .peer = -1, .connection = NET_NATIVE_PEER,
-            .dontroute = s->dontroute, .ttl = s->ttl, .broadcast = s->broadcast};
+            .dontroute = s->dontroute, .ttl = s->ttl, .broadcast = s->broadcast, .no_offload = s->no_offload};
         pthread_mutex_unlock(&g_net_lock);
         struct sockaddr_in a = {0};
         socklen_t n = sizeof a;
@@ -901,6 +902,19 @@ int dm_net_sockopt(int guest, int level, int option, void *value, unsigned *len,
         else { close(r.fd); return net_error(22); }
         close(r.fd); return 0;
     }
+    if (level == 0xffff && (option == 0x4000 || option == 0x8000)) {
+        // SO_NO_OFFLOAD / SO_NO_DDP: Horizon's sockets are FreeBSD's, where any socket takes these so_options bits. macOS has neither, so the slot keeps them
+        // (hle_net.c dm_sk_setopt has the offline side and the game that sets one)
+        if (*len < 4 || (set && *len != 4)) { close(r.fd); return net_error(22); }
+        int v = 0; if (set) memcpy(&v, value, 4); else dm_guest_write_prepare(value, 4);
+        dm_host_mutex_lock(&g_net_lock);
+        int live = g_net[r.slot].used && g_net[r.slot].generation == r.generation;
+        if (live && set) { g_net[r.slot].no_offload &= ~option; if (v) g_net[r.slot].no_offload |= option; }
+        else if (live) v = g_net[r.slot].no_offload & option;
+        pthread_mutex_unlock(&g_net_lock);
+        if (live && !set) { memcpy(value, &v, 4); *len = 4; }
+        close(r.fd); return live ? 0 : net_error(9);
+    }
     int hl, ho; unsigned size;
     if (net_option(level, option, &hl, &ho, &size)) { close(r.fd); return -1; }
     if (set && level == 0xffff && (option == 2 || option == 0x1007 || option == 0x1008)) { close(r.fd); return net_error(92); }   // read-only
@@ -1046,6 +1060,12 @@ int dm_net_is_event(int guest) {
     dm_host_mutex_lock(&g_net_lock);
     const net_slot *e = &g_net[guest - DM_NET_FD_BASE]; int event = e->used && e->type == NET_EVENT;
     pthread_mutex_unlock(&g_net_lock); return event;
+}
+int dm_net_is_open(int guest) {
+    if (!dm_net_owns(guest)) return 0;
+    dm_host_mutex_lock(&g_net_lock);
+    int used = g_net[guest - DM_NET_FD_BASE].used;
+    pthread_mutex_unlock(&g_net_lock); return used;
 }
 int dm_net_eventfd(uint64_t initial, int flags) {
     int pair[2], one = 1;

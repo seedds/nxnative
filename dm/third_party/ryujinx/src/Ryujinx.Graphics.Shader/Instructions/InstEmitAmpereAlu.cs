@@ -9,7 +9,7 @@ using static Ryujinx.Graphics.Shader.IntermediateRepresentation.OperandHelper;
 namespace Ryujinx.Graphics.Shader.Instructions
 {
     delegate void AmpereAluRegistrar(int op9, InstName name, InstEmitter emitter, bool uniform = false, bool writesRd = true);
-    delegate void AmpereRegistrar(int opcode, InstName name, InstEmitter emitter, InstProps props, bool uniform = false, bool writesRd = true);
+    delegate void AmpereRegistrar(int opcode, InstName name, InstEmitter emitter, InstProps props, bool uniform = false, bool writesRd = true, bool? uniformRd = null);
 
     // Ampere ALU, conversion, move and predicate instructions. Field positions: Mesa NAK sm70_encode.rs. The uniform-datapath forms (UIADD3, ULOP3, ...)
     // share the vector forms' code with uniform registers and predicates.
@@ -93,7 +93,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             x(0x919, InstName.S2r, AS2r, N);
             x(0x925, InstName.Pixld, APixelCovered, N);
             x(0x9c3, InstName.S2r, AS2r, N, uniform: true);
-            x(0x3c2, InstName.Mov, AR2ur, N);
+            x(0x3c2, InstName.Mov, AR2ur, N, uniformRd: true);
             x(0xab9, InstName.Ldc, AUldc, N, uniform: true);
             x(0xabb, InstName.Ldc, AUldc, N, uniform: true);
             x(AmpereOpcodes.Ldc, InstName.Ldc, ALdc, N);
@@ -108,7 +108,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             x(0x21f, InstName.Psetp, APlop3Sign, N, writesRd: false);
             x(0x80d, InstName.Isetp, AGuardCull, N, writesRd: false);
             x(0x806, InstName.Vote, AVote, N);
-            x(0x886, InstName.Vote, AVote, N);
+            x(0x886, InstName.Vote, AVote, N, uniformRd: true);
             x(0x389, InstName.Shfl, AShfl, N);
             x(0x589, InstName.Shfl, AShfl, N);
             x(0x989, InstName.Shfl, AShfl, N);
@@ -1130,9 +1130,60 @@ namespace Ryujinx.Graphics.Shader.Instructions
             ASet(context, x, res);
         }
 
+        private static int AHalf2Mod(ASrc s, int swizzle)
+        {
+            int sw = s.Kind == AKind.Imm ? 0 : swizzle;
+            return (sw & 3) | (s.Abs ? 4 : 0) | (s.Neg ? 8 : 0);
+        }
+
+        private static bool ATryHalf2Binary(EmitterContext context, AmpereOp x, Instruction inst)
+        {
+            if (x.Bit(85) || x.Bit(80) || x.Bit(78))
+            {
+                return false;
+            }
+
+            (ASrc a, ASrc b, ASrc c) = AAluSrcs(context, x, abs: false, neg: false);
+            a = a.WithMods(x.Bit(72), x.Bit(73));
+            ASrc slot32 = x.Form is 1 or 4 or 5 or 6 ? b : c;
+            slot32 = slot32.Kind == AKind.Imm ? slot32 : slot32.WithMods(x.Bit(63), x.Bit(62));
+            int swA = x.Bits(74, 76);
+            int swB = slot32.Kind == AKind.Imm ? 0 : x.Bits(60, 62);
+            if (swA == 1 || swB == 1)
+            {
+                return false;
+            }
+
+            Operand oa = AGet(context, a);
+            Operand ob = AGet(context, slot32);
+            if (oa.Type == OperandType.Constant && ob.Type == OperandType.Constant)
+            {
+                return false;
+            }
+
+            int flags = AHalf2Mod(a, swA) | (AHalf2Mod(slot32, swB) << 4);
+            if (x.Bit(77))
+            {
+                flags |= 1 << 12;
+            }
+
+            if (x.Bit(79) && (x.Opcode & 0x1ff) is 0x031 or 0x032 or 0x035)
+            {
+                flags |= 1 << 13;
+            }
+
+            ASet(context, x, context.Add(inst, Local(), oa, ob, Const(flags)));
+            return true;
+        }
+
         public static void AHadd2(EmitterContext context)
         {
             AmpereOp x = new(context.CurrOp);
+            if (ATryHalf2Binary(context, x, Instruction.Half2Add))
+            {
+                return;
+            }
+
             (Operand[] a, Operand[] b) = AHalfFtz(context, x, AHalfSecond(context, x));
 
             AHalfResult(context, x, context.FPAdd(a[0], b[0]), context.FPAdd(a[1], b[1]));
@@ -1141,6 +1192,11 @@ namespace Ryujinx.Graphics.Shader.Instructions
         public static void AHmul2(EmitterContext context)
         {
             AmpereOp x = new(context.CurrOp);
+            if (ATryHalf2Binary(context, x, Instruction.Half2Mul))
+            {
+                return;
+            }
+
             (Operand[] a, Operand[] b) = AHalfFtz(context, x, AHalfSecond(context, x));
 
             AHalfResult(context, x, context.FPMultiply(a[0], b[0]), context.FPMultiply(a[1], b[1]));
@@ -1149,26 +1205,68 @@ namespace Ryujinx.Graphics.Shader.Instructions
         public static void AHfma2(EmitterContext context)
         {
             AmpereOp x = new(context.CurrOp);
-            (Operand[] a, Operand[] b, Operand[] c, bool allHalf) = AHalfSrcs(context, x);
+            if (!x.Bit(85) && !x.Bit(80) && !x.Bit(78))
+            {
+                (ASrc a, ASrc b, ASrc c) = AAluSrcs(context, x, abs: false, neg: false);
+                a = a.WithMods(x.Bit(72), x.Bit(73));
+                bool bIn32 = x.Form is 1 or 4 or 5 or 6;
+                ASrc slot32 = bIn32 ? b : c;
+                ASrc slot64 = bIn32 ? c : b;
+                slot32 = slot32.Kind == AKind.Imm ? slot32 : slot32.WithMods(x.Bit(63), x.Bit(62));
+                slot64 = slot64.WithMods(x.Bit(84), x.Bit(83));
+                int swA = x.Bits(74, 76);
+                int sw32 = slot32.Kind == AKind.Imm ? 0 : x.Bits(60, 62);
+                int sw64 = x.Bits(81, 83);
+                if (swA != 1 && sw32 != 1 && sw64 != 1)
+                {
+                    (ASrc sb, int swB, ASrc sc, int swC) = bIn32 ? (slot32, sw32, slot64, sw64) : (slot64, sw64, slot32, sw32);
+                    Operand oa = AGet(context, a);
+                    Operand ob = AGet(context, sb);
+                    Operand oc = AGet(context, sc);
+                    if (!(oa.Type == OperandType.Constant && ob.Type == OperandType.Constant && oc.Type == OperandType.Constant))
+                    {
+                        int flags = AHalf2Mod(a, swA) | (AHalf2Mod(sb, swB) << 4) | (AHalf2Mod(sc, swC) << 8);
+                        if (x.Bit(77))
+                        {
+                            flags |= 1 << 12;
+                        }
+
+                        if (x.Bit(79))
+                        {
+                            flags |= 1 << 13;
+                        }
+
+                        if (x.Bit(86))
+                        {
+                            flags |= 1 << 14;
+                        }
+
+                        ASet(context, x, context.Add(Instruction.Half2Fma, Local(), oa, ob, oc, Const(flags)));
+                        return;
+                    }
+                }
+            }
+
+            (Operand[] a2, Operand[] b2, Operand[] c2, bool allHalf) = AHalfSrcs(context, x);
 
             if (x.Bit(80))
             {
-                (a, b, c) = (AHalfFlush(context, a), AHalfFlush(context, b), AHalfFlush(context, c));
+                (a2, b2, c2) = (AHalfFlush(context, a2), AHalfFlush(context, b2), AHalfFlush(context, c2));
             }
 
             // .H0_NH1 (86), named high lane first: the high lane reads B's low half, the low lane B's high half negated (a rotation by 90 degrees, what cross products and 2D rotations need).
             // Pokemon Pokopia's sun shadow mask crosses its two lanes without it (the shadow against the cloud map rather than the cascade fade), which lights cave floors and drops cloud shadows
             if (x.Bit(86))
             {
-                b = [context.FPNegate(b[1]), b[0]];
+                b2 = [context.FPNegate(b2[1]), b2[0]];
             }
 
             // For packed half operands and results, round the exact FMA straight to half.
             // A .F32 operand or destination goes through the full-width path.
             bool roundToHalf = allHalf && !x.Bit(78);
             Operand Fma(int lane) => roundToHalf
-                ? context.Add(Instruction.HalfFusedMultiplyAdd, Local(), a[lane], b[lane], c[lane])
-                : context.FPFusedMultiplyAdd(a[lane], b[lane], c[lane]);
+                ? context.Add(Instruction.HalfFusedMultiplyAdd, Local(), a2[lane], b2[lane], c2[lane])
+                : context.FPFusedMultiplyAdd(a2[lane], b2[lane], c2[lane]);
 
             AHalfResult(context, x, Fma(0), Fma(1));
         }
@@ -1177,12 +1275,22 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
         private static Operand ALogicalMoveSource(EmitterContext context)
         {
-            if (context.TranslatorContext.RayTracingProgram is RayTracingProgram program &&
-                program.LogicalMoves.TryGetValue(context.CurrOp.Address, out RayTracingLogicalMove move))
+            if (context.TranslatorContext.RayTracingProgram is RayTracingProgram program)
             {
-                if (context.CurrOp.RawOpCode != move.OriginalLowWord)
-                    throw AFail(context, "logical-ID MOV template differs from metadata plan");
-                return Const(move.LogicalId);
+                if (program.LogicalMoves.TryGetValue(context.CurrOp.Address, out RayTracingLogicalMove move))
+                {
+                    if (context.CurrOp.RawOpCode != move.OriginalLowWord)
+                        throw AFail(context, "logical-ID MOV template differs from metadata plan");
+                    return Const(move.LogicalId);
+                }
+                if (program.RodataMoves.TryGetValue(context.CurrOp.Address, out RayTracingRodataMove roMove))
+                {
+                    if (context.CurrOp.RawOpCode != roMove.OriginalLowWord)
+                        throw AFail(context, "rodata MOV template differs from metadata plan");
+                    int word = program.RodataBase + roMove.TargetIndex * 2 + (roMove.IsHigh ? 1 : 0);
+                    return context.Load(StorageKind.ConstantBuffer, RayTracingResources.ParametersBinding,
+                        Const(0), Const(word / 4), Const(word & 3));
+                }
             }
             return null;
         }
@@ -1265,16 +1373,27 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 int offset = (int)x.SignedField(38, 54);
                 int rd = ARd(x, uniform: true);
 
-                for (int k = 0; k < (size == 5 ? 2 : 1) && rd + k < RegisterConsts.UniformZeroIndex; k++)
+                if (rd == RegisterConsts.UniformZeroIndex)
                 {
-                    Operand value = ABindlessConstant(context, x.Bits(24, 30), Const(0), (offset & ~3) + 4 * k);
+                    return;
+                }
 
-                    if (size < 4)
-                    {
-                        value = ExtractSmallInt(context, (LsSize)size, Const((offset & 3) * 8), value);
-                    }
+                // ULDC.64 can write either half of its own handle. Read both words before overwriting URa or URa+1.
+                int ur = x.Bits(24, 30);
+                Operand low = ABindlessConstant(context, ur, Const(0), offset & ~3);
+                Operand high = size == 5 && rd + 1 < RegisterConsts.UniformZeroIndex
+                    ? ABindlessConstant(context, ur, Const(0), (offset & ~3) + 4)
+                    : null;
 
-                    context.Copy(ADestReg(rd + k, uniform: true), value);
+                if (size < 4)
+                {
+                    low = ExtractSmallInt(context, (LsSize)size, Const((offset & 3) * 8), low);
+                }
+
+                context.Copy(ADestReg(rd, uniform: true), low);
+                if (high != null)
+                {
+                    context.Copy(ADestReg(rd + 1, uniform: true), high);
                 }
 
                 return;

@@ -153,7 +153,7 @@ static void test_cbsize_and_arg_patch(uint8_t *pool) {
     args_dirty_all();
     CHECK(encode_args((id<MTLCommandEncoder>)ce2, gsh, 2, 0), "geo shader full encode");
     // Simulate a new submission clearing sbw state; a subsequent g_args_geo_only patch MUST still note the writable SSBO.
-    g_pend_gen++; g_nsbw = 0; g_nsbw_w = 0; g_sbw_over = 0;
+    g_pend_gen++; g_nsbw = 0; gwi_clear(&g_sbw_w); g_sbw_over = 0;
     CHECK(!sbw_hits((uint64_t)(uintptr_t)out, (uint64_t)(uintptr_t)out + 64), "sbw cleared before geo patch");
     uint64_t patch_g0 = g_stat_args_patch;
     g_geo_bind[3] = g_cur_arena->gpu + 256;
@@ -273,12 +273,21 @@ static void test_pso_dyn_vbuf_border_udc(uint8_t *pool) {
     draw_(&tri, NULL);
     CHECK(g_stat_draw == d0 + 1 && g_ed.sc.x == 1 && g_ed.sc.y == 1 && g_ed.sc.width == 2 && g_ed.sc.height == 2 && g_ed_dirty == 0, "valid scissor updated g_ed.sc and drew");
 
-    // 6. Front+back cull skips draw without clearing g_ed_dirty; restoring NONE draws.
+    // 6. Front+back cull skips draw without clearing g_ed_dirty; polygon state is dynamic and does not dirty PSOs.
     p_bind_state st_poly = {.kind = 4};
     poly_st ps_fb = {.cull = NVN_FACE_FRONT_AND_BACK, .front = NVN_FRONT_FACE_CCW, .mode = NVN_POLYGON_MODE_FILL};
     memcpy(st_poly.bytes, &ps_fb, sizeof ps_fb);
     state_op(OP_BIND_STATE, &st_poly);
-    CHECK(g_pso_st_sgen > stgen0 && g_mpso_sgen > mgen0, "OP_BIND_STATE(poly) bumps g_pso_st_sgen and g_mpso_sgen");
+    CHECK(g_pso_st_sgen == stgen0 && g_mpso_sgen == mgen0 && (g_ed_dirty & ED_CULL) != 0, "OP_BIND_STATE(poly) dirties dynamic state without bumping PSO gens");
+    CHECK(bound_tex(-1, 0) == 0 && bound_tex(NVN_RESOURCE_STAGES, 0) == 0 && bound_tex(0, NTEX) == 0, "bound_tex rejects out-of-range stage/reg");
+    CHECK(bound_img(-1, 0) == 0 && bound_img(NVN_RESOURCE_STAGES, 0) == 0 && bound_img(0, 32) == 0, "bound_img rejects out-of-range stage/reg");
+    {
+        int prev_nattr = S.nattr, prev_nstream = S.nstream;
+        p_bind_vattr va_neg = {.n = -1}; p_bind_vstream vs_neg = {.n = -1};
+        state_bind_vattr(&va_neg); state_bind_vstream(&vs_neg);
+        CHECK(S.nattr == 0 && S.nstream == 0, "negative vattr/vstream counts clamp to 0");
+        S.nattr = prev_nattr; S.nstream = prev_nstream;
+    }
     d0 = g_stat_draw;
     draw_(&tri, NULL);
     CHECK(g_stat_draw == d0 && g_ed_dirty != 0, "front+back cull skipped draw without clearing g_ed_dirty");
@@ -503,18 +512,22 @@ static void test_probe_split_depth(void) {
     memcpy(st_ds1.bytes, &ds1, sizeof ds1);
     state_op(OP_BIND_STATE, &st_ds1);
 
-    // Pass 1: discarding depth-writing pool draw on a probe frame -> must split cleanly.
+    // Pass 1 (first probe frame, cold marking pipeline): primary draw uses steady pipeline; marking pipeline builds
+    // off the submit thread on pp_bg_queue and records its R row immediately so prewarm covers it and arch_sweep keeps it (#4145).
     p_bind_program bpP = {.prog = &pP, .stages = 3}, bpR = {.prog = &pR, .stages = 3};
     state_op(OP_BIND_PROGRAM, &bpP);
-    unsigned long long splits0 = g_pm_split_draws;
+    unsigned long long splits0 = g_pm_split_draws, def0 = g_pm_split_deferred, skip0 = g_pm_split_skipped;
+    uint64_t kicked0 = atomic_load(&g_pp_kicked);
     p_draw mesh_draw = {.prim = 4, .first = 0, .count = 16 * 16 * 6, .instances = 1};
     draw_(&mesh_draw, NULL);
-    CHECK(g_pm_split_draws == splits0 + 1, "probe-frame discarding depth-writing pool draw split into steady + mark draws");
+    CHECK(g_pm_split_draws == splits0 && g_pm_split_deferred == def0 + 1 && g_pm_split_skipped == skip0,
+          "first cold probe frame deferred marking pipeline off the submit thread without logging failure");
+    CHECK(atomic_load(&g_pp_kicked) >= kicked0 + 1, "cold marking pipeline was queued on pp_bg_queue");
     CHECK(S.chmask.mask == 0xfu && S.ds.dt == 1 && S.ds.dw == 1 && g_pso_dirty == 0 && g_dss_dirty == 0,
-          "pm_mark_draw preserved S and did not dirty PSO/DSS caches");
+          "deferred pm_mark_draw preserved S and did not dirty PSO/DSS caches");
     rp_end();
 
-    // Pass 2: EQUAL depth redraw (loaded depth) must match every single covered pixel (0 1-ULP misses).
+    // Pass 2 on first probe frame: EQUAL depth redraw must still match every covered pixel.
     p_bind_state st_ds2 = {.kind = 5};
     ds_st ds2 = {.dt = 1, .dw = 0, .df = NVN_DEPTH_FUNC_EQUAL, .st = 0, .sf_f = NVN_STENCIL_FUNC_ALWAYS, .sf_b = NVN_STENCIL_FUNC_ALWAYS, .fail_f = 1, .zfail_f = 1, .zpass_f = 1, .fail_b = 1, .zfail_b = 1, .zpass_b = 1};
     memcpy(st_ds2.bytes, &ds2, sizeof ds2);
@@ -523,7 +536,56 @@ static void test_probe_split_depth(void) {
     draw_(&mesh_draw, NULL);
     rp_end();
 
-    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "probe split depth sub completed");
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "first probe split depth sub completed");
+
+    // Verify demand_record wrote the marking pipeline's R row before background compilation finished.
+    const char *user_path = getenv("DM_PSO_USER");
+    int mark_rows_early = 0;
+    if (user_path && *user_path) {
+        NSString *txt = [NSString stringWithContentsOfFile:@(user_path) encoding:NSUTF8StringEncoding error:nil];
+        for (NSString *line in [txt componentsSeparatedByString:@"\n"]) {
+            if (![line hasPrefix:@"R\t"]) continue;
+            pso_skey sk;
+            if (!pso_skey_parse([line substringFromIndex:2].UTF8String, &sk) &&
+                !strcmp(sk.vs, vs->key) && !strcmp(sk.fs, fsp->key) &&
+                sk.k.chmask == 0 && sk.k.blend_en == 0 && sk.k.a2c == 0 && sk.k.atest == 0 &&
+                sk.k.logic == 0 && sk.k.early_read_only == 0 && sk.k.pool_mark_off == 0)
+                mark_rows_early++;
+        }
+    }
+    CHECK(mark_rows_early == 1, "deferred marking pipeline recorded its canonical R row to pso_user.tsv");
+
+    // Drain pp_bg_queue so the background marking pipeline build completes before the next probe frame.
+    {
+        dispatch_queue_t qs[8]; int nq = 0;
+        for (int i = 0; i < 9; i++) {
+            dispatch_queue_t q = pp_bg_queue(); int seen = 0;
+            for (int j = 0; j < nq; j++) seen |= q == qs[j];
+            if (seen) break;
+            if (nq < 8) qs[nq++] = q;
+        }
+        for (int i = 0; i < nq; i++) dispatch_sync(qs[i], ^{});
+    }
+
+    // Second probe frame (frame 60): claims completed marking pipeline, issues mark draw, counts it, sets g_seen_buf.
+    atomic_store(&g_cur_frame, 60);
+    uint64_t taken0 = g_pp_taken, bp_n0 = g_bp_pso_n;
+    mtl_sub_begin();
+    R.clear_c[0] = 1; R.clear_d = 1;
+    state_op(OP_BIND_STATE, &st_ds1);
+    state_op(OP_BIND_PROGRAM, &bpP);
+    draw_(&mesh_draw, NULL);
+    CHECK(g_pm_split_draws == splits0 + 1, "next probe frame claimed background marking pipeline and issued mark draw");
+    CHECK(g_pp_taken == taken0 + 1 && g_bp_pso_n == bp_n0 + 1, "claimed marking pipeline accounted in g_pp_taken and g_bp_pso_n");
+    CHECK(S.chmask.mask == 0xfu && S.ds.dt == 1 && S.ds.dw == 1 && g_pso_dirty == 0 && g_dss_dirty == 0,
+          "pm_mark_draw preserved S and did not dirty PSO/DSS caches");
+    rp_end();
+
+    state_op(OP_BIND_STATE, &st_ds2);
+    state_op(OP_BIND_PROGRAM, &bpR);
+    draw_(&mesh_draw, NULL);
+    rp_end();
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "second probe split depth sub completed");
 
     uint8_t *px = calloc((size_t)W * H * 4, 1);
     [ct getBytes:px bytesPerRow:(NSUInteger)W * 4 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
@@ -534,11 +596,125 @@ static void test_probe_split_depth(void) {
     CHECK(eq_fail == 0, "probe-frame split preserved rasterizer depth (0 Pass-2 EQUAL failures)");
     uint32_t seen0 = g_seen_buf ? ((const uint32_t *)g_seen_buf.contents)[0] : 0;
     CHECK((seen0 & (1u << 7)) != 0, "marking draw recorded texture ID 7 in g_seen_buf");
+
+    // Verify completion did not append a duplicate R row.
+    int mark_rows_after = 0;
+    if (user_path && *user_path) {
+        NSString *txt = [NSString stringWithContentsOfFile:@(user_path) encoding:NSUTF8StringEncoding error:nil];
+        for (NSString *line in [txt componentsSeparatedByString:@"\n"]) {
+            if (![line hasPrefix:@"R\t"]) continue;
+            pso_skey sk;
+            if (!pso_skey_parse([line substringFromIndex:2].UTF8String, &sk) &&
+                !strcmp(sk.vs, vs->key) && !strcmp(sk.fs, fsp->key) &&
+                sk.k.chmask == 0 && sk.k.blend_en == 0 && sk.k.a2c == 0 && sk.k.atest == 0 &&
+                sk.k.logic == 0 && sk.k.early_read_only == 0 && sk.k.pool_mark_off == 0)
+                mark_rows_after++;
+        }
+    }
+    CHECK(mark_rows_after == 1, "marking pipeline completion deduplicated R row in pso_user.tsv");
+
+    // Third probe frame (frame 90): hot g_pso cache hit without re-counting g_bp_pso_n.
+    atomic_store(&g_cur_frame, 90);
+    uint64_t bp_n1 = g_bp_pso_n;
+    mtl_sub_begin();
+    R.clear_c[0] = 1; R.clear_d = 1;
+    state_op(OP_BIND_STATE, &st_ds1);
+    state_op(OP_BIND_PROGRAM, &bpP);
+    draw_(&mesh_draw, NULL);
+    CHECK(g_pm_split_draws == splits0 + 2 && g_bp_pso_n == bp_n1, "cached marking pipeline hit g_pso without recounting g_bp_pso_n");
+    rp_end();
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "third probe split depth sub completed");
+
+    // Resident g_pbase fast path (e.g. after g_pp slot reclamation): specializes directly without deferring.
+    if (g_comp4) {
+        pso_key mk; pso_key_fill(&mk, vs, fsp, g_pass.cfmt, g_pass.dfmt, g_pass.sfmt, g_pass.samples, 0);
+        mk.chmask = 0; mk.blend_en = 0; memset(mk.blend, 0, sizeof mk.blend);
+        mk.a2c = 0; mk.atest = 0; mk.logic = 0; mk.early_read_only = 0; mk.pool_mark_off = 0;
+        pso_key_norm(&mk, 0);
+        hm_rel(nvn_hm_del(&g_pso, &mk));
+        atomic_store(&g_cur_frame, 120);
+        unsigned long long def1 = g_pm_split_deferred;
+        uint64_t bp_n2 = g_bp_pso_n;
+        mtl_sub_begin();
+        R.clear_c[0] = 1; R.clear_d = 1;
+        state_op(OP_BIND_STATE, &st_ds1);
+        state_op(OP_BIND_PROGRAM, &bpP);
+        draw_(&mesh_draw, NULL);
+        CHECK(g_pm_split_draws == splits0 + 3 && g_pm_split_deferred == def1 && g_bp_pso_n == bp_n2 + 1,
+              "resident g_pbase marking base specialized immediately without deferring");
+        rp_end();
+        CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "resident-base probe split depth sub completed");
+    }
     atomic_store(&g_cur_frame, saved_frame);
+}
+
+static void test_m4_end_local_preserves_cb_state(void) {
+    // Ending encoders on non-g_cb command buffers (g_up_cb, present, GPU ReadTexels) must not clear g_cb's barrier/relaxed state.
+    g_last_end_relaxed = 1;
+    g_prim_pend = 1;
+    g_rp_wrote_buf = 1;
+    rpw_clear();
+    rpw_add((void *)(uintptr_t)0x1234);
+    up_begin();
+    up_flush();
+    CHECK(g_last_end_relaxed == 1 && g_prim_pend == 1 && g_rp_wrote_buf == 1 && g_rpw_n == 1,
+          "up_flush (m4_end_local) preserves g_cb relaxed/prim/wrote/rpw state");
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:8 height:8 mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    id<MTLTexture> dt = [g_dev newTextureWithDescriptor:td];
+    CHECK(dt != nil, "created depth texture for tex_zero_fill check");
+    if (dt) {
+        tex_zero_fill(dt);
+        CHECK(g_last_end_relaxed == 1 && g_prim_pend == 1 && g_rp_wrote_buf == 1 && g_rpw_n == 1,
+              "tex_zero_fill render clear on g_up_cb preserves g_cb relaxed/prim/wrote/rpw state");
+    }
+    // present_encode_m4 on a separate command buffer (display/present thread) must preserve g_cb state.
+    MTLTextureDescriptor *cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:8 height:8 mipmapped:NO];
+    cd.storageMode = MTLStorageModePrivate;
+    cd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    id<MTLTexture> psrc = [g_dev newTextureWithDescriptor:cd];
+    id<MTLTexture> pdst = [g_dev newTextureWithDescriptor:cd];
+    id<MTL4CommandAllocator> pal = [g_dev newCommandAllocator];
+    id<MTL4CommandBuffer> pcb = [g_dev newCommandBuffer];
+    id<MTLBuffer> uvb = [g_dev newBufferWithLength:sizeof(float) * PRESENT_UNIFORMS options:MTLResourceStorageModeShared];
+    CHECK(psrc && pdst && pal && pcb && uvb, "created present_encode_m4 resources");
+    if (psrc && pdst && pal && pcb && uvb) {
+        res_add(psrc); res_add(pdst); res_add(uvb); res_commit();
+        [pcb beginCommandBufferWithAllocator:pal];
+        int kind = present_encode_m4(pcb, psrc, pdst, NULL, uvb, NULL);
+        [pcb endCommandBuffer];
+        CHECK(kind == PRESENT_STANDARD && g_last_end_relaxed == 1 && g_prim_pend == 1 && g_rp_wrote_buf == 1 && g_rpw_n == 1,
+              "present_encode_m4 (m4_end_local) preserves g_cb relaxed/prim/wrote/rpw state");
+        res_remove(psrc); res_remove(pdst); res_remove(uvb);
+    }
+    // mtl_read_texels on a guest thread's q_cb() command buffer must preserve g_cb state.
+    tex_t rtex;
+    id<MTLTexture> rmt = make_tex(&rtex, 95010, NVN_FORMAT_RGBA8);
+    if (rmt) {
+        uint8_t rbuf[4 * 4 * 4] = {0};
+        NVNcopyRegion rreg = {0, 0, 0, 4, 4, 1};
+        mtl_read_texels(&rtex, 0, 0, &rreg, rbuf, 16, 64);
+        CHECK(g_last_end_relaxed == 1 && g_prim_pend == 1 && g_rp_wrote_buf == 1 && g_rpw_n == 1,
+              "mtl_read_texels (q_cb blit) preserves g_cb relaxed/prim/wrote/rpw state");
+        res_remove(rmt);
+    }
+    g_last_end_relaxed = 0;
+    g_prim_pend = 0;
+    g_rp_wrote_buf = 0;
+    rpw_clear();
 }
 
 int main(void) {
     @autoreleasepool {
+        char pso_user_tmp[] = "/tmp/t_draw_cache_pso_user.XXXXXX";
+        int ufd = mkstemp(pso_user_tmp);
+        if (ufd >= 0) {
+            close(ufd);
+            setenv("DM_PSO_USER", pso_user_tmp, 1);
+            setenv("DM_PSO_MANIFEST", "off", 1);
+            setenv("DM_PSO_ARCHIVE", "off", 1);
+        }
         mtl_init();
         mtl_pc_claim();   // exercise replay-thread fast paths (same thread identity as nq_worker)
         size_t plen = 65536;
@@ -549,10 +725,13 @@ int main(void) {
             test_cbsize_and_arg_patch(pool);
             test_pso_dyn_vbuf_border_udc(pool);
             test_probe_split_depth();
+            test_m4_end_local_preserves_cb_state();
             mtl_drain();
             mtl_pool_del(pool);
             munmap(pool, plen);
         }
+        if (g_pso_user) { fclose(g_pso_user); g_pso_user = NULL; }
+        if (ufd >= 0) unlink(pso_user_tmp);
         printf("t_draw_cache: %d checks, %d failed\n", checks, failed);
         return failed ? 1 : 0;
     }

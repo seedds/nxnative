@@ -2,6 +2,36 @@
 
 The NSO rewriter (`dm/tools/patch_nso.py`) and its per-build tables (`dm/tools/sdk_patches.py`, a profile's `patches.py`). Each entry: symptom, cause, fix, the games it was found on. The [symptom index](../agents/symptoms.md) lists every symptom.
 
+## ARM32 translation
+
+### ARM32 shift accumulation and interleaved triples
+
+- **Symptom:** `arm32: unimplemented ARM32 instruction 0xf2f1e17c` in a mixing loop, then `0xe6750f90` or `0xf442058d` during startup.
+- **Cause:** The translator lacked VSRA, UHADD8 and three-register interleaved stores. It also treated shifts with bit 7 set and bits 21–19 clear as modified immediates.
+- **Fix:** Emit SSRA or USRA with the old destination as the accumulator, including the 64-bit lane form. Use UHADD for independent byte averages. Lower VLD3 and VST3 through consecutive scratch vectors so a two-register stride in the guest still interleaves correctly and writeback advances by 24 bytes.
+- **Found on:** [No More Heroes 2](../../dm/games/010071400F204000/README.md#found-on-this-game).
+
+### ARM and Thumb interworking
+
+- **Symptom:** `arm32: unimplemented ARM32 instruction 0xfada7df9` (BLX immediate) after starting a new game.
+- **Cause:** The rewriter decoded every word as ARM, and the host rejected odd branch targets. A module can contain both ARM and Thumb functions, with bit zero selecting Thumb on indirect calls and returns.
+- **Fix:** `arm32_thumb.py` uses Capstone to follow BLX calls into Thumb functions that save LR, then follows branches and bounded table jumps. Clang assembles equivalent ARM operations for the existing AArch64 emitter. Branches retain their original PCs. A sorted list of Thumb targets follows the dense ARM table in `.tr.idx`. The host looks up odd targets there. This covers the observed compiler patterns, not arbitrary Thumb entry points or jump tables.
+- **Found on:** [Ni no Kuni Wrath of the White Witch](../../dm/games/0100E5600D446000/README.md#found-on-this-game).
+
+### ARM32 vector bit tests
+
+- **Symptom:** `arm32: unimplemented ARM32 instruction 0xf26228b6` at startup or `0xf3602fa1` after the opening movie.
+- **Cause:** The NEON comparison decoder handled VCEQ but missed VTST in the same opcode group. The floating-point min/max decoder lacked the pairwise forms.
+- **Fix:** Map VTST to AArch64 CMTST for 8-, 16- and 32-bit lanes. Each lane tests whether the operands share any set bit. Map VPMIN/VPMAX.F32 to FMINP/FMAXP on two-lane vectors. Use INS for byte and halfword writes, FRINT for vector rounding and FMINNM/FMAXNM for numeric min/max.
+- **Found on:** [Ni no Kuni Wrath of the White Witch](../../dm/games/0100E5600D446000/README.md#found-on-this-game).
+
+### Vector audio operations
+
+- **Symptom:** `arm32: unimplemented ARM32 instruction` at a vector multiply-add, a fixed-point conversion or a NEON lane load.
+- **Cause:** the ARM32 translator lacked the fused NEON operation and instructions used for audio sample conversion and interpolation.
+- **Fix:** `arm32_xlate.c` emits native fused arithmetic, scaled conversion, saturating narrowing, two- and four-register halfword lane loads and widening subtraction. The lane load preserves the other lanes even if both destination halves share a host vector.
+- **Found on:** [Luigi's Mansion 2 HD](../../dm/games/010048701995E000/README.md#found-on-this-game).
+
 ## Disassembler dependencies
 
 ### Capstone API version
@@ -22,6 +52,14 @@ The NSO rewriter (`dm/tools/patch_nso.py`) and its per-build tables (`dm/tools/s
 - **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md#found-on-this-game), a build in a bracketed folder ([PR #1826](https://github.com/seedds/nxnative/pull/1826)).
 
 ## Patches across updates
+
+### Overlapping SDK allocator rules
+
+- **Symptom:** the SDK rewrite stops with `nso_match.MatchError: function patches overlap` after matching both the older VammManager pair and the structural alignment rule.
+- **Cause:** the older allocator also selects its alignment with the shifts and conditional selects used in later SDKs. Both rules change the 1 GB constant. The [older pair](memory.md#the-sdks-address-region-node-area) sets it to 32 MB and changes the node reservation, while the structural rule sets all three large classes to 2 MB.
+- **Fix:** the structural alignment rule yields only when a complete older constructor and allocator pair matches and covers one of its sites. An allocator alone still qualifies for structural matching. The general overlap check stays in force.
+- **Check:** `test_patches.py` exercises both cases. Comparing the rules on 23 distinct SDK builds restored the three older cuts on SDK 4.5.0 and gave identical cuts on the other 22.
+- **Found on:** [The Walking Dead: The Final Season](../../dm/games/010060F00AA70000/README.md#found-on-this-game) 1.0.3, SDK 4.5.0, at `sdk+0x93fe0`.
 
 ### Function-matched cuts for unregistered builds
 
@@ -53,14 +91,14 @@ To enroll a cut for any game's own module:
 - **Fix:** `MATCH_FRAME_STEP = {'main': [{name, size, fingerprints, stub}]}` in a game's `patches.py`. `nso_match.locate_stub` finds the one complete unwind function of that size and fingerprint, before any cut changes the image, by the same rules as a function-matched cut (relocations normalized, direct callees checked, rules of one name as reviewed implementations, exactly one must match). `patch_nso.py` then gives the main its state page and runs `stub(ctx)` with `ctx.base` the function's start, so the stub writes its sites at offsets inside the function and assembles its body in the patch area with the addresses of this build; each site's original bytes are still asserted (`ctx.site`), and the cuts it lists say `[function match]`. No match, or two, gives `[RED] frame step … skipped` and no state page, so the host keeps the game's own present interval ([A present cap applies only with a frame step or an engine limit the host writes](frame-rate.md#a-present-cap-applies-only-with-a-frame-step-or-an-engine-limit-the-host-writes)). When an all-or-nothing stub installs zero sites (for example because a required companion function in `others` missed), `patch_nso.py` also clears `FS_STATE_OFF` so `fixups.tsv` emits no `FPS_STATE_OFF` (preventing the host from applying `fps_target` without stubs). A build with `FRAME_STEP` keeps those stubs. Only the profile `DM_GAME` selects takes part, as for `MATCH_CUTS`.
 - **Several functions:** a rule's `others = {label: {size, fingerprints}}` names more functions its stub patches or reads, each found the same way (`ctx.others[label]`, `None` with a red line when not exactly one matches); a stub that needs all of them leaves everything out when one is missing, as a part alone runs the game at the wrong speed. A global the stub needs comes from the code of a matched function: `ctx.address(offset)` is the data address the `adrp` there and the `add`, load or store after it make, read from the original text (the fingerprints mask the page). Hyrule Warriors: Age of Calamity's (four functions, the KTGL device global from its frame task's own load, the frame-rate block from its writer's store) places its five sites on v458752, which had no frame step.
 - **Anchored on an import:** a fingerprint covers the whole function, so an update that changes anything in it, even one member offset or register allocation, needs a new one. Where the site sits in the one function that calls a particular imported symbol, a rule can name that symbol instead: `{name, calls, find, stub, reviewed[, others]}`. `nso_match.Image.callers` finds the complete unwind functions that `bl` its PLT entry; exactly one must. `find(fn)` (an `nso_match.Function`: its words, the calls' offsets, the text, `uses(registers)`, `branch_targets()`) then checks everything the stub relies on in that build's code and returns what the stub needs (`ctx.found`) — or `(found, {label: start})` when `others` names companion unwind functions located together, all or nothing — or raises `MatchError`: a red line and no stub, as for a fingerprint that does not match. `reviewed` lists what `find` returned on the builds checked by hand, which the binding page and `test_patches.py` run the stub with. Such a rule holds over updates that change the function elsewhere or reallocate registers, and still finds exactly one place with its assumptions checked, or none. Hades II's render size (the one caller of `nn::vi::CreateLayer`; one 1280x720 constant after the call, once in the text, no branch onto its second instruction, none of the stub's registers used in the function) rewrites v0 and 1.0.141667 byte-identical to the two fingerprinted rules it replaced, and locates in 0.16 s. Tears of the Kingdom's frame step and render scale (anchored on the one caller of `nn::oe::TryPopNotificationMessage`, locating all six functions and reading the D-pad menu fade's base/destination registers from the code) rewrites 1.4.3 byte-identical to its former fingerprinted rule, covers 1.4.2's `x25`/`s9` fade registers without a build entry, and fails closed on 1.0.0.
-- **Checking relocated data.** A rule with a function fingerprint may also provide `find(fn)`, `reviewed` and named `others`. The finder can follow calls, vtable entries and global loads to check the parts that relocation normalization removes from the fingerprint. It must resolve every required companion before the rewriter installs any site. Breath of the Wild uses this to keep its native interval floor, clock and gameplay consumers together. [Game and cartridge checks](../../dm/games/01007EF00011E000/README.md#variable-frame-rate-on-190)
+- **Checking relocated data.** A rule with a function fingerprint may also provide `find(fn)`, `reviewed` and named `others`. The finder can follow calls, vtable entries and global loads to check the parts that relocation normalization removes from the fingerprint. It must resolve every required companion before the rewriter installs any site. Breath of the Wild uses this to keep its native interval floor, clock, menu repeat and Havok deactivation sites together. [Game and cartridge checks](../../dm/games/01007EF00011E000/README.md#frame-step-on-190)
 - **Limits.** Breath of the Wild's graphics stubs still use fixed render and vtable addresses. ASTRAL CHAIN's 112 sites in 15 functions remain build-bound on its last update from 2019. Paper Mario: The Thousand-Year Door's cut and stub could move to a game binding. The comparisons with other games using the same engines (2026-11-09) found no shared frame-step implementation.
 - **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md#frame-rate) and [Mario Kart World](../../dm/games/0400C3F00006E000/README.md#frame-rate), the first frame steps with a `game` binding; [The Legend of Zelda: Tears of the Kingdom](../../dm/games/0100F2C0115B6000/README.md#frame-rate) and [Hyrule Warriors: Age of Calamity](../../dm/games/01002B00111A2000/README.md#frame-rate), the first with several functions (2026-11-09).
 - **Check:** `test_nso_match.py` (`test_frame_step_rule_locates_its_function_or_nothing`: a moved function, two matches, none, malformed rules); `test_patches.py` (each rule's sites lie inside its function; the registry scopes the rules as `MATCH_CUTS`). Both mains rewritten (2026-11-08): the stub at the reviewed site, its branches back into the function, the state page the fixups name.
 
 ### Function-matched ordinary stubs
 
-- **Sharing an installed frame step.** A game stub receives the installed timing page in `ctx.state`, or zero if the frame step did not install. Breath of the Wild's build-specific graphics stubs use that page for their settings and advertise render scale and screen aspect on the verified build. They return immediately when the page is absent.
+- **Sharing an installed frame step.** A game stub receives the installed timing page in `ctx.state`, or zero if the frame step did not install. Breath of the Wild's build-specific graphics stubs use that page for their settings and advertise render scale on the verified build. They return immediately when the page is absent.
 - **Symptom:** a local timing correction needs extra instructions, but declaring a frame-step state page would also change the host's pacing for a game with a native engine frame-rate setting.
 - **Fix:** `MATCH_STUBS = {module: [rule, ...]}` in a profile's `patches.py` uses the same complete-function (with optional `called_by` for a short ambiguous callee) or import-anchored matching as `MATCH_FRAME_STEP`, with `ctx.base`, `others` and `found`, and the ordinary `STUBS` emit/site/put/address operations. It allocates no frame-step state page. `ctx.address(adrp, low=None)` derives a data address from the original instructions, accepting an explicit low-instruction offset for interleaved ADRP/load pairs and checking their register relationship. Missing or ambiguous matches install no stub. A rule's optional `fps_required=True` keeps native engine frame targets disabled unless the stub sets `ctx.fps_ready=True` after installing its complete correction: fixups record `NATIVE_FPS_BLOCKED`, and `hle_fpslock.c` leaves the game's own limits. This also applies when a required companion function cannot be found.
 - **Found on:** [Xenoblade Chronicles X: Definitive Edition](../../dm/games/0100453019AA8000/README.md#frame-rate): its camera's per-update angular gain must use elapsed time before its native interval can safely select 60 fps; `called_by` on [FINAL FANTASY TACTICS - The Ivalice Chronicles](../../dm/games/010038B015560000/README.md#threads) ([#3046](https://github.com/seedds/nxnative/issues/3046)): its 8-byte job-pool signal wrapper is byte-identical to an adjacent wrapper and its `b SignalEvent` encoding shifts across updates.
@@ -92,7 +130,7 @@ To enroll a cut for any game's own module:
 
 - **Symptom:** community ExeFS code mods (`<build ID>.ips`, IPS32, or IPSwitch `*.pchtxt`) are ignored during packing, or applying them after rewriting leaves `x18` uses (which Apple's kernel may clobber, e.g. truncated glyph rows in Ocarina of Time's Fast Travel menu), system calls, timers, misaligned stack frames, and unordered exclusives unrewritten and fails on iOS's signed code pages.
 - **Cause:** Atmosphère and emulators patch the raw NSO before loading; nxnative rewrites NSOs offline (`patch_nso.py`) and maps executable pages read-execute (signed on iOS). Mod code must enter before relayout and rewriting so Apple-platform instruction rewrites and `.data` page shifts apply to it.
-- **Fix:** `dm/tools/exefs_patch.py` parses IPS, IPS32, and `.pchtxt` files from `DM_EXEFS_PATCHES` (`--exefs-patches` in `scripts/build_ipa_from_nsp.py`, colon-separated priority order). `patch_nso.py` applies matching files to the raw NSO image before `mod_layout.relayout_module()` and before the rewrite scan, failing closed on missing folders, folders holding module binaries (`main`, `main.npdm`, `sdk`, `rtld`, `subsdk<N>`), malformed files, out-of-image writes, conflicting writes between patches, or overlaps with rewriter cuts, observation gates, and stubs. `code_words` classifies patched `.text` words reachable from hook sites and function prologues as code and passes the remaining inline data ranges to both `mod_layout` and `DATA_BLOCKS`. When patches are baked in, `<module>.exefs.tsv` records their FNV-1a 64 hashes and is packed into both Mac apps and IPAs; unmodded builds write no `.exefs.tsv`. `build_ipa_from_nsp.py` keys the rewrite on `exefs_patch.py`, `DM_EXEFS_PATCHES`, the patch files, and folder listings.
+- **Fix:** `dm/tools/exefs_patch.py` parses IPS, IPS32, and `.pchtxt` files from `DM_EXEFS_PATCHES` (`--exefs-patches` in `scripts/build_ipa_from_nsp.py`, colon-separated priority order, walking subdirectories deterministically so standard Atmosphère `exefs_patches/<ModName>/<build ID>.ips` trees work directly alongside flat folders). `patch_nso.py` applies matching files to the raw NSO image before `mod_layout.relayout_module()` and before the rewrite scan, failing closed on missing folders, folders holding module binaries (`main`, `main.npdm`, `sdk`, `rtld`, `subsdk<N>`), malformed files, out-of-image writes, conflicting writes between patches, or overlaps with rewriter cuts, observation gates, and stubs. `code_words` classifies patched `.text` words reachable from hook sites and function prologues as code and passes the remaining inline data ranges to both `mod_layout` and `DATA_BLOCKS`. When patches are baked in, `<module>.exefs.tsv` records their FNV-1a 64 hashes and short names (relative path inside the patch root for nested files) and is packed into both Mac apps and IPAs, and the host lists each one at start (a `mods:` line, `hle_mods.c`); unmodded builds write no `.exefs.tsv`. `build_ipa_from_nsp.py` keys the rewrite on `exefs_patch.py`, `DM_EXEFS_PATCHES`, the patch files, and recursive folder listings, and emits a `[RED]` warning when `--exefs-patches` matches zero modules across the build.
 - **Check:** `dm/tools/tests/test_exefs_patch.py` tests IPS/IPS32/pchtxt parsing, fail-closed validation, `code_words`, end-to-end `patch_nso.py` rewriting (mod `x18` rewritten, inline data preserved, `.data` writes and `adrp` shifted by `mod_layout`), and `build_ipa_from_nsp.py` option/fingerprint wiring.
 - **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md#found-on-this-game) (PR #3158, issue #2294).
 
@@ -116,6 +154,13 @@ To enroll a cut for any game's own module:
 - **Found on:** every form below. It replaced their recognizers and helpers (`jump_offsets`, `jump_adr_offsets`, `jump_masked_pred`, `guarded_run`, `jump_guarded_tail`, `jump_guarded_cfg`, `copied_base`, `table_base`, `forward_table_base`, `check_before_copy`, `guarded_count`, `null_base`, `half_count`) when Manual Samuel needed another form ([#2562](https://github.com/seedds/nxnative/issues/2562), [PR #2695](https://github.com/seedds/nxnative/pull/2695)).
 - **Check:** `dm/tools/tests/test_jump_solver.py`: each form with its game's instructions, the refusals, and the driver on synthetic modules. On the newest build of every supported game (457 modules of 150 games, rewritten by the old recognizers and by the solver), 453 rewrite byte-identically and four differ only where the solver proves a halfword table the recognizers left at 65,536 pads: Animal Crossing: New Horizons 3.0.3 `main` (six tables, now 608–929 pads), Pikmin 4 1.1.1 `main` (two, 451 and 562), Tears of the Kingdom 1.4.3 `main+0x680528` (667) and PRAGMATA `main` (three, 417–2,504). Manual Samuel `main` matches the rewrite of PR #2695's own patch. Rewrite time over the corpus: 12,430 s of CPU before, 10,591 s after.
 - **Limits:** a `br` it cannot read (an indirect tail call) is taken to leave the function, and code no path, table or landing pad reaches is dead to it, as both are to the rewriter's own sites. A 32-bit compare bounds a 64-bit index only where the upper half is known to be zero.
+
+### A conditional compare guarding a jump table
+
+- **Symptom:** `jump table 46077c: the index reaches 0xffffffff` stops the rewrite.
+- **Cause:** the solver discarded the flags from `ccmp w13,#13,#2,ne`. If the comparison is skipped, the literal flags set C and clear Z, so `b.hi` always skips the table. Only a comparison with an unsigned result at or below 13 can reach the load.
+- **Fix:** track both the immediate comparison and the fallback flags. For `b.hi` and `b.ls`, refine the index only on the edge the fallback cannot take. The other edge keeps the full incoming range.
+- **Found on:** [WORLD OF FINAL FANTASY MAXIMA](../../dm/games/010072000BD32000/README.md) 1.0.1.
 
 ### A guard on a wrapping 32-bit jump-table index
 
@@ -383,6 +428,22 @@ To enroll a cut for any game's own module:
 
 ## Exclusive windows
 
+### Store-first compare-exchange loops
+
+- **Symptom:** `AssertionError: branch into window 36560c` while rewriting Super Mario Party 1.0.0 `main`.
+- **Cause:** the compiler placed `stlxr; cbnz status, load` before `ldaxr; cmp; b.eq store; b clrex`. The linear window scan paired that load with a later unrelated store in address order, causing a branch between them to look like an interior window entry; without a later store, rewriting an `x18` instruction between the load and backward store separately would also disturb the exclusive reservation.
+- **Fix:** `split_window` in `patch_nso.py` also recognizes a straight-line exclusive load followed by `b.eq` to a preceding matching `st(l)xr*`/`st(l)xp` + `cbnz status, load` pair whose unequal fall-through clears the reservation via `clrex` or `b clrex`. When the store has no fall-through (preceded by `b`, `ret`, `br`, `udf`, `brk`, or `hlt`), both parts flow through the split-window path (`site_retry_window` under one `x18` stand-in prologue, same-/cross-function and jump-table interior entry checks, and `sites.tsv`/`changed.tsv`/`in_windows` coverage). When the store already belongs to an earlier forward window, `find_windows` skips the linear scan so `retry_block` handles it. `split_window`'s unconditional-branch tail scan also stops at `clrex`. Unrecognized indirect entries are not proven absent.
+- **Found on:** [Super Mario Party](../../dm/games/010036B0034E4000/README.md#found-on-this-game), base game 1.0.0.
+- **Check:** `dm/tools/tests/test_exclusive_windows.py` covers store-first copies, `sites.tsv`/`changed.tsv` spans, later unrelated stores (including after `clrex`), forward-window retry blocks with a later unrelated store, non-`x18` loops around an `x18` gap, and rejection of mismatched address/width, missing `clrex`, fall-through into the store, and same-/cross-function entries into the tail.
+
+### Split exclusive windows across an unconditional branch
+
+- **Symptom:** `AssertionError: branch into window 4e8f54` while rewriting Plants vs. Zombies: Battle for Neighborville `main` (v1.0.2 / v1.0.4).
+- **Cause:** the compiler laid out a 128-bit compare-and-exchange (`ldxp x18, x17, [x12]; cmp; b.ne; cmp; b.ne; b <tail>`) with an unrelated loop-exit block (ending in `ret` and targeted by branches in the function) placed physically between `b <tail>` and `<tail>: add; stxp; cbnz`. `find_windows` scanned linearly from `ldxp` to `stxp` (`< 16` instructions), swallowing the unrelated block into the window.
+- **Fix:** `split_window` in `patch_nso.py` follows an unconditional `b` before the store to a non-adjacent tail with no fall-through (preceded by `b`, `ret`, `br`, `udf`, `brk`, or `hlt`) that reaches the store-exclusive within 16 instructions total. Both parts are emitted under one `x18` stand-in prologue through `site_retry_window` (relocating `b` inside the copy with no fall-through stub after it), while leaving the intervening block untouched. Direct branches (within the function, across functions, or from jump tables) into the head's interior or any instruction of the tail are rejected, and `changed.tsv`, `sites.tsv`, and gate/cut conflict checks cover only the two copied parts.
+- **Found on:** [Plants vs. Zombies: Battle for Neighborville](../../dm/games/0100C56010FD8000/README.md) (`0100C56010FD8000`, v1.0.2 issue #3532 and v1.0.4 `5ad255d6…`), 2 sites (`main+0x4e9064` and `main+0x4e91dc`).
+- **Check:** `dm/tools/tests/test_exclusive_windows.py` covers forward and backward split windows, branches into the intervening block, rejection of same- and cross-function entries and fall-through into the tail, and non-`x18` split windows around an `x18` gap.
+
 ### Branches within an exclusive window
 
 - **Symptom:** `AssertionError: retry block overlaps a window 34b790` while rewriting Trails in the Sky 2nd Chapter 1.0.4 `main`.
@@ -478,6 +539,13 @@ To enroll a cut for any game's own module:
 - **Cause:** every site between the front and back reach went to the back area. There were 20,564 sites in that gap in Minecraft, and the back area could reach only 21,639 padding words; entry and return typically need one each.
 - **Fix:** `patch_nso.py` divides those sites between the front and back areas in proportion to their reachable padding. Individual branches still go through the checked branch encoder and fail if no suitable padding exists. Offsets and executable sections keep their existing layout.
 - **Found on:** [Minecraft for Nintendo Switch](../../dm/games/0100D71004694000/README.md) 1.26.62, with 261.8 MiB of text and 39,859 emitted hops in the completed rewrite.
+
+### A back patch area no site takes
+
+- **Symptom:** `FATAL …/main.fixups.tsv: back patch area, but BACK_OFF / BACK_LEN missing or wrong` when the host loads a freshly rewritten module, before `nnMain`.
+- **Cause:** a module with two patch areas can have every site in the front one. With large data and bss after the text, few or no padding words are in the back area's reach, so the split above gives it nothing. `patch_nso.py` still extended `IMAGE_SIZE` to `BACK_OFF` and wrote `BACK_OFF` with `BACK_LEN` 0, which `loader.c` refuses.
+- **Fix:** `patch_nso.py` appends the back patch area, extends `IMAGE_SIZE`, and writes `BACK_OFF` / `BACK_LEN` only when the back area holds code (`BACK_LEN > 0`). When it is empty, the module keeps the ordinary front-only `patched.bin` and `fixups.tsv` layout, which the loader and `gen_embed.py` already handle.
+- **Found on:** Two Point Museum for Nintendo Switch 2 (12.0.242469, 186 MB of text) and Monster Hunter Wilds (1.0.3, 239 MB of text): `back 0` in both rewrites.
 
 ## Cuts and observation gates
 
@@ -646,6 +714,13 @@ To enroll a cut for any game's own module:
 - **Fix:** `patch_nso.py` maps `SDK_KEY` to `'sdk'` when `NAME` is `subsdk<N>` and the image contains `NintendoSDK_nnSdk-` or `NintendoSdk_nnSdk-`, and `profile_guess.py` checks `spec: Ounce` in `subsdk<N>` as well as `sdk`.
 - **Check:** `dm/tools/tests/test_nso_match.py` (`test_sdk_wide_rules_apply_to_nnsdk_in_subsdk`) and `dm/tools/tests/test_profile_guess.py` (`test_ounce_in_subsdk`).
 - **Found on:** [Hogwarts Legacy (Switch 2)](../../dm/games/04009570209F8000/README.md) (`v0`, SDK 20.5.7 in `subsdk0`, node-area cut matched at `subsdk0+0x14de78` / `+0x14df04`).
+
+### Motor / id Tech offline NVIDIA hardware BVH toggle
+
+- **Symptom:** An id Tech 7+ / Motor Switch 2 title loads pre-baked Switch 2 NVIDIA hardware BVHs directly from disk into acceleration-structure memory instead of calling `nvnCommandBufferBuildAccelerationStructure`, leaving Metal with no built `MTLAccelerationStructure` for those meshes.
+- **Cause:** Switch 2 Motor titles ship offline-built NVIDIA Ampere hardware BVHs gated on the cvar `r_accelerationStructureEnableOfflineKiwi` (default `1`). Metal cannot consume opaque NVIDIA BVH bytes directly; the engine already has a full runtime `BuildAccelerationStructure` path when the cvar is `0`.
+- **Fix:** general (`engine`, `structural`) in `dm/tools/engine_patches.py` (`_locate_idtech_offline_blas`): locate the `r_accelerationStructureEnableOfflineKiwi` cvar descriptor from its string xref, find every direct `.text` loader of its value field (`+0x28`), and patch those loads to `mov wReg, #0` so the engine always uses its runtime BLAS build path (a necessary workaround for Switch 2 pre-baked NVIDIA hardware BVHs outside our control).
+- **Found on:** [Indiana Jones and the Great Circle](../../dm/games/0400C11023B5A000/README.md#found-on-this-game) (`v0` / `1.0.3`, structural match at `main+0x2d8b074` and `main+0x2d8ccb8`).
 
 ## Checking a rewriter change
 

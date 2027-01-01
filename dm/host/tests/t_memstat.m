@@ -9,6 +9,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "../dm.h"
+#include "t_dyld_cache.h"
 
 int dm_memstat_walk_interval(const char *s);
 int dm_memstat_dump_at(const char *s);
@@ -138,7 +139,10 @@ int main(void) { @autoreleasepool {
         }
         expect_true("regions includes clean 4 MiB anon", saw_anon);
         expect_true("regions includes clean 4 MiB file", saw_file);
-        expect_true("regions classifies dyld shared cache as system", sys_mib >= 10240);
+        t_dyld_cache_t dc = t_dyld_cache();   // the cache as the kernel maps it here: its size depends on the OS (t_dyld_cache.h)
+        expect_true("dyld shared cache base in a submap", dc.base_in);
+        if (sys_mib < dc.mib_rows) fprintf(stderr, "regions: system %llu MiB, the shared cache's submaps %llu MiB\n", sys_mib, (unsigned long long)dc.mib_rows);
+        expect_true("regions classifies dyld shared cache as system", dc.mib_rows && sys_mib >= dc.mib_rows);
         unlink(rpath);
         if (file4 != MAP_FAILED) munmap(file4, clean_sz);
         if (bf) fclose(bf);
@@ -194,11 +198,19 @@ int main(void) { @autoreleasepool {
             expect_str(name, c0[i], c1[i]);
         }
         // After walk=1, "other" (col 14) must reflect the +16 MiB dirty mapping.
+        // Under macOS memory pressure, pages in "other" (including ASan runtime BSS/shadow or buf) may be compressed
+        // between walks, moving from pages_resident into pages_swapped_out (col 5 compressed); bill = dirty + swapped_out
+        // stays invariant, while res shrinks by the compressed delta (plus up to 1 MiB from >> 20 truncation).
         unsigned long long v0 = 0, r0 = 0, b0 = 0, v2 = 0, r2 = 0, b2 = 0;
+        unsigned long long comp0 = strtoull(c0[5], NULL, 10), comp2 = strtoull(c2[5], NULL, 10);
+        unsigned long long comp_delta = comp2 > comp0 ? comp2 - comp0 : 0;
         expect_int("parse row0 other", 3, sscanf(c0[14], "%llu/%llu/%llu", &v0, &r0, &b0));
         expect_int("parse row2 other", 3, sscanf(c2[14], "%llu/%llu/%llu", &v2, &r2, &b2));
+        if (v2 < v0 + 16 || r2 + comp_delta + 1 < r0 + 16 || b2 < b0 + 16)
+            fprintf(stderr, "walk=1 other: row0=%llu/%llu/%llu comp=%llu -> row2=%llu/%llu/%llu comp=%llu\n",
+                    v0, r0, b0, comp0, v2, r2, b2, comp2);
         expect_true("walk=1 sees other virt growth", v2 >= v0 + 16);
-        expect_true("walk=1 sees other res growth", r2 >= r0 + 16);
+        expect_true("walk=1 sees other res growth", r2 + comp_delta + 1 >= r0 + 16);
         expect_true("walk=1 sees other bill growth", b2 >= b0 + 16);
     }
 
@@ -221,7 +233,7 @@ int main(void) { @autoreleasepool {
     char reg_path[700];
     snprintf(reg_path, sizeof reg_path, "%s.regions", path);
     int got_lines = 0, got_reg = 0;
-    for (int i = 0; i < 200; i++) {
+    for (time_t end = time(NULL) + 60; time(NULL) < end;) {   // ends as soon as both files are there; the region walk alone can take seconds under ASan on a busy machine
         FILE *rf = fopen(path, "r");
         if (rf) {
             if (fgets(hdr0, sizeof hdr0, rf) && fgets(hdr1, sizeof hdr1, rf) && fgets(row0, sizeof row0, rf))

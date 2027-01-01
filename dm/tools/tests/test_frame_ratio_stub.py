@@ -52,7 +52,7 @@ class FrameRatioStub(unittest.TestCase):
         ctx = types.SimpleNamespace(here=lambda: pos[0], emit=emit, site=lambda off, orig: None, put=lambda off, words, why: puts.__setitem__(off, words), state=cls.page - cls.code,
                                     render_scale=0, render_scale_min=0, base=FN, others={}, capabilities=set())
         m = load_patches()
-        for attr in ('dynamic_resolution', 'render_scale', 'screen_shape'):
+        for attr in ('dynamic_resolution', 'render_scale'):
             setattr(m, attr, lambda c: None)   # their own stubs and tests; only the frame ratio here
         m.frame_step(ctx)
         cls.ctx = ctx

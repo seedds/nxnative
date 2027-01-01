@@ -55,6 +55,8 @@ void dm_touch_set(const dm_touch *touches, int count) {
     [[NSNotificationCenter defaultCenter] postNotificationName:DuoHarnessInputDidChangeNotification object:nil];
 }
 
+void dm_input_hold(int on) { (void)on; }   // hle_swkbd.c's input box: the harness has no game reading behind it
+
 void dm_pad_set(uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry) {
     dm_pad_set_player(0, buttons, lx, ly, rx, ry);
 }
@@ -99,12 +101,6 @@ uint32_t dm_player_npad(int player) { return player == 0 ? 0x20 : (uint32_t)play
 static int g_opmode;   // handheld, until a test or the in-game menu docks it
 int dm_opmode(void) { return g_opmode; }
 void dm_set_opmode(int mode) { g_opmode = mode; }
-static int g_rumble = 1;
-void dm_haptics_set_enabled(int on) { g_rumble = on; }
-int duo_harness_rumble(void) { return g_rumble; }
-void dm_haptics_apple_init(void) {}
-void dm_haptics_apple_controller(int player, GCController *controller) { (void)player; (void)controller; }
-void dm_haptics_apple_set_sink(int player, void (*sink)(const dm_haptic_state *state)) { (void)player; (void)sink; }
 void dm_joy_set(int player, int side, uint64_t buttons, int32_t sx, int32_t sy) { (void)player; (void)side; (void)buttons; (void)sx; (void)sy; }
 int dm_switch2_start(const dm_switch2_front *front) { (void)front; return 0; }
 void dm_switch2_active(int on) { (void)on; }
@@ -124,8 +120,14 @@ void mtl_present_edr(float potential, float live) { (void)potential; (void)live;
 __thread _Atomic int dm_host_work;
 void dm_gfx_suspend(int on) { (void)on; }
 void dm_fstep_settle(void) {}
-void dm_audio_suspend(int on) { (void)on; }
+static int g_audio_muted, g_audio_suspended;
+void dm_audio_suspend(int on) { g_audio_suspended = on; }
+int duo_harness_audio_suspended(void) { return g_audio_suspended; }
+void dm_audio_input_suspend(int on) { (void)on; }
+void dm_audio_mute_set(int on) { g_audio_muted = on ? 1 : 0; }
+int dm_audio_muted(void) { return g_audio_muted; }
 void dm_audio_reset(void) {}
+void dm_audio_input_reset(void) {}
 void dm_audio_route_changed(void) {}
 int dm_audio_route(void) { return 2; }
 void dm_movie_active(int active) { (void)active; }
@@ -140,6 +142,69 @@ int dm_account_parse_user_env(const char *value) { (void)value; return -1; }
 void dm_lan_apply_saved_peers(void) {}
 void dm_lan_discovery_start(void) {}
 void dm_lan_discovery_stop(void) {}
-int save_sync_flush(int timeout_ms) { (void)timeout_ms; return 1; }
+static int g_exit_locked;
+static int g_exit_request_count;
+static void (*g_exit_done_cb)(void);
+static int g_save_sync_flush_count;
+static int g_shutdown_count;
+static int g_shutdown_after_flush;
+static char g_shutdown_reason[64];
+
+void duo_harness_quit_reset(int exit_locked) {
+    pthread_mutex_lock(&g_input_lock);
+    g_exit_locked = exit_locked;
+    g_exit_request_count = 0;
+    g_exit_done_cb = NULL;
+    g_save_sync_flush_count = 0;
+    g_shutdown_count = 0;
+    g_shutdown_after_flush = 0;
+    g_shutdown_reason[0] = 0;
+    pthread_mutex_unlock(&g_input_lock);
+}
+int duo_harness_exit_request_count(void) {
+    pthread_mutex_lock(&g_input_lock); int n = g_exit_request_count; pthread_mutex_unlock(&g_input_lock); return n;
+}
+void (*duo_harness_exit_done_cb(void))(void) {
+    pthread_mutex_lock(&g_input_lock); void (*cb)(void) = g_exit_done_cb; pthread_mutex_unlock(&g_input_lock); return cb;
+}
+int duo_harness_save_sync_flush_count(void) {
+    pthread_mutex_lock(&g_input_lock); int n = g_save_sync_flush_count; pthread_mutex_unlock(&g_input_lock); return n;
+}
+int duo_harness_shutdown_count(void) {
+    pthread_mutex_lock(&g_input_lock); int n = g_shutdown_count; pthread_mutex_unlock(&g_input_lock); return n;
+}
+int duo_harness_shutdown_after_flush(void) {
+    pthread_mutex_lock(&g_input_lock); int ok = g_shutdown_after_flush; pthread_mutex_unlock(&g_input_lock); return ok;
+}
+const char *duo_harness_shutdown_reason(void) {
+    pthread_mutex_lock(&g_input_lock); const char *r = g_shutdown_reason; pthread_mutex_unlock(&g_input_lock); return r;
+}
+int dm_oe_request_exit(void (*done)(void)) {
+    pthread_mutex_lock(&g_input_lock);
+    g_exit_request_count++;
+    int locked = g_exit_locked;
+    if (locked) g_exit_done_cb = done;
+    pthread_mutex_unlock(&g_input_lock);
+    return locked;
+}
+void dm_host_shutdown(const char *why) {
+    pthread_mutex_lock(&g_input_lock);
+    g_shutdown_count++;
+    if (g_save_sync_flush_count > 0) g_shutdown_after_flush = 1;
+    strlcpy(g_shutdown_reason, why ? why : "", sizeof g_shutdown_reason);
+    pthread_mutex_unlock(&g_input_lock);
+}
+int save_sync_flush(int timeout_ms) {
+    (void)timeout_ms;
+    pthread_mutex_lock(&g_input_lock);
+    g_save_sync_flush_count++;
+    pthread_mutex_unlock(&g_input_lock);
+    return 1;
+}
 int front_web_touch(void) { return 0; }
 void dm_session_events_end_boot_failed(void) {}
+// hle_swkbd.c's surroundings: ShowKeyboard's focus change (hle_oe.c) and the SDK the argument block is laid out for (loader.c), 16 here: its work buffer pointer at +0x4d0
+void dm_applet_enter(const char *name) { (void)name; }
+void dm_applet_leave(void) {}
+int dm_sdk_major(void) { return 16; }
+size_t dm_sdk_swkbd_workbuf_offset(void) { return 0; }

@@ -1,0 +1,36 @@
+# MARVEL vs. CAPCOM Fighting Collection: Arcade Classics, Switch update 1.0.4. MT Framework, SDK 16.2.4, NVN.
+
+# ---- Identity ----
+title_id	010069301E220000
+program_id	010069301E220000
+
+# ---- App ----
+name	MARVEL vs. CAPCOM Fighting Collection: Arcade Classics
+ipa	MarvelVsCapcomFightingCollectionArcadeClassics.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v262144	1.0.4	main=971cb339cd6c461bde83a2eeba8ec9ae	sdk=12f161039300861f1054371f0e36b8c9
+package	v262144
+shader_versions	v262144
+
+# ---- Files ----
+modules	main sdk
+romfs_marker	nativeNXx64/arc/nx/game_50.arc
+zip_store	.arc:.mfx:.metallib
+
+# ---- Memory ----
+# The NPDM declares no system resource. The game requests a 3.14 GiB heap, within the 3.25 GiB heap region.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Graphics ----
+# Match the game's near = 0 depth mode when building offline pipelines.
+depth_mode	zero
+
+# ---- Shader split ----
+shader_groups	/nativeNXx64/=nativenxx64
+shader_note	MARVEL vs. CAPCOM Fighting Collection: Arcade Classics shaders

@@ -134,8 +134,8 @@ static int album_publish_unique(const char *tmp, const char *dir, const char *st
     pthread_mutex_lock(&g_album_mu);
     int published = 0, last_err = EEXIST;
     for (unsigned seq = 0; seq < 10000; seq++) {
-        int n = seq == 0 ? snprintf(final_path, cap, "%s/%s_%s.png", dir, stamp, DM_GAME_ID)
-                         : snprintf(final_path, cap, "%s/%s_%s_%02u.png", dir, stamp, DM_GAME_ID, seq);
+        int n = seq == 0 ? snprintf(final_path, cap, "%s/%s_%s.png", dir, stamp, DM_GAME_APP_TITLE_ID)
+                         : snprintf(final_path, cap, "%s/%s_%s_%02u.png", dir, stamp, DM_GAME_APP_TITLE_ID, seq);
         if (n < 0 || (size_t)n >= cap) { last_err = ENAMETOOLONG; break; }
         if (!link(tmp, final_path)) {
             if (unlink(tmp)) LOG("album: could not remove temp file %s (errno=%d)", tmp, errno);

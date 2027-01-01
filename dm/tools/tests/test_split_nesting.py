@@ -44,7 +44,7 @@ def fanout(member, n=8, pad=0):
 class Nesting(unittest.TestCase):
     def scan(self, d):
         out = []
-        with mock.patch.object(ss, 'scan_blob', wraps=ss.scan_blob) as calls: ss.scan_blob(d, '/UI/EUde/race.sarc', out)
+        with mock.patch.object(ss._blob, 'scan_blob', wraps=ss._blob.scan_blob) as calls: ss._blob.scan_blob(d, '/UI/EUde/race.sarc', out)
         return out, calls.call_count
 
     def test_compressed_member_is_not_overlap(self):
@@ -66,15 +66,15 @@ class Nesting(unittest.TestCase):
         for _ in range(6): d = fanout(yaz0(d), pad=0x4000)
         calls = []
         with self.assertRaisesRegex(SystemExit, 'more than 16 times the file'):
-            with mock.patch.object(ss, 'scan_blob', wraps=ss.scan_blob) as m:
-                try: ss.scan_blob(d, '/fanout', [])
+            with mock.patch.object(ss._blob, 'scan_blob', wraps=ss._blob.scan_blob) as m:
+                try: ss._blob.scan_blob(d, '/fanout', [])
                 finally: calls.append(m.call_count)
         self.assertLess(calls[0], 200)
 
     def test_yaz0_expansion_is_charged_before_it_is_decoded(self):
         # one member, no overlap, that expands about 87 times: the second budget stops it from its header, without decoding it
         d = fz.sarc([(b'bomb.szs', yaz0(bytes(4 << 20)))])
-        with mock.patch.object(ss, 'yaz0', wraps=ss.yaz0) as dec, self.assertRaisesRegex(SystemExit, 'Yaz0 archive members expand to more than 16 times the file'):
+        with mock.patch.object(ss._comp, 'yaz0', wraps=ss._comp.yaz0) as dec, self.assertRaisesRegex(SystemExit, 'Yaz0 archive members expand to more than 16 times the file'):
             ss.scan_blob(d, '/bomb.sarc', [])
         self.assertEqual(dec.call_count, 0)
 
@@ -183,7 +183,7 @@ class NestedZstd(unittest.TestCase):
         # Add a one-byte dictionary ID to a single-segment synthetic frame.
         self.assertTrue(packed[4] & 32)
         packed = packed[:4] + bytes([packed[4] | 1, 7]) + packed[5:]
-        with mock.patch.object(ss, 'ZDICTS', {}):
+        with mock.patch.object(ss._comp, 'ZDICTS', {}):
             with self.assertRaisesRegex(SystemExit, 'needs zstd dictionary 7'):
                 self.scan(fz.sarc([(b'model.zs', packed)]))
 
@@ -201,16 +201,16 @@ class NestedZstd(unittest.TestCase):
             data = dictionary.read_bytes(); zstd = ss.zstd_mod()
             packed = zstd.compress(inner, zstd_dict=zstd.ZstdDict(data))
         self.assertEqual(ss.zs_dict_id(packed), 7)
-        with mock.patch.object(ss, 'ZDICTS', {7: data}), mock.patch.object(ss, '_ZD', {}):
+        with mock.patch.object(ss._comp, 'ZDICTS', {7: data}), mock.patch.object(ss._comp, '_ZD', {}):
             outer = fz.sarc([(b'model.zs', packed), (b'padding', b'\1' * len(inner))])
             self.assertEqual({s[1] for s in self.scan(outer)}, {'vs', 'ps'})
 
     def test_overlapping_compressed_members_still_stop(self):
         data = bytes(0x4000)
         for _ in range(6): data = fanout(self.pack(data), pad=0x4000)
-        with mock.patch.object(ss, 'scan_blob', wraps=ss.scan_blob) as calls:
+        with mock.patch.object(ss._blob, 'scan_blob', wraps=ss._blob.scan_blob) as calls:
             with self.assertRaisesRegex(SystemExit, 'more than 16 times the file'):
-                self.scan(data)
+                ss._blob.scan_blob(data, '/models.pack', [])
             self.assertLess(calls.call_count, 200)
 
 

@@ -45,8 +45,3 @@ mem_used	0x7a00000
 # ---- Shader split (shader_split.py; BNSH in bfsha / sharcb / ptcl / bgsh, in zstd and Yaz0 SARC files, and main) ----
 shader_groups	/Shader/=shader /System/=system /Effect/=effect /Model/=model /Layout/=layout /Swkbd/=swkbd
 shader_note	Animal Crossing: New Horizons shaders
-
-# ---- Graphics ----
-# Screen shape (patches.py, duo_anchor.c): DM_SCREEN_ASPECT renders a screen taller than 16:9 in its own shape, the iPhone Duo's 1.43:1 as 1920x1344 with the layouts in
-# their own shape, centred, their edge widgets at the taller screen's edges and 16:9's sides in view (more above and below); the iOS launcher offers it
-screen_aspect	on

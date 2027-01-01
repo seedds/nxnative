@@ -26,6 +26,7 @@ The cold transition to the 3D title took 1.80 seconds, including 1.59 seconds of
 ## Found on this game
 
 - [TT Games CC4 layout -11 shader archives](../../../docs/reference/packing.md#tt-games-cc4-layout--11-shader-archives-are-unreadable). The five DAT archives contain 3,527 `.nnx_shaders` members.
+- [TT Games CC4 non-shader duplicate file hashes](../../../docs/reference/packing.md#tt-games-cc4-index-rejects-a-non-shader-duplicate-file-hash). Update `v196608`'s `GAME0.DAT` has a shared non-shader hash.
 
 ## Open
 

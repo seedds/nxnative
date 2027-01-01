@@ -26,6 +26,22 @@ static inline void *nvn_hm_get(const nvn_hmap *m, const void *k) {
             if (ki == kk) return m->vals[i];
         }
     }
+    if (m->klen == 16) {
+        uint64_t kk[2]; memcpy(kk, k, 16);
+        for (uint32_t i = (uint32_t)nvn_hm_hash(k, 16) & (m->cap - 1);; i = (i + 1) & (m->cap - 1)) {
+            if (!m->vals[i]) return NULL;
+            uint64_t p[2]; memcpy(p, m->keys + (size_t)i * 16, 16);
+            if (p[0] == kk[0] && p[1] == kk[1]) return m->vals[i];
+        }
+    }
+    if (m->klen == 24) {
+        uint64_t kk[3]; memcpy(kk, k, 24);   // NOLINT(clang-analyzer-unix.cstring.UninitializedRead): m->klen == 24 guarantees a 24-byte key
+        for (uint32_t i = (uint32_t)nvn_hm_hash(k, 24) & (m->cap - 1);; i = (i + 1) & (m->cap - 1)) {
+            if (!m->vals[i]) return NULL;
+            uint64_t p[3]; memcpy(p, m->keys + (size_t)i * 24, 24);
+            if (p[0] == kk[0] && p[1] == kk[1] && p[2] == kk[2]) return m->vals[i];
+        }
+    }
     for (uint32_t i = (uint32_t)nvn_hm_hash(k, m->klen) & (m->cap - 1);; i = (i + 1) & (m->cap - 1)) {
         if (!m->vals[i]) return NULL;
         if (!memcmp(m->keys + (size_t)i * m->klen, k, m->klen)) return m->vals[i];

@@ -1,0 +1,41 @@
+# RAIDOU Remastered: The Mystery of the Soulless Army (Switch 1, update v262144 / 1.10).
+# Unity 2022.3.47f1 IL2CPP with CRIWARE and FMOD, Nintendo SDK 18.3.2, NVN 55.15.
+
+# ---- Identity ----
+title_id	01002D601ADBA000
+program_id	01002D601ADBA000
+
+# ---- App ----
+name	RAIDOU Remastered: The Mystery of the Soulless Army
+ipa	RaidouRemasteredTheMysteryOfTheSoullessArmy.ipa
+app_category	public.app-category.role-playing-games
+
+# ---- Versions ----
+build	v262144	1.10	main=df59ea160c3582d411c3b83d93fc7fef	subsdk0=14765b1d77b12d8654ea87a61c65e2b1	sdk=f118ae1c2e7728471aaf1a0d58484968
+package	v262144
+shader_versions	v262144
+
+# ---- Files ----
+# subsdk0 supplies NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/sound/CueSheet_VOICE.awb
+zip_store	.assets:.awb:.dat:.de:.en:.es:.fr:.it:.ress:.usm:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource (virtual address memory). Without stdalloc_cap,
+# StandardAllocator::Initialize (main+0x9fedb0) reserves 3.14 GiB and Unity's own regions push
+# alias reach to +5.26 GiB by the Kuzunoha Training Hall (past the 4.375 GiB iPhone alias layout)
+# while mapping at most 1.51 GiB. stdalloc_cap keeps StandardAllocator at 1 GiB while preserving
+# the Switch hardware application pool.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+stdalloc_cap	0x40000000
+
+# ---- Shaders ----
+shader_groups	/Data/=data
+shader_note	RAIDOU Remastered: The Mystery of the Soulless Army shaders
+# Unity sets the NVN near plane to zero during startup.
+depth_mode	zero

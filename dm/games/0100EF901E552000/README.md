@@ -26,3 +26,7 @@ The base version, later areas, combat, save reload and iOS remain unverified. Fi
 ## Running on the Mac
 
 Use `--platform mac` with the NSP script and run the command it prints. Confirm the language, choose Start and an empty slot, select New Game, then press A through the dialogue after the intro. [NSP build script](../../../scripts/build_ipa_from_nsp.py)
+
+## iPad community report
+
+[Discussion #4230](https://github.com/seedds/nxnative/discussions/4230) reports **60 fps** on an 11-inch M4 iPad Pro (`iPad16,3`, 8 GB, iPadOS 27.2.1) from Dec 12–18 `main` (title, menu or intro only; gameplay remains untested).

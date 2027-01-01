@@ -1746,11 +1746,11 @@ static void report_build(void) {
 
 // This build's display version from the profile's build rows (by the whole main build ID), as GetDisplayVersion answers it
 static void profile_version(void) {
-#ifdef DM_GAME_DISPLAY_VERSIONS
-    const struct { const char *build, *ver; } k[] = {DM_GAME_DISPLAY_VERSIONS};
+    const dm_game_t *gp = dm_game_cur();
     const char *bid = dm_main_build();
-    for (unsigned j = 0; j < sizeof k / sizeof *k; j++) if (k[j].build && !strcasecmp(bid, k[j].build)) snprintf(g_version, sizeof g_version, "%s", k[j].ver);
-#endif
+    for (int j = 0; j < gp->ndisplay_versions; j++)
+        if (gp->display_versions[j].key && !strcasecmp(bid, gp->display_versions[j].key))
+            snprintf(g_version, sizeof g_version, "%s", gp->display_versions[j].val);
 }
 
 // The anchored sources (*.cheats.toml) in the folder, for the panel's "compile them for this build" hint

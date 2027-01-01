@@ -1,0 +1,32 @@
+# Super Mario Maker 2 (Switch update 3.0.3 = v458752), Nintendo EPD (sead / agl / gsys, NintendoWare), Nintendo SDK 7.3.2.
+
+# ---- Identity ----
+title_id	01009B90006DC000
+program_id	01009B90006DC000
+
+# ---- App ----
+name	Super Mario Maker 2
+ipa	SuperMarioMaker2.ipa
+app_category	public.app-category.action-games
+
+# ---- Versions ----
+build	v458752	3.0.3	main=c2dc405ac414c37c8b1c50219c7a0f0c	sdk=fcf93a41b08c5193a1410d262602dc62
+package	v458752
+shader_versions	v458752
+
+# ---- Files ----
+modules	main sdk
+romfs_marker	Pack/QuestModel.pack
+zip_store	.bwav:.pack:.szs:.xtx:.zs:.metallib
+
+# ---- Memory ----
+# The NPDM declares 0 MB of system resource; main sets a 3.14 GiB heap in the 3.25 GiB heap region.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/Sound/=sound /Layout/=layout /Model/=model /Course/=course /Replay/=replay /Bake/=bake /EventFlow/=eventflow /Pack/=pack /Message/=message /Rumble/=rumble /Font/=font /System/=system /Env/=env /Mii/=mii /CourseInfo/=courseinfo /ELink2/=elink2 /Effect/=effect /Event/=event /Map/=map /MyWorld/=myworld /Palette/=palette /SLink2/=slink2
+shader_note	Super Mario Maker 2 shaders

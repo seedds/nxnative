@@ -53,6 +53,7 @@ Game speed during healing and standing up matched the stock 30 fps run.
 - [Non-inline Unreal .ucas and .pak files scanned whole in shader_split.py](../../../docs/reference/shaders.md#non-inline-unreal-ucas-and-pak-files-scanned-whole-in-shader_splitpy): `shader_split.py` was OOM-killed reading multi-GB `.ucas` and `.pak` containers as loose files.
 - [DLSS motion vectors at the output's size](../../../docs/reference/rendering.md#dlss-motion-vectors-at-the-outputs-size): its DLSS takes NVIDIA's dilated 1920x1080 motion vectors (no `MVLowRes` flag) beside 960x540 colour and depth; handed to MetalFX as input-size vectors, they left trails behind the scenery while walking forward.
 - [The default display resolution docked](../../../docs/reference/services.md#the-default-display-resolution-docked): `oe::GetDefaultDisplayResolution` answered 1920x1080 docked, so it rendered 960x540 at every TV resolution; it now follows the TV tier (1440p: 1280x720 into 2560x1440, about 43 fps on an M4 MacBook Pro; 1080p: about 59 fps).
+- [Unheld buffer textures accumulating in `g_alias` and `O(n × cell_size)` takeover scans](../../../docs/reference/memory.md#unheld-buffer-textures-accumulating-in-g_alias-and-on--cell_size-takeover-scans): 2-hour sessions accumulated 85,984 unheld `buf` views in `g_alias` (137,786 residency-set allocations) and spiked the submit thread to 27–38 ms during 36k–54k takeover bursts.
 
 ## Open
 

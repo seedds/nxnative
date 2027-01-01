@@ -24,7 +24,7 @@ static void expect(id<MTLTexture> image,int first,const char *label){
     NSError *error=nil;
     static id<MTLComputePipelineState> ps;static id<MTLCommandQueue> queue;
     if(!ps){id<MTLLibrary> lib=[g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;kernel void read_mips(texture2d<float> t[[texture(0)]],device float4 *o[[buffer(0)]],uint lv[[thread_position_in_grid]]){constexpr sampler s(coord::normalized,filter::nearest,mip_filter::nearest);o[lv]=t.sample(s,float2(.5),level(lv));}" options:nil error:&error];
-        ps=[g_dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"read_mips"] error:&error];queue=[g_dev newCommandQueue];}
+        id<MTLFunction> fn=[lib newFunctionWithName:@"read_mips"];ps=fn?[g_dev newComputePipelineStateWithFunction:fn error:&error]:nil;queue=[g_dev newCommandQueue];}
     CHECK("mip probe compiles",ps!=nil);if(!ps||!image)return;
     id<MTLBuffer> result=[g_dev newBufferWithLength:48 options:MTLResourceStorageModeShared];
     id<MTLCommandBuffer> cb=[queue commandBuffer];id<MTLComputeCommandEncoder> ce=[cb computeCommandEncoder];
@@ -164,5 +164,5 @@ int main(void){@autoreleasepool{mtl_init();
     run(NVN_FORMAT_RGBA_ASTC_6x6,9753,uncached,1,NVN_TEXTURE_FLAGS_IMAGE);   // IMAGE on a block-compressed format: shaders cannot write it (Pokemon Pokopia's icons)
     run(NVN_FORMAT_RGBA_ASTC_6x6_SRGB,9754,uncached,2,NVN_TEXTURE_FLAGS_SPARSE);
     run3d(9760,0,1);run3d(9761,NVN_TEXTURE_FLAGS_IMAGE,0);
-    if (DM_GAME_TEX_DIRTY_UPLOAD) sparse_cpu_alias();
+    sparse_cpu_alias();
     printf("t_initial_uncached: %d checks, %d failed\n",checks,failed);return failed!=0;}}

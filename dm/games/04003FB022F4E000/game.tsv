@@ -1,0 +1,39 @@
+# RAIDOU Remastered: The Mystery of the Soulless Army (Switch 2, NUP v262144 / 1.11).
+# Unity 6000.0.28f1 IL2CPP with CRIWARE and FMOD, Nintendo SDK 19.3.7 (Ounce), NVN2.
+
+# ---- Identity ----
+title_id	04003FB022F4E000
+program_id	04003FB022F4E000
+
+# ---- App ----
+name	RAIDOU Remastered: The Mystery of the Soulless Army
+ipa	RaidouRemasteredTheMysteryOfTheSoullessArmy.ipa
+app_category	public.app-category.role-playing-games
+
+# ---- Versions ----
+# The supplied NUP (filename v262144) stores version 1.11 as its base package (v0).
+build	v0	1.11	main=4bd750626472f15ed843b84b7614097d	subsdk0=da4d547fddc3345a9e818bffbbe1be6a	sdk=5e81e79381e8be36fe8bcf05ae18d6dd
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# subsdk0 supplies NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/sound/CueSheet_VOICE.awb
+zip_store	.assets:.awb:.dat:.de:.en:.es:.fr:.it:.ress:.usm:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource on the Switch 2's 9 GiB pool; Unity maps its own
+# alias regions and never sets a heap. Opening gameplay in the Kuzunoha Training Hall reached
+# alias +2.76 GB (2.00 GB mapped at once), within the default 4.375 GiB alias region.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x1000000
+
+# ---- Shaders ----
+shader_groups	/Data/=data
+shader_note	RAIDOU Remastered: The Mystery of the Soulless Army shaders
+# Unity sets the NVN near plane to zero during startup.
+depth_mode	zero

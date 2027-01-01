@@ -140,6 +140,14 @@ class FindTest(unittest.TestCase):
         self.assertIsNone(o)
         self.assertFalse(why.startswith('[RED] '), why)
 
+    def test_cached_lookup_beside_registration(self):
+        # A static cache at page + 0x10 stores the lookup result directly, without AsVariable.
+        def lookup(a):
+            return [LDRX(8, 0), ADRP(1, a + 4, NAME), ADDI(1, 1, NAME & 0xfff), BLR(8),
+                    ADRP(8, a + 16, DATA), STRX(0, 8, 2), RET]
+        o, why = find(image(lambda a: register_form(a, NAME, OBJ), lookup))
+        self.assertEqual(o, OBJ, why)
+
     def test_registered_twice_is_red(self):
         o, why = find(image(lambda a: register_form(a, NAME, OBJ), lambda a: register_form(a, NAME, OBJ2)))
         self.assertIsNone(o)

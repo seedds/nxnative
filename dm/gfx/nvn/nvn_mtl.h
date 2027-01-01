@@ -17,12 +17,25 @@ void bf_want_note(const char *key);
 void mtl_pool_add(const void *mem, uint64_t size);
 void mtl_pool_add_flags(const void *mem, uint64_t size, uint32_t flags);
 void mtl_pool_addressed(const void *mem, uint64_t size);   // the game holds a GPU address in this range, so raw global memory may reach it
+void mtl_pool_unaddress(const void *mem, uint64_t size);   // a virtual reservation is munmapped: drop stale addressed ranges before the OS reuses the VA
+void mtl_pool_shcode(uint64_t addr);                       // nvnProgramSetShaders placed shader code in this pool: skip it in gmem_map while it holds no GPU data
 void mtl_pool_del(const void *mem);
 void mtl_pool_replace(const void *const *del, int ndel, const void *const *add, const uint64_t *size, int nadd);   // in one step for every lookup (a sparse pool's runs, hle_nvn.c vrun_set)
+void mtl_vbuf_add(const void *buf_obj, const void *pool, const void *mem, uint64_t size);   // live NVNbuffer in a virtual pool (bounds MTL_LEN_UNKNOWN and admits its segments to gmem_map)
+void mtl_vbuf_del(const void *buf_obj);
+void mtl_vbuf_drop_pool(const void *pool);
+void mtl_vbuf_drop_range(const void *mem, uint64_t size);
+#define MTL_BIG_POOL_MIN (256u << 20)
+void mtl_bbuf_add(const void *buf_obj, const void *pool, const void *mem, uint64_t size);   // live NVNbuffer in a BIG_MIN ordinary pool (bounds MTL_LEN_UNKNOWN without locking g_mu)
+void mtl_bbuf_del(const void *buf_obj);
+void mtl_bbuf_drop_pool(const void *pool);
+void mtl_vtex_drop_pool(const void *pool);
+void mtl_vtouch_add(const void *mem, uint64_t size);   // GPU-buffer touch (gmem_discover, TextureGetTextureAddress on linear/CPU-visible, or first ordinary-pool NVNbuffer)
 void mtl_sparse_alias_delta(int delta);   // active sparse virtual pools with mapped runs (resource_vis MTL4VisibilityOptionResourceAlias)
 void dm_gfx_addr_note(uint64_t a, char *note, size_t n);   // what the graphics layer knows of an address (the crash dump, red lines)
 // memory pool Finalize: evict the textures built on this pool (pool object address) from the storage-sharing table
 void mtl_alias_drop_pool(const void *pool);
+void mtl_alias_drop_range(const void *pool, const void *base, uint64_t off, uint64_t size);
 // physical memory pool Finalize: the shared placement sparse tiles of its memory go back once no texture maps them (sp_release)
 void mtl_sp_phys_gone(const void *mem, uint64_t size);
 // Explicit length sentinel for lookups whose extent is not known on the CPU (indirect index buffers, address-bound storage buffers).
@@ -50,6 +63,17 @@ void mtl_b2tq_seal(mtl_b2tq *t);
 void mtl_b2tq_set(mtl_b2tq *t, const uint8_t *cmd_base);
 void mtl_b2tq_release(mtl_b2tq *t, uint64_t fence);
 
+// Submit-time compute storage-buffer snapshots (DM_NVN_SB_SNAP): CPU-written read-only compute storage ranges copied once at submit into pooled GPU buffers.
+int mtl_sb_snap_on(void);
+uint32_t mtl_cs_ro_mask(uint64_t serial);
+void mtl_cs_sb_masks(uint64_t serial, uint32_t *ro, uint32_t *wr);
+typedef struct mtl_sbq mtl_sbq;
+mtl_sbq *mtl_sbq_begin(void);
+void mtl_sbq_take(mtl_sbq *t, uint64_t addr, uint64_t size);
+void mtl_sbq_seal(mtl_sbq *t);
+void mtl_sbq_set(mtl_sbq *t);
+void mtl_sbq_release(mtl_sbq *t, uint64_t fence);
+
 typedef struct {
     uint32_t pso, cps, shaders, dss;
     uint32_t view_nonnull, view_slots, live_tex, sview_nonnull;
@@ -70,10 +94,20 @@ void mtl_dlss_forget(uint64_t serial);                 // nvnDlssNetworkFinalize
 void mtl_sub_copy(uint64_t src, uint64_t dst, uint64_t n);               // Buffer copy in GPU ordering
 void mtl_sub_event(volatile uint32_t *val, uint32_t mode, uint32_t v);   // Write the event value after completion (0 write / 1 add)
 void mtl_sub_counter(uint64_t addr, uint32_t type);                       // Write the counter record after completion
+void mtl_sub_report_value(uint64_t addr, uint32_t v);                     // Write a 16-byte NVNcounterData { (uint64_t)v, timestamp } after completion
 uint64_t mtl_sub_commit(void);
+int mtl_sub_can_coalesce(int has_write);               // whether another queued NQ_COMMANDS node can continue the open Metal submission without breaking ordering or submission-start syncs
+void mtl_exec_keep_lc(int on);                         // keep lazy clears queued across OP_END while nq_worker may coalesce another command buffer into this submission
+void mtl_sub_coalesce_step(int sync_barrier, int ub_changed, int queue_switch); // advance per-submit encode caches and intra-submission barriers before executing a coalesced NQ_COMMANDS node
+uint64_t mtl_reg_gen_now(void);                        // current descriptor/pool registration generation (g_reg_gen)
+void mtl_sub_set_reg_gen(uint64_t rg);                 // freeze submission registration floor during nq_worker replay (0 = live)
 
 uint64_t mtl_completed_fence(void);                 // Completed physical submissions, including CPU-visible post effects
 uint64_t mtl_last_fence(void);                       // Fence value of the most recent submit (0 = never submitted)
+uint64_t mtl_active_fence(void);                     // Highest committed or currently encoding submission fence
+uint64_t mtl_gpu_write_fence_since(uint64_t lo, uint64_t len, uint64_t since);   // Highest GPU-write fence > since overlapping [lo, lo+len) (UINT64_MAX if queued in open CB; submit thread only)
+int mtl_gpu_write_pending_range(uint64_t lo, uint64_t len);   // 1 when a queued or in-flight GPU write overlaps [lo, lo+len) (conservative off submit thread)
+void mtl_gpu_write_wait_fence(uint64_t fence);       // Wait for a fence from mtl_gpu_write_fence_since (UINT64_MAX = flush/wait open CB)
 enum { POOL_STATS = 14 };
 void mtl_pool_stats(uint64_t s[POOL_STATS]);              // the pool tables' counts for the power line (nvn_mtl.m mtl_pool_stats)
 int mtl_wait(uint64_t fence, uint64_t timeout_ns);   // Returns 1 when the GPU has completed up to fence, 0 on timeout
@@ -103,7 +137,6 @@ uint64_t mtl_ext_tex(void *tex);
 void mtl_ext_tex_release(uint64_t serial);
 uint64_t mtl_present_ext(uint64_t serial, double period, void *ev, uint64_t ev_val, const int crop[4], int origin_ll);   // crop: x, y, w, h of the texture to show (NULL = all of it)
 void mtl_present_layer(uint32_t w, uint32_t h);   // a sized vi layer (hle_vi.c): the picture's shape instead of the display's 16:9
-void mtl_present_screen(uint32_t w, uint32_t h);   // a screen taller than 16:9 (loader.c, DM_SCREEN_ASPECT): the picture's shape for a texture of that shape
 void mtl_set_fstep_fine(int on);                   // late frames at a 30 fps cap's hold 2 are shown on the 60 Hz link at frame latency 2 (hle_nvn.c fstep_tick)
 void mtl_set_vrr_fps(int fps);                     // active Switch 2 VRR rate from vi::SetLayerExtendedSwapInterval (0 = none; hle_nvn.c)
 void mtl_set_present_cap_fps(int fps);             // active host frame-rate cap (0 = uncapped; hle_nvn.c)

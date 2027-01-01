@@ -1,0 +1,33 @@
+# NEO: The World Ends with You 1.03, Unity 2019.4.16f1 IL2CPP, SDK 10.4.1, NVN.
+
+# ---- Identity ----
+title_id	010043B013C5C000
+program_id	010043B013C5C000
+
+# ---- App ----
+name	NEO: The World Ends with You
+ipa	NeoTheWorldEndsWithYou.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v196608	1.03	main=59fdec2df3dffe4a8d2dc772025585b2	subsdk0=84e50460493a12f26100e5150fbff271	sdk=d9add76fc264863d85fbbd1d70076c76
+package	v196608
+shader_versions	v196608
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	Data/globalgamemanagers
+zip_store	.cpk:.dat:.unity3d:.usm:.metallib
+
+# ---- Memory ----
+# Unity reserves its allocator through the SDK address regions.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	NEO: The World Ends with You shaders
+depth_mode	zero

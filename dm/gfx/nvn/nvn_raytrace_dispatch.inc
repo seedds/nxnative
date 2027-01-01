@@ -5,8 +5,30 @@ static void rtd_u64(uint8_t *p, size_t offset, uint64_t value) { memcpy(p + offs
 static unsigned rtd_bits(uint32_t n) { return n <= 1 ? 0 : 32u - (unsigned)__builtin_clz(n - 1); }
 static void rtd_range(uint64_t address, uint64_t size, const char *name) {
     void *buffer; uint64_t offset, gpu;
-    if (!address || !size || address > UINT64_MAX - size || !mtl_gpu_addr(address, size, &buffer, &offset, &gpu))
+    if (!address || !size || address > UINT64_MAX - size)
         MDIE("[RED] ray-tracing %s %#llx + %#llx is outside a memory pool", name, (unsigned long long)address, (unsigned long long)size);
+    if (mtl_gpu_addr(address, size, &buffer, &offset, &gpu)) {
+        mtl_pool_addressed((const void *)(uintptr_t)address, size);
+        return;
+    }
+    // Sparse virtual memory pools (e.g. a 512 MiB virtual hit SBT reservation whose active records occupy mapped physical runs)
+    // do not span a single contiguous g_pools entry. Make every mapped segment overlapping [address, address + size) resident for gmem_map.
+    uint64_t end = address + size;
+    int hits = 0, unskipped = 0;
+    os_unfair_lock_lock(&g_mu);
+    for (int i = 0; i < g_npool; i++) {
+        if ((uint64_t)g_pools[i].lo < end && (uint64_t)g_pools[i].hi > address) {
+            g_pools[i].n_other++;
+            if (g_pools[i].gmem_skip) { g_pools[i].gmem_skip = 0; unskipped = 1; }
+            pool_res(i);
+            hits++;
+        }
+    }
+    if (unskipped) atomic_fetch_add(&g_pool_gen, 1);
+    os_unfair_lock_unlock(&g_mu);
+    if (!hits)
+        MDIE("[RED] ray-tracing %s %#llx + %#llx is outside a memory pool", name, (unsigned long long)address, (unsigned long long)size);
+    mtl_pool_addressed((const void *)(uintptr_t)address, size);
 }
 static void rtd_table(const nvn_rt_table *table, const char *name) {
     if (!table->size) {
@@ -25,6 +47,26 @@ static uint8_t rtd_image_class(unsigned slot) { // registration lock held
     id<MTLTexture> texture = (__bridge id<MTLTexture>)view;
     int dpf = mtl_pf_dpf(texture.pixelFormat);
     return dpf == NVN_DPF_FLOAT ? 0 : dpf == NVN_DPF_SINT ? 1 : dpf == NVN_DPF_UINT ? 2 : 3;
+}
+static struct { __strong id<MTLBuffer> buf; _Atomic int in_use; } g_rt_err[32];
+static int rtd_err_acquire(id<MTLBuffer> *out) {
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < 32; i++) {
+            int expected = 0;
+            if (atomic_compare_exchange_strong_explicit(&g_rt_err[i].in_use, &expected, 1, memory_order_acq_rel, memory_order_relaxed)) {
+                if (!g_rt_err[i].buf) {
+                    g_rt_err[i].buf = [g_dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
+                    if (!g_rt_err[i].buf) MDIE("[RED] ray-tracing error buffer allocation failed");
+                    res_add(g_rt_err[i].buf); res_commit();
+                }
+                memset(g_rt_err[i].buf.contents, 0, 16);
+                *out = g_rt_err[i].buf;
+                return i;
+            }
+        }
+        mtl_finish();
+    }
+    MDIE("[RED] ray-tracing error buffer ring exhausted");
 }
 static void dispatch_rays(const p_rt_dispatch *dp) {
     if (!dp->width || !dp->height || !dp->depth) return;
@@ -47,19 +89,19 @@ static void dispatch_rays(const p_rt_dispatch *dp) {
 
     // Raw pointers can read any bound pool. Deferred uniform updates and pending
     // attachment clears must land before the descriptor table is consumed.
-    if (g_nubd) ubd_land();
-    rp_flush(); rp_end();
+    sub_flush_passes();
     image_prepare_shader(shader, NVN_RT_RESOURCE_STAGE);
     uint64_t root = mtl_as_bound_address(8, (unsigned)rt->asSlot);
     nvn_as_binding scene;
     if (!mtl_as_acquire(root, &scene) || scene.type != NVN_AS_BINDING_TLAS || !scene.resource_id || !scene.instance_sbt_offsets)
         MDIE("[RED] ray-tracing dispatch requires a built top-level AS at slot %d", rt->asSlot);
 
-    id<MTLBuffer> constants, parameters, errors;
-    size_t co = arena_alloc(0x10000, &constants), po = arena_alloc(library->parameterWords * 4u, &parameters), eo = arena_alloc(16, &errors);
+    id<MTLBuffer> constants, parameters, errors = nil;
+    size_t co = arena_alloc(0x10000, &constants), po = arena_alloc(library->parameterWords * 4u, &parameters);
+    int err_slot = rtd_err_acquire(&errors);
     uint8_t *bank = (uint8_t *)constants.contents + co;
     uint8_t *p = (uint8_t *)parameters.contents + po;
-    memset(bank, 0, 0x10000); memset(p, 0, library->parameterWords * 4u); memset((uint8_t *)errors.contents + eo, 0, 16);
+    memset(bank, 0, 0x10000); memset(p, 0, library->parameterWords * 4u);
     uint8_t *core = bank + library->coreOffset, *descriptor = bank + library->descriptorOffset, *handles = descriptor + DMSH_RT_DESCRIPTOR_HANDLES;
     // O/E/T/C are zero in this backend: Metal's helper stack is not guest local
     // memory. B and K describe the checked, metadata-sized private arena.
@@ -88,8 +130,11 @@ static void dispatch_rays(const p_rt_dispatch *dp) {
     rtd_u64(p, 0, rt->tag); rtd_u64(p, 8, root); rtd_u32(p, 24, scene.instance_count);
     rtd_u64(p, 32, dp->miss.size); rtd_u64(p, 40, dp->hit.size); rtd_u64(p, 48, dp->callable.size);
     memcpy(p + DMSH_RT_MEMBERSHIP * 4u, rt->membership.bytes, rt->membership.length);
-    rt_argument_values values = {.scene=scene.resource_id, .parameters=parameters.gpuAddress+po, .errors=errors.gpuAddress+eo,
-        .instance_sbt=scene.instance_sbt_offsets, .bank0=library->bank0.gpuAddress, .bank3=constants.gpuAddress+co};
+    if (library->rodataTargetCount && rt->rodataAddrs)
+        memcpy(p + library->rodataBase * 4u, rt->rodataAddrs.bytes, rt->rodataAddrs.length);
+    rt_argument_values values = {.scene=scene.resource_id, .parameters=parameters.gpuAddress+po, .errors=errors.gpuAddress,
+        .instance_sbt=scene.instance_sbt_offsets, .bank0=library->bank0.gpuAddress, .bank3=constants.gpuAddress+co,
+        .vft=library->vft ? library->vft.gpuResourceID._impl : 0};
     os_unfair_lock_lock(&g_rmu);
     for (unsigned i = 0; i < DMSH_RT_IMAGE_SLOTS; i++) {
         values.image_class[i] = rtd_image_class(i); rtd_u32(p, (DMSH_RT_IMAGE_CLASSES + i) * 4u, values.image_class[i]);
@@ -113,8 +158,11 @@ static void dispatch_rays(const p_rt_dispatch *dp) {
     if (g_nua_pend) ua_flush(0);
     uint64_t tag = rt->tag;
     [g_commit_blocks addObject:^{
-        const uint32_t *fault = (const void *)((const uint8_t *)errors.contents + eo);
-        if (fault[0]) MDIE("[RED] ray-tracing shader fault %u at packed invocation %#x (detail %#x, function/aux %#x, program %llu)", fault[0], fault[1], fault[2], fault[3], (unsigned long long)tag);
+        const uint32_t *fault = (const void *)errors.contents;
+        uint32_t f0 = fault[0], f1 = fault[1], f2 = fault[2], f3 = fault[3];
+        atomic_store_explicit(&g_rt_err[err_slot].in_use, 0, memory_order_release);
+        if (f0)
+            MDIE("[RED] ray-tracing shader fault %u at packed invocation %#x (detail %#x, function/aux %#x, program %llu)", f0, f1, f2, f3, (unsigned long long)tag);
     }];
     static int first; if (!first++) MLOG("ray tracing: first native module dispatch %ux%ux%u, AS slot %d, %u instances, %u private bytes", dp->width, dp->height, dp->depth, rt->asSlot, scene.instance_count, library->localBytes);
 }

@@ -95,29 +95,29 @@ static void submit_and_drain(void) {
     clear_texture(&g_scratch_tex, 0.0f, 0.0f, 0.0f);
     queue_encoded();
     wait_done_fence(mtl_last_fence());
-    defer_drain();
+    defer_drain_wait();
     res_commit();
 }
 static int owner_clean(const char *where) {
     char why[256] = "";
-    pthread_mutex_lock(&g_smu);
+    os_unfair_lock_lock(&g_smu);
     int ok = own_check_locked(why, sizeof why);
-    pthread_mutex_unlock(&g_smu);
+    os_unfair_lock_unlock(&g_smu);
     if (!ok) printf("own_check_locked (%s): %s\n", where, why);
     return ok;
 }
 static int is_resident(id<MTLTexture> t) {
     if (!t) return 0;
-    pthread_mutex_lock(&g_res_mu);
+    os_unfair_lock_lock(&g_res_mu);
     int in = [g_res_objects containsObject:t];
-    pthread_mutex_unlock(&g_res_mu);
+    os_unfair_lock_unlock(&g_res_mu);
     return in;
 }
 static int is_pinned(id<MTLTexture> t) {
     if (!t) return 0;
-    pthread_mutex_lock(&g_smu);
+    os_unfair_lock_lock(&g_smu);
     int pin = tex_object_pinned(t);
-    pthread_mutex_unlock(&g_smu);
+    os_unfair_lock_unlock(&g_smu);
     return pin;
 }
 static int bad_bgra_pixels(id<MTLTexture> t, uint8_t r, uint8_t g, uint8_t b) {

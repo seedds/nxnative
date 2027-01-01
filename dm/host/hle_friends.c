@@ -1,5 +1,6 @@
 // nn::friends (friends / presence / invitations, out of scope): every interface that connects to the friends service is cut to "unavailable".
-// Not cut: the getters of Friend / Profile / FriendPresence and the constructors of Friend / Profile / UserPresence (they only read and write the game's own objects and do not go through the service).
+// Not cut: the in-memory getters of Friend / Profile / FriendPresence and the constructors of Friend / Profile / UserPresence (they only read and write the game's own objects and do not go through the service).
+// Profile::GetProfileImageUrl does call ShimLibraryGlobal::GetSyncSession() (friend:u), so it is hooked below.
 // Unless stated otherwise (presence and the notification queue are local and succeed), Result returns RES_FAIL; bool returns false; event pointers get a SystemEvent that is bound to a kernel event and never fires.
 #include "hle.h"
 #include "net_socket.h"
@@ -18,8 +19,10 @@ HLE_FORCE("_ZN2nn7friends12AsyncContext14GetSystemEventEPNS_2os11SystemEventE", 
 HLE_FORCE("_ZNK2nn7friends12AsyncContext9GetResultEv", "async result always fails (cut)", Result, h_fr_AcResult, const void *self) { (void)self; return RES_FAIL; }
 HLE_FORCE("_ZN2nn7friends12AsyncContext6CancelEv", "async context has nothing to cancel (cut)", Result, h_fr_AcCancel, void *self) { (void)self; return RES_OK; }
 // Lists / profiles / play history
-HLE_FORCE("_ZN2nn7friends13GetFriendListEPiPNS0_6FriendEiiRKNS0_12FriendFilterE", "friend list is empty (cut)", Result, h_fr_GetFriendList, int *count, void *out, int off, int n, const void *filt) {
-    (void)out; (void)off; (void)n; (void)filt; if (count) *count = 0; return RES_FAIL;
+// Horizon's GetFriendList reads the local friend cache offline and succeeds with zero entries when the user has no friends.
+// Double Dragon & Kunio-kun: Retro Brawler Bundle aborts on a failed GetFriendList during start-up (main+0x3439674, main+0x3439728).
+HLE_FORCE("_ZN2nn7friends13GetFriendListEPiPNS0_6FriendEiiRKNS0_12FriendFilterE", "friend list is empty", Result, h_fr_GetFriendList, int *count, void *out, int off, int n, const void *filt) {
+    (void)out; (void)off; (void)n; (void)filt; if (count) *count = 0; return RES_OK;
 }
 HLE_FORCE("_ZN2nn7friends25EnsureFriendListAvailableEPNS0_12AsyncContextE", "friend list (cut): the request fails at once", Result, h_fr_ListEnsureNoUid, void *ctx) { (void)ctx; return RES_FAIL; }
 HLE_FORCE("_ZN2nn7friends27CheckFriendListAvailabilityEPb", "friend list unavailable (cut)", Result, h_fr_ListAvailNoUid, uint8_t *out) { if (out) *out = 0; return RES_OK; }
@@ -45,6 +48,12 @@ HLE_FORCE("_ZN2nn7friends16UpdateFriendInfoEPNS0_6FriendERKNS_7account3UidEPKNS3
 HLE_FORCE("_ZN2nn7friends16UpdateFriendInfoEPNS0_6FriendEPKNS_7account23NetworkServiceAccountIdEi", "friend info update fails (cut)",
           Result, h_fr_UpdateFriendInfoNoUid, void *f, const void *ids, int n) { (void)f; (void)ids; (void)n; return RES_FAIL; }
 HLE_FORCE("_ZN2nn7friends6Friend6UpdateEv", "friend info update fails (cut)", Result, h_fr_FriendUpdate, void *self) { (void)self; return RES_FAIL; }
+// Profile::GetProfileImageUrl calls ShimLibraryGlobal::GetSyncSession() (friend:u) in SDK 21; The Binding of Isaac: Afterbirth+ (1.7.17, nro0+0x37332c)
+// aborts via nn::diag::detail::AbortImpl on any non-zero Result and skips downloading when url->value[0] == '\0'.
+HLE_FORCE("_ZNK2nn7friends7Profile18GetProfileImageUrlEPNS0_3UrlENS0_9ImageSizeE", "profile image URL is empty offline",
+          Result, h_fr_ProfileImageUrl, const void *self, char *url, int size) {
+    (void)self; (void)size; if (url) url[0] = '\0'; return RES_OK;
+}
 // PlayHistoryRegistrationKey (0x40 bytes): u16 type 0x101, u8 key index (0-7), u8 user-ID flag, u8 local-play flag, 11 reserved bytes, 16-byte per-user UUID, 32-byte HMAC.
 // Offline it stays unavailable. In network mode, Pia builds one per local player on joining a local session and aborts the join on failure (Animal Crossing: New Horizons 3.0.3,
 // main+0x16c698, PR #871). Each distinct Uid (and the no-Uid form) gets a stable per-run random UUID with a blank HMAC; no Nintendo key material or firmware data is involved.

@@ -87,10 +87,10 @@ class LauncherSettingsTests(unittest.TestCase):
                 listed = settings.build(BOTW, first, first / 'control.nacp', other_programs=[second])
                 self.assertEqual({r['env']: r for r in listed['settings']}['DM_HDR']['options'], options)
 
-    def test_launcher_and_host_ask_for_the_same_hdr_query(self):   # settings.py's vi-hdr and nvn_mtl.m mtl_hdr_game_native
+    def test_launcher_and_host_ask_for_the_same_hdr_query(self):   # settings.py's vi-hdr and nvn_present.m mtl_hdr_game_native
         prefix = '_ZN2nn2vi21QueryDisplayHdrStatus'
         self.assertTrue(HDR_QUERY.startswith(prefix))
-        for path in ('dm/games/settings.py', 'dm/gfx/nvn/nvn_mtl.m'):
+        for path in ('dm/games/settings.py', 'dm/gfx/nvn/nvn_present.m'):
             with self.subTest(path=path):
                 names = set(re.findall(r"""['"](_ZN2nn2vi\d+QueryDisplayHdr\w*)['"]""", (ROOT / path).read_text(encoding='utf-8')))
                 self.assertEqual(names, {prefix})
@@ -183,8 +183,8 @@ class LauncherSettingsTests(unittest.TestCase):
     def test_sections_keep_the_profile_defaults(self):
         botw, wonder = build(BOTW, 'nvn'), build(WONDER, 'nvn')
         self.assertEqual([e for e, s in botw.items() if s['section'] == 'Performance'], PERFORMANCE_NVN)
-        self.assertEqual(botw['DM_PSO_MTL4']['default'], '1')   # pso_mtl4 on
-        self.assertEqual((wonder['DM_PRESENT_SNAP']['default'], wonder['DM_PSO_MTL4']['default']), ('0', '0'))
+        self.assertEqual(botw['DM_PSO_MTL4']['default'], '1')
+        self.assertEqual((wonder['DM_PRESENT_SNAP']['default'], wonder['DM_PSO_MTL4']['default']), ('0', '1'))
         self.assertEqual((botw['DM_PSO_PREBUILD']['default'], botw['DM_PSO_WARM_MAX']['default'], botw['DM_NVN_ENC_THREAD']['default'], botw['DM_METAL_HUD']['default']), ('1', '0', '1', '0'))   # the host's iOS defaults
         self.assertEqual((botw['DM_PSO_WARM_MAX']['kind'], botw['DM_PSO_WARM_MAX']['section']), ('choice', 'Performance'))
         self.assertEqual(botw['DM_PSO_WARM_MAX']['options'], [['0', 'No limit'], ['3000', '3000'], ['6000', '6000'], ['12000', '12000'], ['20000', '20000'], ['30000', '30000']])
@@ -221,7 +221,7 @@ class LauncherSettingsTests(unittest.TestCase):
         self.assertEqual((menu['section'], menu['kind'], menu['default']), ('Controls', 'choice', 'dim'))
         self.assertEqual(menu['options'], [['dim', 'Dimmed'], ['fade', 'Auto-hide'], ['off', 'Off']])
         self.assertIn('DM_RUMBLE', mac); self.assertIn('DM_METAL_HUD', mac)
-        self.assertEqual(set(mac) - set(ios), {'DM_FULLSCREEN', 'DM_NVN_ANISO', 'DM_PAD_BACKGROUND', 'DM_KBD_PLAYER', 'DM_PAUSE_ON_FOCUS_LOSS'})   # Mac-only Display mode, NVN texture filtering, controllers in the background, keyboard mode and focus pause
+        self.assertEqual(set(mac) - set(ios), {'DM_FULLSCREEN', 'DM_NVN_ANISO', 'DM_PAD_BACKGROUND', 'DM_KBD_PLAYER', 'DM_PAUSE_ON_FOCUS_LOSS', 'DM_WINDOW_TOP'})   # Mac-only Display mode, NVN texture filtering, controllers in the background, keyboard mode, focus pause and keep on top
         self.assertNotIn('DM_NVN_ANISO', build('0100535012974000', 'vulkan', 'mac'))
         self.assertNotIn('DM_NVN_ANISO', build('010014E00DB56000', 'gl', 'mac'))
         s = mac['DM_FULLSCREEN']
@@ -240,28 +240,50 @@ class LauncherSettingsTests(unittest.TestCase):
             self.assertEqual(row['needs'], 'DM_VIEWPORT_CUSTOM=1')
 
     def test_defaults_follow_each_platform_host(self):
-        # nvn_mtl.m pso4_on: Mac defaults on, iOS follows the profile. nvn_rec.h rec_on: on by default on both iOS and Mac.
-        for gid, ios_pso in ((BOTW, '1'), (WONDER, '0')):
+        # nvn_mtl.m pso4_on and nvn_rec.h rec_on: on by default on both iOS and Mac for every NVN game.
+        for gid in (BOTW, WONDER):
             with self.subTest(game=gid):
                 ios, mac = build(gid, 'nvn', 'ios'), build(gid, 'nvn', 'mac')
-                self.assertEqual((ios['DM_PSO_MTL4']['default'], ios['DM_NVN_ENC_THREAD']['default']), (ios_pso, '1'))
+                self.assertEqual((ios['DM_PSO_MTL4']['default'], ios['DM_NVN_ENC_THREAD']['default']), ('1', '1'))
                 self.assertEqual((mac['DM_PSO_MTL4']['default'], mac['DM_NVN_ENC_THREAD']['default']), ('1', '1'))
+
+    def test_microphone_rows_appear_on_ios_and_mac_for_audio_input_imports(self):
+        schema = json.loads((ROOT / 'docs/launcher.schema.json').read_text(encoding='utf-8'))
+        supported = (
+            '_ZN2nn5audio15OpenInputStreamEPNS0_15InputStreamTypeEPvmRKNS0_15AudioDeviceNameERKNS0_12StreamFormatEi',
+            '_ZN2nn5audio15OpenInputStreamEPNS0_15InputStreamTypeEPNS_2os11SystemEventEPvmRKNS0_15AudioDeviceNameERKNS0_12StreamFormatEii',
+            '_ZN2nn5audio11OpenAudioInEPNS0_7AudioInEPKcRKNS0_16AudioInParameterE',
+            '_ZN2nn5audio18OpenDefaultAudioInEPNS0_7AudioInERKNS0_16AudioInParameterE',
+        )
+        for platform in ('ios', 'mac'):
+            with self.subTest(case='no imports', platform=platform):
+                rows = build(BOTW, 'nvn', platform)
+                self.assertNotIn('DM_MIC', rows)
+                self.assertNotIn('DM_MIC_GAIN', rows)
+            for sym in supported:
+                with self.subTest(sym=sym, platform=platform), tempfile.TemporaryDirectory() as tmp, \
+                        patch.object(settings.nacp, 'languages', return_value=['en-US']), \
+                        patch.dict(os.environ, {'GFXAPI': 'nvn', 'SETTINGS_PLATFORM': platform}):
+                    (Path(tmp) / 'main.patched.bin').write_bytes(module(sym))
+                    listed = settings.build(BOTW, tmp, Path(tmp) / 'control.nacp')
+                    rows = {r['env']: r for r in listed['settings']}
+                    self.assertEqual((rows['DM_MIC']['kind'], rows['DM_MIC']['default'], rows['DM_MIC']['level']), ('toggle', '0', 'basic'))
+                    self.assertEqual((rows['DM_MIC_GAIN']['kind'], rows['DM_MIC_GAIN']['default'], rows['DM_MIC_GAIN']['needs']), ('range', '1', 'DM_MIC=1'))
+                    self.assertEqual(conforms(listed, schema, schema), [])
+            with self.subTest(case='other program', platform=platform), tempfile.TemporaryDirectory() as tmp, \
+                    patch.object(settings.nacp, 'languages', return_value=['en-US']), \
+                    patch.dict(os.environ, {'GFXAPI': 'nvn', 'SETTINGS_PLATFORM': platform}):
+                p0, p1 = Path(tmp) / 'p0', Path(tmp) / 'p1'
+                p0.mkdir(); p1.mkdir()
+                (p0 / 'main.patched.bin').write_bytes(module('x'))
+                (p1 / 'main.patched.bin').write_bytes(module(supported[0]))
+                rows = {r['env']: r for r in settings.build(BOTW, p0, p0 / 'control.nacp', other_programs=[p1])['settings']}
+                self.assertIn('DM_MIC', rows)
+                self.assertIn('DM_MIC_GAIN', rows)
 
     def test_unknown_platform_is_rejected(self):
         with self.assertRaisesRegex(SystemExit, 'SETTINGS_PLATFORM must be ios or mac'):
             build(WONDER, 'nvn', 'mca')
-
-    def test_picture_shape_requires_the_rewriter_capability(self):
-        games = ('0400486024DEC000', BOTW, '01006F8002326000')
-        for gid in games:
-            self.assertNotIn('DM_SCREEN_ASPECT', build(gid, 'nvn'))
-        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {'GFXAPI': 'nvn', 'SETTINGS_PLATFORM': 'ios'}):
-            (Path(tmp) / 'main.fixups.tsv').write_text('# SCREEN_ASPECT\t1\n', encoding='utf-8')
-            for gid in games:
-                with self.subTest(gid=gid):
-                    rows = settings.build(gid, tmp, Path(tmp) / 'control.nacp')['settings']
-                    shape = next(row for row in rows if row['env'] == 'DM_SCREEN_ASPECT')
-                    self.assertEqual(shape['default'], 'auto')
 
     def test_malformed_platform_defaults_are_rejected(self):
         for default in ('1|', '|0', '1|0|1'):

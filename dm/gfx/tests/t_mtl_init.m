@@ -1,9 +1,6 @@
 // Race the first Metal device request with graphics suspend or another classic device request.
 #import <Metal/Metal.h>
-static id<MTLDevice> gated_device(void);
-#define MTLCreateSystemDefaultDevice gated_device
 #include "../nvn/nvn_mtl.m"
-#undef MTLCreateSystemDefaultDevice
 
 module_t *g_mod;
 int g_nmod;
@@ -35,6 +32,7 @@ static void await(dispatch_semaphore_t semaphore, const char *message) {
 int main(void) {
     @autoreleasepool {
         alarm(15);
+        nvn_device_set_factory(gated_device);
         requesting_device = dispatch_semaphore_create(0);
         allow_device = dispatch_semaphore_create(0);
         second_started = dispatch_semaphore_create(0);
@@ -61,7 +59,7 @@ int main(void) {
         dispatch_semaphore_signal(allow_device);
         if (dispatch_group_wait(work, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) ||
             atomic_load(&device_requests) != 1 || !g_q || !g_ev || g_classic != classic ||
-            (!classic && (!g_q4 || !g_feedback_q)) || !g_pq4 != (classic || !present_queue_mode())) {   // the present's own queue (DM_PRESENT_QUEUE) only with Metal 4 when enabled
+            (!classic && (!g_q4 || !g_feedback_q)) || !g_pq4 != (classic || present_queue_mode() <= 0)) {   // eager g_pq4 only with Metal 4 for explicit DM_PRESENT_QUEUE=1/ab (auto is lazy)
             fputs("FAIL: the callers did not finish with one fully initialized device\n", stderr);
             return 1;
         }

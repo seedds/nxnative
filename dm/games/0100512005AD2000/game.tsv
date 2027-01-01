@@ -1,0 +1,29 @@
+# Game profile of Atelier Lydie & Suelle: The Alchemists and the Mysterious Paintings (Switch, 1.0.0 and update v458752 = 1.0.7). Plays on the Mac
+# Format: see dm/games/README.md
+# Gust's engine on Koei Tecmo's KTGL on NVN; 1.0.0 uses SDK 1.6.0 and 1.0.7 uses SDK 10.6.0.
+
+title_id	0100512005AD2000
+program_id	0100512005AD2000
+
+name	Atelier Lydie & Suelle: The Alchemists and the Mysterious Paintings
+ipa	atelier-lydie-suelle.ipa
+app_category	public.app-category.role-playing-games
+pad_layout	full
+
+build	v0	1.0.0	main=9d3f2f4040a8cf6d713cecdc0f7d9463	subsdk0=1686ae4b62a9c6a3b6ee7a9187ee4932	subsdk1=b43e2fdcf4b3fad2eb10e3680981223f	subsdk2=2a37ad27c324d28366fce824d494ac6f	subsdk4=17a56a3f438a0053cdb360b37a77c603	subsdk5=de4acf0cb84ec63bf60e0fac815c4d1a	sdk=972cc2555ec0d6a03473f8c0b03e2413
+build	v458752	1.0.7	main=bd1b26d1d892803fdc4c8bc4f1604c62	subsdk0=b7b77217cbf6b12d160220bbb766f8cc	subsdk1=c68642470498a189e65f3f745db5b502	sdk=bbc88b74cd99a89dda01ee7be4691612
+package	v458752
+shader_versions	v458752
+
+modules	main subsdk0 subsdk1 subsdk2 subsdk4 subsdk5 sdk
+romfs_marker	Data/NX/Movie/ending.mp4
+zip_store	.atsls:.fp:.gz:.kns:.mp4:.wbd:.metallib
+
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+shader_groups	/Data/=data /Event/=event /Saves/=saves /Script/=script /DLC/=dlc
+shader_note	Atelier Lydie & Suelle: The Alchemists and the Mysterious Paintings shaders

@@ -1,0 +1,33 @@
+# The Room Three 1.00 (v0), Unity 6000.3.5f2 IL2CPP, FMOD, Nintendo SDK 20.5.27, NVN 55.15.
+title_id	010048B026AE8000
+program_id	010048B026AE8000
+
+name	The Room Three
+ipa	TheRoomThree.ipa
+app_category	public.app-category.games
+# Docked TV mode requires a single Joy-Con gyro pointer; handheld mode plays directly by touch (mouse on Mac, touchscreen on iPhone).
+op_mode	handheld
+# Start the iPhone virtual gamepad in Tap layout so every touch goes to the game's touchscreen.
+pad_layout	touch
+
+build	v0	1.00	main=090af7504d972c0dade49472149efde3	subsdk0=6f60c52c0088abef05adc16d71cc1103	sdk=c3c9bfaa757a1a23dc892ea38ab032b5
+package	v0
+shader_versions	v0
+
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/resources.assets.resS
+zip_store	.assets:.dat:.mp4:.ogg:.ogv:.png:.resource:.ress:.tga:.metallib
+
+# The NPDM declares 16 MiB of system resources. Unity uses SDK address regions and leaves the conventional heap unset.
+# Tutorial play reached alias +1.299 GiB (767.0 MiB mapped across 81 regions), leaving 3.076 GiB within iOS's 4.375 GiB alias region.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# Match the game's nvnDeviceSetDepthMode(near = 0) call during offline pipeline preparation.
+depth_mode	zero
+shader_groups	/Data/=data
+shader_note	The Room Three shaders

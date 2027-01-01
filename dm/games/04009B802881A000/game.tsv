@@ -1,0 +1,40 @@
+# Mewgenics (Glaiel Engine on SDL3 SDL_GPU Vulkan, SDK 21.4.4 Ounce), v0 = 1.1.21220.
+# main links SDL3's Switch 2 NVN2, Vulkan (SDLGPU), and EGL backends and ships both shaders/nvn and shaders/spirv;
+# glaiel::ApplicationBase::create_gpu_device() selects Vulkan ("vulkan", SDL_GPU_SHADERFORMAT_SPIRV) and loads the
+# 84 SPIR-V shaders (65 unique) in shaders/spirv/. The host's Vulkan layer (dm/gfx/vk/hle_vk.m) answers vk* calls,
+# so subsdk0 (NintendoSDK_Vulkan), subsdk1 (NintendoSDK_OpenGL), and subsdk2 (NintendoSDK_movie) stay unloaded.
+
+# ---- Identity ----
+title_id	04009B802881A000
+program_id	04009B802881A000
+
+# ---- App ----
+name	Mewgenics
+ipa	Mewgenics.ipa
+app_category	public.app-category.strategy-games
+
+# ---- Versions ----
+build	v0	1.1.21220	main=2b5b50dd34e74ff21c7488a7507523bd	sdk=41d4de4a3b78214ad20c896960df0e5e
+package	v0
+shader_versions	v0
+
+# ---- Graphics ----
+# main links both SDL_GPU NVN2 and SDL_GPU Vulkan and ships both shaders/nvn and shaders/spirv; create_gpu_device() selects Vulkan
+graphics	vulkan
+
+# ---- Files ----
+# subsdk0 (NintendoSDK_Vulkan), subsdk1 (NintendoSDK_OpenGL), and subsdk2 (NintendoSDK_movie) stay unloaded
+modules	main sdk
+romfs_marker	pswfs/events.pswf
+zip_store	.csv:.ogg:.png:.prx:.pswf:.ucp:.metallib
+
+# ---- Memory ----
+# NPDM declares 64 MB of system resource (virtual address memory) and main requests a 6.94 GB heap on the 9 GB Switch 2 pool
+mem_reserve	0x2f8000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x4000000
+
+# ---- Shader split ----
+shader_note	Mewgenics shaders go through vk_shaders.py (65 unique SPIR-V shaders in shaders/spirv)

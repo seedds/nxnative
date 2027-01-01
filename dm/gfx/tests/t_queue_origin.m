@@ -180,6 +180,8 @@ int main(void) { @autoreleasepool {
         p_set_rt rt = {.n=1}; rt.color[0]=&target; emit(OP_SET_RT,&rt,sizeof rt);
         p_clear_color clear = {.rgba={0,0,1,1},.mask=15}; emit(OP_CLEAR_COLOR,&clear,sizeof clear);
         p_bind_program bp = {.prog=&pg,.stages=3}; emit(OP_BIND_PROGRAM,&bp,sizeof bp);
+        // The loop above ends with cull=NVN_FACE_FRONT_AND_BACK, which skips the draw before the pass opens; restore NONE so these are real draw passes.
+        poly_st poly = {.cull=NVN_FACE_NONE,.front=NVN_FRONT_FACE_CCW,.mode=NVN_POLYGON_MODE_FILL}; p_bind_state bs = {.kind=4}; memcpy(bs.bytes,&poly,sizeof poly); emit(OP_BIND_STATE,&bs,sizeof bs);
         struct { int32_t first,n; va_st attr; } attr = {0,1,{.fmt=NVN_FORMAT_RGBA32F}}; emit(OP_BIND_VATTR,&attr,sizeof attr);
         struct { int32_t first,n; vs_st stream; } stream = {0,1,{.stride=16}}; emit(OP_BIND_VSTREAM,&stream,sizeof stream);
         p_bind_vbuf1 vb = {.index=0,.size=sizeof positions,.addr=(uint64_t)vertices}; emit(OP_BIND_VBUF1,&vb,sizeof vb);

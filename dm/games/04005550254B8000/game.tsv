@@ -1,0 +1,47 @@
+# FATAL FRAME II: Crimson Butterfly REMAKE (Switch 2, update v524288)
+# Koei Tecmo's Katana Engine / KTGL, SDK 20.5.14 built for the Switch 2 (Ounce), NVN2.
+# Modules main + subsdk0 (NintendoSDK_movie) + sdk; subsdk1 (CUDA) and subsdk2 (DLSS) are not loaded.
+# Packed from a NUP container (scripts/pack_nup.py). RomFS: KTGL RDB under fdata_package/ (root.rdb, system.rdb, .fdata, data/*.file), /shader/*.file (IDRK) and .cso, and /video/*.webm.
+
+# ---- Identity ----
+title_id	04005550254B8000
+program_id	04005550254B8000
+
+# ---- App ----
+name	FATAL FRAME II: Crimson Butterfly REMAKE
+ipa	FatalFrameIICrimsonButterflyRemake.ipa
+app_category	public.app-category.adventure-games
+pad_layout	full
+
+# ---- Versions ----
+# Title screen displays Ver.1.04.00
+build	v524288	1.04.00	main=6a93dbf903df74cf1ca8e1b7abb576e7	subsdk0=03d74164c82e09504dcc218ae4493f62	sdk=dfb937c3d3e764f8393c5ce38dd276bf
+package	v524288
+shader_versions	v524288
+
+# ---- Files ----
+# not loaded, main takes nothing from them the host does not supply: subsdk1 (CUDA), subsdk2 (DLSS)
+modules	main subsdk0 sdk
+romfs_marker	fdata_package/root.rdb
+zip_store	.fdata:.file:.rdb:.rdx:.bin:.webm:.metallib
+
+# ---- Memory ----
+# Switch 2 9 GB pool (Ounce); NPDM declares 0 MB system resource (no virtual address memory).
+# 256 MB in front + 256 MB alias region + 256 MB stack region + 9 GB heap region
+mem_reserve	0x270000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x0
+
+# ---- Graphics ----
+# the game calls nvnDeviceSetDepthMode with near = 0
+depth_mode	zero
+
+# ---- Frame rate ----
+# Katana Engine native MaxFPSType enum (0=30, 1=60, 2=120 fps), found structurally by fps_target.py
+fps_target	60
+
+# ---- Shader split (shader_split.py) ----
+shader_groups	/shader/=shader /fdata_package/=rdb
+shader_note	FATAL FRAME II: Crimson Butterfly REMAKE shaders

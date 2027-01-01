@@ -24,7 +24,7 @@ static id<MTLTexture> read_id(int tid) {   // one submission that reads the ID; 
     return v;
 }
 static int cached(id<MTLTexture> t) { uint64_t a = vc_addr(t); os_unfair_lock_lock(&g_rmu); int r = nvn_hm_get(&g_vc, &a) != NULL; os_unfair_lock_unlock(&g_rmu); return r; }
-static int holds(id<MTLTexture> t) { pthread_mutex_lock(&g_smu); int r = own_holds_locked((__bridge const void *)t); pthread_mutex_unlock(&g_smu); return r; }
+static int holds(id<MTLTexture> t) { os_unfair_lock_lock(&g_smu); int r = own_holds_locked((__bridge const void *)t); os_unfair_lock_unlock(&g_smu); return r; }
 
 int main(void) { @autoreleasepool {
     mtl_init();
@@ -59,7 +59,7 @@ int main(void) { @autoreleasepool {
     CHECK(again == live && g_vc_new == made, "and the next submission reuses the cached view without making a new one");
 
     // The sharing table lets the texture go (a takeover of its storage): the ghost table still holds it, so its views stay
-    pthread_mutex_lock(&g_smu); int left = own_alias_del_locked(&ak); pthread_mutex_unlock(&g_smu);
+    os_unfair_lock_lock(&g_smu); int left = own_alias_del_locked(&ak); os_unfair_lock_unlock(&g_smu);
     CHECK(left, "the texture leaves the sharing table");
     id<MTLTexture> ghosted = read_id(1);
     CHECK(holds(base) && cached(base) && ghosted == live && g_vc_new == made, "the ghost table alone holds it, and its view is still read");
@@ -93,6 +93,30 @@ int main(void) { @autoreleasepool {
         CHECK(rows2 == rows && g_tb2_made == made0 + 1, "and the next bind reads them again: none made");
         mtl_reg_tex(2, NULL, NULL); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&bpool);
         CHECK(!cached(root), "the pool's finalization drops them"); }
+
+    // An overhanging buffer texture's aliased rows (nvn_rows_alias) are drained immediately by big_drop_chunk_textures -> defer_drain_buffers, releasing the alias buffer and its pool retention
+    {   size_t pg = (size_t)getpagesize(), olen = (0x14000 + pg - 1) & ~(pg - 1);
+        uint8_t *om = mmap(NULL, olen, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0); if (om == MAP_FAILED) abort();
+        pool_t opool = {0}; pool_builder_t opb = {.mem=om, .size=olen, .flags=NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+        CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&opool, (const NVNmemoryPoolBuilder *)&opb), "overhanging pool initialized");
+        NVNtextureBuilder ob; NVNtexture otex = {0}; h_nvnTextureBuilderSetDefaults(&ob);
+        h_nvnTextureBuilderSetTarget(&ob, NVN_TEXTURE_TARGET_BUFFER); h_nvnTextureBuilderSetWidth(&ob, (int)(olen / 4)); h_nvnTextureBuilderSetFormat(&ob, NVN_FORMAT_R32F);
+        h_nvnTextureBuilderSetStorage(&ob, (NVNmemoryPool *)&opool, 0);
+        CHECK(h_nvnTextureInitialize(&otex, &ob), "overhanging buffer texture initialized");
+        mtl_reg_tex(3, (const tex_t *)&otex, NULL);
+        mtl_sub_begin(); os_unfair_lock_lock(&g_rmu);
+        id<MTLTexture> ot = tex_by_id(3); uint64_t rid = 0;
+        id<MTLTexture> orows = ot ? tbuf_as_2d(3, ot, NVN_DPF_FLOAT, &rid, NULL) : nil;
+        os_unfair_lock_unlock(&g_rmu); mtl_wait(mtl_sub_commit(), 5000000000ull);
+        id<MTLBuffer> pbuf = ot.buffer; __weak id<MTLBuffer> weak_alias = orows.buffer;
+        CHECK(orows && pbuf && weak_alias && weak_alias != pbuf && atomic_load(&g_rows_alias_n) == 1, "overhanging buffer texture builds an aliased 2D-row view");
+        orows = nil; ot = nil;
+        big_drop_chunk_textures(@[pbuf], 1);
+        res_commit();
+        CHECK(weak_alias == nil && atomic_load(&g_rows_alias_n) == 0, "big_drop_chunk_textures immediately drains the aliased row view and alias buffer");
+        pbuf = nil;
+        mtl_reg_tex(3, NULL, NULL); h_nvnTextureFinalize(&otex); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&opool);
+        munmap(om, olen); }
 
     // More objects released between two commits than the owner lists: the commit then checks every texture it keeps, dropping those no longer held and keeping the rest
     {   MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:4 height:4 mipmapped:NO];

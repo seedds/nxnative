@@ -50,6 +50,7 @@ KEY_LINE = re.compile(rf'(?i)key\w*[\s=:"\'\[\],]*{HEX}{{32,}}')
 KEY_LINE2 = re.compile(rf'(?i)(?:title|master|prod|common|aes|kek|rights)[\w ]*[=:]\s*"?{HEX}{{32,}}\b')   # "titlekek_source = <hex>" and the like
 SECRET_NAME = re.compile(r'(?i)(key|secret|token|password)')
 BUILD_LINE = re.compile(r'^\[dm\] build: commit ([^,\r\n]+), shader chain ([0-9a-fA-F]+)(?:, profile ([0-9a-fA-F]{16}))?\s*$', re.M)
+MODS_LINE = re.compile(r'^\[dm\] (?:\[RED\] )?mods: .*$', re.M)   # the host's start-up list of the run's mods (dm/host/hle_mods.c)
 
 
 def redact(text, home):
@@ -337,6 +338,14 @@ def log_provenance(text):
     return commit, matches[-1].group(2)
 
 
+def log_mods(text):
+    """The "mods:" lines of the last host start in a collected log (after its "build:" line), or None when that start logged none (a host from before the list)"""
+    if not text: return None
+    starts = list(BUILD_LINE.finditer(text))
+    lines = [m.group(0).rstrip() for m in MODS_LINE.finditer(text, starts[-1].end() if starts else 0)]
+    return lines or None
+
+
 def info_plist(app, b):
     try: return plistlib.loads((app / 'Contents/Info.plist').read_bytes())
     except Exception: b.notes.append(f'Info.plist of {app.name}: cannot be read'); return {}
@@ -404,7 +413,9 @@ def collect(target, ios_log=None, home=None, total_cap=TOTAL_CAP, file_cap=FILE_
     pl = [f'{k} = {v}' for k, v in prefs.items()]
     dm_env = [f'{k}={v}' for k, v in sorted(os.environ.items()) if k.startswith('DM_') and not SECRET_NAME.search(k)]
     log_arc = ios_arc if ios_arc else (f'logs/mac-app/{tid}.log' if f'logs/mac-app/{tid}.log' in b.files else f'logs/mac-app/{tid}.prev.log' if f'logs/mac-app/{tid}.prev.log' in b.files else None)
-    log_commit, log_chain = (None, None) if app else log_provenance(b.files.get(log_arc) if log_arc else None)
+    log_text = b.files.get(log_arc) if log_arc else None
+    log_commit, log_chain = (None, None) if app else log_provenance(log_text)
+    mods = log_mods(log_text)
     has_log_stamp = bool(log_commit or log_chain)
     bdirs = shader_dirs(stamped, build)
     source = 'iPhone log' if ios_arc and not app else 'app' if stamped else 'build' if build else 'target'
@@ -423,6 +434,8 @@ def collect(target, ios_log=None, home=None, total_cap=TOTAL_CAP, file_cap=FILE_
     dev = device()
 
     def block(lines): return '```\n' + '\n'.join(lines) + '\n```' if lines else 'none'
+    mods_text = ([f'Mods in the run (its "mods:" lines, logged by {log_arc}):', block(mods)] if mods else
+                 [f'Mods in the run: not recorded by {log_arc} (a host from before its "mods:" lines, or a run that ended before them)' if log_text is not None else 'Mods in the run: no run log collected'])
     kind = 'Mac app (--platform mac-app)' if app else None
     r = ['# nxnative bug report data', '',
          f'Made by scripts/bug_report.py on {datetime.date.today().isoformat()}. Paste the sections into the bug form; attach this file.', '',
@@ -433,7 +446,7 @@ def collect(target, ios_log=None, home=None, total_cap=TOTAL_CAP, file_cap=FILE_
          '## Device and OS'] + [f'{k}: {v}' for k, v in dev.items()] + ['', '## Settings and environment overrides',
          'Player env.txt (Application Support):', block(env_text.splitlines() if env_text else []),
          'Bundled env.txt (Contents/Resources/dm/env.txt):', block(bundled_env.splitlines() if bundled_env else []),
-         'Saved choices:', block(pl), 'DM_* in the terminal this script ran in:', block(dm_env), '',
+         'Saved choices:', block(pl), 'DM_* in the terminal this script ran in:', block(dm_env)] + mods_text + ['',
          '## Logs and files included'] + [f'- {n}' for n in b.notes] + ['', 'Nothing here contains game files or keys.', '']
     text = '\n'.join(r)
     # env.txt and report.md go through the same redaction as the files

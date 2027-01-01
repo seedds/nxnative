@@ -248,9 +248,78 @@ namespace Ryujinx.Graphics.Shader.Instructions
             EmitFmul(context, Instruction.FP32, MultiplyScale.NoScale, srcA, srcB, op.Dest, false, op.Sat, op.WriteCC, fmz: op.Fmz == Fmz.Fmz);
         }
 
+        private static int Half2Mod(HalfSwizzle swizzle, bool abs, bool neg)
+        {
+            return ((int)swizzle & 3) | (abs ? 4 : 0) | (neg ? 8 : 0);
+        }
+
+        private static bool TryEmitHalf2Binary(
+            EmitterContext context,
+            OFmt ofmt,
+            HalfSwizzle swA,
+            Operand oa,
+            bool absA,
+            bool negA,
+            HalfSwizzle swB,
+            Operand ob,
+            bool absB,
+            bool negB,
+            bool isAdd,
+            int rd,
+            bool saturate)
+        {
+            if (ofmt != OFmt.F16 || swA == HalfSwizzle.F32 || swB == HalfSwizzle.F32)
+            {
+                return false;
+            }
+
+            if (oa.Type == OperandType.Constant && ob.Type == OperandType.Constant)
+            {
+                return false;
+            }
+
+            int flags = Half2Mod(swA, absA, negA) | (Half2Mod(swB, absB, negB) << 4) | (saturate ? (1 << 12) : 0);
+            context.Copy(GetDest(rd), context.Add(isAdd ? Instruction.Half2Add : Instruction.Half2Mul, Local(), oa, ob, Const(flags)));
+            return true;
+        }
+
+        private static bool TryEmitHalf2Fma(
+            EmitterContext context,
+            OFmt ofmt,
+            HalfSwizzle swA,
+            Operand oa,
+            bool negA,
+            HalfSwizzle swB,
+            Operand ob,
+            bool negB,
+            HalfSwizzle swC,
+            Operand oc,
+            bool negC,
+            int rd,
+            bool saturate)
+        {
+            if (ofmt != OFmt.F16 || swA == HalfSwizzle.F32 || swB == HalfSwizzle.F32 || swC == HalfSwizzle.F32)
+            {
+                return false;
+            }
+
+            if (oa.Type == OperandType.Constant && ob.Type == OperandType.Constant && oc.Type == OperandType.Constant)
+            {
+                return false;
+            }
+
+            int flags = Half2Mod(swA, false, negA) | (Half2Mod(swB, false, negB) << 4) | (Half2Mod(swC, false, negC) << 8) | (saturate ? (1 << 12) : 0);
+            context.Copy(GetDest(rd), context.Add(Instruction.Half2Fma, Local(), oa, ob, oc, Const(flags)));
+            return true;
+        }
+
         public static void Hadd2R(EmitterContext context)
         {
             InstHadd2R op = context.GetOp<InstHadd2R>();
+            if (TryEmitHalf2Binary(context, op.OFmt, op.ASwizzle, GetSrcReg(context, op.SrcA), op.AbsA, op.NegA, op.BSwizzle, GetSrcReg(context, op.SrcB), op.AbsB, op.NegB, isAdd: true, op.Dest, op.Sat))
+            {
+                return;
+            }
 
             Operand[] srcA = GetHalfSrc(context, op.ASwizzle, op.SrcA, op.NegA, op.AbsA);
             Operand[] srcB = GetHalfSrc(context, op.BSwizzle, op.SrcB, op.NegB, op.AbsB);
@@ -261,6 +330,11 @@ namespace Ryujinx.Graphics.Shader.Instructions
         public static void Hadd2I(EmitterContext context)
         {
             InstHadd2I op = context.GetOp<InstHadd2I>();
+            int packedImm = ((op.BimmH0 << 6) & 0xffff) | ((op.BimmH1 << 22) & unchecked((int)0xffff0000));
+            if (TryEmitHalf2Binary(context, op.OFmt, op.ASwizzle, GetSrcReg(context, op.SrcA), op.AbsA, op.NegA, HalfSwizzle.F16, Const(packedImm), false, false, isAdd: true, op.Dest, op.Sat))
+            {
+                return;
+            }
 
             Operand[] srcA = GetHalfSrc(context, op.ASwizzle, op.SrcA, op.NegA, op.AbsA);
             Operand[] srcB = GetHalfSrc(context, op.BimmH0, op.BimmH1);
@@ -281,6 +355,10 @@ namespace Ryujinx.Graphics.Shader.Instructions
         public static void Hadd232i(EmitterContext context)
         {
             InstHadd232i op = context.GetOp<InstHadd232i>();
+            if (TryEmitHalf2Binary(context, OFmt.F16, op.ASwizzle, GetSrcReg(context, op.SrcA), false, op.NegA, HalfSwizzle.F16, Const(op.Imm), false, false, isAdd: true, op.Dest, op.Sat))
+            {
+                return;
+            }
 
             Operand[] srcA = GetHalfSrc(context, op.ASwizzle, op.SrcA, op.NegA, false);
             Operand[] srcB = GetHalfSrc(context, op.Imm);
@@ -291,6 +369,10 @@ namespace Ryujinx.Graphics.Shader.Instructions
         public static void Hfma2R(EmitterContext context)
         {
             InstHfma2R op = context.GetOp<InstHfma2R>();
+            if (TryEmitHalf2Fma(context, op.OFmt, op.ASwizzle, GetSrcReg(context, op.SrcA), false, op.BSwizzle, GetSrcReg(context, op.SrcB), op.NegA, op.CSwizzle, GetSrcReg(context, op.SrcC), op.NegC, op.Dest, op.Sat))
+            {
+                return;
+            }
 
             Operand[] srcA = GetHalfSrc(context, op.ASwizzle, op.SrcA, false, false);
             Operand[] srcB = GetHalfSrc(context, op.BSwizzle, op.SrcB, op.NegA, false);
@@ -302,6 +384,11 @@ namespace Ryujinx.Graphics.Shader.Instructions
         public static void Hfma2I(EmitterContext context)
         {
             InstHfma2I op = context.GetOp<InstHfma2I>();
+            int packedImm = ((op.BimmH0 << 6) & 0xffff) | ((op.BimmH1 << 22) & unchecked((int)0xffff0000));
+            if (TryEmitHalf2Fma(context, op.OFmt, op.ASwizzle, GetSrcReg(context, op.SrcA), false, HalfSwizzle.F16, Const(packedImm), false, op.CSwizzle, GetSrcReg(context, op.SrcC), op.NegC, op.Dest, op.Sat))
+            {
+                return;
+            }
 
             Operand[] srcA = GetHalfSrc(context, op.ASwizzle, op.SrcA, false, false);
             Operand[] srcB = GetHalfSrc(context, op.BimmH0, op.BimmH1);
@@ -335,6 +422,10 @@ namespace Ryujinx.Graphics.Shader.Instructions
         public static void Hfma232i(EmitterContext context)
         {
             InstHfma232i op = context.GetOp<InstHfma232i>();
+            if (TryEmitHalf2Fma(context, OFmt.F16, op.ASwizzle, GetSrcReg(context, op.SrcA), false, HalfSwizzle.F16, Const(op.Imm), false, HalfSwizzle.F16, GetSrcReg(context, op.Dest), op.NegC, op.Dest, saturate: false))
+            {
+                return;
+            }
 
             Operand[] srcA = GetHalfSrc(context, op.ASwizzle, op.SrcA, false, false);
             Operand[] srcB = GetHalfSrc(context, op.Imm);
@@ -346,6 +437,10 @@ namespace Ryujinx.Graphics.Shader.Instructions
         public static void Hmul2R(EmitterContext context)
         {
             InstHmul2R op = context.GetOp<InstHmul2R>();
+            if (TryEmitHalf2Binary(context, op.OFmt, op.ASwizzle, GetSrcReg(context, op.SrcA), op.AbsA, false, op.BSwizzle, GetSrcReg(context, op.SrcB), op.AbsB, op.NegA, isAdd: false, op.Dest, op.Sat))
+            {
+                return;
+            }
 
             Operand[] srcA = GetHalfSrc(context, op.ASwizzle, op.SrcA, false, op.AbsA);
             Operand[] srcB = GetHalfSrc(context, op.BSwizzle, op.SrcB, op.NegA, op.AbsB);
@@ -356,6 +451,11 @@ namespace Ryujinx.Graphics.Shader.Instructions
         public static void Hmul2I(EmitterContext context)
         {
             InstHmul2I op = context.GetOp<InstHmul2I>();
+            int packedImm = ((op.BimmH0 << 6) & 0xffff) | ((op.BimmH1 << 22) & unchecked((int)0xffff0000));
+            if (TryEmitHalf2Binary(context, op.OFmt, op.ASwizzle, GetSrcReg(context, op.SrcA), op.AbsA, op.NegA, HalfSwizzle.F16, Const(packedImm), false, false, isAdd: false, op.Dest, op.Sat))
+            {
+                return;
+            }
 
             Operand[] srcA = GetHalfSrc(context, op.ASwizzle, op.SrcA, op.NegA, op.AbsA);
             Operand[] srcB = GetHalfSrc(context, op.BimmH0, op.BimmH1);
@@ -376,6 +476,10 @@ namespace Ryujinx.Graphics.Shader.Instructions
         public static void Hmul232i(EmitterContext context)
         {
             InstHmul232i op = context.GetOp<InstHmul232i>();
+            if (TryEmitHalf2Binary(context, OFmt.F16, op.ASwizzle, GetSrcReg(context, op.SrcA), false, false, HalfSwizzle.F16, Const(op.Imm32), false, false, isAdd: false, op.Dest, op.Sat))
+            {
+                return;
+            }
 
             Operand[] srcA = GetHalfSrc(context, op.ASwizzle, op.SrcA, false, false);
             Operand[] srcB = GetHalfSrc(context, op.Imm32);

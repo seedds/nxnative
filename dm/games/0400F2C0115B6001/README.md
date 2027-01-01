@@ -41,6 +41,12 @@ Build with `scripts/build_ipa_from_nsp.py <NUP folder> --platform mac`. The scri
 - Whether any movie or resolution uses the 5 roulibr compute shaders that failed to translate until the two entries above; none of the movie's 13 shaders is among them, and no game log has asked for them.
 - Whether the scene before the opening cutscene was too dark only because of the missing effect shaders. Not rechecked since they render.
 
+## Ultrahand and Recall
+
+A 1.4.3 Mac run on `ed7b0df` (prior to `f2722025e`'s Metal render-pass fix for `ScreenPicker`) crashed in `ExecutePlayerUltraHand` at `main+0x502dfc` reading address `0x4b` with object reference `0x3`. That crash log alone does not establish who wrote `0x3`, but disassembling Switch 2 Edition 1.4.3 `main` (`6fc84352…`) confirms all seven guest use-after-free bugs from [#2155](https://github.com/seedds/nxnative/issues/2155) and [#4232](https://github.com/seedds/nxnative/issues/4232) are present verbatim in this binary.
+
+This profile opts into the shared seven-site `ScreenPicker` lifetime rule (`totk_screen_pick_finalization` in `dm/tools/engine_patches.py`, shared with the [Switch 1 edition](../0100F2C0115B6000/README.md#rendering)) without importing the Switch 1 frame-step rules. All seven sites match 1.4.3 (`SceneRenderer+0xc50` for `ScreenPickerMgr`) and rewrite cleanly. Patched Switch 2 gameplay and iOS remain untested; repeated Ultrahand and Recall selections across area transitions are still needed to confirm in play.
+
 ## Found on this game
 
 - [A game started from the Mac GUI ends at its first Bluetooth request](../../../docs/reference/services.md#a-game-started-from-the-mac-gui-ends-at-its-first-bluetooth-request): with Switch 2 controllers on, started from the GUI on an M4 Max ([issue #3799](https://github.com/seedds/nxnative/issues/3799)).

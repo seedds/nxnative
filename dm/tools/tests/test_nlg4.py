@@ -78,7 +78,7 @@ class Archive(unittest.TestCase):
 
     def test_bnsh_in_the_data_and_the_patch_body(self):   # NintendoWare Ui2d / Font containers in an archive without a shader table (Strikers' FrontEnd/Persistent)
         bnsh = b'BNSH\0\0\0\0' + bytes(range(256))
-        with tempfile.TemporaryDirectory() as d, mock.patch.object(ss, 'scan_blob') as scan:
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(ss._blob, 'scan_blob') as scan:
             self.write(d, 'a.dict', ss.NLG_DICT + ss.NLG4_DICT + b'\x03\x00' + bytes(0x38) + zs(bytes(0x100)))
             self.write(d, 'a.data', zs(b'\1' * 0x40 + bnsh))
             body = b'\2' * 0x20 + bnsh

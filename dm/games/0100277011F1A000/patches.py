@@ -4,16 +4,11 @@ offline_practice = 'Run Course Practice without its network check'
 open_practice_courses = 'Open the built-in courses in Course Practice'
 practice = 'Offline Course Practice'
 
-# The practice initializer loads local course data and selects state 1 at main+0xf254.
+# The practice initializer loads local course data and selects state 1 at main+0xf254 (1.0.2).
 # State 1 checks nifm before server login. Offline, main+0xf2f0 starts the return to the main menu.
 # Select the existing gameplay state 4 after loading. The same store sets step 0, and the next instruction clears the timer.
 # Course Practice's picker is the only caller of the bit-1 test at main+0x9c2f0. That bit records an unlock from 35-Player Battle.
 # Report the courses as open in the picker and preserve the save's flags. Nintendo ended the service in 2021.
-CUTS = {'ef1e5ea4171b94b0f22a6c565bb30017': [
-    (0xf254, 'e8030032', '88008052', offline_practice),
-    (0x9c2f0, '00050153', '20008052', open_practice_courses),
-]}
-
 # Apply both changes together. The base game matches the picker query but has a different initializer.
 MATCH_CUTS = {'main': [{'name': practice, 'functions': [
     {'size': 0x174,

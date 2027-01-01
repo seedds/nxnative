@@ -1,0 +1,34 @@
+# WORLD OF FINAL FANTASY MAXIMA 1.0.1, Nintendo SDK 4.5.0, NVN.
+
+# ---- Identity ----
+title_id	010072000BD32000
+program_id	010072000BD32000
+
+# ---- App ----
+name	WORLD OF FINAL FANTASY MAXIMA
+ipa	WorldOfFinalFantasyMaxima.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v65536	1.0.1	main=5767fd44c331b44b606a31d326ad656d	subsdk0=ec9581652c9c92188b895221f183e89d	subsdk1=303578054faefc2198114b62e408c498	sdk=e01ad5381c948c4ec3b0bb210b08d5c8
+package	v65536
+shader_versions	v65536
+
+# ---- Files ----
+# subsdk0 provides GLSLC and subsdk1 provides NintendoSDK_movie.
+modules	main subsdk0 subsdk1 sdk
+romfs_marker	masterNX64/GxArchivedFile007.dat
+zip_store	.awb:.bin:.dat:.usm:.metallib
+
+# ---- Memory ----
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# The NPDM requests no system resource.
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/finalizedNX64/=finalizednx64 /masterNX64/=masternx64
+shader_note	WORLD OF FINAL FANTASY MAXIMA shaders
+depth_mode	zero

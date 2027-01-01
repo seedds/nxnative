@@ -2,7 +2,7 @@
 // alongside front_mac.m's GameController players.
 // front_mac.m defines the slot side (gippad_attach / gippad_detach / gippad_read): a pad is a player from its connection, as a GameController controller is; an Xbox One pad's
 // Xbox button is Home (XUSB Guide, rumble and player lights are not read yet).
-// Matched: a USB device of GIP's class (0xFF / 0x47 / 0xD0) or XUSB's class (0xFF / 0xFF / 0xFF with an 0xFF / 0x5D / 0x01 interface) that no driver has GIPPAD_WAIT seconds
+// Matched: a USB device of GIP's class (0xFF / 0x47 / 0xD0) or vendor-specific class (0xFF / 0xFF / 0xFF with an 0xFF / 0x47 / 0xD0 GIP or 0xFF / 0x5D / 0x01 XUSB interface) that no driver has GIPPAD_WAIT seconds
 // after it appeared (gip_claimed), so a pad macOS's Xbox driver takes (Microsoft's) stays with GameController and is never read twice. The device is configured without matching
 // drivers to its interfaces (only when not configured yet and its configuration descriptor holds a controller interface), its controller interface opened, init packets sent for
 // GIP (pad_gip_init), and its interrupt IN pipe read into a reusable DMA buffer; a GIP pad announcing itself again (a reset) clears its state and gets the init packets again.
@@ -24,8 +24,9 @@ typedef struct gip_pad {
 } gip_pad;
 static gip_pad *g_gippads;
 static IONotificationPortRef g_gip_port;
-static io_iterator_t g_gip_iter, g_xusb_iter;
+static io_iterator_t g_gip_iter, g_ff_iter;
 static int g_gip_log, g_xusb_log;
+enum { GIP_MODE_GIP = 1, GIP_MODE_XUSB = 2, GIP_MODE_FF = 4 };
 #define GIPPAD_WAIT 1.5
 static void gippad_attach(gip_pad *d);
 static void gippad_detach(gip_pad *d);   // d is already off g_gippads
@@ -107,17 +108,29 @@ static int gip_has_driver(io_registry_entry_t s, int depth) {
 }
 static int gip_claimed(io_service_t s) { return gip_has_driver(s, 0); }
 static int gip_int_prop(io_service_t s, CFStringRef key) { NSNumber *n = CFBridgingRelease(IORegistryEntryCreateCFProperty(s, key, kCFAllocatorDefault, 0)); return n.intValue; }
-static int gip_if_class_ok(int xusb, int cls, int sub, int pro) {
-    return xusb ? pad_xusb_interface_ok(cls, sub, pro) : (cls == GIP_IF_CLASS && sub == GIP_IF_SUBCLASS && pro == GIP_IF_PROTOCOL);
-}
-static int gip_config_has_interface(const IOUSBConfigurationDescriptor *cd, int xusb) {
-    const IOUSBInterfaceDescriptor *id = NULL;
-    while ((id = IOUSBGetNextInterfaceDescriptor(cd, (const IOUSBDescriptorHeader *)id)))
-        if (gip_if_class_ok(xusb, id->bInterfaceClass, id->bInterfaceSubClass, id->bInterfaceProtocol)) return 1;
+// Returns GIP_MODE_GIP or GIP_MODE_XUSB when the interface matches an enabled protocol, 0 otherwise.
+static unsigned gip_if_proto(unsigned modes, int cls, int sub, int pro) {
+    if ((modes & GIP_MODE_GIP) && cls == GIP_IF_CLASS && sub == GIP_IF_SUBCLASS && pro == GIP_IF_PROTOCOL) return GIP_MODE_GIP;
+    if ((modes & GIP_MODE_XUSB) && pad_xusb_interface_ok(cls, sub, pro)) return GIP_MODE_XUSB;
     return 0;
 }
+static unsigned gip_config_proto(const IOUSBConfigurationDescriptor *cd, unsigned modes) {
+    const IOUSBInterfaceDescriptor *id = NULL;
+    while ((id = IOUSBGetNextInterfaceDescriptor(cd, (const IOUSBDescriptorHeader *)id))) {
+        unsigned p = gip_if_proto(modes, id->bInterfaceClass, id->bInterfaceSubClass, id->bInterfaceProtocol);
+        if (p) return p;
+    }
+    return 0;
+}
+static const char *gip_mode_kind(unsigned modes) {
+    unsigned p = modes & (GIP_MODE_GIP | GIP_MODE_XUSB);
+    return p == GIP_MODE_GIP ? "Xbox One" : p == GIP_MODE_XUSB ? "Xbox 360" : "Xbox USB";
+}
+static int gip_mode_log(unsigned modes) {
+    return ((modes & GIP_MODE_GIP) && g_gip_log) || ((modes & GIP_MODE_XUSB) && g_xusb_log);
+}
 // Finds and opens the controller interface (GIP: ff/47/d0 with IN + OUT interrupt pipes; XUSB: ff/5d/01 with IN interrupt pipe). Returns its read buffer size, or 0 if none is ready.
-static NSUInteger gip_open_interface(IOUSBHostDevice *dev, gip_pad *d, int *any_if, NSError **err_out) {
+static NSUInteger gip_open_interface(IOUSBHostDevice *dev, gip_pad *d, unsigned modes, int *any_if, NSError **err_out) {
     *any_if = 0;
     io_iterator_t it; if (IORegistryEntryGetChildIterator(dev.ioService, kIOServicePlane, &it) != KERN_SUCCESS) return 0;
     NSUInteger in_cap = 0; io_object_t c;
@@ -125,13 +138,15 @@ static NSUInteger gip_open_interface(IOUSBHostDevice *dev, gip_pad *d, int *any_
         if (!IOObjectConformsTo(c, "IOUSBHostInterface")) { IOObjectRelease(c); continue; }
         (*any_if)++;
         int cls = gip_int_prop(c, CFSTR("bInterfaceClass")), sub = gip_int_prop(c, CFSTR("bInterfaceSubClass")), pro = gip_int_prop(c, CFSTR("bInterfaceProtocol"));
-        if (!gip_if_class_ok(d->xusb, cls, sub, pro)) { IOObjectRelease(c); continue; }
+        unsigned proto = gip_if_proto(modes, cls, sub, pro);
+        if (!proto) { IOObjectRelease(c); continue; }
         NSError *err = nil;
         IOUSBHostInterface *intf = [[IOUSBHostInterface alloc] initWithIOService:c options:IOUSBHostObjectInitOptionsNone queue:dispatch_get_main_queue() error:&err interestHandler:nil];
         IOObjectRelease(c);
         if (!intf) { if (err_out && !*err_out) *err_out = err; continue; }
         const IOUSBInterfaceDescriptor *id0 = intf.interfaceDescriptor;
-        if (!id0 || !gip_if_class_ok(d->xusb, id0->bInterfaceClass, id0->bInterfaceSubClass, id0->bInterfaceProtocol)) { [intf destroy]; continue; }
+        if (!id0 || !(proto = gip_if_proto(modes, id0->bInterfaceClass, id0->bInterfaceSubClass, id0->bInterfaceProtocol))) { [intf destroy]; continue; }
+        int xusb = proto == GIP_MODE_XUSB;
         IOUSBHostPipe *in_p = nil, *out_p = nil; NSUInteger cap = 64;
         for (const IOUSBDescriptorHeader *h = NULL; (h = IOUSBGetNextAssociatedDescriptorWithType(intf.configurationDescriptor, (const IOUSBDescriptorHeader *)id0, h, kIOUSBDescriptorTypeEndpoint));) {
             const IOUSBEndpointDescriptor *ep = (const IOUSBEndpointDescriptor *)h;
@@ -144,10 +159,11 @@ static NSUInteger gip_open_interface(IOUSBHostDevice *dev, gip_pad *d, int *any_
                 else out_p = p;
             }
         }
-        if (!in_p || (!d->xusb && !out_p)) {
+        if (!in_p || (!xusb && !out_p)) {
             if (err_out && !*err_out) *err_out = err;
             [intf destroy]; continue;
         }
+        d->xusb = xusb;
         d->intf = (void *)CFBridgingRetain(intf);
         d->in = (void *)CFBridgingRetain(in_p);
         if (out_p) d->out = (void *)CFBridgingRetain(out_p);
@@ -157,15 +173,16 @@ static NSUInteger gip_open_interface(IOUSBHostDevice *dev, gip_pad *d, int *any_
     return in_cap;
 }
 // The device, GIPPAD_WAIT after it appeared: opened, configured once if unconfigured and holding a matching interface, and started unless a driver has it
-static void gip_open(uint64_t entry, int xusb, int tries, int configured) {
+static void gip_open(uint64_t entry, unsigned modes, int tries, int configured) {
     for (gip_pad *o = g_gippads; o; o = o->next) if (o->entry == entry) return;
     io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, IORegistryEntryIDMatching(entry)); if (!s) return;   // unplugged meanwhile
     if (gip_claimed(s)) { IOObjectRelease(s); return; }   // GameController reads it (macOS's Xbox driver)
     gip_pad *d = calloc(1, sizeof *d); if (!d) { IOObjectRelease(s); LOG("[RED] Xbox USB pad: cannot allocate its state"); return; }
-    const char *kind = xusb ? "Xbox 360" : "Xbox One";
-    d->xusb = xusb; d->entry = entry; d->vid = gip_int_prop(s, CFSTR("idVendor")); d->pid = gip_int_prop(s, CFSTR("idProduct"));
+    const char *kind = gip_mode_kind(modes);
+    d->entry = entry; d->vid = gip_int_prop(s, CFSTR("idVendor")); d->pid = gip_int_prop(s, CFSTR("idProduct"));
     NSString *name = CFBridgingRelease(IORegistryEntryCreateCFProperty(s, CFSTR("USB Product Name"), kCFAllocatorDefault, 0));
-    snprintf(d->name, sizeof d->name, "%s", name.UTF8String ?: (xusb ? "Xbox 360 controller" : "Xbox One controller"));
+    int has_name = name.UTF8String != NULL;
+    snprintf(d->name, sizeof d->name, "%s", has_name ? name.UTF8String : (modes == GIP_MODE_GIP ? "Xbox One controller" : "Xbox USB controller"));
     NSError *err = nil;
     IOUSBHostDevice *dev = [[IOUSBHostDevice alloc] initWithIOService:s options:IOUSBHostObjectInitOptionsNone queue:dispatch_get_main_queue() error:&err
         interestHandler:^(IOUSBHostObject *o, uint32_t type, void *arg) { (void)o; (void)arg;
@@ -174,54 +191,58 @@ static void gip_open(uint64_t entry, int xusb, int tries, int configured) {
     IOObjectRelease(s);
     if (!dev) { LOG("[RED] %s pad '%s' (%04x:%04x): cannot open it (%s)", kind, d->name, d->vid, d->pid, err.localizedDescription.UTF8String); free(d); return; }
     d->dev = (void *)CFBridgingRetain(dev);
-    int any_if = 0; NSUInteger in_cap = gip_open_interface(dev, d, &any_if, &err);
+    int any_if = 0; NSUInteger in_cap = gip_open_interface(dev, d, modes, &any_if, &err);
     if (!any_if && !configured) {   // configure once; calling configureWithValue: again tears down interfaces still registering
         const IOUSBConfigurationDescriptor *cd = [dev configurationDescriptorWithIndex:0 error:nil];
-        if (cd && !gip_config_has_interface(cd, xusb)) {
-            if (xusb ? g_xusb_log : g_gip_log) LOG("controller '%s' (%04x:%04x): no %s interface in configuration, not configured", d->name, d->vid, d->pid, kind);
+        unsigned cfg_proto = cd ? gip_config_proto(cd, modes) : 0;
+        if (!cfg_proto && (cd || (modes & GIP_MODE_FF))) {
+            if (gip_mode_log(modes)) LOG("controller '%s' (%04x:%04x): no %s interface in configuration, not configured", d->name, d->vid, d->pid, kind);
             gip_close(d); free(d); return;
         }
+        if (cfg_proto) { kind = gip_mode_kind(cfg_proto); modes = cfg_proto | (modes & GIP_MODE_FF); }
         NSUInteger cfg_val = cd ? cd->bConfigurationValue : 1;
         if (![dev configureWithValue:cfg_val matchInterfaces:NO error:&err]) {
             LOG("[RED] %s pad '%s': cannot configure it (%s)", kind, d->name, err.localizedDescription.UTF8String); gip_close(d); free(d); return;
         }
         configured = 1;
-        in_cap = gip_open_interface(dev, d, &any_if, &err);
+        in_cap = gip_open_interface(dev, d, modes, &any_if, &err);
     }
     if (!in_cap) {
         if (any_if) {
             if (err) LOG("[RED] %s pad '%s': cannot open its interface (%s)", kind, d->name, err.localizedDescription.UTF8String);
-            else if (!xusb || g_xusb_log) LOG("controller '%s' (%04x:%04x): no usable %s interface, not read", d->name, d->vid, d->pid, kind);
+            else if (!(modes & GIP_MODE_FF) || gip_mode_log(modes)) LOG("controller '%s' (%04x:%04x): no usable %s interface, not read", d->name, d->vid, d->pid, kind);
         }
         gip_close(d); free(d);
         if (!any_if) {   // the interface is registered a moment after the configuration
-            if (tries > 1) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 10), dispatch_get_main_queue(), ^{ gip_open(entry, xusb, tries - 1, configured); });
+            if (tries > 1) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 10), dispatch_get_main_queue(), ^{ gip_open(entry, modes, tries - 1, configured); });
             else LOG("[RED] %s pad: its interface did not appear after the configuration", kind);
         }
         return;
     }
-    NSMutableData *in_buf = [( __bridge IOUSBHostInterface *)d->intf ioDataWithCapacity:in_cap error:&err];
+    kind = d->xusb ? "Xbox 360" : "Xbox One";
+    if (!has_name) snprintf(d->name, sizeof d->name, "%s controller", kind);
+    NSMutableData *in_buf = [(__bridge IOUSBHostInterface *)d->intf ioDataWithCapacity:in_cap error:&err];
     if (!in_buf) { LOG("[RED] %s pad '%s': cannot allocate its read buffer (%s)", kind, d->name, err.localizedDescription.UTF8String); gip_close(d); free(d); return; }
     d->in_buf = (void *)CFBridgingRetain(in_buf);
     d->next = g_gippads; g_gippads = d;
     LOG("controller '%s' (USB, %s, %04x:%04x): no macOS driver has it: read here", d->name, kind, d->vid, d->pid);
-    if (!xusb) gip_send_init(d);
+    if (!d->xusb) gip_send_init(d);
     gippad_attach(d);
     gip_listen(d);
 }
 static void gip_matched(void *ctx, io_iterator_t it) {
-    int xusb = (int)(intptr_t)ctx; io_object_t s;
+    unsigned modes = (unsigned)(uintptr_t)ctx; io_object_t s;
     while ((s = IOIteratorNext(it))) {
         uint64_t entry = 0; IORegistryEntryGetRegistryEntryID(s, &entry); IOObjectRelease(s);
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(GIPPAD_WAIT * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ gip_open(entry, xusb, 10, 0); });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(GIPPAD_WAIT * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ gip_open(entry, modes, 10, 0); });
     }
 }
-static int gip_watch(int xusb, int cls, int sub, int pro, io_iterator_t *iter) {
+static int gip_watch(unsigned modes, int cls, int sub, int pro, io_iterator_t *iter) {
     // By property match: +[IOUSBHostDevice createMatchingDictionary…] gives the keys a driver personality matches on, which IOServiceAddMatchingNotification does not find a device by
     NSDictionary *props = @{@"bDeviceClass": @(cls), @"bDeviceSubClass": @(sub), @"bDeviceProtocol": @(pro)};
     CFDictionaryRef match = (__bridge_retained CFDictionaryRef)@{@kIOProviderClassKey: @"IOUSBHostDevice", @kIOPropertyMatchKey: props};
-    if (IOServiceAddMatchingNotification(g_gip_port, kIOFirstMatchNotification, match, gip_matched, (void *)(intptr_t)xusb, iter) != KERN_SUCCESS) return 0;
-    gip_matched((void *)(intptr_t)xusb, *iter);   // the pads connected already, and arms the notification
+    if (IOServiceAddMatchingNotification(g_gip_port, kIOFirstMatchNotification, match, gip_matched, (void *)(uintptr_t)modes, iter) != KERN_SUCCESS) return 0;
+    gip_matched((void *)(uintptr_t)modes, *iter);   // the pads connected already, and arms the notification
     return 1;
 }
 static void gippad_start(void) {
@@ -234,12 +255,11 @@ static void gippad_start(void) {
     IONotificationPortSetDispatchQueue(g_gip_port, dispatch_get_main_queue());
     int ok = 0;
     if (gip_on) {
-        if (gip_watch(0, GIP_IF_CLASS, GIP_IF_SUBCLASS, GIP_IF_PROTOCOL, &g_gip_iter)) ok = 1;
+        if (gip_watch(GIP_MODE_GIP, GIP_IF_CLASS, GIP_IF_SUBCLASS, GIP_IF_PROTOCOL, &g_gip_iter)) ok = 1;
         else LOG("[RED] Xbox One pads: cannot watch USB devices; only GameController controllers are read");
     }
-    if (xusb_on) {
-        if (gip_watch(1, XUSB_DEV_CLASS, XUSB_DEV_SUBCLASS, XUSB_DEV_PROTOCOL, &g_xusb_iter)) ok = 1;
-        else LOG("[RED] Xbox 360 pads: cannot watch USB devices; only GameController controllers are read");
-    }
+    unsigned ff_modes = (gip_on ? GIP_MODE_GIP : 0) | (xusb_on ? GIP_MODE_XUSB : 0) | GIP_MODE_FF;
+    if (gip_watch(ff_modes, XUSB_DEV_CLASS, XUSB_DEV_SUBCLASS, XUSB_DEV_PROTOCOL, &g_ff_iter)) ok = 1;
+    else LOG("[RED] %s pads: cannot watch vendor-specific USB devices; only GameController controllers are read", gip_mode_kind(ff_modes));
     if (!ok) { IONotificationPortDestroy(g_gip_port); g_gip_port = NULL; }
 }

@@ -1,0 +1,36 @@
+# Game profile of Rune Factory 4 Special (Switch, 32-bit ARM / AArch32, update 1.0.1 = v65536).
+# Format: see dm/games/README.md
+# Hakama / Marvelous engine on NVN (with an unused EGL context init at startup), SDK 6.5.0, 32-bit ARM (AArch32) binaries translated AOT to AArch64 (arm32_xlate).
+# Modules: main (RF4NX.nss) + subsdk2 (multimedia) + sdk (nnSdk-6_5_0-Release). subsdk0 (glslc) and subsdk1 (NVIDIA opengl) are not loaded.
+
+# ---- Identity ----
+title_id	010051D00E3A4000
+program_id	010051D00E3A4000
+arch	32
+
+# ---- App ----
+name	Rune Factory 4 Special
+ipa	RuneFactory4Special.ipa
+app_category	public.app-category.role-playing-games
+pad_layout	full
+
+# ---- Versions ----
+build	v65536	1.0.1	main=c03c9f6a862543f9d4b0403a53e8534c	subsdk2=4ded2cb0637feffe7d2054f157300ffd	sdk=1f3c6a3962af40a8d190ff7cff49f887
+package	v65536
+shader_versions	v65536
+
+# ---- Files ----
+modules	main subsdk2 sdk
+romfs_marker	rf4cmv.bfsha
+zip_store	.bfstm:.bntx:.bfres:.bfsar:.mp4:.metallib
+
+# ---- Memory ----
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Shader split (shader_split.py) ----
+shader_groups	/=root
+shader_note	Rune Factory 4 Special shaders

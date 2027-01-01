@@ -52,3 +52,25 @@ class DrpShaderTests(unittest.TestCase):
         source = archive(entry(b'texture', 1, b'NTWDtexture'))
         self.assertEqual(list(drp.shader_members(source)), [])
         self.assertEqual(source.tell(), 0xc0)
+
+    def test_pack_record_stream(self):
+        table = bytes(range(128))
+        encoded = bytes.fromhex('00010203194f81ed9b95bc2f6972106a')
+        self.assertEqual(drp.unpack_words(encoded, table), bytes(range(16)))
+
+    def test_pack_skips_non_shader_and_excludes_padding(self):
+        table = bytes(range(128))
+        def record(name):
+            payload = b'\xba\x98-\xe4compressed'
+            name += bytes(4 - len(name) % 4)
+            size = (24 + len(name) + len(payload) + 3) & ~3
+            header = struct.pack('<6I', 123, 0xe0a331b4, size, 0, len(payload), 64)
+            return drp.unpack_words((header + name + payload).ljust(size, b'\0'), table)
+
+        header = drp.unpack_words(struct.pack('<4I', 456, 0xc65753e8, 144, 2), table)
+        archive = drp.PACK_MAGIC + header + table + record(b'other') + record(b'a.nushdb')
+        decode = lambda data, size: (data, size)
+        self.assertEqual(list(drp.shader_members(BytesIO(archive), decode)),
+                         [('a.nushdb', (b'compressed', 64))])
+        with self.assertRaisesRegex(ValueError, 'invalid DRP pack entry'):
+            list(drp.shader_members(BytesIO(archive[:-4]), decode))

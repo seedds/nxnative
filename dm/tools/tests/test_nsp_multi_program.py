@@ -197,13 +197,13 @@ class EndToEndBuildOrder(unittest.TestCase):
         fam = {'base': self.nsps / 'base.nsp', 'base_version': 0, 'updates': [], 'dlc': []}
         profile_root = self.nsps / f'{APP:016X}_build' / 'profile'
 
-        def fake_survey(nsp_dir, app, fam_, keys, repo, py, env):
+        def fake_survey(nsp_dir, app, fam_, keys, repo, py, env, **_kw):
             return {'F': {}, 'name': f'ACA {app & 0xFFF}', 'display': '1.0.0', 'version': 'v0'}
 
         def fake_write_profile(pdir, app, facts, program_of=None):
             make_profile(pdir.parent, app, program_of=f'{program_of:016X}' if program_of is not None else '')
 
-        def fake_extract(nx, keys, ex, ver, b, u, logs, app, repo):
+        def fake_extract(nx, keys, ex, ver, b, u, logs, app, repo, **_kw):
             dst = ex / ver
             (dst / 'ExeFS').mkdir(parents=True, exist_ok=True)
             (dst / 'ExeFS/main').write_bytes(b'NSO0' + bytes(0x3c) + bytes.fromhex('11' * 16))
@@ -213,7 +213,7 @@ class EndToEndBuildOrder(unittest.TestCase):
             (dst / 'html').mkdir(parents=True, exist_ok=True)
             return dst
 
-        def fake_discover(fam_, app, b, u, nx, keys, log, env):
+        def fake_discover(fam_, app, b, u, nx, keys, log, env, **_kw):
             events.append(('discover', f'{app:016X}'))
             return {6: {'tid': APP + 6, 'in_base': True, 'in_update': False}}
 
@@ -238,13 +238,13 @@ class EndToEndBuildOrder(unittest.TestCase):
             out_ipa.write_bytes(b'ipa')
             return 0
 
-        def fake_rewrite(py, repo, exefs, patched, env, logs, g, prov):
+        def fake_rewrite(py, repo, exefs, patched, env, logs, g, prov, **_kw):
             events.append(('rewrite', g.id))
             patched.mkdir(parents=True, exist_ok=True)
             (patched / 'main.patched.bin').write_bytes(b'code')
             return g
 
-        def fake_vk_shaders(py, repo, roots, sh, env, logs, g, mac=False, provisional=False, dlc_roms=()):
+        def fake_vk_shaders(py, repo, roots, sh, env, logs, g, mac=False, provisional=False, dlc_roms=(), mods=()):
             (sh / 'vk').mkdir(parents=True, exist_ok=True)
             (sh / 'vk/k.metallib').write_bytes(b'lib')
             return sh
@@ -264,7 +264,7 @@ class EndToEndBuildOrder(unittest.TestCase):
                 ('find_repo', {'return_value': REPO}), ('WORK_DIR', {'new': ''}), ('PROFILE_OUT', {'new': ''}),
                 ('apple_silicon', {'return_value': True}), ('check_native_python', {}), ('check_capstone', {}),
                 ('_importable', {'return_value': True}), ('scan_nsps', {'return_value': (APP, fam)}),
-                ('decompress_nsz', {'return_value': fam}), ('same_build', {'return_value': None}),
+                ('same_build', {'return_value': None}),
                 ('survey', {'side_effect': fake_survey}), ('write_profile', {'side_effect': fake_write_profile}),
                 ('check_prereqs', {}), ('find_nx_extract', {'return_value': Path('/bin/true')}),
                 ('extract', {'side_effect': fake_extract}), ('extract_html', {}), ('check_formats', {}),
@@ -358,6 +358,47 @@ class PackAppProgramsTsv(unittest.TestCase):
         self.assertTrue(rows[1].startswith('6\t'))
         self.assertNotIn('DM_NVN_SHMAP=', rows[1])
         self.assertIn('DM_PROGRAM=6', rows[1])
+
+
+class Switch2EditionOptionalSibling(unittest.TestCase):
+    """A Switch 1 profile that also serves as program 0 of a Switch 2 Edition (e.g. Jamboree 0100… listing 1=0400…)
+    must pack program 1 only when the input actually carries that Switch 2 sibling, so standalone Switch 1 builds stay intact."""
+    S1 = 0x0100F00000010000
+    S2 = 0x0400F00000010001
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.args = nsp.parse_args([str(self.tmp)])
+
+    def test_standalone_switch1_inputs_skip_absent_switch2_sibling(self):
+        g = make_profile(self.tmp / 'profiles', self.S1, programs=f'1={self.S2:016X}')
+        nup_s1_only = types.SimpleNamespace(siblings={})
+        for label, fam in (
+            ('Switch 1 NSP', {'base': self.tmp / 'base.nsp', 'updates': [], 'dlc': []}),
+            ('Switch 1 NUP', {'base': object(), 'updates': [], 'dlc': [], 'nup': nup_s1_only}),
+            ('Switch 1 dump', {'base': self.tmp / 'base', 'updates': [], 'dlc': [], 'dump': True}),
+            ('existing build', {'base': None, 'updates': [], 'dlc': [], 'extracted': True}),
+        ):
+            with self.subTest(label=label), mock.patch.object(nsp, 'main', side_effect=AssertionError('must not pack absent Switch 2 sibling')):
+                self.assertEqual(nsp.other_programs(self.args, g, app=self.S1, fam=fam, nsp_dir=self.tmp), {})
+
+    def test_switch2_edition_nup_and_same_family_collection_still_pack_siblings(self):
+        g_ed = make_profile(self.tmp / 'profiles', self.S1, programs=f'1={self.S2:016X}')
+        nup_ed = types.SimpleNamespace(siblings={1: (self.S2, object(), {})})
+        seen = []
+        def fake_main(sub):
+            seen.append(sub.program); return {'tid': self.S2}
+        with mock.patch.object(nsp, 'main', side_effect=fake_main), mock.patch.object(nsp, 'say'):
+            got = nsp.other_programs(self.args, g_ed, app=self.S1, fam={'nup': nup_ed}, nsp_dir=self.tmp)
+        self.assertEqual((seen, got), ([1], {1: {'tid': self.S2}}))
+
+        # Same-family Switch 1 multi-program collection (0100…000 -> 0100…001) remains strict even when absent from fam.
+        g_coll = make_profile(self.tmp / 'profiles_coll', self.S1, programs=f'1={self.S1 + 1:016X}')
+        seen.clear()
+        with mock.patch.object(nsp, 'main', side_effect=fake_main), mock.patch.object(nsp, 'say'):
+            nsp.other_programs(self.args, g_coll, app=self.S1, fam={'base': self.tmp / 'base.nsp'}, nsp_dir=self.tmp)
+        self.assertEqual(seen, [1])
 
 
 if __name__ == '__main__':

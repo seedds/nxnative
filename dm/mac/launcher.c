@@ -15,6 +15,7 @@
 // (DM_ENV_LAUNCH_KEYS, DM_ENV_FILE_KEYS). DM_LAUNCHER=0 or --no-launcher (open <app> --args --no-launcher) starts the game without the window, applying the same resolved saved choices and
 // defaults without writing preferences; so does "Show this window at launch" turned off.
 #include <CoreFoundation/CoreFoundation.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -93,6 +94,62 @@ static int bundle_directory(char *out, size_t size, const char *contents, const 
     if (!stat(out, &st) && S_ISDIR(st.st_mode)) return 1;
     snprintf(out, size, "%s/%s", res, name);
     return !stat(out, &st) && S_ISDIR(st.st_mode);
+}
+
+static int name_cmp(const void *a, const void *b) {
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+// Packed RomFS mod folders (--romfs-overlay → Mods.bundle/.../mods/<NNN>, in priority order): layered after any DM_ROMFS_OVERLAY from the launch environment or env.txt, matching dm/ios/Sources/main.m.
+static void packed_romfs_overlays(const char *contents, const char *res) {
+    char dir[PATH_MAX];
+    if (!bundle_directory(dir, sizeof dir, contents, res, "Mods", "mods")) return;
+    DIR *d = opendir(dir);
+    if (!d) return;
+    char **names = NULL; size_t n = 0, cap = 0;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (e->d_name[0] == '.') continue;
+        char mod[PATH_MAX]; struct stat st;
+        int len = snprintf(mod, sizeof mod, "%s/%s", dir, e->d_name);
+        if (len < 0 || (size_t)len >= sizeof mod || stat(mod, &st) || !S_ISDIR(st.st_mode)) continue;
+        if (n == cap) {
+            size_t ncap = cap ? cap * 2 : 8;
+            char **grown = realloc(names, ncap * sizeof *grown);
+            if (!grown) break;
+            names = grown; cap = ncap;
+        }
+        char *copy = strdup(e->d_name);
+        if (!copy) break;
+        names[n++] = copy;
+    }
+    closedir(d);
+    if (!n) { free(names); return; }
+    if (n > 1) qsort(names, n, sizeof *names, name_cmp);
+    const char *extra = getenv("DM_ROMFS_OVERLAY");
+    char *merged = NULL;
+    int ok = 1;
+    if (extra && *extra) {
+        merged = strdup(extra);
+        if (!merged) ok = 0;
+    }
+    for (size_t i = 0; i < n; i++) {
+        char mod[PATH_MAX];
+        int len = ok ? snprintf(mod, sizeof mod, "%s/%s", dir, names[i]) : -1;
+        if (len > 0 && (size_t)len < sizeof mod) {
+            char *next = NULL;
+            if (asprintf(&next, "%s%s%s", merged ? merged : "", merged ? ":" : "", mod) >= 0) {
+                free(merged); merged = next;
+                fprintf(stderr, "launcher: packed mod folder %s\n", names[i]);
+            } else {
+                ok = 0;
+            }
+        }
+        free(names[i]);
+    }
+    free(names);
+    if (ok && merged) setenv("DM_ROMFS_OVERLAY", merged, 1);
+    free(merged);
 }
 
 static void mkdirs(const char *path) {   // mkdir -p
@@ -239,6 +296,27 @@ static void programs_table(const char *contents, const char *res, const char *su
     fclose(f); fclose(o); setenv("DM_PROGRAMS", out, 0);
 }
 
+// Set the effective DM_SAVE before any launcher component (settings window, account selection, cloud save check,
+// prewarm upload/update) reads it: unset or empty defaults to <sup>/save; a relative path anchors to <sup>,
+// matching where the launcher chdirs before spawning dmhost.
+static int resolve_save_env(const char *sup) {
+    char resolved[PATH_MAX];
+    const char *raw = getenv("DM_SAVE");
+    if (!raw || !*raw) {
+        if (!sup || !*sup) return 0;
+        int n = snprintf(resolved, sizeof resolved, "%s/save", sup);
+        if (n < 0 || (size_t)n >= sizeof resolved) return 0;
+        setenv("DM_SAVE", resolved, 1);
+        return 1;
+    }
+    if (raw[0] == '/') return 1;
+    if (!sup || !*sup) return 0;
+    int n = snprintf(resolved, sizeof resolved, "%s/%s", sup, raw);
+    if (n < 0 || (size_t)n >= sizeof resolved) return 0;
+    setenv("DM_SAVE", resolved, 1);
+    return 1;
+}
+
 int main(int argc, char **argv) {
     char self[PATH_MAX], exe[PATH_MAX]; uint32_t n = sizeof self;
     if (_NSGetExecutablePath(self, &n) || !realpath(self, exe)) return 1;
@@ -254,13 +332,14 @@ int main(int argc, char **argv) {
         // A front end's request (docs/frontends.md, DMLauncherCommands): the update the window's "Update prewarm list" button runs, without the window or the game. Before the
         // game-data checks, which alert, and before the log is rotated: the game's last log stays. The list goes beside the save (PrewarmManifestUpdate.destinationFile)
         const char *h = getenv("HOME");
-        if (h && *h) { snprintf(p, sizeof p, "%s/Library/Application Support/nxnative/%s/env.txt", h, id); env_file(p); }
+        char sup[PATH_MAX] = "";
+        if (h && *h) {
+            snprintf(sup, sizeof sup, "%s/Library/Application Support/nxnative/%s", h, id);
+            snprintf(p, sizeof p, "%s/env.txt", sup); env_file(p);
+        }
         snprintf(p, sizeof p, "%s/env.txt", dm); env_file(p);
         free(g_file_keys); g_file_keys = NULL;
-        if (!getenv("DM_SAVE")) {
-            if (!h || !*h) return 1;
-            snprintf(p, sizeof p, "%s/Library/Application Support/nxnative/%s/save", h, id); setenv("DM_SAVE", p, 0);
-        }
+        if (!resolve_save_env(sup)) return 1;
         return dm_prewarm_manifest_update_cli();
     }
     struct stat st;
@@ -300,7 +379,7 @@ int main(int argc, char **argv) {
     snprintf(p, sizeof p, "%s/env.txt", dm); env_file(p);
     setenv("DM_ENV_FILE_KEYS", g_file_keys ? g_file_keys : "", 1);
     free(g_file_keys);
-    setenv("DM_SAVE", save, 0);   // before the window: its cloud-save check compares this save with the cloud's (Launcher.swift SaveCheck)
+    resolve_save_env(sup);   // before the window, account selection, cloud check and prewarm: anchors relative DM_SAVE to sup
     int window = !(getenv("DM_LAUNCHER") && !strcmp(getenv("DM_LAUNCHER"), "0"));
     for (int i = 1; i < argc; i++) if (!strcmp(argv[i], "--no-launcher")) window = 0;
     if (!window) fprintf(stderr, "launcher: no settings window (DM_LAUNCHER=0 or --no-launcher)\n");
@@ -326,6 +405,7 @@ int main(int argc, char **argv) {
         setenv("DM_NVN_RUNTIME_SOURCE", "1", 0);
     }
     if (bundle_directory(p, sizeof p, contents, res, "AddOnContent", "aoc")) setenv("DM_AOC_DIR", p, 0);
+    packed_romfs_overlays(contents, res);
     if (bundle_directory(p, sizeof p, contents, res, "PipelineArchive", "pso")) setenv("DM_PSO_BUNDLE", p, 0);   // the bases of every shader pair: the first start builds none
     if (bundle_directory(p, sizeof p, contents, res, "GameDataPrograms", "romfs_programs")) setenv("DM_ROMFS_PROGRAMS", p, 0);
     snprintf(p, sizeof p, "%s/control.nacp", res); if (!stat(p, &st) && S_ISREG(st.st_mode)) setenv("DM_CONTROL_NACP", p, 0);

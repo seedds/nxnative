@@ -1,0 +1,39 @@
+# RichMan11 (update v458752 / 1.0.7). Plays on the Mac: see README.md
+# Unity 2020.3.35f1 IL2CPP with FMOD, Nintendo SDK 14.3.0, NVN.
+
+# ---- Identity ----
+title_id	0100ACB0187C0000
+program_id	0100ACB0187C0000
+
+# ---- App ----
+name	RichMan11
+ipa	RichMan11.ipa
+app_category	public.app-category.board-games
+
+# ---- Versions ----
+build	v458752	1.0.7	main=a0f705aac0eb2188b02a91af465fee29	subsdk0=c781dd63daf0ddcdb9975da50a198f93	sdk=2aef2cffb104ee7c9e212fd2f4c731e9
+package	v458752
+shader_versions	v458752
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	Data/resources.assets
+zip_store	.assets:.bytes:.dat:.mp4:.resource:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource on the Switch's 3.21 GiB application pool;
+# without stdalloc_cap StandardAllocator took 3.14 GiB and startup reached alias +4.25 GiB of 4.375 GiB.
+# Capping StandardAllocator to 1 GiB leaves room for Unity's regions (+3.31 GB in the region check,
+# +4.26 GB / 2.01 GB mapped through title, menus, movie, and board gameplay).
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+stdalloc_cap	0x40000000
+
+# ---- Shaders ----
+shader_groups	/Data/=data
+shader_note	RichMan11 shaders
+# Unity calls nvnDeviceSetDepthMode with near = 0 before its first frame.
+depth_mode	zero

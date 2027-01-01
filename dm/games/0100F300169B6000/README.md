@@ -25,3 +25,7 @@ The final development shader pass compiled all 356 selected stages, including tw
 ## Open
 
 - Movement and combat, save reload, the base package on its own, the complete Mac shader library and iOS runtime validation remain open. The final Mac app and iOS IPA builds were skipped.
+
+## iPad community report
+
+[Discussion #4230](https://github.com/seedds/nxnative/discussions/4230) reports **60 fps** on an 11-inch M4 iPad Pro (`iPad16,3`, 8 GB, iPadOS 27.2.1) from Dec 12–18 `main` (title, menu or intro only; gameplay remains untested).

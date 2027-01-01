@@ -1,0 +1,25 @@
+# Child of Light Ultimate Edition
+
+title_id	01006C70146A2001
+program_id	01006C70146A2001
+program_of	01006C70146A2000
+name	Child of Light Ultimate Edition
+ipa	ChildOfLightUltimateEdition.ipa
+app_category	public.app-category.games
+
+build	v0	1.0	main=a8d1f8391e7d4d314b4471aede67d7f4	sdk=26ffb122262ca25e4c016c0af2f92a29
+package	v0
+shader_versions	v0
+
+modules	main sdk
+romfs_marker	sound/wwisebanks/nx/sounds_sfx.pck
+zip_store	.bik:.ipk:.pck:.metallib
+
+mem_reserve	0x140000000
+mem_alias	0x50000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+shader_groups	/dlc/=dlc /world/=world /sound/=sound
+shader_note	Child of Light Ultimate Edition shaders

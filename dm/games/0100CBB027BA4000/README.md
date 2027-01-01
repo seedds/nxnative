@@ -23,3 +23,7 @@ On a Mac keyboard, J is Switch A. On first launch, choose a language. The licens
 
 - Other fighters, stages and modes remain untested. Online play depends on EOS.
 - Final Mac app and iOS IPA builds were skipped. Standalone `v0` and iPhone and iPad gameplay remain untested.
+
+## iPad community report
+
+[Discussion #4230](https://github.com/seedds/nxnative/discussions/4230) reports a short check of unregistered build 1.0.1 on an 11-inch M4 iPad Pro (`iPad16,3`, 8 GB, iPadOS 27.2.1) from Dec 12–18 `main`: **60 fps** in a training fight. Longer play remains untested.

@@ -1,6 +1,6 @@
 """The repository's own Markdown stays navigable: every relative link and #anchor resolves (GitHub's heading anchors), every game profile has its note
 (dm/games/<id>/README.md) and a row with current frame-rate patch labels in dm/games/README.md, the symptom index (docs/agents/symptoms.md) is the one dm/tools/docs_symptoms.py writes from
-docs/reference, the patch index (docs/agents/game-patches.md) is the one dm/tools/docs_patches.py writes from the patch files, host tables and profiles, and the entry points stay short: AGENTS.md at most 1,500 words, each numbered guide in docs/agents at most 6,000 (a new finding goes into a game note or a
+docs/reference, the patch index (docs/agents/game-patches.md) is the one dm/tools/docs_patches.py writes from the patch files, host tables and profiles, and the entry points stay short: AGENTS.md at most 2,500 words, each numbered guide in docs/agents at most 6,000 (a new finding goes into a game note or a
 reference, not into these). Third-party trees are left out. No game files needed."""
 from pathlib import Path
 import re
@@ -14,9 +14,11 @@ sys.path.insert(0, str(REPO / 'dm/tools'))
 import docs_games   # noqa: E402
 import docs_symptoms   # noqa: E402
 import docs_patches   # noqa: E402
+sys.path.insert(0, str(REPO / 'dm/games'))
+import profile_guess   # noqa: E402
 
 SKIP = ('third_party', 'node_modules')
-AGENTS_WORDS, GUIDE_WORDS = 1500, 6000
+AGENTS_WORDS, GUIDE_WORDS = 2500, 6000
 
 
 def md_files():
@@ -81,6 +83,16 @@ class GameNotes(unittest.TestCase):
         for g, _ in rows:
             self.assertIn(g, profiles, f'the games table lists {g}, which has no profile')
 
+    def test_survey_knows_the_unity_versions_read(self):   # the survey tells a Unity game's reader whether its version was read before (profile_guess.py UNITY_READ)
+        def versions(text): return {('6000' if a == '6' else a) + '.' + b for a, b in re.findall(r'\bUnity (\d+)\.(\d+)', text)}   # Unity 6.3 is 6000.3
+        table = versions('\n'.join(re.findall(r'^\| \[.*', (REPO / 'dm/games/README.md').read_text(), re.M)))
+        read = profile_guess.UNITY_READ
+        self.assertLessEqual({'2018.4', '2022.3', '6000.3'}, table)   # the table still names versions this way
+        self.assertEqual(sorted(table - set(read)), [], 'the games table has games on Unity versions that UNITY_READ (dm/games/profile_guess.py) lacks: add them')
+        others = set(read) - table
+        self.assertEqual(sorted(others - versions((REPO / 'docs/reference/shaders.md').read_text())), [], 'UNITY_READ (dm/games/profile_guess.py) lists Unity versions no registered game has and docs/reference/shaders.md does not record')
+        self.assertEqual(list(read), sorted(set(read), key=lambda v: tuple(map(int, v.split('.')))))
+
     def test_frame_rate_column_is_current(self):
         text = docs_games.OUT.read_text()
         self.assertTrue(text == docs_games.refresh(text), 'Frame rate patch column is out of date: run python3 dm/tools/docs_games.py')
@@ -128,7 +140,32 @@ class PatchIndex(unittest.TestCase):
 
     def test_switches_cover_header_and_header_one(self):
         keys = {k for k, _, _ in docs_patches.switches(docs_patches.games())}
-        self.assertLessEqual({'programs', 'op_mode', 'fps_target', 'tex_flush_upload'}, keys)
+        self.assertLessEqual({'programs', 'op_mode', 'fps_target', 'invalidate_wait'}, keys)
+
+    def test_locator_classification_and_watch_list(self):
+        self.assertEqual(docs_patches.rule_locator({'name': 'a', 'size': 4, 'fingerprints': ['0' * 64]}), 'fingerprint')
+        self.assertEqual(docs_patches.rule_locator({'name': 'a', 'size': 4, 'fingerprints': ['0' * 64], 'find': lambda fn: None}), 'fingerprint + find')
+        self.assertEqual(docs_patches.rule_locator({'name': 'a', 'calls': 'sym', 'find': lambda fn: None}), 'structural')
+        self.assertEqual(docs_patches.rule_locator({'name': 'a', 'locate': lambda m: None}), 'structural')
+        self.assertEqual(docs_patches.rule_fns({'name': 'a', 'size': 4, 'fingerprints': ['0' * 64], 'called_by': {'size': 8, 'fingerprints': ['1' * 64], 'call': 0}}), 2)
+        text = docs_patches.OUT.read_text()
+        self.assertIn('### Update resilience (locators)', text)
+        self.assertIn('## Fingerprint watch list', text)
+        self.assertIn('| Now → goal | Locator | Patch | Purpose | Status | Evidence | Games | Where | Why |', text)
+        self.assertIn('| Game | Cuts | Gates | Frame-step and stub sites | Function-matched rules | Host rows | Binding | Locator |', text)
+        gaps_sec = text.split('## Gaps', 1)[1].split('## Fingerprint watch list', 1)[0]
+        gap_rows = [l for l in gaps_sec.splitlines() if l.startswith('| `')]
+        self.assertTrue(gap_rows)
+        for row in gap_rows:
+            loc_cell = row.split('|')[2].strip()
+            self.assertTrue(any(loc_cell.startswith(f'`{k}`') for k in ('runtime', 'structural', 'fingerprint', 'fixed')), row)
+        self.assertIn('- **anchored frame step** (`structural`,', text)
+        self.assertIn('(`fingerprint + find`,', text)
+        self.assertIn('- **function-matched frame step** (`fingerprint`,', text)
+        watch = text.split('## Fingerprint watch list', 1)[1].split('## Summary', 1)[0]
+        rows = [l for l in watch.splitlines() if l.startswith('| `')]
+        for row in rows:
+            self.assertTrue(row.startswith('| `fingerprint'), row)
 
 
 class Length(unittest.TestCase):

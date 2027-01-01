@@ -182,14 +182,14 @@ class Entries(Base):
         self.assertEqual(os.listdir(self.root), ['cas.db']); self.assertEqual(self.store.readers, {})   # their connections closed with it: one file is left
 
     def test_a_read_in_another_thread_waits_for_a_batch_and_a_batch_reads_what_it_wrote(self):
-        started, read = threading.Event(), []
-        def reader(): started.wait(20); t = time.time(); read.append((self.store.get('in/batch'), time.time() - t))
+        started, reading, read, releasing = threading.Event(), threading.Event(), [], []
+        def reader(): started.wait(20); reading.set(); read.append((self.store.get('in/batch'), time.monotonic()))
         def writer():
             with self.store.batch():
                 self.store.put('in/batch', b'whole'); self.assertEqual(self.store.get('in/batch'), b'whole')   # its own write, on the one connection
-                started.set(); time.sleep(0.3)
+                started.set(); reading.wait(20); time.sleep(0.1); releasing.append(time.monotonic())
         with cf.ThreadPoolExecutor(2) as pool: a, b = pool.submit(reader), pool.submit(writer); b.result(); a.result()
-        self.assertEqual(read[0][0], b'whole'); self.assertGreater(read[0][1], 0.2)   # not "absent": the read came after the batch, as on one connection
+        self.assertEqual(read[0][0], b'whole'); self.assertGreaterEqual(read[0][1], releasing[0])   # not "absent": the read completed after the batch released, as on one connection
 
     def test_recovery_waits_for_readers_being_opened_or_queried(self):
         # A reader's connection belongs to this database until its query finishes. Recovery used to clear the registry between registration and lookup (KeyError), close a
@@ -610,14 +610,14 @@ class Generations(unittest.TestCase):   # one file per chain: a build writes its
 
     def test_older_compiles_are_copied_on_read(self):
         now = time.time()
-        self.file('cas.db', {'metallib/mac/old.metallib': b'legacy', f'shader/{D1}/mac/k_b.metal': b'old chain'}, now - 300)
+        self.file('cas.db', {'metallib/mac/old.metallib': b'legacy', 'index/k.json': b'old chain'}, now - 300)
         self.file(f'cas-{self.B}.db', {'metallib/mac/m.metallib': b'B', 'metallib/mac/old.metallib': b'newer'}, now - 100)
         self.assertEqual([Path(p).name for p in shader_cache.generations(self.d)], [f'cas-{self.B}.db', 'cas.db'])   # newest first, the one file last
         s = shader_cache.for_chain(self.d, self.A)
         self.assertEqual(s.path, str(self.d / f'cas-{self.A}.db'))
         self.assertTrue(s.has('metallib/mac/m.metallib'))
         self.assertEqual(s.get('metallib/mac/old.metallib'), b'newer')   # the newest generation answers
-        self.assertIsNone(s.get(f'shader/{D1}/mac/k_b.metal')); self.assertFalse(s.has(f'shader/{D1}/mac/k_b.metal'))   # another chain's shader never hits
+        self.assertIsNone(s.get('index/k.json')); self.assertFalse(s.has('index/k.json'))   # bookkeeping is local
         s.close()
         self.assertEqual(self.names(self.d / f'cas-{self.A}.db'), {'metallib/mac/old.metallib'})   # what it read is its own now; what it only saw is not
 
@@ -633,6 +633,108 @@ class Generations(unittest.TestCase):   # one file per chain: a build writes its
         self.assertEqual(self.names(self.d / f'cas-{self.A}.db'), {'metallib/mac/a.metallib', 'metallib/ios/i.metallib', f'shader/{D2}/mac/k_b.metal'})   # iOS, which it compiled none of, kept
         self.assertIn('kept 1 ios Metal compiles of cas.db: this build compiled none for ios', self.said)
         self.assertEqual(shader_cache.drop_generations(self.d, self.A, self.said.append), [])
+
+    def test_full_drive_keeps_the_old_generation_until_links_can_be_copied(self):
+        now = time.time()
+        old, cur = (self.d / f'cas-{chain}.db' for chain in (self.B, self.A))
+        aliases = {f'metallib/mac/{i:064x}.metallib': b'base' for i in range(256)}
+        self.file(old.name, aliases, now - 100)
+        self.file(cur.name, {f'shader/{D1}/mac/k_b.metallib': b'base', 'metallib/mac/side.metallib': b'side'}, now)
+        store = shader_cache.Store(cur)
+        pages = store.db.execute('PRAGMA page_count').fetchone()[0]
+        store.db.execute(f'PRAGMA max_page_count={pages}')
+        with mock.patch.object(shader_cache, 'Store', return_value=store):
+            self.assertEqual(shader_cache.drop_generations(self.d, self.A, self.said.append), [])
+        self.assertTrue(old.exists())
+        self.assertEqual(len([m for m in self.said if m.startswith('[RED]')]), 1)
+        self.assertEqual(shader_cache.drop_generations(self.d, self.A, self.said.append), [old.name])
+        self.assertTrue(aliases.keys() <= self.names(cur))
+
+    def test_only_a_nonempty_wal_changes_generation_order(self):
+        now = time.time()
+        a, b = (self.d / f'cas-{chain}.db' for chain in (self.A, self.B))
+        self.file(a.name, {}, now - 300)
+        self.file(b.name, {}, now - 100)
+        wal = Path(str(a) + '-wal')
+        wal.touch()
+        self.assertEqual(shader_cache.generations(self.d), [str(b), str(a)])
+        wal.write_bytes(b'pending writes')
+        self.assertEqual(shader_cache.generations(self.d), [str(a), str(b)])
+
+    def test_shader_keeps_metal_lookup_past_a_stopped_generation(self):
+        now = time.time()
+        source = f'shader/{D1}/mac/k_b.metallib'
+        alias = 'metallib/mac/base.metallib'
+        self.file(f'cas-{self.C}.db', {source: b'base', alias: b'base', 'metallib/mac/unused.metallib': b'unused'}, now - 300)
+        self.file(f'cas-{self.B}.db', {'metallib/mac/other.metallib': b'other'}, now - 100)
+        s = shader_cache.for_chain(self.d, self.A)
+        try: self.assertEqual(s.get(source), b'base')
+        finally: s.close()
+        shader_cache.drop_generations(self.d, self.A, self.said.append)
+        self.assertEqual(self.names(self.d / f'cas-{self.A}.db'), {source, alias, 'metallib/mac/other.metallib'})
+
+    def test_corrupt_tail_generation_is_dropped_and_older_healthy_generation_supplies_target(self):
+        # Issue #4288: tail-page corruption in a stale generation passes _ReadOnly's LIMIT 1 probe and raises DatabaseError in Store.take().
+        # It must be skipped once (without flipping links_only), dropped at the end, and let an older healthy generation supply the unbuilt target.
+        now = time.time()
+        self.file(f'cas-{self.C}.db', {'metallib/ios/good.metallib': b'ios-good', 'metallib/mac/alias.metallib': b'shared'}, now - 300)
+        bad = self.d / f'cas-{self.B}.db'
+        entries = {f'metallib/{t}/{i:04d}.metallib': bytes([i % 251]) + os.urandom(8192) for t in ('mac', 'ios') for i in range(120)}
+        self.file(bad.name, entries, now - 100)
+        raw = bytearray(bad.read_bytes())
+        raw[-16384 * 6:] = b'\xee' * (16384 * 6)
+        bad.write_bytes(raw)
+        os.utime(bad, (now - 100, now - 100))
+        self.file(f'cas-{self.A}.db', {'metallib/mac/a.metallib': b'A', f'shader/{D1}/mac/k_b.metallib': b'shared'}, now)
+        gone = shader_cache.drop_generations(self.d, self.A, self.said.append)
+        self.assertEqual(sorted(gone), [f'cas-{self.B}.db', f'cas-{self.C}.db'])
+        self.assertEqual([p.name for p in self.d.iterdir()], [f'cas-{self.A}.db'])
+        self.assertEqual(self.names(self.d / f'cas-{self.A}.db'), {'metallib/mac/a.metallib', f'shader/{D1}/mac/k_b.metallib', 'metallib/mac/alias.metallib', 'metallib/ios/good.metallib'})
+        red = [m for m in self.said if m.startswith('[RED]') and bad.name in m]
+        self.assertEqual(len(red), 1)
+        self.assertIn('damaged and is dropped', red[0])
+
+    def test_corrupt_current_generation_keeps_older_generations(self):
+        # When main (not the attached older generation) is damaged during take() — either in INSERT or in batch() commit() —
+        # main is reset and older healthy generations must be preserved rather than dropped.
+        for stage in ('execute', 'commit'):
+            with self.subTest(stage=stage): self._check_corrupt_current_generation(stage)
+
+    def _check_corrupt_current_generation(self, stage):
+        sub = self.d / stage; sub.mkdir()
+        now = time.time()
+        old, cur = sub / f'cas-{self.B}.db', sub / f'cas-{self.A}.db'
+        s_old = shader_cache.Store(old); s_old.put('metallib/ios/good.metallib', b'ios-good'); s_old.close(); os.utime(old, (now - 100, now - 100))
+        s_cur = shader_cache.Store(cur); s_cur.put('metallib/mac/a.metallib', b'A'); s_cur.close(); os.utime(cur, (now, now))
+        connect, said = sqlite3.connect, []
+
+        class BadMain(sqlite3.Connection):
+            def execute(self, sql, *args):
+                if stage == 'execute' and sql.startswith('INSERT OR IGNORE INTO main.'):
+                    raise sqlite3.DatabaseError('database disk image is malformed')
+                return super().execute(sql, *args)
+
+            def commit(self):
+                if stage == 'commit':
+                    raise sqlite3.DatabaseError('database disk image is malformed')
+                return super().commit()
+
+        real_store = shader_cache.Store
+        first = True
+        def opening(*args, **kwargs):
+            nonlocal first
+            if first and not kwargs.get('uri'):
+                first = False
+                return connect(*args, factory=BadMain, **kwargs)
+            return connect(*args, **kwargs)
+
+        with mock.patch.object(shader_cache.sqlite3, 'connect', opening):
+            self.assertEqual(shader_cache.drop_generations(sub, self.A, said.append), [])
+        self.assertTrue(old.exists())
+        self.assertTrue(any('is damaged, and is made anew' in m for m in said))
+        self.assertFalse(any('damaged and is dropped' in m for m in said))
+        s_check = real_store(old); self.addCleanup(s_check.close)
+        self.assertEqual(s_check.get('metallib/ios/good.metallib'), b'ios-good')
 
     def test_a_folder_as_the_read_only_cache(self):   # regress.py's fallback reads the player's generations, never copying them
         now = time.time()

@@ -94,11 +94,11 @@ class Scan(unittest.TestCase):
 
     def test_nup_in_capitals(self):
         nup = self.tmp / 'Game.NUP'; nup.write_bytes(b'NUP\0')
-        self.assertEqual(nsp.nup_file(self.tmp), nup)
+        self.assertEqual(nsp.nup_files(self.tmp), [nup])
         (self.tmp / '._Game.NSP').write_bytes(b'\0\x05\x16\x07')   # an AppleDouble file is not a package
-        self.assertEqual(nsp.nup_file(self.tmp), nup)
+        self.assertEqual(nsp.nup_files(self.tmp), [nup])
         pfs0(self.tmp / 'Game.NSP', ['x.nca'])
-        self.assertIsNone(nsp.nup_file(self.tmp))   # a package in capitals counts as a package, so no NUP is looked for
+        self.assertEqual(nsp.nup_files(self.tmp), [])   # a package in capitals counts as a package, so no NUP is looked for
 
     def test_dump_with_a_package_in_capitals_beside_it(self):
         (self.tmp / 'base/exefs').mkdir(parents=True); (self.tmp / 'base/romfs').mkdir(); (self.tmp / 'base/exefs/main.npdm').write_bytes(b'x')
@@ -135,8 +135,6 @@ class ContentMeta(unittest.TestCase):
         app, fam = nsp.scan_nsps(self.tmp, fake_contents)
         self.assertEqual((fam['base_version'], nsp.nsp_versions(fam)), (65536, {'v65536': None}))
         self.assertTrue(self.said[0].endswith('its name says v0, its content meta v65536, which is the version it is taken for'))
-        with mock.patch.object(nsp, 'PROG', mock.Mock()):
-            self.assertEqual(nsp.decompress_nsz(self.tmp, app, dict(fam, base=self.tmp / 'x.nsp'), None, {})['base_version'], 65536)   # the conversion keeps it
 
     def test_the_title_is_the_content_meta_s(self):   # a name's tag can be wrong (FFT's base NSP is tagged …0001), and a ticket names one title of a merged package
         base = self.tmp / f'Game [{APP | 1:016X}].nsp'; pfs0(base, [f'{APP | 0x800:016x}0000000000000011.tik', meta(APP)])

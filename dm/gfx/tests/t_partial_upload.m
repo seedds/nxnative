@@ -24,12 +24,14 @@ static void geom(const fix_t *f, unsigned l, unsigned *w, unsigned *h, unsigned 
     *w = MAX(f->t.d.width >> l, 1u); *h = f->t.d.target == NVN_TEXTURE_TARGET_1D_ARRAY ? 1 : MAX(f->t.d.height >> l, 1u); *z = f->d3 ? MAX(f->t.d.depth >> l, 1u) : 1;
     *pitch = (size_t)((*w + f->bw - 1) / f->bw) * f->bpb; *rows = (*h + f->bh - 1) / f->bh;
 }
+static int g_flags, g_trim;   // the next make's texture flags; its storage ends with its texels, as nvnTextureInitialize ends it in a pool without room for the padding
 static fix_t *make(int target, NVNformat format, unsigned w, unsigned h, unsigned depth, unsigned levels, size_t source_offset) {
     static uint64_t serial = 97000;
     fix_t *f = calloc(1, sizeof *f); int bw, bh;
     f->t = (tex_t){.magic = MAGIC('T','E','X',0), .has_layout = 1, .serial = serial++};
-    f->t.d = (nvn_texdesc){.target = target, .format = format, .width = w, .height = h, .depth = depth, .levels = levels, .samples = 1};
+    f->t.d = (nvn_texdesc){.target = target, .format = format, .width = w, .height = h, .depth = depth, .levels = levels, .samples = 1, .flags = g_flags};
     nvn_tex_layout(&f->t.d, &f->t.L);
+    if (g_trim) f->t.L.size = nvn_tex_data_size(&f->t.L);
     f->bpb = (unsigned)nvn_fmt_bpb(format, &bw, &bh); f->bw = (unsigned)bw; f->bh = (unsigned)bh;
     f->d3 = target == NVN_TEXTURE_TARGET_3D; f->levels = levels;
     f->layers = target == NVN_TEXTURE_TARGET_2D_ARRAY || target == NVN_TEXTURE_TARGET_CUBEMAP_ARRAY ? depth : target == NVN_TEXTURE_TARGET_CUBEMAP ? 6 : target == NVN_TEXTURE_TARGET_1D_ARRAY ? h : 1;   // a 1D array's height counts its layers
@@ -107,8 +109,8 @@ static id<MTLTexture> look(fix_t *f, int whole, const char *what) {
     snprintf(label, sizeof label, "%s: every image holds the reference", what); CHECK(image && content_ok(f, image), label);
     return image;
 }
-static void run(const char *name, int target, NVNformat format, unsigned w, unsigned h, unsigned depth, unsigned levels, size_t source_offset, int direct) {
-    g_case = name; g_direct_upload_on = direct;
+static void run(const char *name, int target, NVNformat format, unsigned w, unsigned h, unsigned depth, unsigned levels, size_t source_offset) {
+    g_case = name;
     fix_t *f = make(target, format, w, h, depth, levels, source_offset);
     unsigned last = f->layers - 1, mid = f->layers / 2, top = levels - 1;
     for (unsigned l = 0; l < levels; l++) for (unsigned a = 0; a < f->layers; a++) write_image(f, l, a);
@@ -176,7 +178,7 @@ static void run(const char *name, int target, NVNformat format, unsigned w, unsi
 // The cost on the texture this was found on, read whole against one layer's: a look a submission (the idle spare is written), and three, each after a write, as it was found
 // (a texture made for each)
 static void cost(void) {
-    g_case = "cost"; g_direct_upload_on = 1;
+    g_case = "cost";
     fix_t *f = make(NVN_TEXTURE_TARGET_2D_ARRAY, NVN_FORMAT_R16, 1800, 1380, 8, 1, 0);
     for (unsigned a = 0; a < 8; a++) write_image(f, 0, a);
     look(f, 1, "first upload");
@@ -199,22 +201,25 @@ static void cost(void) {
 }
 int main(void) { @autoreleasepool {
     mtl_init();
-    for (int direct = 0; direct < 2; direct++) {
-        run("R16 array", NVN_TEXTURE_TARGET_2D_ARRAY, NVN_FORMAT_R16, 256, 192, 8, 1, 0, direct);
-        run("R16 array beside other data", NVN_TEXTURE_TARGET_2D_ARRAY, NVN_FORMAT_R16, 256, 192, 8, 1, 4096, direct);
-        run("RGBA8 array with levels", NVN_TEXTURE_TARGET_2D_ARRAY, NVN_FORMAT_RGBA8, 200, 120, 5, 6, 0, direct);
-        run("RGBA16F array with levels", NVN_TEXTURE_TARGET_2D_ARRAY, NVN_FORMAT_RGBA16F, 64, 64, 12, 4, 4096, direct);
-        run("BC5 array", NVN_TEXTURE_TARGET_2D_ARRAY, NVN_FORMAT_RGTC2_UNORM, 512, 256, 3, 1, 0, direct);
-        run("BC7 array with levels", NVN_TEXTURE_TARGET_2D_ARRAY, NVN_FORMAT_BPTC_UNORM, 256, 256, 3, 5, 4096, direct);
-        run("BC7 2D with levels", NVN_TEXTURE_TARGET_2D, NVN_FORMAT_BPTC_UNORM, 1024, 512, 1, 8, 0, direct);
-        run("RGBA8 cube with levels", NVN_TEXTURE_TARGET_CUBEMAP, NVN_FORMAT_RGBA8, 128, 128, 1, 5, 0, direct);
-        run("RGBA8 cube array", NVN_TEXTURE_TARGET_CUBEMAP_ARRAY, NVN_FORMAT_RGBA8, 64, 64, 12, 3, 0, direct);
-        run("RGBA8 3D with levels", NVN_TEXTURE_TARGET_3D, NVN_FORMAT_RGBA8, 64, 64, 32, 4, 0, direct);
-        run("RGB565 array", NVN_TEXTURE_TARGET_2D_ARRAY, NVN_FORMAT_RGB565, 256, 128, 4, 1, 0, direct);
-        // PRAGMATA's light-profile LUT: a 1D array is one row a layer; uploaded as height rows a layer, it was refused by validation and wrote past each slice without it
-        run("R16F 1D array", NVN_TEXTURE_TARGET_1D_ARRAY, NVN_FORMAT_R16F, 512, 64, 1, 1, 0, direct);
-        run("RGBA8 1D array with levels", NVN_TEXTURE_TARGET_1D_ARRAY, NVN_FORMAT_RGBA8, 256, 8, 1, 4, 4096, direct);
-    }
+    run("R16 array", NVN_TEXTURE_TARGET_2D_ARRAY, NVN_FORMAT_R16, 256, 192, 8, 1, 0);
+    run("R16 array beside other data", NVN_TEXTURE_TARGET_2D_ARRAY, NVN_FORMAT_R16, 256, 192, 8, 1, 4096);
+    run("RGBA8 array with levels", NVN_TEXTURE_TARGET_2D_ARRAY, NVN_FORMAT_RGBA8, 200, 120, 5, 6, 0);
+    run("RGBA16F array with levels", NVN_TEXTURE_TARGET_2D_ARRAY, NVN_FORMAT_RGBA16F, 64, 64, 12, 4, 4096);
+    run("BC5 array", NVN_TEXTURE_TARGET_2D_ARRAY, NVN_FORMAT_RGTC2_UNORM, 512, 256, 3, 1, 0);
+    run("BC7 array with levels", NVN_TEXTURE_TARGET_2D_ARRAY, NVN_FORMAT_BPTC_UNORM, 256, 256, 3, 5, 4096);
+    run("BC7 2D with levels", NVN_TEXTURE_TARGET_2D, NVN_FORMAT_BPTC_UNORM, 1024, 512, 1, 8, 0);
+    run("RGBA8 cube with levels", NVN_TEXTURE_TARGET_CUBEMAP, NVN_FORMAT_RGBA8, 128, 128, 1, 5, 0);
+    run("RGBA8 cube array", NVN_TEXTURE_TARGET_CUBEMAP_ARRAY, NVN_FORMAT_RGBA8, 64, 64, 12, 3, 0);
+    run("RGBA8 3D with levels", NVN_TEXTURE_TARGET_3D, NVN_FORMAT_RGBA8, 64, 64, 32, 4, 0);
+    run("RGB565 array", NVN_TEXTURE_TARGET_2D_ARRAY, NVN_FORMAT_RGB565, 256, 128, 4, 1, 0);
+    // PRAGMATA's light-profile LUT: a 1D array is one row a layer; uploaded as height rows a layer, it was refused by validation and wrote past each slice without it
+    run("R16F 1D array", NVN_TEXTURE_TARGET_1D_ARRAY, NVN_FORMAT_R16F, 512, 64, 1, 1, 0);
+    run("RGBA8 1D array with levels", NVN_TEXTURE_TARGET_1D_ARRAY, NVN_FORMAT_RGBA8, 256, 8, 1, 4, 4096);
+    // A compressible texture's padding to 64 KB after its last layer is no reason to read it whole
+    g_flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE;
+    run("compressible RGBA8 array with levels", NVN_TEXTURE_TARGET_2D_ARRAY, NVN_FORMAT_RGBA8, 200, 120, 5, 6, 0);
+    g_trim = 1; run("compressible RGBA8 array at its pool's end", NVN_TEXTURE_TARGET_2D_ARRAY, NVN_FORMAT_RGBA8, 200, 120, 5, 6, 0);
+    g_flags = g_trim = 0;
     cost();
     printf("t_partial_upload: %d checks, %d failed\n", checks, failed); return failed != 0;
 } }

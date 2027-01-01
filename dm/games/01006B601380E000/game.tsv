@@ -1,0 +1,34 @@
+# Kirby's Return to Dream Land Deluxe 1.0.0 (SDK 13.3.5, HAL Laboratory, NVN).
+
+# ---- Identity ----
+title_id	01006B601380E000
+program_id	01006B601380E000
+
+# ---- App ----
+name	Kirby’s Return to Dream Land Deluxe
+ipa	KirbysReturnToDreamLandDeluxe.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v0	1.0.0	main=fa24ea3c3a512c072a2062556c9c9692	subsdk0=d0f13015e5badf2243d60a2bc9b978dd	sdk=3644a6760469451cabc99f00c540acc2
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# subsdk0 provides NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	mov/EventMovie/Ending.webm
+zip_store	.bfsar:.bfstm:.webm:.metallib
+
+# ---- Memory ----
+# main sets a heap of at most the pool − 64 MB: a 3328 MB heap region
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# The NPDM declares no system resource.
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/gfx/=gfx /map/=map /msg/=msg /yaml/=yaml /lyt/=lyt /ptcl/=ptcl /font/=font /snd/=snd /cinemoparam/=cinemoparam /mov/=mov /hidvib/=hidvib /shader/=shader /basil/=basil /exlyml/=exlyml /Effect/=effect /csvdata/=csvdata /fdg/=fdg /gfxshader/=gfxshader
+shader_note	Kirby’s Return to Dream Land Deluxe shaders

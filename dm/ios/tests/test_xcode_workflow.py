@@ -146,11 +146,10 @@ class XcodePipelineTests(unittest.TestCase):
             self.assertEqual(build.resolve_romfs_overlays(None), '')
             with self.assertRaises(build.BuildError):
                 build.resolve_romfs_overlays([str(root / 'missing')])
-            for platform in ('mac', 'mac-app'):
+            for platform in ('ios', 'mac', 'mac-app'):
                 with self.subTest(platform=platform):
                     args = build.parse_args([str(root), '--platform', platform, '--romfs-overlay', str(m1)])
-                    with self.assertRaisesRegex(build.BuildError, 'cannot be combined with --platform'):
-                        build.main(args)
+                    self.assertEqual(args.romfs_overlay, [str(m1)])
 
 
 class BuildEnvFileTests(unittest.TestCase):
@@ -454,6 +453,111 @@ class BuildStampTests(unittest.TestCase):
             self.assertEqual(stamped['DMCommit'], f'{commit}+dirty')
             self.assertNotIn('DMChain', stamped)
             self.assertNotIn('MetalCaptureEnabled', stamped)
+
+    @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('plutil'), 'needs macOS plutil')
+    def test_dm_title_id_uses_profile_title_id_for_derived_alias(self):
+        script = (REPO / 'dm/ios/tools/build_ipa.sh').read_text()
+        title_lines = script[script.index('TITLE_ID='):script.index('\nNACP=')]
+        stamp_line = next(ln for ln in script.splitlines() if 'plutil -replace DMTitleID ' in ln)
+        preamble = 'set -u\ndie() { echo "FAIL: $*" >&2; exit 1; }\n'
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            games = root / 'games'
+            prof = games / '0100AAAA00000000'
+            prof.mkdir(parents=True)
+            work = root / 'work'
+            (work / 'Gen').mkdir(parents=True)
+            plist = work / 'Gen/Info.plist'
+
+            def run_title(tsv):
+                (prof / 'game.tsv').write_text(tsv)
+                plist.write_bytes(plistlib.dumps({}))
+                env = {k: v for k, v in os.environ.items() if not k.startswith('DM_')}
+                env.update(DM=str(REPO / 'dm'), GAME=prof.name, GD=str(prof),
+                           DM_GAMES_DIR=str(games), DM_GAMES_FIRST='1', DM_PYTHON=sys.executable)
+                return subprocess.run(['/bin/bash', '-c', f'{preamble}{title_lines}\n{stamp_line}\n'],
+                                      cwd=work, env=env, capture_output=True, text=True)
+
+            for raw, want in (('0100AAAA00FFF000', '0100AAAA00FFF000'),
+                              ('0100aaaa00fff000', '0100AAAA00FFF000'),
+                              ('0100AAAA00000000', '0100AAAA00000000')):
+                with self.subTest(title_id=raw):
+                    result = run_title(f'title_id\t{raw}\n')
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(plistlib.loads(plist.read_bytes())['DMTitleID'], want)
+
+            missing = run_title('name\tNo Title ID\n')
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn('title_id', missing.stderr)
+
+    @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('plutil'), 'needs macOS plutil')
+    def test_microphone_usage_description_stamped_only_for_audio_input_modules(self):
+        import struct
+        script = (REPO / 'dm/ios/tools/build_ipa.sh').read_text()
+        mic_block = script[script.index('MIC_DIRS='):script.index('\nPREWARM_URL=')]
+        preamble = 'set -u\nt() { :; }\ndie() { echo "FAIL: $*" >&2; exit 1; }\n'
+
+        def elf64_mod(symbol, defined=False):
+            img = bytearray(0x200)
+            struct.pack_into('<I', img, 4, 0x10)
+            img[0x10:0x14] = b'MOD0'
+            struct.pack_into('<i', img, 0x14, 0x40 - 0x10)
+            struct.pack_into('<qQqQqQ', img, 0x40, 5, 0x130, 6, 0x100, 0, 0)
+            struct.pack_into('<IBBHQQ', img, 0x118, 1, 0x12, 0, 1 if defined else 0, 0, 0)
+            return bytes(img[:0x131]) + symbol.encode() + b'\0'
+
+        def elf32_mod(symbol):
+            strtab = b'\0' + symbol.encode() + b'\0'
+            img = bytearray(0x100)
+            struct.pack_into('<I', img, 4, 0x10)
+            img[0x10:0x14] = b'MOD0'
+            struct.pack_into('<i', img, 0x14, 0x40 - 0x10)
+            for idx, (tag, val) in enumerate(((5, 0xc0), (6, 0x80), (11, 16), (0, 0))):
+                struct.pack_into('<iI', img, 0x40 + idx * 8, tag, val)
+            struct.pack_into('<IIIBBH', img, 0x80 + 16, 1, 0, 0, 1 << 4, 0, 0)
+            img[0xc0:0xc0 + len(strtab)] = strtab
+            return bytes(img)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            work = root / 'work'
+            (work / 'Gen').mkdir(parents=True)
+            plist = work / 'Gen/Info.plist'
+
+            def run_stamp(patched, extra_programs=None):
+                plist.write_bytes(plistlib.dumps({}))
+                env = {k: v for k, v in os.environ.items() if not k.startswith('DM_')}
+                env.update(DM=str(REPO / 'dm'), DM_DISPLAY_NAME='Ocarina', DM_PYTHON=sys.executable,
+                           PATCHED=str(patched))
+                setup = ''
+                if extra_programs is not None:
+                    env['PROGRAMS_TSV'] = '1'
+                    joined = ' '.join(f'"{p}"' for p in extra_programs)
+                    setup = f'XP=({joined})\n'
+                res = subprocess.run(['/bin/bash', '-c', preamble + setup + mic_block + '\n'],
+                                     cwd=work, env=env, capture_output=True, text=True)
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                return plistlib.loads(plist.read_bytes())
+
+            p_none = root / 'none'; p_none.mkdir()
+            (p_none / 'main.patched.bin').write_bytes(elf64_mod('_ZN2nn5audio12ListAudioInsEPNS0_11AudioInInfoEi'))
+            self.assertNotIn('NSMicrophoneUsageDescription', run_stamp(p_none))
+
+            p_is = root / 'is'; p_is.mkdir()
+            (p_is / 'main.patched.bin').write_bytes(elf64_mod(
+                '_ZN2nn5audio15OpenInputStreamEPNS0_15InputStreamTypeEPvmRKNS0_15AudioDeviceNameERKNS0_12StreamFormatEi'))
+            stamped = run_stamp(p_is)
+            self.assertEqual(stamped['NSMicrophoneUsageDescription'], 'Ocarina uses the microphone for in-game audio input.')
+
+            # Multi-program app: capability on sibling program stamps Info.plist.
+            self.assertIn('NSMicrophoneUsageDescription', run_stamp(p_none, extra_programs=[p_none, p_is]))
+
+            # ARM32: .tr.bin is ignored; .bin stamps Info.plist.
+            p32 = root / 'arm32'; p32.mkdir()
+            (p32 / 'main.tr.bin').write_bytes(elf32_mod('_ZN2nn5audio11OpenAudioInEPNS0_7AudioInEPKcRKNS0_16AudioInParameterE'))
+            self.assertNotIn('NSMicrophoneUsageDescription', run_stamp(p32))
+            (p32 / 'main.bin').write_bytes(elf32_mod('_ZN2nn5audio11OpenAudioInEPNS0_7AudioInEPKcRKNS0_16AudioInParameterE'))
+            self.assertIn('NSMicrophoneUsageDescription', run_stamp(p32))
 
 
 if __name__ == '__main__':

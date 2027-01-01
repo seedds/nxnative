@@ -20,7 +20,9 @@ class Translated(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='ampere_mem_') as d:
             work = Path(d); (work / 'k.bin').write_bytes(code)
             # c0 layout (QueryAmpereComputeC0Layout): no uniform or storage buffers, 3 texture handles from 0x10, image handles from 0x28 (word 12 = image slot 1), 0x40 bytes
-            job = [dict(key='k', stage='cs', arch='sm86', code=str(work / 'k.bin'), tex={}, img={}, attr={}, fout={}, local=[32, 1, 1], debug=True, nvn2_cs=extra.pop('nvn2_cs', [0, 0, 3, 0x40, 0]), **extra)]
+            stage = extra.pop('stage', 'cs')
+            nvn2_cs = extra.pop('nvn2_cs', [0, 0, 3, 0x40, 0] if stage == 'cs' else None)
+            job = [dict(key='k', stage=stage, arch='sm86', code=str(work / 'k.bin'), tex={}, img={}, attr={}, fout={}, debug=True, **({'local': [32, 1, 1], 'nvn2_cs': nvn2_cs} if nvn2_cs is not None else {}), **extra)]
             (work / 'jobs.json').write_text(json.dumps(job))
             r = subprocess.run([os.environ['DMSH_TEST_XLATE'], str(work / 'jobs.json'), d], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -143,6 +145,96 @@ class GuardedWrites(Translated):
         msl = self.translate(b''.join(inst(*c) for c in code))
         self.assertIn('.gather(', msl)
         self.assertIn('cp_t_cb262147_10068006', msl)
+        self.assertFalse(any('Bindless handle' in n for n in self.res['notes']), self.res['notes'])
+
+    def test_bra_not_guard_and_nested_dominator_resolve_statically(self):
+        # Resident Evil Village 72fcce04571d9973: R49 holds a push-constant float c[24][0x1c] on the untaken path; under P6 it loads
+        # c[2][0x1b0] (separate texture slot 137) and ORs constant sampler 0x104, then BRA.!P6 guards the texture read (both directly
+        # and inside a nested P0 guard). Utils.FindLastOperation must match the BitwiseNot branch polarity and walk dominators so
+        # TryConvertBindless resolves the single static binding without synthesizing an unresolvable cb65560 push-constant texture.
+        mov_r49_c24 = (0x000fe20000000f00, (24 << 54) | (7 << 40) | (49 << 16) | 0x7a02)
+        isetp_p6 = (0x000fe20003fc5070, 0x01000500ff007a0c)
+        isetp_p0 = (0x000fda0003f06070, 0x00c0060005007a0c)
+        mov_r49_c2_p6 = (0x000fe20000000f00, (2 << 54) | (0x6c << 40) | (49 << 16) | 0x6a02)
+        or_r49_samp_p6 = (0x000fe200078efcff, (0x10400000 << 32) | (49 << 24) | (49 << 16) | 0x6812)
+        bra_not_p6_2 = (0x000fea0003800000, 0x000000200000e947)
+        bra_not_p6_3 = (0x000fea0003800000, 0x000000300000e947)
+        tld4_pt = (0x000f4200001e0f0c, 0x38000031020e7364)
+        tld4_p0 = (0x000f4200001e0f0c, 0x38000031020e0364)
+        use = (0x020ea200001ee000, 0x00000c0c030c7593)
+
+        for label, code in (
+            ('direct_bra_not', (mov_r49_c24, isetp_p6, mov_r49_c2_p6, or_r49_samp_p6, bra_not_p6_2, tld4_pt, use, EXIT)),
+            ('nested_under_bra_not', (mov_r49_c24, isetp_p6, mov_r49_c2_p6, or_r49_samp_p6, bra_not_p6_3, isetp_p0, tld4_p0, use, EXIT)),
+        ):
+            with self.subTest(label=label):
+                msl = self.translate(b''.join(inst(*c) for c in code))
+                self.assertEqual(msl.count('.gather('), 1)
+                self.assertIn('cp_t_cb65538_3041006C', msl)
+                self.assertNotIn('cb65560', msl)
+                self.assertFalse(any('Bindless handle' in n for n in self.res['notes']), self.res['notes'])
+
+    def test_try_table_handle_ignores_non_handle_cbuf_banks(self):
+        # When guards genuinely differ so TryTableHandle runs on a phi carrying c[24][0x1c] alongside c[2][0x1b0] | 0x10400000,
+        # TryTableHandle must ignore non-handle banks (c[0], c[1], c[24]) and resolve only the valid c[2] texture handle.
+        mov_r49_c24 = (0x000fe20000000f00, (24 << 54) | (7 << 40) | (49 << 16) | 0x7a02)
+        isetp_p6 = (0x000fe20003fc5070, 0x01000500ff007a0c)
+        isetp_p0 = (0x000fda0003f06070, 0x00c0060005007a0c)
+        mov_r49_c2_p6 = (0x000fe20000000f00, (2 << 54) | (0x6c << 40) | (49 << 16) | 0x6a02)
+        or_r49_samp_p6 = (0x000fe200078efcff, (0x10400000 << 32) | (49 << 24) | (49 << 16) | 0x6812)
+        tld4_p0 = (0x000f4200001e0f0c, 0x38000031020e0364)
+        use = (0x020ea200001ee000, 0x00000c0c030c7593)
+
+        msl = self.translate(b''.join(inst(*c) for c in (mov_r49_c24, isetp_p6, isetp_p0, mov_r49_c2_p6, or_r49_samp_p6, tld4_p0, use, EXIT)))
+        self.assertEqual(msl.count('.gather('), 1)
+        self.assertIn('cp_t_cb65538_3041006C', msl)
+        self.assertNotIn('cb65560', msl)
+        self.assertTrue(any('Bindless handle taken from the one constant buffer handle' in n for n in self.res['notes']), self.res['notes'])
+
+    def test_outer_guard_default_not_matched_past_inner_override(self):
+        # Resident Evil Requiem #4213: an outer guarded block (past BRA.!P6) initializes R49 to handle A (c[2][0x1b0]),
+        # then an inner @P0 branch overrides R49 with handle B (c[2][0x1b8]) before a downstream read still inside the outer
+        # block. Ssa.InsertPhi records the outer defining block (def.Block) in the inner phi; Utils.BlockConditionsMatch must
+        # not match a dominating outer block against itself and discard the inner override.
+        isetp_p6 = (0x000fe20003fc5070, 0x01000500ff007a0c)
+        isetp_p0 = (0x000fda0003f06070, 0x00c0060005007a0c)
+        bra_not_p6_7 = (0x000fea0003800000, 0x000000700000e947)
+        mov_r49_a = (0x000fe20000000f00, (2 << 54) | (0x6c << 40) | (49 << 16) | 0x7a02)
+        or_r49_samp = (0x000fe200078efcff, (0x10400000 << 32) | (49 << 24) | (49 << 16) | 0x7812)
+        mov_r49_b_p0 = (0x000fe20000000f00, (2 << 54) | (0x6e << 40) | (49 << 16) | 0x0a02)
+        or_r49_samp_p0 = (0x000fe200078efcff, (0x10400000 << 32) | (49 << 24) | (49 << 16) | 0x0812)
+        tld4_pt = (0x000f4200001e0f0c, 0x38000031020e7364)
+        use = (0x020ea200001ee000, 0x00000c0c030c7593)
+
+        msl = self.translate(b''.join(inst(*c) for c in (
+            isetp_p6, bra_not_p6_7, mov_r49_a, or_r49_samp, isetp_p0, mov_r49_b_p0, or_r49_samp_p0, tld4_pt, use, EXIT)))
+        self.assertEqual(msl.count('.gather('), 2)
+        self.assertIn('cp_t_cb65538_3041006C', msl)
+        self.assertIn('cp_t_cb65538_3041006E', msl)
+
+    def test_matched_arm_not_selected_past_nested_override(self):
+        # Under BRA.!P6 (a non-dominating arm), R49 is set to handle A (c[2][0x1b0]) and then a nested BRA.!P0 arm inside
+        # that branch overrides R49 to handle B (c[2][0x1b8]) before merging at the same phi. A later BRA.!P6 read must not
+        # collapse the phi to handle A alone because the P6 arm can reach the competing P0 override before the merge.
+        mov_r49_c24 = (0x000fe20000000f00, (24 << 54) | (7 << 40) | (49 << 16) | 0x7a02)
+        isetp_p6 = (0x000fe20003fc5070, 0x01000500ff007a0c)
+        isetp_p0 = (0x000fda0003f06070, 0x00c0060005007a0c)
+        bra_not_p6_5 = (0x000fea0003800000, 0x000000500000e947)
+        mov_r49_a = (0x000fe20000000f00, (2 << 54) | (0x6c << 40) | (49 << 16) | 0x7a02)
+        or_r49_samp = (0x000fe200078efcff, (0x10400000 << 32) | (49 << 24) | (49 << 16) | 0x7812)
+        bra_not_p0_2 = (0x000fea0003800000, 0x0000002000008947)
+        mov_r49_b = (0x000fe20000000f00, (2 << 54) | (0x6e << 40) | (49 << 16) | 0x7a02)
+        bra_not_p6_2 = (0x000fea0003800000, 0x000000200000e947)
+        tld4_pt = (0x000f4200001e0f0c, 0x38000031020e7364)
+        use = (0x020ea200001ee000, 0x00000c0c030c7593)
+
+        msl = self.translate(b''.join(inst(*c) for c in (
+            mov_r49_c24, isetp_p6, isetp_p0, bra_not_p6_5, mov_r49_a, or_r49_samp, bra_not_p0_2, mov_r49_b, or_r49_samp,
+            bra_not_p6_2, tld4_pt, use, EXIT)))
+        self.assertEqual(msl.count('.gather('), 2)
+        self.assertIn('cp_t_cb65538_3041006C', msl)
+        self.assertIn('cp_t_cb65538_3041006E', msl)
+        self.assertNotIn('cb65560', msl)
 
 
 class GatherOffsets(Translated):
@@ -379,6 +471,13 @@ class IpaAtOffset(unittest.TestCase):
         self.assertIn('[[barycentric_coord', msl)
         self.assertNotIn('dfdx(', msl)
 
+    def test_fragcoord_xy_omits_render_scale_divide(self):   # static support_buffer sets render_scale[0] = 1.0f immutably (nvn_mtl.m)
+        pos_x = (0x000ee200000e0000 | (0x70 >> 2), 0x000000ff00007326)
+        msl, log = self.run_job(pos_x)
+        self.assertIsNotNone(msl, log)
+        self.assertIn('gl_FragCoord.x', msl)
+        self.assertNotIn('support_buffer', msl)
+
 
 @unittest.skipUnless(os.environ.get('DMSH_TEST_XLATE'), 'set DMSH_TEST_XLATE to the offline translator')
 class ShadingRate(unittest.TestCase):
@@ -440,9 +539,21 @@ class Sured(Translated):
         self.assertIn('atomic_fetch_add', msl)
         self.assertIn('texture2d', msl)
 
+    def test_memory_order_and_eviction_priority(self):
+        # Pokémon Scarlet's Switch 2 program (3f474981ab7d7c14 +0x420): SURED.D.2D.MAX.U32.STRONG.SYS (77..80 = 0xa, op 2).
+        msl = self.translate(inst(0x004fe20001114000, 0x60804a000600759f) + inst(*EXIT))
+        self.assertIn('atomic_fetch_max', msl)
+        self.assertIn('texture2d', msl)
+        # Other SM80+ memory orders (.WEAK = 0x0, .STRONG.CTA = 0x5) and L2 eviction priorities (84..86 = 3, LastUse) also translate.
+        for hi in (0x000fe20000100000, 0x000fe2000010a000, 0x000fe2000030e000):
+            msl = self.translate(inst(hi, self.FORM[1]) + inst(*EXIT))
+            self.assertIn('atomic_fetch_add', msl)
+
     def test_another_form_is_refused(self):
-        with self.assertRaises(AssertionError) as e: self.translate(inst(0x000fe200001ee000, self.FORM[1]) + inst(*EXIT))
-        self.assertIn('SURED form', str(e.exception))
+        # Predicate dst (81..83 = 7), .BA byte-addressed (bit 72), and invalid op bit 90 (op >= 8) stay refused.
+        for hi in (0x000fe200001ee000, 0x000fe2000010e100, 0x000fe2000410e000):
+            with self.assertRaises(AssertionError) as e: self.translate(inst(hi, self.FORM[1]) + inst(*EXIT))
+            self.assertIn('SURED form', str(e.exception))
 
 
 class StageMemory(Translated):
@@ -541,16 +652,21 @@ class StageMemory(Translated):
 
 
 class BarrierMoves(Translated):
-    """BMOV around warp shuffles (Hyrule Warriors: Age of Imprisonment's pixel shaders 02e49c189b769074 and 49241cf469c76830): convergence barrier B15 to and
-    from R26, in the game's encodings. Per thread they do nothing, as the barriers they save do"""
+    """BMOV around warp shuffles (0xf55/0xf56: Hyrule Warriors: Age of Imprisonment) and nested convergence barriers (0x355/0x356: The Elder Scrolls IV:
+    Oblivion Remastered's cs_global compute shaders, e.g. bc0ba9935ea9a856): convergence barrier state saved to and restored from a register. Per thread
+    they do nothing, as the barriers they save do"""
     SAVE = (0x000fe20000000000, 0x000000001a0f7f55)      # +0x25c0
     RESTORE = (0x000fe40000100000, 0x000000001a0f7f56)   # +0x25d0
     RESTORE_PLAIN = (0x000fe40000000000, 0x000000001a0f7f56)
+    GPR_SAVE = (0x000e360000100000, 0x0000000000257355)     # BMOV.32.CLEAR R37, B0 (+0x3840)
+    GPR_RESTORE = (0x0011e20000000000, 0x0000002500007356)  # BMOV.32 B0, R37 (+0x3880)
 
     def test_no_effect_on_the_shader(self):
         plain = self.translate(inst(*SUATOM) + inst(*EXIT))
         moved = self.translate(inst(*self.SAVE) + inst(*self.RESTORE) + inst(*SUATOM) + inst(*self.RESTORE_PLAIN) + inst(*EXIT))
         self.assertEqual(moved, plain)
+        gpr_moved = self.translate(inst(*self.GPR_SAVE) + inst(*SUATOM) + inst(*self.GPR_RESTORE) + inst(*EXIT))
+        self.assertEqual(gpr_moved, plain)
 
 
 class Yield(Translated):
@@ -737,7 +853,9 @@ class Pokopia(Translated):
     def test_1d_fetch_wraps_into_rows(self):   # a texture buffer in the slot is bound as rows of 16384 texels (nvn_mtl.m tbuf_as_2d); a 1D texture, one row, reads the same texel
         msl = self.msl(self.MERGE_FIRST, self.TLD_1D)
         self.assertRegex(msl, r'& 16383')
-        self.assertRegex(msl, r'>> uint\(14\)')
+        self.assertRegex(msl, r'>> 14u')
+        self.assertNotIn('<< 14u', msl)   # single 1D->2D split after c26 bias/width, no repack round-trip
+        self.assertNotIn('support_buffer', msl)   # static render_scale = 1.0f omitted
         self.assertRegex(msl, r'cp_t_tcb_8\.read\(uint2\(')   # slot 0's handle, c2 word 8, as a 2D texture
         self.assertNotIn('texture1d', msl)
 
@@ -765,23 +883,16 @@ class Pokopia(Translated):
     HFMA2_NH1 = (0x000fe200004000ff, 0x0000000c0c0c7231)   # HFMA2 R12, R12, R12.H0_NH1, RZ
     HFMA2_PLAIN = (0x000fe200000000ff, 0x0000000c0c0c7231)   # HFMA2 R12, R12, R12, RZ
 
-    def hfma2_lanes(self, hfma2):   # the generated code, and the names of A.lo, A.hi, B.lo, B.hi, unpacked in that order
-        msl = self.msl(self.MERGE_FIRST, self.MERGE_SECOND, hfma2)
-        lanes = re.findall(r'float (_\d+) = float2\(as_type<half2>\(uint\(_\d+\)\)\)\.[xy];', msl)
-        self.assertEqual(len(lanes), 4, msl)
-        return (msl, *lanes)
-
     def test_hfma2_nh1_rotates_b(self):
-        msl, a_lo, a_hi, b_lo, b_hi = self.hfma2_lanes(self.HFMA2_NH1)
-        negated = re.search(rf'float (_\d+) = -{b_hi};', msl)
-        self.assertTrue(negated, msl)
-        self.assertIn(f'fma(half({a_lo}), half({negated.group(1)}), half(0.0))', msl)   # low lane: A.lo * -B.hi
-        self.assertIn(f'fma(half({a_hi}), half({b_lo}), half(0.0))', msl)               # high lane: A.hi * B.lo
+        msl = self.msl(self.MERGE_FIRST, self.MERGE_SECOND, self.HFMA2_NH1)
+        # Packed half2 .H0_NH1 rotates B to half2((-B).y, B.x) via FNegate + VectorShuffle(1, 2)
+        self.assertRegex(msl, r'half2\(\(?-_\d+\)?\.y,\s*_\d+\.x\)')
+        self.assertRegex(msl, r'fma\(as_type<half2>\(|fma\(_\d+,\s*half2\(')
 
     def test_hfma2_without_nh1_keeps_the_lanes(self):
-        msl, a_lo, a_hi, b_lo, b_hi = self.hfma2_lanes(self.HFMA2_PLAIN)
-        self.assertIn(f'fma(half({a_lo}), half({b_lo}), half(0.0))', msl)
-        self.assertIn(f'fma(half({a_hi}), half({b_hi}), half(0.0))', msl)
+        msl = self.msl(self.MERGE_FIRST, self.MERGE_SECOND, self.HFMA2_PLAIN)
+        self.assertNotRegex(msl, r'half2\(\(?-_\d+\)?\.y,\s*_\d+\.x\)')
+        self.assertIn('fma(as_type<half2>(', msl)
 
     # FSEL keeps each operand's modifiers (161,748 of the game's register forms negate B): "x or -x" from one register is how its character and prop lighting picks a sign
     FSEL_NEG_B = (0x000fe40000000000, 0x8000000c0c0c7208)   # FSEL R12, P0, R12, -R12
@@ -852,6 +963,35 @@ class Sured64(Translated):
         self.assertIn('Metal 64-bit image atomics', self.refused(b''.join((mov(0, 5), mov(1, 2), inst(*SURED_ADD_U64), inst(*EXIT)))))
 
 
+class Al2p(Translated):
+    AL2P = (0x000e300000000000, 0x0000bc0007107920)   # AL2P R16, R7, 0xbc as Metroid Prime 4: Beyond – Nintendo Switch 2 Edition's vertex shaders encode it (44,958 of them failed on it)
+    MOV_R7_C4 = (0x000fe20000000f00, 0x0100000000077a02)   # MOV R7, c4[0]
+    USE_R16 = (SUATOM[0] | 1 << 52, 0x00000c10030c7593)    # wait for AL2P's barrier 0, then atomically add R16 to the image so DCE keeps it
+
+    def test_adds_immediate_to_register(self):   # was "Ampere instruction 920 ... is not implemented"
+        msl = self.translate(inst(*self.MOV_R7_C4) + inst(*self.AL2P) + inst(*self.USE_R16) + inst(*EXIT))
+        self.assertRegex(msl, r'\+\s*188u?\b')
+
+    def test_rz_reads_as_zero(self):
+        al2p_rz = (self.AL2P[0], (self.AL2P[1] & ~(0xff << 24)) | 0xff << 24)
+        msl = self.translate(inst(*al2p_rz) + inst(*self.USE_R16) + inst(*EXIT))
+        self.assertRegex(msl, r'atomic_fetch_add[^\n]*\b188u?\b')
+
+    def test_feeds_physical_attribute_load_in_vertex_shader(self):
+        # Vertex shader: R7 = c4[0]; AL2P R16, R7, 0xbc; ALD.PHYS R4, a[R16]; AST a[0x70], R4; EXIT
+        sph = bytearray(0x80)
+        struct.pack_into('<I', sph, 0, 1 | 4 << 5 | 1 << 10)   # sph type 1, version 4, vertex stage (1)
+        sph[0x35] = 0xf0   # position output
+        ald_phys = (0x001fe20000002000, 0x000000ff10047321)    # ALD.PHYS R4, a[R16], wait barrier 0, bit 77 (phys)
+        ast_pos = (0x000fe200000000ff, 0x00007004ff007322)     # AST a[0x70], R4
+        code = bytes(sph) + inst(*self.MOV_R7_C4) + inst(*self.AL2P) + inst(*ald_phys) + inst(*ast_pos) + inst(*EXIT)
+        msl = self.translate(code, stage='vs', nvn2_cs=None)
+        self.assertIn('[[attribute(0)]]', msl)
+        self.assertRegex(msl, r'\+\s*188\b')
+        self.assertRegex(msl, r'-\s*128\b')
+        self.assertRegex(msl, r'_\d+\[int\(_\d+\)\]\[_\d+\]')
+
+
 class WideAtomics(unittest.TestCase):
     """dmsh_atomic.wide_atomics on the shape SPIRV-Cross writes, and its refusals (no translator needed)"""
     DECL = 'struct spvDescriptorSetBuffer0\n{\n    texture2d<uint, access::read_write> cp_i_tcb_4A_rg32ui [[id(0)]];\n};\n'
@@ -885,6 +1025,254 @@ class WideAtomics(unittest.TestCase):
         sys.path.insert(0, str(TOOLS)); import dmsh_atomic
         src = self.DECL.replace('rg32ui', 'r32ui') + '        uint _40 = spvDescriptorSet0.cp_i_tcb_4A_r32ui.atomic_fetch_max(uint2(_29), 1u).x;\n'
         self.assertEqual(dmsh_atomic.wide_atomics(src), src)
+
+    def test_bindless_array_pair(self):
+        sys.path.insert(0, str(TOOLS)); import dmsh_atomic
+        src = (
+            'struct spvDescriptorSetBuffer0\n{\n'
+            '    array<texture2d<uint, access::read_write>, 1048576> cp_i2d_cb0_40000000_rg32ui [[id(0)]];\n'
+            '};\n'
+            '    if (all(uint2(_29) < uint2(spvDescriptorSet0.cp_i2d_cb0_40000000_rg32ui[_9].get_width(), spvDescriptorSet0.cp_i2d_cb0_40000000_rg32ui[_9].get_height())))\n    {\n'
+            '        uint _40 = spvDescriptorSet0.cp_i2d_cb0_40000000_rg32ui[_9].atomic_fetch_max(uint2(_29), uint(_12)).x;\n'
+            '        uint _41 = spvDescriptorSet0.cp_i2d_cb0_40000000_rg32ui[_9].atomic_fetch_max(uint2(_29), uint(_13)).x;\n'
+            '    }\n'
+        )
+        out = dmsh_atomic.wide_atomics(src)
+        self.assertIn('array<texture2d<ulong, access::read_write>, 1048576> cp_i2d_cb0_40000000_rg32ui', out)
+        self.assertIn('spvDescriptorSet0.cp_i2d_cb0_40000000_rg32ui[_9].atomic_max(uint2(_29), ulong4(as_type<ulong>(uint2(uint(_12), uint(_13)))));', out)
+        self.assertNotIn('atomic_fetch', out)
+
+
+class Uldg(Translated):
+    """Ampere ULDG (0x8b8): uniform 64-bit global load with zero-out uniform predicate and URd == URa (Assassin's Creed Shadows)."""
+    def test_zero_predicated_load_reads_address_before_zeroing_urd(self):
+        # ULDC.64 UR4, c[3][0x10] (storage buffer base address pair); ULDG.U32 UR4, [UR4 + 0x10], !UP0 (bit 91 set, size=U32=4 at 73..76, !UP0 at 87..90);
+        # IADD3 R12, RZ, UR4, RZ; SUATOM.ADD.U32 R12, [R3], R12 so DCE keeps the load and zeroing branch.
+        uldc64 = (0x000fe20000000a00, 0x00c0040000047ab9)
+        uldg_lo = 0x78b8 | (4 << 16) | (4 << 24) | (0x10 << 32)
+        uldg_hi = 0x000fe20000000000 | (4 << 9) | (1 << 27) | (8 << 23)
+        iadd_ur4 = (0x000fe20007ffe0ff, 0x00000004ff0c7c10)
+        use_r12 = (SUATOM[0], 0x00000c0c030c7593)
+        msl = self.translate(inst(*uldc64) + inst(uldg_hi, uldg_lo) + inst(*iadd_ur4) + inst(*use_r12) + inst(*EXIT))
+        self.assertIn('atomic_fetch_add', msl)
+        self.assertRegex(msl, r'_m0\[[^\]]*\b4\b')
+
+
+class StrongGlobalCoherence(Translated):
+    """Ampere LDG/STG with SM80+ .STRONG.GPU (0x7) / .STRONG.SYS (0xa) emit SPIR-V Decoration.Coherent -> MSL 3.2 `coherent device` on the storage buffer."""
+    UR4 = (0x000fe20000000a00, 0x00c0040000047ab9)      # ULDC.64 UR4, c[3][0x10] (storage buffer 0 base)
+    UR6 = (0x000fe20000000a00, 0x00c0080000067ab9)      # ULDC.64 UR6, c[3][0x20] (storage buffer 1 base)
+    LDG_BASE = (0x000ea200081e8900, 0x00000004ff057981) # LDG.E R5, [RZ + UR4] (bits 77..80 = 0x4 .CONSTANT)
+    STG_S0 = (0x0001e2000810a904, 0x00000005ff007986)   # STG.E [RZ + UR4], R5 (bits 77..80 = 0x5 .STRONG.CTA)
+    STG_S1 = (0x0041e2000810a906, 0x00000005ff007986)   # STG.E [RZ + UR6], R5 (waits on LDG's barrier, regular non-coherent sink)
+
+    @staticmethod
+    def with_scope(op, scope):
+        hi, lo = op
+        return ((hi & ~(0xf << 13)) | (scope << 13), lo)
+
+    def test_strong_ldg_marks_only_its_storage_buffer_coherent(self):
+        for scope in (0x7, 0xa):
+            with self.subTest(scope=hex(scope)):
+                msl = self.translate(inst(*self.UR4) + inst(*self.UR6) + inst(*self.with_scope(self.LDG_BASE, scope)) + inst(*self.STG_S1) + inst(*EXIT))
+                self.assertRegex(msl, r'\bcoherent device _\d+\* cp_s0\b')
+                self.assertRegex(msl, r'(?<!coherent )device _\d+\* cp_s1\b')
+
+    def test_strong_stg_marks_storage_buffer_coherent(self):
+        for scope in (0x7, 0xa):
+            with self.subTest(scope=hex(scope)):
+                msl = self.translate(inst(*self.UR4) + inst(*self.with_scope(self.STG_S0, scope)) + inst(*EXIT))
+                self.assertRegex(msl, r'\bcoherent device _\d+\* cp_s0\b')
+
+    def test_regular_ldg_and_stg_stay_non_coherent(self):
+        for scope in (0x4, 0x5):
+            with self.subTest(kind='ldg', scope=hex(scope)):
+                msl = self.translate(inst(*self.UR4) + inst(*self.UR6) + inst(*self.with_scope(self.LDG_BASE, scope)) + inst(*self.STG_S1) + inst(*EXIT))
+                self.assertNotIn('coherent', msl)
+        msl = self.translate(inst(*self.UR4) + inst(*self.with_scope(self.STG_S0, 0x5)) + inst(*EXIT))
+        self.assertNotIn('coherent', msl)
+
+
+class GenericLoadStore(Translated):
+    """LD (0x980) and ST (0x385), as Clubhouse Games' Switch 2 pixel shaders encode them (afc47709bdb47a1c): a register pair as the address, a 32-bit offset at 32 and ST's source at 64."""
+    R0 = (0x000fe20000000f00, 0x00c0040000007a02)   # MOV R0, c[3][0x10] (storage buffer 0 base)
+    R1 = (0x000fe20000000f00, 0x00c0050000017a02)   # MOV R1, c[3][0x14]
+    R3 = (0x000fe20000000f00, 0x0000007b00037802)   # MOV R3, 0x7b
+    ST = (0x0001e8000010e903, 0x0000000000007385)   # ST.E.STRONG.GPU [R0.64], R3
+    LD = (0x000ea2000010e900, 0x0000000000047980)   # LD.E.STRONG.GPU R4, [R0.64]
+    STG = (0x0041e20000108900 | 1 << 8, 0x0000000400007386)   # STG [R0.64], R4 (waits on the load)
+
+    @staticmethod
+    def at(op, offset): return op[0], op[1] | (offset & 0xffffffff) << 32
+
+    def test_store_writes_its_source_at_the_offset(self):
+        for offset, word in ((0, 0), (0x20, 8)):
+            with self.subTest(offset=offset):
+                msl = self.translate(inst(*self.R0) + inst(*self.R1) + inst(*self.R3) + inst(*self.at(self.ST, offset)) + inst(*EXIT))
+                self.assertRegex(msl, r'cp_s0\)?\._m0\[[^\n]*\b%d\b[^\n]*\] = 123u;' % word)
+                self.assertRegex(msl, r'\bcoherent device _\d+\* cp_s0\b')
+
+    def test_load_reads_at_the_offset(self):
+        msl = self.translate(inst(*self.R0) + inst(*self.R1) + inst(*self.at(self.LD, 0x20)) + inst(*self.STG) + inst(*EXIT))
+        self.assertRegex(msl, r'= [^\n]*cp_s0\)?\._m0\[[^\n]*\b8\b')
+
+
+class FragmentInterlock(Translated):
+    """GLSLC's inline fragment shader interlock (Clubhouse Games' Switch 2 light shaders): a wait on the counter of SR_ORDERING_TICKET in the driver's buffer at c[0][0x650] becomes raster order groups."""
+    TICKET = (0x000e280000000f00, 0x0000000000067919)   # S2R R6, SR_ORDERING_TICKET
+    LOW = (0x001fca00078010ff, 0x0001940006067a11)   # LEA R6, P0, R6, c[0][0x650], 0x2
+    HIGH = (0x000fca00000e06ff, 0x00019500ff077624)   # IMAD.X R7, RZ, RZ, c[0][0x654], P0
+    WAIT = (0x000ea4000010e500, 0x00000002060a7980)   # LD.E.U16.STRONG.GPU R10, [R6.64+0x2]
+    ADD = (0x0001e40000100100, 0x000000090600798e)   # RED.E.ADD.STRONG.GPU [R6.64], R9
+    UR4 = StrongGlobalCoherence.UR4
+    LOAD = (0x000ea200081ea900, 0x00000004ff057981)   # LDG.E R5, [RZ + UR4]
+    STORE = (0x0041e2000810a904, 0x00000005ff007986)   # STG.E [RZ + UR4], R5
+
+    def pixel(self, *ops):   # a pixel shader's SPH (type 2, version 3, stage 5) with nothing enabled, then the code
+        return self.translate((0x1462).to_bytes(4, 'little') + bytes(0x7c) + b''.join(inst(*o) for o in ops) + inst(*EXIT), stage='ps')
+
+    def test_the_protocol_goes_and_the_storage_buffer_is_ordered(self):
+        msl = self.pixel(self.TICKET, self.LOW, self.HIGH, self.WAIT, self.UR4, self.LOAD, self.STORE, self.ADD)
+        self.assertRegex(msl, r'fp_s0 \[\[id\(\d+\), raster_order_group\(0\)\]\]')
+        self.assertNotIn('atomic_fetch_add', msl)
+        self.assertNotIn('fp_s1', msl)
+
+    def test_the_counters_address_is_not_read(self):   # the host refuses a shader that reads c[0][0x650] (nvn_refl.m, drv_unfillable), also where the value stays live
+        live = (self.LOW[0], self.LOW[1] & ~0xff0000 | 0x050000)   # LEA R5, P0, R6, c[0][0x650], 0x2, which the STG stores
+        msl = self.pixel(self.TICKET, self.LOW, self.HIGH, self.WAIT, self.UR4, live, self.STORE, self.ADD)
+        self.assertIn('fp_s0', msl)
+        self.assertNotIn('fp_c0', msl)
+
+    def test_without_a_ticket_nothing_changes(self):
+        msl = self.pixel(self.UR4, self.LOAD, self.STORE)
+        self.assertIn('fp_s0', msl)
+        self.assertNotIn('raster_order_group', msl)
+
+    def test_mov_with_zero_ra_rc_does_not_taint_unrelated_store(self):
+        # R0 holds the interlock counter address; later MOV R2, c[3][0x10] has unused Ra=R0 and Rc=R0 bits and must not drop the real ST through R2:R3.
+        ticket_r0 = (self.TICKET[0], self.TICKET[1] & ~0xff0000)
+        low_r0 = (self.LOW[0], self.LOW[1] & ~0xffff0000)   # LEA R0, P0, R0, c[0][0x650], 0x2
+        high_r1 = (self.HIGH[0], (self.HIGH[1] & ~0xff0000) | (1 << 16))
+        wait_r0 = (self.WAIT[0], self.WAIT[1] & ~0xff000000)
+        add_r0 = (self.ADD[0], self.ADD[1] & ~0xff000000)
+        mov_r2 = (0x000fe20000000f00, 0x00c0040000027a02)   # MOV R2, c[3][0x10] (Ra=0, Rc=0)
+        mov_r3 = (0x000fe20000000f00, 0x00c0050000037a02)   # MOV R3, c[3][0x14]
+        mov_r4 = (0x000fe20000000f00, 0x0000007b00047802)   # MOV R4, 0x7b
+        st_r2 = (0x0001e8000010e904, 0x0000000002007385)    # ST.E.STRONG.GPU [R2.64], R4
+        msl = self.pixel(ticket_r0, low_r0, high_r1, wait_r0, mov_r2, mov_r3, mov_r4, st_r2, add_r0)
+        self.assertRegex(msl, r'fp_s0 \[\[id\(\d+\), raster_order_group\(0\)\]\]')
+        self.assertRegex(msl, r'fp_s0\)?\._m0\[[^\n]*\b0\b[^\n]*\] = 123u;')
+        self.assertNotIn('atomic_fetch_add', msl)
+
+    def test_register_redefined_by_ldc_keeps_real_atomic(self):
+        # R6:R7 holds the interlock address, then is overwritten by LDC.64 R6, c[3][0x10] for a real RED.ADD on storage buffer 0.
+        ldc64_r6 = (0x000fe20000000a00, 0x00c00400ff067b82)   # LDC.64 R6, c[3][0x10]
+        mov_r9 = (0x000fe20000000f00, 0x0000000700097802)     # MOV R9, 7
+        msl = self.pixel(self.TICKET, self.LOW, self.HIGH, self.WAIT, self.ADD, ldc64_r6, mov_r9, self.ADD)
+        self.assertRegex(msl, r'fp_s0 \[\[id\(\d+\), raster_order_group\(0\)\]\]')
+        self.assertIn('atomic_fetch_add', msl)
+        self.assertNotIn('fp_c0', msl)
+
+    def test_uldc_counter_address_is_removed(self):
+        # ULDC.64 UR4, c[0][0x650] feeds LDG/RED on the counter buffer while UR6 holds storage buffer 0 (c[3][0x10]).
+        import dmsh_reflect
+        uldc_cnt = (0x000fe20000000a00, 0x0001940000047ab9)   # ULDC.64 UR4, c[0][0x650]
+        uldc_sb0 = (0x000fe20000000a00, 0x00c0040000067ab9)   # ULDC.64 UR6, c[3][0x10]
+        wait_u = (0x000ea200081ea900, 0x00000004ff0a7981)     # LDG.E R10, [RZ + UR4]
+        add_u = (0x0001e40008100104, 0x00000009ff00798e)      # RED.E.ADD.STRONG.GPU [RZ + UR4], R9
+        load_sb = (0x000ea200081ea900, 0x00000006ff057981)    # LDG.E R5, [RZ + UR6]
+        store_sb = (0x0041e2000810a906, 0x00000005ff007986)   # STG.E [RZ + UR6], R5
+        msl = self.pixel(self.TICKET, uldc_cnt, wait_u, uldc_sb0, load_sb, store_sb, add_u)
+        self.assertRegex(msl, r'fp_s0 \[\[id\(\d+\), raster_order_group\(0\)\]\]')
+        self.assertNotIn('atomic_fetch_add', msl)
+        self.assertEqual(dmsh_reflect.unfillable(dmsh_reflect.drv_reads(msl), 'ps'), [])
+
+    def test_wait_loop_folds_away(self):
+        # Spin-wait loop: WAIT; ISETP.NE.U32 P0, PT, R10, RZ, PT; @P0 BRA -0x30 (back to WAIT). Both ticket and removed load read 0, so the loop folds out.
+        isetp_ne = (0x004fe20003f05070, 0x000000ff0a00720c)   # ISETP.NE.U32.AND P0, PT, R10, RZ, PT (waits on WAIT's barrier 2)
+        bra_back = (0x000fe2000383ffff, 0xffffffd000000947)   # @P0 BRA -0x30 (signed 48-bit word offset -12 at bits 34..82)
+        msl = self.pixel(self.TICKET, self.LOW, self.HIGH, self.WAIT, isetp_ne, bra_back, self.UR4, self.LOAD, self.STORE, self.ADD)
+        self.assertRegex(msl, r'fp_s0 \[\[id\(\d+\), raster_order_group\(0\)\]\]')
+        self.assertNotRegex(msl, r'\b(for|while)\s*\(')
+        self.assertNotIn('atomic_fetch_add', msl)
+
+    @staticmethod
+    def _pred(op, p):   # guard an instruction with @P<p> (predicate field at bits 12..15)
+        return (op[0], (op[1] & ~0xf000) | ((p & 0xf) << 12))
+
+    def test_predicated_register_reuse_keeps_real_store(self):
+        # R6:R7 first holds the interlock counter address, then @P1 overwrites R6:R7 with storage buffer 0 (c[3][0x10]) and @P1 ST writes 123u.
+        # In SSA R6 is Phi(counter, sb0); AmpereInterlock must not delete the store when a feasible path targets a real buffer.
+        mov_r2 = (0x000fe20000000f00, 0x00c0000000027a02)        # MOV R2, c[3][0x0]
+        isetp_p1 = (0x000fe20003f25070, 0x000000ff0200720c)      # ISETP.NE.U32.AND P1, PT, R2, RZ, PT
+        mov_r6_sb0 = (0x000fe20000000f00, 0x00c0040000067a02)    # MOV R6, c[3][0x10]
+        mov_r7_sb0 = (0x000fe20000000f00, 0x00c0050000077a02)    # MOV R7, c[3][0x14]
+        mov_r4 = (0x000fe20000000f00, 0x0000007b00047802)        # MOV R4, 0x7b
+        st_r6 = (0x0001e8000010e904, 0x0000000006007385)         # ST.E.STRONG.GPU [R6.64], R4
+        msl = self.pixel(
+            self.TICKET, self.LOW, self.HIGH, self.WAIT, self.ADD,
+            mov_r2, isetp_p1,
+            self._pred(mov_r6_sb0, 1), self._pred(mov_r7_sb0, 1),
+            mov_r4, self._pred(st_r6, 1),
+        )
+        self.assertRegex(msl, r'fp_s0 \[\[id\(\d+\), raster_order_group\(0\)\]\]')
+        self.assertRegex(msl, r'fp_s0\)?\._m0\[[^\n]*\] = 123u;')
+        self.assertNotIn('atomic_fetch_add', msl)
+        self.assertNotIn('fp_c0', msl)
+
+    def test_sel_merging_real_buffer_and_counter_keeps_real_store(self):
+        # SEL selects between storage buffer 0 (R2:R3) and the counter address (R6:R7) under P1; neither a guarded nor an unguarded ST may be deleted.
+        mov_r1 = (0x000fe20000000f00, 0x00c0000000017a02)        # MOV R1, c[3][0x0]
+        isetp_p1 = (0x000fe20003f25070, 0x000000ff0100720c)      # ISETP.NE.U32.AND P1, PT, R1, RZ, PT
+        mov_r2 = (0x000fe20000000f00, 0x00c0040000027a02)        # MOV R2, c[3][0x10]
+        mov_r3 = (0x000fe20000000f00, 0x00c0050000037a02)        # MOV R3, c[3][0x14]
+        sel_r6 = (0x000fe20000800000, 0x0000000602067207)        # SEL R6, R2, R6, P1
+        sel_r7 = (0x000fe20000800000, 0x0000000703077207)        # SEL R7, R3, R7, P1
+        mov_r4 = (0x000fe20000000f00, 0x0000007b00047802)        # MOV R4, 0x7b
+        st_r6 = (0x0001e8000010e904, 0x0000000006007385)         # ST.E.STRONG.GPU [R6.64], R4
+        for guarded in (True, False):
+            with self.subTest(guarded=guarded):
+                msl = self.pixel(
+                    self.TICKET, self.LOW, self.HIGH, self.WAIT, self.ADD,
+                    mov_r1, isetp_p1, mov_r2, mov_r3, sel_r6, sel_r7, mov_r4,
+                    self._pred(st_r6, 1) if guarded else st_r6,
+                )
+                self.assertRegex(msl, r'\b123u?\b')
+                self.assertNotIn('atomic_fetch_add', msl)
+                self.assertNotIn('fp_c0', msl)
+
+    def test_guarded_interlock_reusing_earlier_register_still_removes_release(self):
+        # R6:R7 first holds storage buffer 0, then @P1 computes the counter address and runs @P1 WAIT; after the critical section, @P1 ADD
+        # reads R6 through Phi(!P1: sb0, P1: counter). Under dominating P1 == true, the !P1 edge is infeasible so @P1 ADD is still eliminated.
+        mov_r2 = (0x000fe20000000f00, 0x00c0000000027a02)        # MOV R2, c[3][0x0]
+        isetp_p1 = (0x000fe20003f25070, 0x000000ff0200720c)      # ISETP.NE.U32.AND P1, PT, R2, RZ, PT
+        mov_r6_sb0 = (0x000fe20000000f00, 0x00c0040000067a02)    # MOV R6, c[3][0x10]
+        mov_r7_sb0 = (0x000fe20000000f00, 0x00c0050000077a02)    # MOV R7, c[3][0x14]
+        msl = self.pixel(
+            mov_r2, isetp_p1, mov_r6_sb0, mov_r7_sb0,
+            self._pred(self.TICKET, 1), self._pred(self.LOW, 1), self._pred(self.HIGH, 1), self._pred(self.WAIT, 1),
+            self.UR4, self.LOAD, self.STORE,
+            self._pred(self.ADD, 1),
+        )
+        self.assertRegex(msl, r'fp_s0 \[\[id\(\d+\), raster_order_group\(0\)\]\]')
+        self.assertNotIn('atomic_fetch_add', msl)
+        self.assertNotIn('fp_c0', msl)
+
+    def test_guarded_interlock_undef_entry_removes_release_under_different_predicate(self):
+        # R6:R7 is unassigned before @P1 sets the counter address, then @P2 releases it: Phi(Undef, counter) has no real buffer on any defined path.
+        mov_r2 = (0x000fe20000000f00, 0x00c0000000027a02)        # MOV R2, c[3][0x0]
+        mov_r3 = (0x000fe20000000f00, 0x00c0010000037a02)        # MOV R3, c[3][0x4]
+        isetp_p1 = (0x000fe20003f25070, 0x000000ff0200720c)      # ISETP.NE.U32.AND P1, PT, R2, RZ, PT
+        isetp_p2 = (0x000fe20003f45070, 0x000000ff0300720c)      # ISETP.NE.U32.AND P2, PT, R3, RZ, PT
+        msl = self.pixel(
+            mov_r2, mov_r3, isetp_p1, isetp_p2,
+            self._pred(self.TICKET, 1), self._pred(self.LOW, 1), self._pred(self.HIGH, 1), self._pred(self.WAIT, 1),
+            self.UR4, self.LOAD, self.STORE,
+            self._pred(self.ADD, 2),
+        )
+        self.assertRegex(msl, r'fp_s0 \[\[id\(\d+\), raster_order_group\(0\)\]\]')
+        self.assertNotIn('atomic_fetch_add', msl)
+        self.assertNotIn('fp_c0', msl)
 
 
 if __name__ == '__main__':

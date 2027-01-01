@@ -132,12 +132,13 @@ def summary(ft, shown, gpu, dropped, n, secs, budget):
 
 
 def _clean_run_dir(out):
-    """Clear bench.py-owned files in a per-run directory so reruns never read stale frames, logs, screenshots, or temp files."""
+    """Clear bench.py-owned files in a per-run directory so reruns never read stale frames, logs, screenshots, or host state."""
     for name in ('frames.tsv', 'log.txt', 'ctl'):
         (out / name).unlink(missing_ok=True)
     for p in out.iterdir():
         if re.fullmatch(r'shot_\d+s\.png', p.name) and (p.is_file() or p.is_symlink()):
             p.unlink(missing_ok=True)
+    shutil.rmtree(out / 'state', ignore_errors=True)
     shutil.rmtree(out / 'save', ignore_errors=True)
     shutil.rmtree(out / 'temp', ignore_errors=True)
 
@@ -180,8 +181,10 @@ def run_one(a, gid, build, var, route, out, lock):
     romfs = rfs.source(build / 'extract' / ver)
     if not romfs.is_dir(): romfs = rfs.source(newest(build.glob('extract/v*')))
     prof = build / 'profile' / gid if (build / 'profile' / gid / 'game.tsv').is_file() else REPO / 'dm/games' / gid
-    out.mkdir(parents=True, exist_ok=True); save, temp = out / 'save', out / 'temp'
+    out.mkdir(parents=True, exist_ok=True)
+    state = out / 'state'; save, temp = state / 'save', state / 'temp'
     _clean_run_dir(out)
+    state.mkdir(exist_ok=True)
     shutil.copytree(a.save, save); temp.mkdir(exist_ok=True)
     shmap = var.get('shmap') or (prof / 'shader_map.tsv' if (prof / 'shader_map.tsv').is_file() else build / 'profile' / gid / 'shader_map.tsv')
     env.update(DM_ROOT=str(build), DM_ROMFS=str(romfs), DM_SAVE=str(save), DM_TEMP=str(temp), DM_MSL_DIR=str(var.get('msl') or build / 'shader/cache'),

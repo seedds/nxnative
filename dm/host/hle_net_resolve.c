@@ -1,5 +1,5 @@
-// Network-mode name resolution (net_socket.h): the guest's GetAddrInfo / GetHostByName on the system's DNS, IPv4 only.
-// Off by default: with DM_NETWORK off, hle_net.c and hle_offline.c keep their offline answers (EAI_FAIL, NULL with ENETDOWN) and never enter here.
+// Name resolution (net_socket.h): the guest's GetAddrInfo / GetHostByName on the system's DNS, IPv4 only.
+// Offline, GetHostByName can still parse numeric addresses for local UDP sockets. No DNS query or resolver queue is needed.
 // With DM_NETWORK=lan, numeric IPv4 literals and null-host passive/loopback queries resolve without external DNS traffic; hostnames fail with EAI_FAIL / ENETDOWN.
 // With DM_NETWORK=online, non-numeric hostnames run one IPv4 DNSServiceGetAddrInfo query (kDNSServiceFlagsTimeout: the system's own finite deadline) created, run, and
 // deallocated on one serial queue so the SDK's cancellable GetHostByName (RequestCancelHandle / Cancel) can retire it while the caller releases its guest core
@@ -23,7 +23,7 @@
 enum { NX_EAI_AGAIN = 2, NX_EAI_BADFLAGS = 3, NX_EAI_FAIL = 4, NX_EAI_FAMILY = 5, NX_EAI_MEMORY = 6, NX_EAI_NONAME = 8, NX_EAI_SERVICE = 9, NX_EAI_SOCKTYPE = 10,
        NX_EAI_SYSTEM = 11, NX_EAI_PROTOCOL = 13 };
 enum { NX_EIO = 5, NX_EAGAIN = 11, NX_ENOMEM = 12, NX_EACCES = 13, NX_EFAULT = 14, NX_EINVAL = 22, NX_EOVERFLOW = 75, NX_EOPNOTSUPP = 95,
-       NX_ENETDOWN = 100, NX_ENETDOWN_OFFLINE = 50, NX_ETIMEDOUT = 110, NX_ECANCELED = 125 };
+       NX_ENETDOWN = 100, NX_ETIMEDOUT = 110, NX_ECANCELED = 125 };
 enum { NX_AI_PASSIVE = 1, NX_AI_CANONNAME = 2, NX_AI_NUMERICHOST = 4, NX_AI_NUMERICSERV = 8, NX_AI_ADDRCONFIG = 0x400 };
 enum { RES_ADDRESSES = 64, RES_JOBS = 64, RES_NO_ADDRESS = -1 };
 
@@ -136,13 +136,13 @@ static int res_lookup(const char *name, uint32_t id, uint32_t *addresses, size_t
 }
 
 uint32_t dm_net_request_cancel_handle(void) {
-    if (!dm_net_online_enabled()) { dm_sk_set_errno(dm_net_enabled() ? NX_ENETDOWN : NX_ENETDOWN_OFFLINE); return 0; }
+    if (!dm_net_online_enabled()) { dm_sk_set_errno(NX_ENETDOWN); return 0; }
     uint64_t id = atomic_load(&g_res_next_id);
     while (id <= UINT32_MAX) if (atomic_compare_exchange_weak(&g_res_next_id, &id, id + 1)) return (uint32_t)id;
     dm_sk_set_errno(NX_EAGAIN); return 0;   // 2^32 - 1 handles in one process
 }
 int dm_net_cancel(uint32_t id) {
-    if (!dm_net_online_enabled()) { dm_sk_set_errno(dm_net_enabled() ? NX_ENETDOWN : NX_ENETDOWN_OFFLINE); return -1; }
+    if (!dm_net_online_enabled()) { dm_sk_set_errno(NX_ENETDOWN); return -1; }
     if (!id) { dm_sk_set_errno(NX_EINVAL); return 0; }   // the SDK's Cancel(0): EINVAL, returns 0
     dispatch_queue_t queue = res_queue();
     if (!queue) { dm_sk_set_errno(NX_ENOMEM); return -1; }
@@ -159,7 +159,6 @@ int dm_net_cancel(uint32_t id) {
 // The entry stays valid until the thread's next GetHostByName, as Horizon's does
 void *dm_net_gethostbyname(const char *name, uint32_t cancel_id) {
     static __thread struct { nx_hostent entry; char name[NI_MAXHOST]; char *aliases[1], *addresses[RES_ADDRESSES + 1]; uint32_t data[RES_ADDRESSES]; } h;
-    if (!dm_net_enabled()) { dm_sk_set_errno(NX_ENETDOWN_OFFLINE); return NULL; }
     if (!name || strnlen(name, NI_MAXHOST) == NI_MAXHOST) { dm_sk_set_errno(NX_EINVAL); return NULL; }
     uint32_t addresses[RES_ADDRESSES]; size_t count = 0;
     int error = res_lookup(name, cancel_id, addresses, &count);

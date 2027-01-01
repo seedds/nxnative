@@ -119,7 +119,7 @@ class UnityTextGlslc(unittest.TestCase):
 
     def test_reads_unity_bundle_inside_cpk(self):
         bundle = unity_bundle(serialized_file([('vfxsb', glslc_output())]))
-        with tempfile.TemporaryDirectory() as temp, patch.object(ss, 'COMMON', {}), patch.object(ss, 'TREES', {}):
+        with tempfile.TemporaryDirectory() as temp, patch.object(ss._eng, 'COMMON', {}), patch.object(ss._eng, 'TREES', {}):
             path = str(Path(temp) / 'data.cpk')
             Path(path).write_bytes(cpk_file({'shaders.bundle': bundle}, toc_at_end=False))
             rel, shaders, pairs, trees = ss.scan_file((path, 'data.cpk', tuple(cpk.files(path))))
@@ -132,7 +132,7 @@ class UnityTextGlslc(unittest.TestCase):
 
     def test_scans_prefixed_bundle_with_end_padding(self):
         bundle = unity_bundle(serialized_file([('vfxsb', glslc_output())]), info_at_end=True)
-        with tempfile.TemporaryDirectory() as temp, patch.object(ss, 'COMMON', {}), patch.object(ss, 'TREES', {}):
+        with tempfile.TemporaryDirectory() as temp, patch.object(ss._eng, 'COMMON', {}), patch.object(ss._eng, 'TREES', {}):
             path = Path(temp) / 'a052'
             path.write_bytes(b'X' * 153 + bundle + b'\0\0')
             _, shaders, _, _ = ss.scan_file((str(path), path.name))
@@ -140,9 +140,23 @@ class UnityTextGlslc(unittest.TestCase):
             ('/a052:resources.assets#vfxsb#GLSLC@0x0', 'vs'),
         ])
 
+    def test_scans_xor4_obfuscated_bundle(self):
+        bundle = unity_bundle(serialized_file([('vfxsb', glslc_output())]), info_at_end=True)
+        for key in (b'\x01\x00\x00\x00', b'\x12\x34\x56\x78'):
+            obf = bytes(b ^ key[i & 3] for i, b in enumerate(bundle))
+            with self.subTest(key=key.hex()), tempfile.TemporaryDirectory() as temp, patch.object(ss._eng, 'COMMON', {}), patch.object(ss._eng, 'TREES', {}):
+                path = Path(temp) / 'model_base.bytes'
+                path.write_bytes(obf)
+                _, shaders, _, _ = ss.scan_file((str(path), path.name))
+            self.assertEqual([row[:2] for row in shaders.values()], [
+                ('/model_base.bytes:resources.assets#vfxsb#GLSLC@0x0', 'vs'),
+            ])
+
     def test_ignores_incidental_or_incomplete_bundle_headers(self):
         bundle = unity_bundle(serialized_file([]))
-        for data in (b'X' * 256 + bundle, b'prefix' + bundle[:-1], b'prefix' + bundle + b'other data', b'prefix' + bundle + b'\x01'):
+        xor_trunc = bytes(b ^ (1 if (i & 3) == 0 else 0) for i, b in enumerate(bundle[:-1]))
+        xor_extra = bytes(b ^ (1 if (i & 3) == 0 else 0) for i, b in enumerate(bundle + b'\0'))
+        for data in (b'X' * 256 + bundle, b'prefix' + bundle[:-1], b'prefix' + bundle + b'other data', b'prefix' + bundle + b'\x01', xor_trunc, xor_extra):
             with self.subTest(bytes=len(data)):
                 self.assertIsNone(unityfs.bundle_payload(data))
 

@@ -103,5 +103,84 @@ class IpaTables(unittest.TestCase):
         self.assertNotEqual(check('# chain b-0123456789ab inputs aaaaaaaaaaaa0\n'), 0)
         self.assertNotEqual(check('# chain b-0123456789ab inputs bbbbbbbbbbbb\n'), 0)
 
+    def test_arm32_tables_stage_without_gates_including_bracketed_paths(self):
+        patched = self.root / 'Game [0100EA80032EA000]' / 'patched'
+        patched.mkdir(parents=True)
+        for mod in ('main', 'sdk'):
+            (patched / f'{mod}.fixups.tsv').write_text('# ARCH\t32\n# TEXT_END\t4000\n')
+        self.patched = patched
+        result = self.stage('nvn')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for mod in ('main', 'sdk'):
+            self.assertEqual((self.tables / f'{mod}.fixups.tsv').read_text(), '# ARCH\t32\n# TEXT_END\t4000\n')
+        self.assertFalse((self.tables / 'main.gates.tsv').exists())
+        # Optional extra tables are still copied when present on an ARM32 folder.
+        (patched / 'main.cuts.tsv').write_text('cuts\n')
+        result = self.stage('nvn')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.tables / 'main.cuts.tsv').read_text(), 'cuts\n')
+
+    def test_64bit_tables_still_require_gates(self):
+        (self.patched / 'main.gates.tsv').unlink()
+        result = self.stage('nvn')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('copy rewriter tables', result.stdout)
+
+    def test_check_program_validates_arm32_and_arm64_module_sets(self):
+        script = (REPO / 'dm/ios/tools/build_ipa.sh').read_text()
+        start = script.index('check_program() {')
+        end = script.index('\n}', start) + 2
+        helpers = (
+            'set -u\n'
+            'die() { echo "FAIL: $*"; exit 1; }\n'
+            't() { :; }\n'
+            'python3() {\n'
+            '  if [ "${2:-}" = modules ]; then echo "main sdk"; return 0; fi\n'
+            '  return 0\n'
+            '}\n'
+        )
+        def run_check(patched):
+            env = {k: v for k, v in os.environ.items() if k != 'DM_PYTHON'}
+            env.update(PATCHED=str(patched), ROMFS='unused', MARKER='unused',
+                       GFXAPI='none', DM=str(REPO / 'dm'), GAME='test', GD=str(self.profile))
+            return subprocess.run(['bash', '-c', helpers + script[start:end] + '\ncheck_program\n'],
+                                  env=env, capture_output=True, text=True)
+
+        arm32 = self.root / 'arm32 [0100EA80032EA000]'
+        arm32.mkdir()
+        for mod in ('main', 'sdk'):
+            (arm32 / f'{mod}.fixups.tsv').write_text('# ARCH\t32\n')
+            for ext in ('bin', 'tr.bin', 'tr.idx'):
+                (arm32 / f'{mod}.{ext}').write_bytes(b'x')
+        res = run_check(arm32)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+        for ext in ('bin', 'tr.bin', 'tr.idx', 'fixups.tsv'):
+            with self.subTest(missing=f'sdk.{ext}'):
+                p = arm32 / f'sdk.{ext}'
+                saved = p.read_bytes()
+                p.unlink()
+                try:
+                    self.assertNotEqual(run_check(arm32).returncode, 0)
+                finally:
+                    p.write_bytes(saved)
+
+        # ARCH 32 fixups must not pass on a stale 64-bit .patched.bin alone.
+        for ext in ('bin', 'tr.bin', 'tr.idx'): (arm32 / f'sdk.{ext}').unlink()
+        (arm32 / 'sdk.patched.bin').write_bytes(b'x')
+        self.assertNotEqual(run_check(arm32).returncode, 0)
+
+        # 64-bit fixups must require .patched.bin and reject ARM32 files alone.
+        arm64 = self.root / 'arm64'
+        arm64.mkdir()
+        for mod in ('main', 'sdk'):
+            (arm64 / f'{mod}.fixups.tsv').write_text('# TEXT_END\t4000\n')
+            (arm64 / f'{mod}.patched.bin').write_bytes(b'x')
+        res = run_check(arm64)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        (arm64 / 'sdk.patched.bin').unlink()
+        for ext in ('bin', 'tr.bin', 'tr.idx'): (arm64 / f'sdk.{ext}').write_bytes(b'x')
+        self.assertNotEqual(run_check(arm64).returncode, 0)
+
 
 if __name__ == '__main__': unittest.main()

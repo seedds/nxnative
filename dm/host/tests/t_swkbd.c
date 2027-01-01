@@ -3,11 +3,13 @@
 #include <mach-o/getsect.h>
 #include <stdio.h>
 
-Result swkbd_show(void *out, const void *arg, int (*input)(const char *, const char *, const char *, const char *, int, char *, int));
-static const char *front_reply; static char front_init[256]; static int front_calls;
-int front_text_input(const char *t, const char *s, const char *g, const char *i, int m, char *o, int c) {
+Result swkbd_show(void *out, const void *arg, int (*input)(const char *, const char *, const char *, const char *, int, int, char *, int));
+static const char *front_reply; static char front_init[256]; static int front_calls, front_min, held, held_wrong;
+void dm_input_hold(int on) { held += on ? 1 : -1; }   // hle_hid.c: the input box keeps the game from the controllers (t_hid tests what the game reads)
+void *front_metal_layer(void) { return &held; }
+int front_text_input(const char *t, const char *s, const char *g, const char *i, int min, int m, char *o, int c) {
     (void)t; (void)s; (void)g; (void)m;
-    ++front_calls; snprintf(front_init, sizeof front_init, "%s", i ? i : "");
+    ++front_calls; held_wrong += held != 1; front_min = min; snprintf(front_init, sizeof front_init, "%s", i ? i : "");
     if (!front_reply) return -1;
     snprintf(o, (size_t)c, "%s", front_reply);
     return 1;
@@ -45,11 +47,17 @@ int dm_sdk_major(void) { return sdk_major; }
 size_t dm_sdk_swkbd_workbuf_offset(void) { return sdk_workbuf_offset; }
 
 // Input stub: record the arguments received and return as configured
-static const char *g_reply; static int g_ret, g_called; static char g_title[256], g_init[256]; static int g_max;
-static int stub(const char *t, const char *s, const char *g, const char *i, int m, char *o, int c) {
-    (void)s; (void)g; g_called++; snprintf(g_title, sizeof g_title, "%s", t); snprintf(g_init, sizeof g_init, "%s", i); g_max = m;
+static const char *g_reply; static int g_ret, g_called; static char g_title[256], g_sub[256], g_guide[256], g_init[256]; static int g_min, g_max;
+static int stub(const char *t, const char *s, const char *g, const char *i, int min, int m, char *o, int c) {
+    g_called++; snprintf(g_title, sizeof g_title, "%s", t); snprintf(g_sub, sizeof g_sub, "%s", s); snprintf(g_guide, sizeof g_guide, "%s", g); snprintf(g_init, sizeof g_init, "%s", i); g_min = min; g_max = m;
     if (g_ret > 0) snprintf(o, c, "%s", g_reply);
     return g_ret;
+}
+
+static const char *esc(const char *s) {   // bytes past ASCII as \xNN, for a failed check's message
+    static char o[1100]; char *p = o; *p = 0;
+    for (; *s; s++) p += (uint8_t)*s < 0x80 ? snprintf(p, 5, "%c", *s) : snprintf(p, 5, "\\x%02X", (uint8_t)*s);
+    return o;
 }
 
 static uint8_t arg[0x580], work[0x1000], sbuf[0x7d4];   // ShowKeyboardArg through SDK 18 (+0x518) and a hypothetical future offset (+0x560)
@@ -87,7 +95,26 @@ int main(void) {
     CHECK(str.n == sizeof sbuf, "String byte count %llu changed, the SDK leaves the capacity", (unsigned long long)str.n);
     CHECK(!strcmp(g_title, "\xE8\xB5\xB7\xE5\x90\x8D"), "title decoded as '%s', expected U+8D77 U+540D", g_title);
     CHECK(!strcmp(g_init, "Hero"), "initial text decoded as '%s', expected Hero", g_init);
-    CHECK(g_max == 16, "limit %d expected 16", g_max);
+    CHECK(g_min == 0 && g_max == 16, "limits min=%d max=%d expected 0, 16", g_min, g_max);
+
+    printf("1b ShowKeyboardArg minimum length is forwarded to the front end (negative clamps to 0)\n");
+    mkarg(1, 16, hero, 4); int32_t minlen = 3; memcpy(arg + 0x3b0, &minlen, 4); g_ret = 1; g_reply = "Hero";
+    r = swkbd_show(&str, arg, stub);
+    CHECK(r == 0 && g_min == 3, "minlen 3 forwarded as %d", g_min);
+    mkarg(1, 16, hero, 4); minlen = -2; memcpy(arg + 0x3b0, &minlen, 4); g_ret = 1; g_reply = "Hero";
+    r = swkbd_show(&str, arg, stub);
+    CHECK(r == 0 && g_min == 0, "negative minlen forwarded as %d, expected 0", g_min);
+
+    printf("1c a text cut inside a surrogate pair reaches the front end as valid UTF-8 (U+FFFD for the half)\n");
+    static const uint16_t cut_init[] = {'A', 'b', 0xD83D}, cut_sub[] = {0xDE00, 'x', 0}, cut_guide[] = {'a', 0xD83D, 'b', 0xD83D, 0xDE00, 0xD83D, 0xD83D, 0xDE00, 0};
+    mkarg(1, 16, cut_init, 3); g_ret = 1; g_reply = "Hero";
+    for (int i = 0; i < 65; i++) { uint16_t u = i < 64 ? 'n' : 0xD83D; memcpy(arg + 0x24 + i * 2, &u, 2); }   // the title fills its field, whose last unit starts a pair
+    memcpy(arg + 0xa6, cut_sub, sizeof cut_sub); memcpy(arg + 0x1a8, cut_guide, sizeof cut_guide);
+    r = swkbd_show(&str, arg, stub);
+    CHECK(r == 0 && strspn(g_title, "n") == 64 && !strcmp(g_title + 64, "\xEF\xBF\xBD"), "a title cut at its field's end decoded as '%s'", esc(g_title));
+    CHECK(!strcmp(g_sub, "\xEF\xBF\xBDx"), "a subtitle that starts with a second half decoded as '%s'", esc(g_sub));
+    CHECK(!strcmp(g_guide, "a\xEF\xBF\xBD" "b\xF0\x9F\x98\x80\xEF\xBF\xBD\xF0\x9F\x98\x80"), "a guide text with lone halves between whole pairs decoded as '%s'", esc(g_guide));
+    CHECK(!strcmp(g_init, "Ab\xEF\xBF\xBD"), "an initial text cut after a first half decoded as '%s'", esc(g_init));
 
     printf("2 cancel → 0x29F, buffer untouched\n");
     mkarg(1, 16, hero, 4); g_ret = 0;
@@ -163,10 +190,10 @@ int main(void) {
     CHECK(!strcmp(g_init, "Hero"), "SDK 19 initial text decoded as '%s', expected Hero", g_init);
     CHECK(r == 0 && bytes_eq(w10, sizeof w10), "SDK 19 UTF-8 write-back bytes differ");
 
-    printf("11 unknown SDK (0) and unverified boundaries (2, 17) fail closed without reading past an older struct\n");
+    printf("11 unknown SDK (-1) and unverified boundaries (0, 2, 17) fail closed without reading past an older struct\n");
     uint8_t *small_arg = calloc(1, 0x3e0);   // exact minimal size up to SDK 1's workBuf: ASan catches any read at +0x3e0/+0x400/+0x4d0/+0x518
     if (!small_arg) return 1;
-    int unk_sdks[] = {0, 2, 17};
+    int unk_sdks[] = {-1, 0, 2, 17};
     for (size_t i = 0; i < sizeof unk_sdks / sizeof *unk_sdks; i++) {
         sdk_major = unk_sdks[i];
         mkarg(1, 10, hero, 4);
@@ -180,7 +207,7 @@ int main(void) {
     free(small_arg);
 
     printf("12 SDK-decoded offset takes precedence even when SDK version is unknown or layout grows\n");
-    sdk_major = 0;
+    sdk_major = -1;
     sdk_workbuf_offset = 0x560;
     mkarg(1, 10, hero, 4);
     memcpy(arg + 0x560, arg + 0x4d0, sizeof(uint8_t *));
@@ -266,11 +293,12 @@ int main(void) {
     set_text(&keyboard, hi);
     appear(&keyboard, NULL);
     CHECK(calc(&keyboard) == 3 && inline_changes == 1 && inline_changed_seen[0].length == 2, "shown Calc must echo SetInputText before front_text_input");
-    CHECK(calc(&keyboard) == 1 && front_calls == 1 && !strcmp(front_init, "Hi"), "front_text_input must receive SetInputText as its initial text");
+    CHECK(calc(&keyboard) == 1 && front_calls == 1 && front_min == 0 && !strcmp(front_init, "Hi"), "front_text_input must receive SetInputText as its initial text with min 0");
     front_calls = 0; front_init[0] = 0; inline_changes = 0;
     appear(&keyboard, NULL);
     calc(&keyboard);
     CHECK(calc(&keyboard) == 1 && front_calls == 1 && front_init[0] == 0, "front_text_input must start empty on the next Appear without SetInputText");
+    CHECK(!held_wrong && !held, "the input box must hold the game's input while it is up, and only then");
     front_reply = NULL;
     finalize(&keyboard);
 

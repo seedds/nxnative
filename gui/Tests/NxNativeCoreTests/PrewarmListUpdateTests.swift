@@ -128,4 +128,36 @@ final class PrewarmListUpdateTests: XCTestCase {
         XCTAssertEqual(PrewarmListUpdate.installedSummary(for: game, envOverrides: overrides),
                        "Downloaded list active (\(30452.formatted()) pipelines).")
     }
+
+    func testManifestURLAnchorsRelativeSaveToApplicationSupport() throws {
+        let domain = "org.nxnative.test.prewarm.rel.\(UUID().uuidString)"
+        let game = try makeApp(name: "RelSave.app", bundleID: domain, commands: ["update-prewarm"])
+        let sup = game.applicationSupportURL.standardizedFileURL
+
+        // Default (no override) resolves to Application Support/pso_manifest.tsv.gz
+        XCTAssertEqual(
+            PrewarmListUpdate.manifestURL(for: game, envOverrides: [:], environment: [:]),
+            sup.appendingPathComponent("pso_manifest.tsv.gz")
+        )
+        // Relative DM_SAVE in envOverrides anchors to game.applicationSupportURL (not current working directory)
+        XCTAssertEqual(
+            PrewarmListUpdate.manifestURL(for: game, envOverrides: ["DM_SAVE": "slot"], environment: [:]),
+            sup.appendingPathComponent("pso_manifest.tsv.gz")
+        )
+        XCTAssertEqual(
+            PrewarmListUpdate.manifestURL(for: game, envOverrides: ["DM_SAVE": "nested/slot"], environment: [:]),
+            sup.appendingPathComponent("nested/pso_manifest.tsv.gz")
+        )
+        // Launch environment DM_SAVE takes precedence over envOverrides
+        XCTAssertEqual(
+            PrewarmListUpdate.manifestURL(for: game, envOverrides: ["DM_SAVE": "other/slot"], environment: ["DM_SAVE": "nested/slot"]),
+            sup.appendingPathComponent("nested/pso_manifest.tsv.gz")
+        )
+        // Absolute DM_SAVE resolves beside that absolute path
+        let absSave = root.appendingPathComponent("custom/save")
+        XCTAssertEqual(
+            PrewarmListUpdate.manifestURL(for: game, envOverrides: ["DM_SAVE": absSave.path], environment: [:]),
+            root.appendingPathComponent("custom/pso_manifest.tsv.gz").standardizedFileURL
+        )
+    }
 }

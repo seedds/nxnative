@@ -11,7 +11,7 @@
 //     then the right stick for a touch in the right third.
 //   Everything hugs the edges and corners to leave the picture room; controls sit over the picture, one CAShapeLayer each: a press only swaps the fill, a stick only moves its knob, nothing redraws the whole screen.
 //   Touches no control takes (outside the right third while the right stick is on) go to the game's touch screen when DmLayout assigns a local game viewport (pushGame; Super Mario Galaxy's pointer in handheld mode).
-//   The virtual gamepad (all but the menu button) hides while a physical controller or keyboard is connected and comes back when neither remains; unclaimed touches go to the game only when a local game viewport exists. Physical controllers keep every button (D-pad and right stick included) and map by position: bottom = B, right = A, left = Y, top = X (same positions as on a Switch controller); a Nintendo pad maps by its labels (pad_apple.h).
+//   The virtual gamepad (all but the menu button) hides while a physical controller is connected, and after a mapped physical keyboard key press until a direct screen touch or keyboard disconnect; unclaimed touches go to the game only when a local game viewport exists. Physical controllers keep every button (D-pad and right stick included) and map by position: bottom = B, right = A, left = Y, top = X (same positions as on a Switch controller); a Nintendo pad maps by its labels (pad_apple.h).
 //   Physical keyboards (GCKeyboard) use the Mac key map (front_mac.m): WASD left stick, arrow keys D-pad (with Shift held: right stick), J=A K=B U=X I=Y, F/G stick presses, Q/E/Z/C = L/R/ZL/ZR, Return=+ Tab=−, [ / ] = SL/SR on a single Joy-Con, Space=shake.
 //   Each physical controller is a player of its own (local co-op), as on the Mac: the first one connected is player 1, together with the touch gamepad and physical keyboard, the next player 2, and so on up to 8; see "Physical controllers" below.
 //   Shaking the phone shakes the controller (DM_BTN_SHAKE: its six-axis sensor, hle_hid.c), whichever controls are in use; see "Shaking the phone" below.
@@ -24,7 +24,7 @@
 #include "dm_input.h"
 #include "stick_deadzone.h"
 #include "front.h"
-#include "game_profile.h"
+#include <game_profile.h>
 #include "haptics_apple.h"
 #include "motion_apple.h"
 #include "motion_fusion.h"
@@ -38,7 +38,7 @@
 #import "DmGameMenu.h"
 
 enum { B_A = 0, B_B, B_X, B_Y, B_LS, B_RS, B_L, B_R, B_ZL, B_ZR, B_PLUS, B_MINUS, B_LEFT, B_UP, B_RIGHT, B_DOWN, B_N };
-enum { C_NONE = 0, C_STICK, C_DPAD, C_FACE, C_BTN, C_GAME };   // which control a touch holds; C_GAME: none, the touch goes to the game's touch screen (finger slot << 8)
+enum { C_NONE = 0, C_STICK, C_DPAD, C_FACE, C_BTN, C_GAME, C_OUTSIDE };   // which control a touch holds; C_GAME: none, the touch goes to the game's touch screen (finger slot << 8); C_OUTSIDE: none, it landed beside the picture and goes to the game once it slides in
 
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_touch_btn, g_shake_btn, g_kbd_btn;
@@ -86,7 +86,7 @@ static int *kbd_rstick_axis(GCKeyCode code) {
     if (code == GCKeyCodeDownArrow) return &g_kbd_rd;
     return NULL;
 }
-static void kbd_key(GCKeyCode code, BOOL pressed, BOOL shift) {
+static BOOL kbd_key(GCKeyCode code, BOOL pressed, BOOL shift) {
     int down = pressed ? 1 : 0;
     uint64_t button = kbd_button(code);
     int *rs = kbd_rstick_axis(code);
@@ -104,10 +104,11 @@ static void kbd_key(GCKeyCode code, BOOL pressed, BOOL shift) {
         g_kbd_btn = down ? (g_kbd_btn | button) : (g_kbd_btn & ~button);
     } else {
         pthread_mutex_unlock(&g_mu);
-        return;
+        return NO;
     }
     pthread_mutex_unlock(&g_mu);
     publish();
+    return YES;
 }
 static BOOL kbd_clear_locked(void) {
     BOOL had = g_kbd_btn || g_kbd_w || g_kbd_a || g_kbd_s || g_kbd_d || g_kbd_rl || g_kbd_ru || g_kbd_rr || g_kbd_rd;
@@ -263,9 +264,10 @@ static int cp_handle_key(GCKeyCode code, BOOL pressed);   // Controller applet p
     unsigned _hapticSticks;
     BOOL _stickShown;                              // the left stick was held at the last refresh
     BOOL _tap;                                     // Tap mode (no controls, every touch to the game)
-    CALayer *_controls;                            // holds every control layer: hidden while a physical controller or keyboard is connected (the view itself stays, for game touches)
-    BOOL _padOff;                                  // a physical controller or keyboard is connected: every touch goes to the game
+    CALayer *_controls;                            // holds every control layer: hidden while a physical controller is connected or after a mapped keyboard key press until a direct screen touch (the view itself stays, for game touches)
+    BOOL _padOff;                                  // virtual controls are hidden (physical controller connected, or hidden by keyboard use): touches go to the game unless a direct touch restores keyboard-hidden controls
     BOOL _padConnected;                            // a physical controller is connected (GameController or Switch 2 Bluetooth)
+    BOOL _kbHidden;                                // a mapped physical keyboard key hid the virtual controls until the next direct screen touch or keyboard disconnect
     GCKeyboard *_keyboard;                         // coalesced physical keyboard (GameController)
     NSHashTable<id> *_textEditing;                 // active UITextField / UITextView editors; weak so a deallocated field never sticks editing on
     DmLayout _layout;
@@ -775,7 +777,7 @@ static CGFloat rectDist(CGPoint p, CGRect r) {
     dm_touch_set(t, n);
 }
 - (BOOL)gameBegin:(UITouch *)t {
-    if (!dm_game_touch_begins(_layout, [t locationInView:self])) return NO;
+    if (!dm_game_touch_begins(_layout, [t locationInView:self])) { [_owner setObject:@(C_OUTSIDE) forKey:t]; return NO; }
     for (int i = 0; i < 16; i++) if (!_game[i]) { _game[i] = t; [_owner setObject:@(C_GAME | (uint64_t)i << 8) forKey:t]; return YES; }
     return NO;
 }
@@ -799,9 +801,22 @@ int front_web_touch(void);
     }
     return v == self && front_web_touch() && ![self controlAt:p] ? nil : v;
 }
+static BOOL isDirectScreenTouch(UITouch *t) {
+    if (![t respondsToSelector:@selector(type)]) return YES;
+    return t.type != UITouchTypeIndirect && t.type != UITouchTypeIndirectPointer;
+}
 - (void)touchesBegan:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
     BOOL game = NO;
     if (_menuMode == DmMenuModeFade) [self showMenu];
+    if (_kbHidden && !_padConnected) {
+        for (UITouch *t in ts) {
+            if (isDirectScreenTouch(t)) {
+                _kbHidden = NO;
+                [self updateControlsVisibility];
+                break;
+            }
+        }
+    }
     for (UITouch *t in ts) {
         if (_padOff) { game |= [self gameBegin:t]; continue; }
         CGPoint p = [t locationInView:self];
@@ -832,12 +847,14 @@ int front_web_touch(void);
             if ((v >> 8) == 1) { CGFloat d = dist(p, _rCentre), R = [self stickR:1];   // the right stick's centre follows a finger past its radius, so turning back responds at once
                 if (d > R) _rCentre = CGPointMake(p.x - (p.x - _rCentre.x) * R / d, p.y - (p.y - _rCentre.y) * R / d); } }
         else if (c == C_GAME) game = YES;
+        else if (c == C_OUTSIDE && dm_game_touch_enters(_layout, p)) game |= [self gameBegin:t];   // from beside the picture onto it: a press at the edge, as a finger sliding from a console's bezel onto its screen
     }
     if (game) [self pushGame];
     [self recompute];
 }
 - (void)endTouches:(NSSet<UITouch *> *)ts tapped:(BOOL)ended {
     BOOL game = NO;
+    if (ended) for (UITouch *t in ts) if (([_owner objectForKey:t].unsignedLongLongValue & 0xff) == C_GAME) { [self pushGame]; break; }   // where the finger left the glass can be past its last move: the game reads the lift there
     for (UITouch *t in ts) {
         uint64_t v = [_owner objectForKey:t].unsignedLongLongValue;
         if ((v & 0xff) == C_GAME && (v >> 8) < 16) { _game[v >> 8] = nil; game = YES; }
@@ -935,11 +952,11 @@ static void placeLabel(CATextLayer *t, CGPoint c, CGFloat fs) {
 }
 
 - (void)updateControlsVisibility {
-    BOOL hidden = _padConnected || _keyboard != nil;
+    BOOL hidden = _padConnected || _kbHidden;
     if (_padOff == hidden) return;
     _padOff = hidden;
     _controls.hidden = hidden;
-    [self reset];
+    if (hidden && !_tap) [self reset];
     [self setNeedsLayout];   // recheck the movable gear against visible/hidden controls
 }
 - (BOOL)keyboardAllowed {
@@ -958,7 +975,10 @@ static void placeLabel(CATextLayer *t, CGPoint c, CGFloat fs) {
     BOOL cmd = [keyboard buttonForKeyCode:GCKeyCodeLeftGUI].isPressed || [keyboard buttonForKeyCode:GCKeyCodeRightGUI].isPressed;
     if (pressed && (cmd || keyCode == GCKeyCodeLeftGUI || keyCode == GCKeyCodeRightGUI)) return;
     BOOL shift = [keyboard buttonForKeyCode:GCKeyCodeLeftShift].isPressed || [keyboard buttonForKeyCode:GCKeyCodeRightShift].isPressed;
-    kbd_key(keyCode, pressed, shift);
+    if (kbd_key(keyCode, pressed, shift) && pressed && !_padConnected && !_kbHidden) {
+        _kbHidden = YES;
+        [self updateControlsVisibility];
+    }
 }
 - (void)keyboardChanged:(NSNotification *)note {
     if (!NSThread.isMainThread) {
@@ -973,6 +993,7 @@ static void placeLabel(CATextLayer *t, CGPoint c, CGFloat fs) {
     if (gone && was && gone != was && now == was) return;   // stale disconnect for an earlier keyboard
     if (was && was != now && g_kbd_owner == self) was.keyboardInput.keyChangedHandler = nil;
     _keyboard = now;
+    if (now != was) _kbHidden = NO;
     kbd_reset();
     if (now != was) {
         if (now) LOG("front end: physical keyboard connected (%s)", now.vendorName.UTF8String ?: "keyboard");
@@ -1014,7 +1035,7 @@ static void placeLabel(CATextLayer *t, CGPoint c, CGFloat fs) {
 // gyro; the phone's gyro is player 1's. With DM_PAD_MERGE=1 every controller is player 1, as before (the last one moved wins). With DM_PAD_PRESS_TO_JOIN=1 a controller is
 // no player until one of its buttons is pressed, then it is the lowest player free (pad_slot_take_lowest), as on the Mac: the players choose their order
 static pad_slots g_slots;
-static pad_map g_padmap;   // DM_PAD_MAP (input_map.h): standard button remaps and Switch 2 GL / GR back buttons
+static pad_map g_padmap;   // DM_PAD_MAP (input_map.h): standard button remaps, Switch 2 and GameController extras
 static GCController *g_held[DM_PLAYERS];   // the controller of each slot, kept alive while it holds it (the slot table keys on its pointer)
 static int g_merge, g_press_to_join;
 static const char *pad_name(GCController *c);
@@ -1026,7 +1047,7 @@ static void s2pad_read(s2_pad *d);
 static int g_merge_s2_rumble;   // DM_PAD_MERGE: player 1's rumble goes to the Switch 2 pads (merge_rumble_to_s2)
 static void merge_rumble_to_s2(int on);
 static void pad_report(GCController *c, uint64_t m, float lx, float ly, float rx, float ry) {
-    m = pad_map_apply(&g_padmap, m);
+    m = pad_map_apply(&g_padmap, m) | dm_pad_extra_buttons(c.extendedGamepad, &g_padmap);
     int p = g_merge ? 0 : pad_slot_of(&g_slots, (__bridge const void *)c); if (p < 0 && !g_press_to_join) return;
     if (p < 0) {   // DM_PAD_PRESS_TO_JOIN=1: it joins at its first button, a press the game also gets
         char nb[16];
@@ -1223,7 +1244,11 @@ static void pads_reread(void) {
         if (!usable || g_merge) LOG("controller %s: %s%s", gone ? "disconnected" : "connected", pad_name(c), usable ? "" : " (no supported gamepad profile: not used)");
     }
     BOOL any = g_merge ? pads_merged(gone) : pads_slotted(gone);
-    dispatch_async(dispatch_get_main_queue(), ^{ self->_padConnected = any; [self updateControlsVisibility]; });   // the touch gamepad hides while any controller or keyboard is in use; recheck the gear when controls return
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self->_padConnected && !any) self->_kbHidden = NO;
+        self->_padConnected = any;
+        [self updateControlsVisibility];
+    });   // the touch gamepad hides while any controller is connected or after a mapped keyboard key press; recheck the gear when controls return
 }
 @end
 

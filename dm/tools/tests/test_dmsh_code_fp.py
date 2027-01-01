@@ -77,22 +77,25 @@ class Coverage(unittest.TestCase):
     def setUp(self):
         tree = ast.parse((TOOLS / 'dmsh_build.py').read_text())
         names = {a.asname or a.name: a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
-        self.imported = {m for m in names.values() if m.startswith('dmsh_')}
         self.code_fp = next(n for n in ast.walk(tree) if isinstance(n, ast.Assign) and getattr(n.targets[0], 'id', '') == 'CODE_FP')
         whole = next(n for n in ast.walk(self.code_fp) if isinstance(n, ast.comprehension)).iter   # the modules it hashes whole
         self.keyed = {names[n.id] for n in ast.walk(whole) if isinstance(n, ast.Name) and names.get(n.id, '').startswith('dmsh_')}
+
+        self.imported = set()
+        # Code embedded by a helper matters too (dmsh_entry.fs_uint imports alpha and logic).
+        for module in self.keyed | {'dmsh_build'}:
+            source = tree if module == 'dmsh_build' else ast.parse((TOOLS / (module + '.py')).read_text())
+            for node in ast.walk(source):
+                if isinstance(node, ast.Import): self.imported.update(a.name for a in node.names if a.name.startswith('dmsh_'))
+                if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith('dmsh_'): self.imported.add(node.module)
 
     def test_in_the_chain_version(self):
         chain = {Path(f).name for f in dmsh_chain.FILES}
         self.assertEqual({m for m in self.imported if m + '.py' not in chain} - NO_OUTPUT, set())
 
     def test_in_the_shader_key(self):
-        # made again from the restored MSL on every build, a hit too: dmsh_fetch (but for screen_varyings), dmsh_vin, dmsh_pull, dmsh_mesh (and dmsh_side's dmsh_alpha, dmsh_logic, which
-        # only its unit calls). dmsh_side is keyed: fs_uint writes main0's shared body. dmsh_facts: its row is in the key
-        self.assertEqual(self.imported - self.keyed - NO_OUTPUT - {'dmsh_fetch', 'dmsh_vin', 'dmsh_pull', 'dmsh_mesh', 'dmsh_facts'}, set())
-
-    def test_screen_varyings_in_the_shader_key(self):   # raster_facts takes it when a shader misses the cache, and a hit restores what it gave from the reflection
-        self.assertIn('screen_varyings', {n.attr for n in ast.walk(self.code_fp) if isinstance(n, ast.Attribute)})
+        # vin, pull and mesh run again on hits. Facts enter as data. Source-only builds (wrap) bypass the cache.
+        self.assertEqual(self.imported - self.keyed - NO_OUTPUT - {'dmsh_vin', 'dmsh_pull', 'dmsh_mesh', 'dmsh_facts', 'dmsh_wrap'}, set())
 
 
 if __name__ == '__main__':

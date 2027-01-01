@@ -40,12 +40,12 @@ static int census_run(const char *why, unsigned long long *named, unsigned long 
     if (fclose(tmp)) n = -1;
     return n;
 }
-static int is_ghost(uint64_t k) { __block int r = 0; pthread_mutex_lock(&g_smu); own_each_locked(^(uint64_t s, id o, int g) { (void)o; if (s == k && g) r = 1; }); pthread_mutex_unlock(&g_smu); return r; }
-static int resident(id o) { pthread_mutex_lock(&g_res_mu); int r = [g_res_objects containsObject:o]; pthread_mutex_unlock(&g_res_mu); return r; }
+static int is_ghost(uint64_t k) { __block int r = 0; os_unfair_lock_lock(&g_smu); own_each_locked(^(uint64_t s, id o, int g) { (void)o; if (s == k && g) r = 1; }); os_unfair_lock_unlock(&g_smu); return r; }
+static int resident(id o) { os_unfair_lock_lock(&g_res_mu); int r = [g_res_objects containsObject:o]; os_unfair_lock_unlock(&g_res_mu); return r; }
 static unsigned waiting(void) { os_unfair_lock_lock(&g_rh_lk); unsigned n = g_rh_n; os_unfair_lock_unlock(&g_rh_lk); return n; }
-static void settle(void) {   // the released textures' fences pass and the deferred releases run (as in t_image_alias)
+static void settle(void) {   // The residency queue holds each retired texture until its removal is committed. Only then can its heap return to the list.
     mtl_sub_commit(); mtl_drain(); mtl_sub_begin(); mtl_sub_commit(); mtl_drain();
-    dispatch_sync(g_feedback_q, ^{}); defer_drain(); mtl_sub_begin();
+    dispatch_sync(g_feedback_q, ^{}); defer_drain_wait(); res_commit(); mtl_sub_begin();
 }
 static void fill(id<MTLTexture> t, uint8_t v) {
     NSUInteger row = t.width * 8, bytes = row * t.height;
@@ -66,6 +66,11 @@ int main(void) { @autoreleasepool {
     mtl_init(); void *mem = NULL; posix_memalign(&mem, 16384, 64 << 20); memset(mem, 0, 64 << 20);
     CHECK(rh_cap_bytes(5ull << 30) == RH_CAP_SMALL && rh_cap_bytes(6ull << 30) == RH_CAP && rh_cap_bytes(0) == RH_CAP,
           "recycled heap cap uses 64 MiB under 6 GiB working set and 256 MiB otherwise");
+    CHECK(rh_new_heap_size(8u << 20, 1, 5ull << 30) == (8u << 20) &&
+          rh_new_heap_size(8u << 20, 1, 6ull << 30) == (9u << 20) &&
+          rh_new_heap_size(64u << 20, 1, 6ull << 30) == (68u << 20) &&
+          rh_new_heap_size(8u << 20, 0, 6ull << 30) == (8u << 20),
+          "new recycled heap size skips slack under 6 GiB working set and caps slack at RH_SLACK otherwise");
     pool_t pool = {.magic = MAGIC('P','O','O','L'), .flags = NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_GPU_CACHED | NVN_MEMORY_POOL_FLAGS_COMPRESSIBLE, .mem = mem, .size = 64 << 20};
     mtl_sub_begin();
     {   // the census with no texture of its own in the residency set: its formats line says so (it printed the unwritten buffer)
@@ -88,7 +93,7 @@ int main(void) { @autoreleasepool {
         CHECK(resident(ta.heap) && resident(ta), "both the placed texture and its heap are resident");
         CHECK(g_rh_made == 1 && g_rh_reused == 0, "a new heap is counted as made");
         MTLSizeAndAlign need = [g_dev heapTextureSizeAndAlignWithDescriptor:tex_desc(&a, 0)];
-        CHECK(ta.heap.size >= need.size + need.size / 8, "the heap is made an eighth larger than its first target");
+        CHECK(ta.heap.size >= rh_new_heap_size(need.size, 1, g_dev.recommendedMaxWorkingSetSize), "the heap meets the working-set-appropriate size");
         fill(ta, 0x5a);
         first_heap = ta.heap; first_tex = ta;
         ta = nil; mtl_tex_release(&a); mtl_alias_drop_pool(&pool);   // the pool goes: the sharing table lets its texture go (deferred)
@@ -138,6 +143,7 @@ int main(void) { @autoreleasepool {
         mem_pressure_event(1); mtl_sub_begin();
         CHECK(TARGET_OS_IPHONE || waiting() == w0, "a warn leaves the Mac's waiting heaps alone");
         mtl_sub_commit(); mtl_drain(); mem_pressure_event(2); mtl_sub_begin();
+        mp_census_drain();   // The asynchronous census retains textures while it reads them.
         slot_blocks = 0; for (int i = 0; i < 3; i++) slot_blocks += g_up_slot_blk[i] != nil;
         CHECK(waiting() == 0 && g_rh_trimmed == t0 + w0 && g_rh_bytes == 0, "a critical frees every waiting heap at the next submission's start");
         CHECK(!gh || !resident(gh), "the fresh heap leaves the residency set too");

@@ -1,0 +1,37 @@
+# Pokémon Scarlet – Nintendo Switch 2 Edition (4.0.0, SDK 19.3.9 Ounce, NVN2)
+
+# ---- Identity ----
+title_id	0400A3D008C5C000
+program_id	0400A3D008C5C000
+
+# ---- App ----
+name	Pokémon Scarlet – Nintendo Switch 2 Edition
+ipa	PokemonScarletSwitch2Edition.ipa
+app_category	public.app-category.games
+# The 3D layout exposes the right stick for the camera and the D-pad.
+pad_layout	full
+
+# ---- Versions ----
+# The NUP holds 4.0.0 (v786432) in its base package with licence-only add-on 0100A3D008C5D001 at index 1.
+build	v0	4.0.0	main=e91d29b57c7d7cb6407ff46bdf44957f	sdk=dac74593b6e47b63a30113fdb936cea9
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# The host supplies the imports main would otherwise take from subsdk0, subsdk1 and subsdk2 (NintendoSDK_movie).
+modules	main sdk
+romfs_marker	arc/data.trpfs
+zip_store	.bk2:.bnk:.pck:.trpfd:.trpfs:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource. The Mac reserves the 128 GiB Switch 2 alias region at runtime.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x1000000
+
+# ---- Graphics ----
+depth_mode	zero
+shader_groups	/audio/=audio /arc/=arc /demo/=demo /system/=system /event/=event
+shader_note	Pokémon Scarlet – Nintendo Switch 2 Edition shaders

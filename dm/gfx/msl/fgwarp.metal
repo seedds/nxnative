@@ -83,15 +83,16 @@ kernel void fgw_search(texture2d<float> cur [[texture(0)]], texture2d<float> pre
         float c = fgw_sad(cur, prev, q, int2(round(v)), r, lim) + p.zbias * length(v);
         if (c < bc) { bc = c; base = v; }
     }
-    int2 b0 = int2(round(base)), best = b0; float bestc = 1e30f;
+    int2 b0 = int2(round(base)), best = b0; float bestc = 1e30f, best_sad = 0.0f;
     for (int y = -p.R; y <= p.R; y++) for (int x = -p.R; x <= p.R; x++) {
         int2 d = b0 + int2(x, y);
-        float c = fgw_sad(cur, prev, q, d, r, lim) + p.lambda * length(float2(x, y)) + p.zbias * length(float2(d));
-        if (c < bestc) { bestc = c; best = d; }
+        float sad = fgw_sad(cur, prev, q, d, r, lim);
+        float c = sad + p.lambda * length(float2(x, y)) + p.zbias * length(float2(d));
+        if (c < bestc) { bestc = c; best = d; best_sad = sad; }
     }
     float2 v = float2(best);
     if (p.sub) {
-        float c0 = fgw_sad(cur, prev, q, best, r, lim);
+        float c0 = best_sad;
         float cl_s = fgw_sad(cur, prev, q, best + int2(-1, 0), r, lim), cr_s = fgw_sad(cur, prev, q, best + int2(1, 0), r, lim);
         float cu_s = fgw_sad(cur, prev, q, best + int2(0, -1), r, lim), cd_s = fgw_sad(cur, prev, q, best + int2(0, 1), r, lim);
         float dx = cl_s - 2.0f * c0 + cr_s, dy = cu_s - 2.0f * c0 + cd_s;
@@ -123,17 +124,38 @@ kernel void fgw_conf(texture2d<float> cur [[texture(0)]], texture2d<float> prev 
     if (g.x > uint(lim.x) || g.y > uint(lim.y)) return;
     float2 vf = mv.read(g).xy;
     int2 d = int2(round(vf));
-    atomic_fetch_add_explicit((device atomic_int *)&p.gx, int(clamp(vf.x, -512.0f, 512.0f) * 16.0f), memory_order_relaxed);
-    atomic_fetch_add_explicit((device atomic_int *)&p.gy, int(clamp(vf.y, -512.0f, 512.0f) * 16.0f), memory_order_relaxed);
-    float r = fgw_sad(cur, prev, int2(g), d, 2, lim) / 25.0f;
-    float m = 0, a = 0;
-    for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) m += fgw_px(cur, int2(g) + int2(x, y), lim);
+    // Reduce mean camera motion across active SIMD lanes before adding to p.gx/p.gy (safe for non-uniform edge threadgroups).
+    int sgx = simd_sum(int(clamp(vf.x, -512.0f, 512.0f) * 16.0f));
+    int sgy = simd_sum(int(clamp(vf.y, -512.0f, 512.0f) * 16.0f));
+    if (simd_is_first()) {
+        if (sgx) atomic_fetch_add_explicit((device atomic_int *)&p.gx, sgx, memory_order_relaxed);
+        if (sgy) atomic_fetch_add_explicit((device atomic_int *)&p.gy, sgy, memory_order_relaxed);
+    }
+    float cp[25];
+    float m = 0.0f;
+    int k = 0;
+    for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) {
+        float v = fgw_px(cur, int2(g) + int2(x, y), lim);
+        cp[k++] = v;
+        m += v;
+    }
     m /= 25.0f;
-    for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) a += fabs(fgw_px(cur, int2(g) + int2(x, y), lim) - m);
+    float a = 0.0f, r_sum = 0.0f;
+    k = 0;
+    for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) {
+        float v = cp[k++];
+        a += fabs(v - m);
+        r_sum += fabs(v - fgw_px(prev, int2(g) + d + int2(x, y), lim));
+    }
+    float r = r_sum / 25.0f;
     a /= 25.0f;
     float rel = r / (a + 0.004f + 0.02f * m), u = smoothstep(p.lambda, p.zbias, rel);
     if (p.sub > 0 && length(vf) >= 1.0f && a > 0.01f) {
-        float r0 = fgw_sad(cur, prev, int2(g), int2(0), 2, lim) / 25.0f;
+        float r0_sum = 0.0f;
+        k = 0;
+        for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++)
+            r0_sum += fabs(cp[k++] - fgw_px(prev, int2(g) + int2(x, y), lim));
+        float r0 = r0_sum / 25.0f;
         if (r0 / (a + 0.004f + 0.02f * m) < float(p.sub) * 0.01f && r0 < 0.5f * r) u = 2.0f;
     }
     dst.write(float4(u), g);

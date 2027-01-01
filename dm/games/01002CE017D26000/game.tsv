@@ -1,0 +1,38 @@
+# PICROSS S8, Switch base game 1.0.0.
+# Unity 2019.4.35f1 IL2CPP, FMOD, Nintendo SDK 13.3.2, NVN.
+
+# ---- Identity ----
+title_id	01002CE017D26000
+program_id	01002CE017D26000
+
+# ---- App ----
+name	Picross S8
+ipa	PicrossS8.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v0	1.0.0	main=8dc7537c47d3ac4f998a5231204d9c0b	subsdk0=a8cb97803f7f442a3b6cce1c7cd4ee4a	sdk=357efc198e728cb5d55265aff304f03c
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/sharedassets0.assets
+zip_store	.assets:.dat:.metallib
+
+# ---- Memory ----
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# The NPDM declares 16 MiB of system resource.
+sys_resource	0x1000000
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	Picross S8 shaders
+
+# ---- Graphics ----
+# Use the same near plane (0) for pipeline prebuilds that the game sets at boot.
+depth_mode	zero

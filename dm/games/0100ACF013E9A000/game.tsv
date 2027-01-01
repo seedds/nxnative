@@ -1,0 +1,44 @@
+# Skul: The Hero Slayer 1.9.2 (Switch, update v1114112; Unity 2022.3.25f1 IL2CPP, FMOD, Nintendo SDK 17.5.6, NVN + NintendoSDK_movie).
+# See README.md for the bring-up and Mac verification results.
+
+# ---- Identity ----
+title_id	0100ACF013E9A000
+program_id	0100ACF013E9A000
+
+# ---- App ----
+name	Skul: The Hero Slayer
+ipa	SkulTheHeroSlayer.ipa
+app_category	public.app-category.action-games
+
+# ---- Versions ----
+build	v1114112	1.9.2	main=3bb0fc464a4c2c1170e1f2841165993e	subsdk0=540b08ec046f39a50014ed6cd9117eb9	sdk=38873c89d24e5d11020e8d0aafe51cab
+package	v1114112
+shader_versions	v1114112
+
+# ---- Files ----
+# Load order as on Horizon: main, subsdk*, sdk (subsdk0 = NintendoSDK_movie).
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/aa/Switch/ae41ccb858402d3d23c69c0cee0932e2.bundle
+zip_store	.assets:.bundle:.dat:.json:.png:.resource:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MB of system resource (IsVirtualAddressMemoryEnabled is true):
+# nninitStartup hands application pool - used memory to StandardAllocator::Initialize(nullptr, 3.14 GB)
+# (returning to main+0x7d9600) and never calls SetMemoryHeapSize.
+# Without a cap, the alias region reached +4.25 GB of 4.38 GB during the heap check;
+# capping StandardAllocator to 1 GB keeps the alias high-water mark at +2.76 GB of 4.38 GB through opening gameplay.
+sys_resource	0x1000000
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+stdalloc_cap	0x40000000
+
+# ---- Graphics ----
+# The game calls nvnDeviceSetDepthMode(near = 0) (log: "depth mode near=0"), so vertex shaders use main0_z entries.
+depth_mode	zero
+
+# ---- Shader split ----
+# Unity Shader and ComputeShader objects under Data/ (read by unityfs.py) plus 11 GLSLC outputs in main.
+shader_groups	/Data/=data
+shader_note	Skul: The Hero Slayer shaders

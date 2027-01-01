@@ -1,0 +1,42 @@
+# Moving Out 2 1.3.315 (v327680), Unity 2021.3.16f1 IL2CPP, FMOD, Nintendo SDK 14.3.1, NVN.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	010065D018172000
+program_id	010065D018172000
+
+# ---- App ----
+name	Moving Out 2
+ipa	MovingOut2.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v327680	1.3.315	main=c552b6464e7348a7bb261a708b353137	subsdk0=75c83c09e25f9a4e60bd960815722e86	sdk=2587a39ac2547a780ec0e4b77e22afab
+package	v327680
+shader_versions	v327680
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/aa/Switch/basecampaignlevels_scenes_all.bundle
+zip_store	.assets:.bank:.bundle:.dat:.json:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource (virtual address memory). Unity uses SDK address regions and leaves the conventional heap unset.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# Cap StandardAllocator's address space at 1 GiB so Unity's later regions fit in the 4.375 GiB iOS alias region.
+stdalloc_cap	0x40000000
+sys_resource	0x1000000
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	Moving Out 2 shaders
+# Match the game's nvnDeviceSetDepthMode(near = 0) call during offline pipeline preparation.
+depth_mode	zero
+
+# ---- Frame rate ----
+# The shared Unity matcher locates Application.targetFrameRate and QualitySettings.vSyncCount (2 -> 1 for 60 fps); DM_FPS_TARGET=30 restores 30 fps.
+fps_target	60

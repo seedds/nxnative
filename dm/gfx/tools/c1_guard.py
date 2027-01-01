@@ -21,19 +21,34 @@ import shader_lib   # noqa: E402
 
 
 ACCESS = re.compile(r"\b[a-z]+_c1\)\._m0\[([^\]]+)\]")
-DEFINITION = re.compile(r"\b(u?int|u?short|u?long|bool)\s+(_\d+)\s*=\s*([^;]+);")
+DEFINITION = re.compile(r"\b(u?int|u?short|u?long|u?char|bool)\s+(_\d+)\s*=\s*([^;]+);")
 ASSIGNMENT = re.compile(r"(?<![\w.])(_\d+)\s*(?:<<|>>|[-+*/%&|^])?=(?!=)|(?<![\w.])(_\d+)\s*(?:\+\+|--)|(?:\+\+|--)\s*(_\d+)\b")
 ASSIGNED = re.compile(r"(_(?<![\w.]_)\d+)\s*(?:<<|>>|[-+*/%&|^])?=(?!=)")   # ASSIGNMENT's first form, its literal first (the scan stops only at a `_`): all ASSIGNMENT can match in a text without ++ and --
 TOKEN = re.compile(r"\s*(0[xX][0-9a-fA-F]+[uU]?|\d+\.\d*(?:[eE][-+]?\d+)?f?|\d+[uU]?|[A-Za-z_]\w*(?:\.\w+)*|\.\w+|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%&|^~!?:(),<>\[\]])")
 UNBOUNDED = (None, None)
-CASTS = {"int", "uint", "short", "ushort", "long", "ulong"}
+_UNBOUNDED = (None, None, None)
+TYPE_RANGE = {
+    "bool": (0, 1),
+    "char": (-(1 << 7), (1 << 7) - 1),
+    "uchar": (0, (1 << 8) - 1),
+    "short": (-(1 << 15), (1 << 15) - 1),
+    "ushort": (0, (1 << 16) - 1),
+    "int": (-(1 << 31), (1 << 31) - 1),
+    "uint": (0, (1 << 32) - 1),
+    "long": (-(1 << 63), (1 << 63) - 1),
+    "ulong": (0, (1 << 64) - 1),
+}
+TYPE_BITS = {"int": 32, "uint": 32, "long": 64, "ulong": 64}
+TYPE_RANK = {"int": 0, "uint": 1, "long": 2, "ulong": 3}
+SAFE_UNTYPED = (0, (1 << 31) - 1)   # fits without wrap in int, uint, long and ulong
+CASTS = set(TYPE_RANGE)
 OUTPUT = re.compile(r"[0-9a-f]{16}_b\w*\.(metal|json)")   # what dmsh_build.py writes: <key>_b.metal, <key>_bg0.json ... (as its OUT_KEY); nothing else in the folder is a shader
 BINARY = {"||": 1, "&&": 2, "|": 3, "^": 4, "&": 5, "==": 6, "!=": 6, "<": 7, ">": 7, "<=": 7, ">=": 7, "<<": 8, ">>": 8, "+": 9, "-": 9, "*": 10, "/": 10, "%": 10}
 
 
 def tokens(text):
-    # A reinterpreting cast: an unsigned result is only known to be non-negative, a signed one is unbounded
-    text = re.sub(r"\bas_type<u(?:int|short|long)>\s*\(", "as_type_u(", text)
+    # A reinterpreting cast preserves only the target integer type's full representable range; any other type is unbounded
+    text = re.sub(r"\bas_type<(u?(?:char|short|int|long)|bool)>\s*\(", r"as_type_\1(", text)
     text = re.sub(r"\bas_type<\w+>\s*\(", "as_type(", text)
     out, i = [], 0
     while i < len(text):
@@ -49,32 +64,58 @@ def known(*values):
     return all(v is not None for v in values)
 
 
+def _promote(kind):
+    if kind is None: return None
+    return kind if kind in TYPE_RANK else "int"
+
+
+def _common_type(a, b):
+    pa, pb = _promote(a), _promote(b)
+    if pa is None or pb is None: return None
+    return pa if TYPE_RANK[pa] >= TYPE_RANK[pb] else pb
+
+
+def _fit(lo, hi, kind):
+    """Wrap-safe conversion of mathematical interval [lo, hi] to MSL integer type `kind` (or None when unknown)."""
+    if kind is None:
+        if lo is not None and hi is not None and SAFE_UNTYPED[0] <= lo <= hi <= SAFE_UNTYPED[1]:
+            return (lo, hi, None)
+        return _UNBOUNDED
+    tlo, thi = TYPE_RANGE[kind]
+    if lo is not None and hi is not None and tlo <= lo <= hi <= thi:
+        return (lo, hi, kind)
+    return (tlo, thi, kind)
+
+
 class Interval:
-    """Bounds of integer expressions in one shader's MSL; definitions are evaluated once each, at most 32 deep."""
+    """Overflow- and narrowing-safe bounds of integer expressions in one shader's MSL; definitions are evaluated once each, at most 32 deep."""
     def __init__(self, definitions):
         self.definitions, self.memo, self.depth = definitions, {}, 0
 
     def variable(self, name):
         if name in self.memo: return self.memo[name]
-        if name not in self.definitions or self.depth > 32: return UNBOUNDED
-        self.memo[name] = UNBOUNDED   # a cycle is unbounded
+        if name not in self.definitions or self.depth > 32: return _UNBOUNDED
+        self.memo[name] = _UNBOUNDED   # a cycle is unbounded
         self.depth += 1
         kind, text = self.definitions[name]
-        try: value = self.expression(text)
+        try: lo, hi, _ = self._eval(text)
         finally: self.depth -= 1
-        if kind == "bool": value = (0, 1)
-        elif kind.startswith("u") and not (known(value[0]) and value[0] >= 0): value = (0, None)   # an unsigned variable: a possibly negative value wraps to a huge one
+        value = _fit(lo, hi, kind)
         self.memo[name] = value
         return value
 
-    def expression(self, text):
+    def _eval(self, text):
         try:
             self.toks, self.pos = tokens(text), 0
             value = self.ternary()
-            if self.pos != len(self.toks): return UNBOUNDED
+            if self.pos != len(self.toks): return _UNBOUNDED
             return value
         except (ValueError, IndexError, RecursionError):
-            return UNBOUNDED
+            return _UNBOUNDED
+
+    def expression(self, text):
+        lo, hi, _ = self._eval(text)
+        return (lo, hi)
 
     def peek(self): return self.toks[self.pos] if self.pos < len(self.toks) else None
 
@@ -88,7 +129,11 @@ class Interval:
         cond = self.binary(1)
         if self.peek() != "?": return cond
         self.take("?"); a = self.ternary(); self.take(":"); b = self.ternary()
-        return (min(a[0], b[0]) if known(a[0], b[0]) else None, max(a[1], b[1]) if known(a[1], b[1]) else None)
+        t = _common_type(a[2], b[2])
+        al, ah, _ = _fit(a[0], a[1], t)
+        bl, bh, _ = _fit(b[0], b[1], t)
+        return (min(al, bl) if al is not None and bl is not None else None,
+                max(ah, bh) if ah is not None and bh is not None else None, t)
 
     def binary(self, level):
         left = self.unary()
@@ -99,41 +144,72 @@ class Interval:
 
     @staticmethod
     def combine(op, a, b):
-        (al, ah), (bl, bh) = a, b
-        if op in ("||", "&&", "==", "!=", "<", ">", "<=", ">="): return (0, 1)
-        if op == "+": return (al + bl if known(al, bl) else None, ah + bh if known(ah, bh) else None)
-        if op == "-": return (al - bh if known(al, bh) else None, ah - bl if known(ah, bl) else None)
+        (al, ah, at), (bl, bh, bt) = a, b
+        if op in ("||", "&&", "==", "!=", "<", ">", "<=", ">="): return (0, 1, "bool")
+        if op in ("<<", ">>"):
+            t = _promote(at)
+            bits = TYPE_BITS.get(t, 32) if t is not None else 32
+            if al is None or ah is None or bl is None or bh is None or bl != bh or bl < 0 or bl >= bits:
+                return (*TYPE_RANGE[t], t) if t is not None else _UNBOUNDED
+            if op == "<<":
+                if al < 0: return (*TYPE_RANGE[t], t) if t is not None else _UNBOUNDED
+                return _fit(al << bl, ah << bl, t)
+            if al < 0 and t not in ("int", "long"):
+                return (*TYPE_RANGE[t], t) if t is not None else _UNBOUNDED
+            return _fit(al >> bl, ah >> bl, t)
+        t = _common_type(at, bt)
+        al, ah, _ = _fit(al, ah, t)
+        bl, bh, _ = _fit(bl, bh, t)
+        fallback = (*TYPE_RANGE[t], t) if t is not None else _UNBOUNDED
+        if op == "+":
+            if al is None or ah is None or bl is None or bh is None: return fallback
+            return _fit(al + bl, ah + bh, t)
+        if op == "-":
+            if al is None or ah is None or bl is None or bh is None: return fallback
+            return _fit(al - bh, ah - bl, t)
         if op == "*":
-            if not known(al, ah, bl, bh): return UNBOUNDED
-            p = [al * bl, al * bh, ah * bl, ah * bh]; return (min(p), max(p))
-        if op in ("/", ">>", "<<"):
-            if not known(al, ah, bl, bh) or bl != bh or bl < 0 or (op == "/" and bl == 0): return UNBOUNDED
-            if op == "<<": return (al << bl, ah << bl)
-            if op == ">>": return (al >> bl, ah >> bl)
-            return (al // bl, ah // bl) if al >= 0 else UNBOUNDED
+            if al is None or ah is None or bl is None or bh is None: return fallback
+            p = (al * bl, al * bh, ah * bl, ah * bh)
+            return _fit(min(p), max(p), t)
+        if op == "/":
+            if al is None or ah is None or bl is None or bh is None or bl != bh or bl <= 0 or al < 0: return fallback
+            return _fit(al // bl, ah // bl, t)
         if op == "%":
-            if not known(bl, bh) or bl != bh or bl <= 0: return UNBOUNDED
-            return (0, bl - 1) if known(al) and al >= 0 else (-(bl - 1), bl - 1)
-        if op == "&":   # x & K with K >= 0 lies in [0, K], whatever the sign of x
-            caps = [h for l, h in (a, b) if known(l, h) and l >= 0]
-            return (0, min(caps)) if caps else UNBOUNDED
+            if bl is None or bh is None or bl != bh or bl <= 0: return fallback
+            if al is not None and al >= 0:
+                return _fit(0, min(ah, bl - 1) if ah is not None else bl - 1, t)
+            return _fit(-(bl - 1), bl - 1, t)
+        if op == "&":   # x & K with 0 <= K fits in [0, K] (when t is None, _fit requires K <= 2^31 - 1)
+            caps = [h for l, h in ((al, ah), (bl, bh)) if l is not None and h is not None and l >= 0]
+            return _fit(0, min(caps), t) if caps else fallback
         if op in ("|", "^"):
-            if not known(al, ah, bl, bh) or al < 0 or bl < 0: return UNBOUNDED
-            return (0, (1 << max(ah, bh).bit_length()) - 1)
-        return UNBOUNDED
+            if al is None or ah is None or bl is None or bh is None or al < 0 or bl < 0: return fallback
+            return _fit(0, (1 << max(ah, bh).bit_length()) - 1, t)
+        return _UNBOUNDED
 
     def unary(self):
         t = self.peek()
-        if t == "-": self.take(); l, h = self.unary(); return (-h if known(h) else None, -l if known(l) else None)
-        if t == "+": self.take(); return self.unary()
-        if t == "!": self.take(); self.unary(); return (0, 1)
-        if t in ("~", "*"): self.take(); self.unary(); return UNBOUNDED   # complement; a dereference reads memory
+        if t == "-":
+            self.take()
+            lo, hi, kind = self.unary()
+            pt = _promote(kind)
+            if lo is None or hi is None:
+                return (*TYPE_RANGE[pt], pt) if pt is not None else _UNBOUNDED
+            return _fit(-hi, -lo, pt)
+        if t == "+":
+            self.take()
+            lo, hi, kind = self.unary()
+            return _fit(lo, hi, _promote(kind))
+        if t == "!": self.take(); self.unary(); return (0, 1, "bool")
+        if t in ("~", "*"): self.take(); self.unary(); return _UNBOUNDED   # complement; a dereference reads memory
         return self.postfix(self.primary())
 
     def postfix(self, value):
-        while self.peek() is not None and (self.peek() == "[" or self.peek().startswith(".")):   # an array element or a member: unbounded
+        p = self.peek()
+        while p is not None and (p == "[" or p.startswith(".")):   # an array element or a member: unbounded
             if self.take() == "[": self.ternary(); self.take("]")
-            value = UNBOUNDED
+            value = _UNBOUNDED
+            p = self.peek()
         return value
 
     def primary(self):
@@ -141,8 +217,20 @@ class Interval:
         if t == "(":
             v = self.ternary(); self.take(")"); return v
         if re.fullmatch(r"0[xX][0-9a-fA-F]+[uU]?|\d+[uU]?", t):
-            v = int(t.rstrip("uU"), 0); return (v, v)
-        if re.fullmatch(r"\d+\.\d*(?:[eE][-+]?\d+)?f?", t): return UNBOUNDED
+            u = t[-1] in "uU"
+            raw = t[:-1] if u else t
+            v = int(raw, 0)
+            if u:
+                if v <= 0xffffffff: return (v, v, "uint")
+                if v <= 0xffffffffffffffff: return (v, v, "ulong")
+                return _UNBOUNDED
+            is_hex_oct = raw.startswith(("0x", "0X")) or (len(raw) > 1 and raw.startswith("0"))
+            if v <= 0x7fffffff: return (v, v, "int")
+            if is_hex_oct and v <= 0xffffffff: return (v, v, "uint")
+            if v <= 0x7fffffffffffffff: return (v, v, "long")
+            if is_hex_oct and v <= 0xffffffffffffffff: return (v, v, "ulong")
+            return _UNBOUNDED
+        if re.fullmatch(r"\d+\.\d*(?:[eE][-+]?\d+)?f?", t): return _UNBOUNDED
         if not re.fullmatch(r"[A-Za-z_]\w*(?:\.\w+)*", t): raise ValueError(t)
         if self.peek() == "(":
             self.take("(")
@@ -156,27 +244,40 @@ class Interval:
             save = (self.toks, self.pos)
             try: return self.variable(t)
             finally: self.toks, self.pos = save
-        if t in ("true", "false"): return (0, 1)
-        return UNBOUNDED   # inputs, uniforms, vector components, constants we do not track
+        if t == "true": return (1, 1, "bool")
+        if t == "false": return (0, 0, "bool")
+        return _UNBOUNDED   # inputs, uniforms, vector components, constants we do not track
 
     @staticmethod
     def call(name, args):
-        if name == "as_type_u" and len(args) == 1: return (0, None)
+        if name.startswith("as_type_") and len(args) == 1:
+            t = name[8:]
+            return (*TYPE_RANGE[t], t) if t in TYPE_RANGE else _UNBOUNDED
         if name in CASTS and len(args) == 1:
-            l, h = args[0]
-            if name.startswith("u") and not (known(l) and l >= 0): return (0, None)   # a negative value wraps to a huge unsigned one
-            return (l, h)
-        if name == "min" and len(args) == 2:
-            (al, ah), (bl, bh) = args
-            hs = [h for h in (ah, bh) if h is not None]
-            return (min(al, bl) if known(al, bl) else None, min(hs) if hs else None)
-        if name == "max" and len(args) == 2:
-            (al, ah), (bl, bh) = args
+            lo, hi, _ = args[0]
+            return _fit(lo, hi, name)
+        if name in ("min", "max") and len(args) == 2:
+            (al, ah, at), (bl, bh, bt) = args
+            if at is not None and bt is not None and at != bt: return _UNBOUNDED
+            t = at or bt
+            al, ah, _ = _fit(al, ah, t)
+            bl, bh, _ = _fit(bl, bh, t)
+            if name == "min":
+                hs = [h for h in (ah, bh) if h is not None]
+                return (min(al, bl) if al is not None and bl is not None else None, min(hs) if hs else None, t)
             ls = [l for l in (al, bl) if l is not None]
-            return (max(ls) if ls else None, max(ah, bh) if known(ah, bh) else None)
+            return (max(ls) if ls else None, max(ah, bh) if ah is not None and bh is not None else None, t)
         if name == "clamp" and len(args) == 3:
-            return (args[1][0], args[2][1])
-        return UNBOUNDED
+            (_, _, xt), (ll, lh, lt), (hl, hh, ht) = args
+            types = {k for k in (xt, lt, ht) if k is not None}
+            if len(types) > 1: return _UNBOUNDED
+            t = next(iter(types), None)
+            ll, lh, _ = _fit(ll, lh, t)
+            hl, hh, _ = _fit(hl, hh, t)
+            if lh is None or hl is None or lh > hl:
+                return (*TYPE_RANGE[t], t) if t is not None else _UNBOUNDED
+            return (ll, hh, t)
+        return _UNBOUNDED
 
 
 def c1_span(json_path):
@@ -213,7 +314,7 @@ class Definitions:
 
 def proven(index, definitions, span):
     low, high = Interval(definitions).expression(index)
-    return span is not None and known(low, high) and low >= 0 and 16 * (high + 1) <= span
+    return span is not None and low is not None and high is not None and low >= 0 and 16 * (high + 1) <= span
 
 
 def outputs(version_dir, ext):

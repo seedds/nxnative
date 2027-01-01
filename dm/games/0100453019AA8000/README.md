@@ -34,14 +34,13 @@ discards `IsVirtualAddressMemoryEnabled`'s return value.
 commits 128 KB for bookkeeping. Shrinking only the outer region makes that
 arena fail, followed by a null `memset`. Six coordinated cuts reserve a 4 GB
 outer region and a 512 MB + 128 KB first arena, adjusting the bump increment,
-subtraction and stored capacity together. Exact cuts are retained for main build
-`3f2425864cf226844511065f77aa3e36`; other builds require the atomic function
-match described below. At the first controllable field, the arena
+subtraction and stored capacity together via the structural `MATCH_CUTS` locator
+described below. At the first controllable field, the arena
 has committed 95 MB (`0x5f00000`) of its `0x20020000`-byte capacity; the outer
 region's bump reaches `0xe95a0000` inside its 4 GB capacity. Later-game
 occupancy remains open.
 
-`mem_map_limit on` supplies the existing Horizon physical-pool limit. The
+The host enforces the Horizon physical-pool limit (`hle_svc.c` `mem_map_limit_on()`, formerly `mem_map_limit on`) by default for every game. The
 wrapper returning to `main+0xbadc10` probes capacity in 1 MB chunks and frees
 them. Without the limit, it successfully opens almost all 60 GB in the Mac's
 alias region. The pool remains `0xCD500000`; the region changes address space,

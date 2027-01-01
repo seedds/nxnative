@@ -1,0 +1,25 @@
+# Harvest Moon: Echoes of Teradea – Nintendo Switch 2 Edition, Unity IL2CPP on SDK 20.5.24.
+title_id	0400839022642001
+program_id	0400839022642001
+name	Harvest Moon: Echoes of Teradea – Nintendo Switch 2 Edition
+ipa	HarvestMoonEchoesOfTeradeaSwitch2.ipa
+app_category	public.app-category.games
+
+build	v0	1.1.0	main=e360becbdf5f173250e32b9f8375d052	sdk=bb65d3589fea0982e389456b03d3df9b
+package	v0
+shader_versions	v0
+
+modules	main sdk
+romfs_marker	Data/globalgamemanagers
+zip_store	.assets:.bin:.bundle:.dat:.png:.ress:.metallib
+
+# Unity maps its own regions. The NPDM declares 16 MiB of system resource.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x1000000
+
+shader_groups	/Data/=data
+shader_note	Harvest Moon: Echoes of Teradea – Nintendo Switch 2 Edition shaders
+depth_mode	zero

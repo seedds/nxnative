@@ -1,0 +1,36 @@
+# Double Dragon & Kunio-kun: Retro Brawler Bundle, Switch base 1.0.0. Unity 2018.2.21f1 IL2CPP, FMOD, SDK 6.4.2, NVN.
+
+# ---- Identity ----
+title_id	0100C0E00F0AC000
+program_id	0100C0E00F0AC000
+
+# ---- App ----
+name	Double Dragon & Kunio-kun: Retro Brawler Bundle
+ipa	DoubleDragonKunioKunRetroBrawlerBundle.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v0	1.0.0	main=0d1c3b432523b045a081012d92c46127	subsdk0=16577266bb9797abf6029f85025f6d35	sdk=184751379007f9c50fc96ba4d26a5dca
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	Data/resources.assets.resS
+zip_store	.assets:.dat:.resource:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares no system resource. The game requests a 3.14 GiB heap within the 3.25 GiB heap region.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Graphics ----
+# Match the game's near = 0 depth mode when building offline pipelines.
+depth_mode	zero
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	Double Dragon & Kunio-kun: Retro Brawler Bundle shaders

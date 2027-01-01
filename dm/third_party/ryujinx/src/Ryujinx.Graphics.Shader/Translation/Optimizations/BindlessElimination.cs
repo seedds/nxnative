@@ -38,10 +38,16 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
                 if ((texOp.Flags & TextureFlags.Bindless) == 0)
                 {
+                    if (texOp.Set == TextureOperation.SlotQuerySet &&
+                        texOp.Inst is Instruction.TextureQuerySize or Instruction.TextureQuerySamples)
+                    {
+                        LowerMetadataQuery(block, node, texOp, OperandHelper.Const(resourceManager.GetSlotTextureQueryBinding(texOp.Binding)), handle: null, lodSourceIndex: 0);
+                    }
+
                     continue;
                 }
 
-                if (TryConvertBindless(block, resourceManager, gpuAccessor, texOp))
+                if (TryConvertBindless(block, node, resourceManager, gpuAccessor, texOp))
                 {
                     continue;
                 }
@@ -53,7 +59,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     continue;
                 }
 
-                bool converted = table == TableHandle.Set && TryConvertBindless(block, resourceManager, gpuAccessor, texOp);
+                bool converted = table == TableHandle.Set && TryConvertBindless(block, node, resourceManager, gpuAccessor, texOp);
                 if (!converted && texOp.Inst == Instruction.ImageAtomic && texOp.Flags.HasFlag(TextureFlags.AtomicMetal))
                 {
                     // Dynamic 32-bit atomics use the same descriptor IDs as the other image operations. Preserve the instruction's signed type, if known.
@@ -173,7 +179,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                         {
                             (Operand t, Operand sm) = IsSamplerWord(texture) && !IsSamplerWord(sampler) ? (sampler, texture) : (texture, sampler);   // either order, as TryConvertBindless
 
-                            if (t.Type == OperandType.ConstantBuffer && !IsSamplerWord(t) && (IsSameBankWord(sm, t) || (sm.Type == OperandType.Constant && (sm.Value & 0xfffff) == 0)))
+                            if (IsHandleTextureWord(t) && (IsSameBankWord(sm, t) || (sm.Type == OperandType.Constant && (sm.Value & 0xfffff) == 0)))
                             {
                                 AddCandidate(found, t, sm);
                             }
@@ -234,7 +240,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 TextureOperation read = new(texOp.Inst, texOp.Type, texOp.Format, texOp.Flags, texOp.Set, texOp.Binding, texOp.Index, results[index], sources);
                 LinkedListNode<INode> readNode = block.Operations.AddBefore(node, read);
 
-                if (!TryConvertBindless(block, resourceManager, gpuAccessor, read))
+                if (!TryConvertBindless(block, readNode, resourceManager, gpuAccessor, read))
                 {
                     for (int destIndex = 0; destIndex < results[index].Length; destIndex++)
                     {
@@ -306,9 +312,21 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             return combined;
         }
 
-        private static bool IsTableWord(Operand operand)   // a c[2] word that can name a texture (not one of the separate sampler table: a sampler word alone, on a path the read does not take, is no candidate)
+        private static bool IsTableWord(Operand operand)   // a c[2] word in the texture/image handle tables (not c[2]'s separate sampler table or header words)
         {
-            return operand.Type == OperandType.ConstantBuffer && operand.GetCbufSlot() == NvnTextureBufferIndex && !IsSamplerWord(operand);
+            if (operand.Type != OperandType.ConstantBuffer || operand.GetCbufSlot() != NvnTextureBufferIndex) return false;
+            int offset = operand.GetCbufOffset() * 4;
+            return offset >= NvnCombinedTexBase && offset < NvnSeparateSamplerBase && (offset - NvnCombinedTexBase) % NvnHandleStride == 0;
+        }
+
+        // nxnative: a constant-buffer word that can hold an NVN texture handle (c[2]'s texture tables or game uniform buffers c[3..16]).
+        // Excludes c[0], c[1] literals, and c[24] push constants so non-handle register values on untaken phi paths cannot synthesize unresolvable static bindings.
+        private static bool IsHandleTextureWord(Operand operand)
+        {
+            if (operand.Type != OperandType.ConstantBuffer) return false;
+            int slot = operand.GetCbufSlot();
+            if (slot == NvnTextureBufferIndex) return IsTableWord(operand);
+            return slot >= Constants.NxFirstUniformSlot && slot < Constants.NxFirstUniformSlot + Constants.NxUniformSlots;
         }
 
         private static bool IsSamplerWord(Operand operand)
@@ -628,8 +646,10 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             return true;
         }
 
-        // TXQ gets the shape from the descriptor. A handle loaded at run time can name any texture target.
-        // The host's view metadata (DMSH_TEX_QUERY_* in dmsh_abi.h) has one zero row after the last ID.
+        // TXQ gets the shape from the descriptor. A handle loaded at run time can name any texture target,
+        // and a static query-only slot with no other instruction has no shape in the shader.
+        // The host's view metadata (DMSH_TEX_QUERY_* in dmsh_abi.h) has six u32 words per row:
+        // pool mode (handle != null) reads row min(id, buf[0]) at 1 + index * 6; per-slot mode reads words 0..5.
         private static void LowerPoolQuery(
             BasicBlock block,
             ResourceManager resourceManager,
@@ -637,8 +657,18 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             LinkedListNode<INode> node,
             Operand handle)
         {
+            LowerMetadataQuery(block, node, query, OperandHelper.Const(resourceManager.GetTextureQueryBinding()), handle, lodSourceIndex: 1);
+        }
+
+        private static void LowerMetadataQuery(
+            BasicBlock block,
+            LinkedListNode<INode> node,
+            TextureOperation query,
+            Operand binding,
+            Operand handle,
+            int lodSourceIndex)
+        {
             Operand Const(int value) => OperandHelper.Const(value);
-            Operand binding = Const(resourceManager.GetTextureQueryBinding());
 
             Operand Emit(Instruction inst, params Operand[] args)
             {
@@ -654,10 +684,15 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 return dest;
             }
 
-            Operand id = Emit(Instruction.BitwiseAnd, handle, Const(0xfffff));
-            Operand index = Emit(Instruction.MinimumU32, id, Read(Const(0)));
-            Operand row = Emit(Instruction.Multiply, index, Const(6));
-            Operand At(int field) => Read(Emit(Instruction.Add, row, Const(1 + field)));
+            Operand row = null;
+            if (handle != null)
+            {
+                Operand id = Emit(Instruction.BitwiseAnd, handle, Const(0xfffff));
+                Operand index = Emit(Instruction.MinimumU32, id, Read(Const(0)));
+                row = Emit(Instruction.Multiply, index, Const(6));
+            }
+
+            Operand At(int field) => row != null ? Read(Emit(Instruction.Add, row, Const(1 + field))) : Read(Const(field));
 
             Operand result;
             if (query.Inst == Instruction.TextureQuerySamples)
@@ -670,7 +705,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             }
             else
             {
-                Operand lod = query.GetSource(1);
+                Operand lod = query.GetSource(lodSourceIndex);
                 Operand dimension = At(query.Index);
                 Operand mipped = Emit(Instruction.BitwiseAnd, At(5), Const(1 << query.Index));
                 Operand shift = Emit(Instruction.ConditionalSelect, Emit(Instruction.CompareNotEqual, mipped, Const(0)),
@@ -756,7 +791,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 ? OperandHelper.Cbuf(Constants.NxFirstUniformSlot + slot, offset.Value) : source;
         }
 
-        private static bool TryConvertBindless(BasicBlock block, ResourceManager resourceManager, IGpuAccessor gpuAccessor, TextureOperation texOp)
+        private static bool TryConvertBindless(BasicBlock block, LinkedListNode<INode> node, ResourceManager resourceManager, IGpuAccessor gpuAccessor, TextureOperation texOp)
         {
             if (texOp.Inst == Instruction.TextureSample || texOp.Inst.IsTextureQuery())
             {
@@ -784,6 +819,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 if (bindlessHandle.Type == OperandType.ConstantBuffer)
                 {
                     SetHandle(
+                        block,
+                        node,
                         resourceManager,
                         gpuAccessor,
                         texOp,
@@ -898,6 +935,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 if (handleType == TextureHandleType.SeparateConstantSamplerHandle)
                 {
                     SetHandle(
+                        block,
+                        node,
                         resourceManager,
                         gpuAccessor,
                         texOp,
@@ -911,6 +950,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 else if (src1.Type == OperandType.ConstantBuffer)
                 {
                     SetHandle(
+                        block,
+                        node,
                         resourceManager,
                         gpuAccessor,
                         texOp,
@@ -946,7 +987,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
                     bool rewriteSamplerType = texOp.Type == SamplerType.TextureBuffer;
 
-                    SetHandle(resourceManager, gpuAccessor, texOp, cbufOffset, cbufSlot, rewriteSamplerType, isImage: true);
+                    SetHandle(block, node, resourceManager, gpuAccessor, texOp, cbufOffset, cbufSlot, rewriteSamplerType, isImage: true);
 
                     return true;
                 }
@@ -1086,6 +1127,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
         }
 
         private static void SetHandle(
+            BasicBlock block,
+            LinkedListNode<INode> node,
             ResourceManager resourceManager,
             IGpuAccessor gpuAccessor,
             TextureOperation texOp,
@@ -1096,6 +1139,16 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
         {
             if (rewriteSamplerType)
             {
+                if (texOp.Inst is Instruction.TextureQuerySize or Instruction.TextureQuerySamples)
+                {
+                    int metaSlot = gpuAccessor.QueryTextureMetadataSlot(cbufOffset, cbufSlot);
+                    if (metaSlot >= 0)
+                    {
+                        LowerMetadataQuery(block, node, texOp, OperandHelper.Const(resourceManager.GetSlotTextureQueryBinding(metaSlot)), handle: null, lodSourceIndex: 1);
+                        return;
+                    }
+                }
+
                 SamplerType newType = gpuAccessor.QuerySamplerType(cbufOffset, cbufSlot);
 
                 if (texOp.Inst.IsTextureQuery())

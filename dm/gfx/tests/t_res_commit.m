@@ -26,7 +26,7 @@ static int wait_signal(dispatch_semaphore_t s) { return dispatch_semaphore_wait(
 static dispatch_semaphore_t hold_lock(dispatch_semaphore_t release) {
     dispatch_semaphore_t held = dispatch_semaphore_create(0), done = dispatch_semaphore_create(0);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        pthread_mutex_lock(&g_res_commit_mu); dispatch_semaphore_signal(held); dispatch_semaphore_wait(release, DISPATCH_TIME_FOREVER); pthread_mutex_unlock(&g_res_commit_mu); dispatch_semaphore_signal(done); });
+        os_unfair_lock_lock(&g_res_commit_mu); dispatch_semaphore_signal(held); dispatch_semaphore_wait(release, DISPATCH_TIME_FOREVER); os_unfair_lock_unlock(&g_res_commit_mu); dispatch_semaphore_signal(done); });
     dispatch_semaphore_wait(held, DISPATCH_TIME_FOREVER);
     return done;
 }
@@ -72,7 +72,7 @@ int main(void) { @autoreleasepool {
     NSMutableArray *small = [NSMutableArray array];
     dispatch_semaphore_t held = dispatch_semaphore_create(0), released = dispatch_semaphore_create(0);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        pthread_mutex_lock(&g_res_commit_mu); dispatch_semaphore_signal(held); usleep(100000); pthread_mutex_unlock(&g_res_commit_mu); dispatch_semaphore_signal(released);
+        os_unfair_lock_lock(&g_res_commit_mu); dispatch_semaphore_signal(held); usleep(100000); os_unfair_lock_unlock(&g_res_commit_mu); dispatch_semaphore_signal(released);
     });
     dispatch_semaphore_wait(held, DISPATCH_TIME_FOREVER);
     uint64_t worst = 0, t_all = bp_now();
@@ -154,8 +154,57 @@ int main(void) { @autoreleasepool {
     up_wait_zero(&g_up_pending, WS_DIAG);
     CHECK("the worker retires staging before freeing the slot", weak_staging == nil && !atomic_load(&g_up_alloc_busy[staging_slot]));
     log_new();
+
+    // Transient residency set (g_tmp_res): tmp_res_add / res_remove commits g_tmp_res independently of g_res
+    CHECK("transient residency set exists", g_tmp_res != nil);
+    __weak id<MTLBuffer> weak_tmp = nil;
+    @autoreleasepool {
+        id<MTLBuffer> tb = buf(256u << 10);
+        weak_tmp = tb;
+        tmp_res_add(tb);
+        res_commit();
+        CHECK("tmp_res_add places allocation in g_tmp_res and not g_res", [g_tmp_res containsAllocation:tb] && ![g_res containsAllocation:tb]);
+        res_remove(tb);
+    }
+    CHECK("removed transient allocation stays alive until commit", weak_tmp != nil);
+    @autoreleasepool { res_commit(); }
+    CHECK("removed transient allocation is released after commit", weak_tmp == nil);
+
     for (id<MTLBuffer> s in small) res_remove(s);
     res_remove(a); res_commit();
+
+    // Residency site stats distinguish identical line numbers across files, aggregate repeats, preserve overflow totals, and reset.
+    {
+        char rs[512];
+        mtl_res_stats(rs, sizeof rs);   // clear earlier test traffic
+        id<MTLBuffer> b1 = buf(2u << 20), b2 = buf(1u << 20), b3 = buf(1u << 20);
+        res_add_at(b1, "dir1/nvn_sparse.inc", 37);
+        res_add_at(b2, "dir2/nvn_texture_table.inc", 37);
+        res_add_at(b3, "other/nvn_texture_table.inc", 37);   // same basename and line: aggregates with b2
+        res_commit();
+        mtl_res_stats(rs, sizeof rs);
+        CHECK("same line in two files reports both sites without merging",
+              strstr(rs, "added 3, 4 MB") && strstr(rs, "nvn_sparse.inc:37: 1, 2 MB") && strstr(rs, "nvn_texture_table.inc:37: 2, 2 MB"));
+        res_remove(b1); res_remove(b2); res_remove(b3); res_commit();
+        mtl_res_stats(rs, sizeof rs);
+        CHECK("mtl_res_stats resets counters after reading", strstr(rs, "added 0, 0 MB") != NULL);
+
+        // Overflow past RS_SITES preserves total count and bytes in the final slot.
+        NSMutableArray *ov = [NSMutableArray array];
+        for (int i = 0; i < RS_SITES + 2; i++) {
+            id<MTLBuffer> x = buf(1u << 20);
+            [ov addObject:x];
+            res_add_at(x, "nvn_overflow.inc", 100 + i);
+        }
+        res_commit();
+        mtl_res_stats(rs, sizeof rs);
+        char want_tot[64];
+        snprintf(want_tot, sizeof want_tot, "added %d, %d MB", RS_SITES + 2, RS_SITES + 2);
+        CHECK("overflow past RS_SITES preserves total count and bytes", strstr(rs, want_tot) && strstr(rs, "nvn_overflow.inc:117: 3, 3 MB"));
+        for (id<MTLBuffer> x in ov) res_remove(x);
+        res_commit();
+    }
+
     printf("t_res_commit: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 } }

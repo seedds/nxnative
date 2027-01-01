@@ -37,13 +37,13 @@ def key(program): return split.skey(*program[1:])
 
 class UnityPassPairsTests(unittest.TestCase):
     def read(self, obj, programs):
-        with mock.patch.object(split, 'COMMON', {}), \
+        with mock.patch.object(split._eng, 'COMMON', {}), \
              mock.patch.object(unityfs, 'is_serialized', return_value=True), \
              mock.patch.object(unityfs, 'serialized_objects', return_value=[(48, 1, obj)]), \
              mock.patch.object(unityfs, 'shader_programs', return_value=programs), \
              mock.patch.object(unityfs, 'subprogram', side_effect=lambda b: (0, 0, [], [], b, len(b))), \
-             mock.patch.object(split, 'unity_compute', return_value=[]), \
-             mock.patch.object(split, 'unity_text_glslc', return_value=[]):
+             mock.patch.object(split._eng, 'unity_compute', return_value=[]), \
+             mock.patch.object(split._eng, 'unity_text_glslc', return_value=[]):
             found = []
             pairs = split.unity_shaders(b'serialized fixture', '/fixture', found, {})
         return pairs, found
@@ -122,7 +122,7 @@ class UnityPassPairsTests(unittest.TestCase):
             path = Path(tmp) / 'resources.assets'
             path.write_bytes(bytes(64))
             with mock.patch.object(unityfs, 'is_serialized', return_value=True), \
-                 mock.patch.object(split, 'unity_shaders', side_effect=read):
+                 mock.patch.object(split._eng, 'unity_shaders', side_effect=read):
                 _, _, pairs, _ = split.scan_file_in((str(path), 'resources.assets'))
         self.assertEqual(pairs, {(*pair, 'cover')})
 

@@ -101,6 +101,7 @@ int main(void) {
     *multi = (p_multi_draw){(uint64_t)(uintptr_t)pool_a + 0xf000, (uint64_t)(uintptr_t)pool_b, di->ibuf, -20, 1025, 4, 2};
     p_draw *dr = emit(&s0, OP_DRAW, offsetof(p_draw, ind)); dr->count = 3;   // a plain draw stops before ind (hle_nvn.c rec_draw)
     uint64_t *ev = emit(&s0, OP_SIGNAL_EVENT, 16); ev[0] = (uint64_t)(uintptr_t)pool_b + 0x10; ev[1] = 0x0000000700000001ull;
+    p_report_value *rv = emit(&s0, OP_REPORT_VALUE, sizeof *rv); *rv = (p_report_value){(uint64_t)(uintptr_t)pool_b + 0x20, 0x10, 0};
     uint64_t *ext = emit(&s0, OP_REPORT_COUNTER, 16); ext[0] = 2; ext[1] = 0x12345678;   // an address outside every pool: kept as it is
     p_copy_t2t *ct = emit(&s0, OP_COPY_T2T, ((sizeof(p_copy_t2t) + 7) & ~7ul) + sizeof(tex_t)); { tex_t *in = (tex_t *)((uint8_t *)ct + ((sizeof(p_copy_t2t) + 7) & ~7ul)); *in = game_tex; in->serial = 80; ct->src = in; ct->dst = &game_tex; }
     p_dispatch *dp = emit(&s0, OP_DISPATCH, sizeof *dp); dp->x = dp->y = dp->z = 1; dp->caller = 0x7100001234; dp->ind = 0;

@@ -106,6 +106,24 @@ class UniformTests(unittest.TestCase):
     def test_needs_the_namespace(self):
         with self.assertRaisesRegex(ValueError, 'using namespace metal'): dmsh_rewrite.uniform_tests(SHADER.replace('using namespace metal;\n', ''))
 
+    def test_bitreverse_uniform_masks_are_volatile_loads(self):
+        # 4-bit bitreverse idiom ((w & 5) << 1) | ((w & 10) >> 1) on a uniform word:
+        # Metal -O1 folds this into @llvm.bitreverse.i4(i4), triggering an AGX GlobalISel
+        # fatal error on <32 x s4> G_LOAD in agc.main.constant_program (Star Wars Outlaws).
+        src = (
+            'using namespace metal;\n'
+            'int _1 = as_type<int>(%(w)s.x) & 5;\n'
+            'int _2 = as_type<int>(%(w)s.x) & 10;\n'
+            'int _3 = as_type<int>(%(w)s.y) & 5;\n'
+            'int _4 = as_type<int>((*spvDescriptorSet0.vp_c0)._m0[1].x) & 5;\n'
+            'int _5 = as_type<int>((*spvDescriptorSet0.vp_c0)._m0[1].x) & 10;\n'
+        ) % {'w': WORD}
+        got = dmsh_rewrite.uniform_tests(src)
+        self.assertEqual(got.count('as_type<int>(dm_uword(%s, 0))' % WORD), 2, 'word masked with both 5 and 10 is wrapped')
+        self.assertIn('as_type<int>(%s.y) & 5;' % WORD, got, 'word masked with only 5 is left alone')
+        self.assertIn('(*spvDescriptorSet0.vp_c0)._m0[1].x) & 5;', got, 'driver bank c0 is left alone')
+        self.assertEqual(dmsh_rewrite.uniform_tests(got), got, 'idempotent')
+
     def switches(self, command, source):   # the front end's IR of source with command (its -c compile, emitting LLVM IR instead): how many switch instructions main0 has
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

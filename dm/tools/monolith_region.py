@@ -162,6 +162,63 @@ def find(img, text_end):
     return off, count, f'Monolith 60 GB allocator wrapper at {off:#x} (callee {callee:#x}, {count} call site{"s" if count != 1 else ""})'
 
 
+def locate_compact_region_and_arena(module):
+    """Locate Monolith's 60 GB container setter and 4 GB / 512 MB first-arena bump setup
+    (alias-only cuts for iOS's compact 4.375 GB alias region; restored on Mac at load)."""
+    from nso_match import MatchError
+
+    img, text_end = module.image, module.text_end
+    reg_sig = struct.pack('<3I', MOV_X0_60G, MOV_W1_1, MOV_W2_WZR)
+    regions = [
+        s for s, e in module.functions.items()
+        if e - s == 0x10 and s + 0x10 <= text_end and bytes(img[s:s + 12]) == reg_sig
+    ]
+    if len(regions) != 1:
+        raise MatchError(f'expected 1 Monolith 60 GB region setter, found {len(regions)}')
+    region_fn = regions[0]
+
+    sub_hits = []
+    for s, e in module.functions.items():
+        if e - s < 8:
+            continue
+        words = struct.unpack_from(f'<{(e - s) // 4}I', img, s)
+        for i in range(len(words) - 1):
+            w0 = words[i]
+            if (w0 & 0xffffffe0) != 0xb25f7be0:
+                continue
+            reg = w0 & 0x1f
+            if any(words[j] == (0xf2bfffc0 | reg) for j in range(i + 1, min(i + 4, len(words)))):
+                sub_hits.append((s, e, reg))
+                break
+    if len(sub_hits) != 1:
+        raise MatchError(f'expected 1 Monolith first-arena bump allocator, found {len(sub_hits)}')
+    arena_fn, arena_end, sub_reg = sub_hits[0]
+
+    sub_lo_old = (0xb25f7be0 | sub_reg).to_bytes(4, 'little').hex()
+    sub_lo_new = (0xb26183e0 | sub_reg).to_bytes(4, 'little').hex()
+    sub_hi_old = (0xf2bfffc0 | sub_reg).to_bytes(4, 'little').hex()
+    sub_hi_new = (0xf2bbffc0 | sub_reg).to_bytes(4, 'little').hex()
+    arena_patterns = (
+        ('e98340b2', 'e9ff9fd2', 'first arena bump size, low part: mov x9,#0xffff'),
+        ('4900a0f2', '4900a4f2', 'first arena bump size: 512 MB + 128 KB + 64 KB - 1'),
+        (sub_lo_old, sub_lo_new, 'first arena subtraction, sign extension'),
+        (sub_hi_old, sub_hi_new, 'first arena subtraction: -(512 MB + 128 KB)'),
+        ('2800c0f2', '4800a4f2', 'first arena stored capacity: 512 MB + 128 KB'),
+    )
+    arena_cuts = []
+    for old_hex, new_hex, reason in arena_patterns:
+        old_w = int.from_bytes(bytes.fromhex(old_hex), 'little')
+        hits = [p for p in range(arena_fn, arena_end, 4) if struct.unpack_from('<I', img, p)[0] == old_w]
+        if len(hits) != 1:
+            raise MatchError(f'expected 1 {old_hex} inside arena {arena_fn:#x}, found {len(hits)}')
+        arena_cuts.append((hits[0] - arena_fn, old_hex, new_hex, reason))
+
+    return [
+        (region_fn, [(0, 'e001c0d2', '2000c0d2', 'malloc address region: 60 GB to 4 GB')]),
+        (arena_fn, arena_cuts),
+    ]
+
+
 if __name__ == '__main__':
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import nso

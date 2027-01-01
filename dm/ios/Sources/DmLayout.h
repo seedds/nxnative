@@ -20,7 +20,7 @@ static inline UIEdgeInsets dm_game_safe_insets(CGRect bounds, UIEdgeInsets inset
     return duo && bounds.size.height > bounds.size.width ? UIEdgeInsetsMake(insets.top, 0, 0, 0) : insets;
 }
 
-// The picture's width / height before the game's first present (front.h front_picture_shape gives the real one: a taller shape under DM_SCREEN_ASPECT, 1920x1344)
+// The picture's width / height before the game's first present (front.h front_picture_shape gives the layer's shape when a game sizes its vi layer)
 #define DM_PICTURE_16_9 (16.0 / 9.0)
 
 // The largest centered rectangle of the picture's shape (aspect = width / height) in b
@@ -84,6 +84,9 @@ static inline DmLayout dm_layout_custom_picture(DmLayout l, CGRect b, CGFloat sc
 static inline BOOL dm_game_touch_begins(DmLayout l, CGPoint p) {
     return !CGRectIsEmpty(l.game) && (!(l.separated || l.customPicture) || CGRectContainsPoint(l.game, p));
 }
+
+// Whether a touch that landed beside the picture and is now at p has slid onto it
+static inline BOOL dm_game_touch_enters(DmLayout l, CGPoint p) { return !CGRectIsEmpty(l.game) && CGRectContainsPoint(l.game, p); }
 
 // A point in the view as the game's touch screen sees it: normalized on the game rectangle. Clamped to [0, 0.999].
 static inline CGPoint dm_game_touch_point(CGRect game, CGPoint p) {

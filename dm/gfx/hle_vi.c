@@ -5,7 +5,7 @@
 #include <stdarg.h>
 #include <stdatomic.h>
 
-static struct { uint32_t magic; } g_display = {0x50534944}, g_layer = {0x5259414c};
+static struct { uint32_t magic; } g_display = {0x50534944}, g_layer = {0x5259414c}, g_rec_layer = {0x5259414c};
 static struct { uint32_t magic; void *layer; } g_native = {0x4e49574e, 0};
 
 HLE_FORCE("_ZN2nn2vi10InitializeEv", "display service init; the host has no vi service", void, h_vi_Init, void) {}
@@ -43,8 +43,27 @@ HLE_FORCE("_ZN2nn2vi11CreateLayerEPPNS0_5LayerEPNS0_7DisplayEPKNS0_21LayerCreati
           Result, h_vi_CreateLayerSettings, void **out, void *disp, const int32_t *settings) {
     return h_vi_CreateLayerWH(out, disp, settings ? settings[0] : 0, settings ? settings[1] : 0);
 }
+// Recording layer (nn::vi::CreateRecordingLayer, SetRecordingLayerEnabled, SDK 17+ SetRecordingLayerCompositionEnabled): on Horizon OS, a game can create a separate 720p layer
+// for system video capture (Everybody 1-2-Switch!, SDK 11.4.2, main+0x656694 -> sdk+0x3cc024). The SDK's versions all call nn::am::GetSelfController(), which the host never made
+// (SIGSEGV reading address 0 at sdk+0x3cbbc4 in CreateLayerImpl). Return a distinct static layer whose native window is the host's off-screen window (dm_native_window_offscreen_handle),
+// so NVN windows created on it drop their frames without touching the main display, and keep main-layer size, crop and pacing untouched.
+HLE_FORCE("_ZN2nn2vi20CreateRecordingLayerEPPNS0_5LayerEPNS0_7DisplayEPKNS0_21LayerCreationSettingsE", "create recording layer; returns an off-screen layer (the host has no system video recording)",
+          Result, h_vi_CreateRecordingLayer, void **out, void *disp, const int32_t *settings) {
+    (void)disp;
+    if (settings) LOG("vi::CreateRecordingLayer %dx%d (off-screen)", settings[0], settings[1]);
+    else LOG("vi::CreateRecordingLayer (off-screen)");
+    if (out) *out = &g_rec_layer;
+    return RES_OK;
+}
+HLE_FORCE("_ZN2nn2vi24SetRecordingLayerEnabledEb", "toggle recording layer; the host has no system video recording", Result, h_vi_SetRecordingLayerEnabled, unsigned on) {
+    (void)on; return RES_OK;
+}
+HLE_FORCE("_ZN2nn2vi35SetRecordingLayerCompositionEnabledEPNS0_5LayerEb", "toggle recording layer composition; the host has no system video recording", void, h_vi_SetRecordingLayerCompEnabled, void *layer, unsigned on) {
+    (void)layer; (void)on;
+}
 HLE_FORCE("_ZN2nn2vi15GetNativeWindowEPPvPNS0_5LayerE", "native window handle, passed to the NVN window builder; the host returns a static object", Result, h_vi_GetNative, void **out, void *layer) {
-    (void)layer; *out = &g_native; return RES_OK;
+    if (out) *out = layer == &g_rec_layer ? dm_native_window_offscreen_handle() : &g_native;
+    return RES_OK;
 }
 // Link's Awakening also crops its layer and tears the display down on exit; the SDK's versions dereference the vi service objects the host never made (SetLayerCrop: SIGSEGV at +0x64).
 // The crop is kept for the present: the Vulkan present (hle_vk.m), where Super Mario Galaxy keeps a 1920x1080 swapchain in handheld mode, draws into its top-left 1280x720 and
@@ -54,7 +73,7 @@ HLE_FORCE("_ZN2nn2vi15GetNativeWindowEPPvPNS0_5LayerE", "native window handle, p
 static _Atomic uint64_t g_crop;   // x | y << 16 | w << 32 | h << 48, 0 = none
 void dm_vi_layer_crop(int c[4]) { uint64_t v = g_crop; c[0] = (int)(v & 0xffff); c[1] = (int)(v >> 16 & 0xffff); c[2] = (int)(v >> 32 & 0xffff); c[3] = (int)(v >> 48); }
 HLE_FORCE("_ZN2nn2vi12SetLayerCropEPNS0_5LayerEiiii", "layer crop; the host records it and the present crops by it", Result, h_vi_SetCrop, void *layer, int x, int y, int w, int h) {
-    (void)layer;
+    if (layer == &g_rec_layer) return RES_OK;
     uint64_t v = x < 0 || y < 0 || w <= 0 || h <= 0 || x > 0xffff || y > 0xffff || w > 0xffff || h > 0xffff ? 0 : (uint64_t)x | (uint64_t)y << 16 | (uint64_t)w << 32 | (uint64_t)h << 48;
     if (atomic_exchange(&g_crop, v) != v) LOG("vi::SetLayerCrop %d,%d %dx%d", x, y, w, h);
     return RES_OK;
@@ -222,6 +241,7 @@ HLE_FORCE("_ZN2nn2vi25QueryDisplayHdrPaperWhiteEPtPKNS0_7DisplayE", "display HDR
 #ifndef DM_TEST_VI_FRONT
 __attribute__((weak)) int nvn_vrr_available(void) { return 0; }   // hle_nvn.c; builds without NVN have no VRR
 __attribute__((weak)) void nvn_vrr_set(int fps) { (void)fps; }
+__attribute__((weak)) void nvn_ext_swap_ticks_set(unsigned ticks) { (void)ticks; }
 #endif
 HLE_FORCE("_ZN2nn2vi24QueryDisplayVrrSupportedEPbPKNS0_7DisplayE", "display VRR: supported when DM_VRR is enabled on a >=120 Hz VRR Mac screen (or DM_VRR=force)", Result, h_vi_VrrSupported, uint8_t *on, const void *disp) {
     (void)disp;
@@ -255,18 +275,27 @@ HLE_FORCE("_ZN2nn2vi30QueryDisplayCurrentRefreshRateEPNS0_11RefreshRateEPKNS0_7D
     if (out) *out = (uint32_t)nvn_vsync_hz();
     return RES_OK;
 }
-// The extended swap interval asks for a presentation rate between whole vsync intervals (VRR). Donkey Kong Bananza passes (1, fps) for 40 to 60 fps (main+0x2049a8, main+0x2038d0).
-// When VRR is supported that rate paces presentation (hle_nvn.c); otherwise, or with another first argument, NVN's swap interval stays in effect.
-HLE_FORCE("_ZN2nn2vi28SetLayerExtendedSwapIntervalEPNS0_5LayerEii", "layer extended swap interval: paces presentation while VRR is enabled", Result, h_vi_ExtSwap,
+// The extended swap interval requests one present every `a` ticks of a `b`-Hz base clock (rate `b / a` fps).
+// Donkey Kong Bananza passes (1, fps) for 40..60 fps when VRR is enabled (main+0x2049a8, main+0x2038d0).
+// FINAL FANTASY VII REMAKE INTERGRADE passes (syncInterval, 120) — e.g. (4, 120) for 30 fps — alongside nvnWindowSetPresentInterval(4)
+// even when VRR and 120 Hz are off (main+0x64d4e0): without converting the 120 Hz base clock to 60 Hz vsyncs, NVN interval 4 paces at 15 fps.
+// When VRR is supported, the rate `b / a` paces presentation; for fixed refresh keep the interval in 120 Hz ticks so (1,120) and (2,120) stay distinct
+// until the screen rate is known (kept across SetDisplayVrrCapability(false), cleared by ClearLayerExtendedSwapInterval or b <= 60).
+HLE_FORCE("_ZN2nn2vi28SetLayerExtendedSwapIntervalEPNS0_5LayerEii", "layer extended swap interval: paces VRR or fixed refresh in 120 Hz ticks", Result, h_vi_ExtSwap,
           void *layer, int a, int b) {
-    (void)layer;
-    int avail = nvn_vrr_available(), use = avail && a == 1 && b > 0 && b <= 120;
+    if (layer == &g_rec_layer) return RES_OK;
+    int avail = nvn_vrr_available();
+    int vrr_fps = 0;
+    if (avail && b > 0 && b <= 120 && (a == 1 || (b > 60 && a > 0 && b / a >= 1))) vrr_fps = b / a;
+    unsigned ticks = (a > 0 && b > 60 && b <= 120) ? ((uint64_t)a * 120 + b - 1) / b : 0;
     static atomic_int once;
-    if (!use && !atomic_exchange(&once, 1)) LOG("vi::SetLayerExtendedSwapInterval %d %d: not followed (%s), the NVN swap interval stays", a, b, avail ? "an unknown form" : "VRR off or unsupported on the host");
-    nvn_vrr_set(use ? b : 0);
+    if (!vrr_fps && !ticks && !atomic_exchange(&once, 1)) LOG("vi::SetLayerExtendedSwapInterval %d %d: not followed (%s), the NVN swap interval stays", a, b, avail ? "an unknown form" : "VRR off or unsupported on the host");
+    nvn_vrr_set(vrr_fps);
+    nvn_ext_swap_ticks_set(ticks);
     return RES_OK; }
 HLE_FORCE("_ZN2nn2vi30ClearLayerExtendedSwapIntervalEPNS0_5LayerE", "layer extended swap interval cleared: NVN's swap interval paces again", Result, h_vi_ExtSwapClear, void *layer) {
-    (void)layer; nvn_vrr_set(0); return RES_OK; }
+    if (layer == &g_rec_layer) return RES_OK;
+    nvn_vrr_set(0); nvn_ext_swap_ticks_set(0); return RES_OK; }
 // With DM_HDR set the HDR status answer and the layer HDR metadata setters are logged when their values change (games call them every frame). Each logs at most one line a second, with
 // the number of changes left out since its last line; a value that changed while it could not log is logged at the next call after that second. The luminance ranges are (u16 min, u16 max) in nits:
 // Ocarina of Time (v131072, main+0x570410) passes min 0 and its standard and extended maximums. The gamut and the tone mapping are enums (u32); the Bezier curve's floats are

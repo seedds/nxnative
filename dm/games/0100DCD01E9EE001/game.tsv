@@ -1,0 +1,27 @@
+# LUNAR Remastered Collection, Silver Star Story. Switch 1.0.3, SDK 18.3.2, NVN.
+
+title_id	0100DCD01E9EE001
+program_id	0100DCD01E9EE001
+program_of	0100DCD01E9EE000
+name	LUNAR Remastered Collection
+ipa	LunarRemasteredCollection.ipa
+app_category	public.app-category.games
+
+build	v196608	1.0.3	main=13ce09432baf2ce0930f29201cd2556f	subsdk0=14765b1d77b12d8654ea87a61c65e2b1	sdk=f118ae1c2e7728471aaf1a0d58484968
+package	v196608
+shader_versions	v196608
+
+# The game imports NintendoSDK_movie from subsdk0.
+modules	main subsdk0 sdk
+romfs_marker	data.cpk
+zip_store	.cpk:.metallib
+
+# The heap shares the application pool with 559 MiB of main BSS.
+mem_reserve	0xe0000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+shader_groups	/=romfs
+shader_note	LUNAR Remastered Collection shaders

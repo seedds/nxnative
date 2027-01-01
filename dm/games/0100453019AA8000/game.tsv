@@ -32,8 +32,6 @@ mem_stack	0x10000000
 app_pool	0xCD500000
 # the NPDM declares 32 MB of system resource
 sys_resource	0x2000000
-# The allocator probes physical capacity; stop at the Horizon application pool.
-mem_map_limit	on
 # Observed at boot: nvnDeviceSetDepthMode near=-w.
 depth_mode	gl
 

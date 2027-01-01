@@ -1,0 +1,37 @@
+# Richman 4 Fun (update v786432 / 1.8). Plays on the Mac: see README.md
+# Unity 2021.3.11f1 IL2CPP with FMOD, Nintendo SDK 14.3.0, NVN.
+
+# ---- Identity ----
+title_id	010068B0185E8000
+program_id	010068B0185E8000
+
+# ---- App ----
+name	Richman 4 Fun
+ipa	Richman4Fun.ipa
+app_category	public.app-category.board-games
+
+# ---- Versions ----
+build	v786432	1.8	main=c9f28ab1e1b86703db3989e5ce84ef63	subsdk0=c781dd63daf0ddcdb9975da50a198f93	sdk=2aef2cffb104ee7c9e212fd2f4c731e9
+package	v786432
+shader_versions	v786432
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	Data/resources.assets
+zip_store	.assets:.dat:.resource:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource on the Switch's 3.21 GiB application pool;
+# Unity maps its own alias regions (peaking at +3.62 GB during startup/address-region check,
+# +3.50 GB / 0.50 GB mapped in opening play) and never sets a heap.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Shaders ----
+shader_groups	/Data/=data
+shader_note	Richman 4 Fun shaders
+# Unity calls nvnDeviceSetDepthMode with near = 0 before its first frame.
+depth_mode	zero

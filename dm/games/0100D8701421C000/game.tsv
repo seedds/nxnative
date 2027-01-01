@@ -1,0 +1,46 @@
+# Game profile of Atelier Sophie: The Alchemist of the Mysterious Book DX (Switch, update v196608 = 1.0.3). Plays on the Mac
+# Format: see dm/games/README.md
+# Gust's engine on Koei Tecmo's KTGL (KtglFsThread_Host, KTSL audio), on NVN, SDK 10.6.0. Modules main + subsdk0 (NintendoSDK_movie) + sdk.
+# RomFS: loose files, 5.63 GB, 10,075 files: Data/NX (G1T textures, G1S shader files, 1,704 .gz archives, three MP4 movies), event scripts, XML tables, text
+
+# ---- Identity ----
+title_id	0100D8701421C000
+program_id	0100D8701421C000
+
+# ---- App ----
+# Game name: only a label for profile listings and the Mac window title; the iOS app name is the game name in the base NSP, and the bundle ID comes from the base game title ID
+name	Atelier Sophie: The Alchemist of the Mysterious Book DX
+ipa	AtelierSophieTheAlchemistOfTheMysteriousBookDx.ipa
+app_category	public.app-category.role-playing-games
+# A 3D game: right stick for the camera, D-pad for menus/shortcuts. main reads no touch screen (no GetTouchScreenState import)
+pad_layout	full
+
+# ---- Versions ----
+build	v196608	1.0.3	main=9c95108fd8f7464a3972b4b943a3a276	subsdk0=c68642470498a189e65f3f745db5b502	sdk=bbc88b74cd99a89dda01ee7be4691612
+package	v196608
+shader_versions	v196608
+
+# ---- Files ----
+# load order as on Horizon: main, subsdk*, sdk (subsdk0 = NintendoSDK_movie)
+modules	main subsdk0 sdk
+romfs_marker	Data/NX/Movie/ending.mp4
+zip_store	.dat:.fp:.gz:.kno:.mp4:.wbd:.metallib
+
+# ---- Memory ----
+# The NPDM declares no system resource (META +0x14 = 0): no virtual address memory; nninitStartup sets a heap of 3.14 GB in the 3.25 GB heap region.
+# Mac, over the opening and into the Atelier: 3.55 to 3.65 GB resident, 0.78 to 0.91 GB of it Metal allocations.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Presentation ----
+# elixir::EXFramework::doFrame (main+0x66ecd0) derives its update delta from nn::os::GetSystemTick / GetSystemTickFrequency, and FMBrainUser::getInputVector and CameraCFieldMap scale movement and camera rotation by dt.
+# Its two-refresh NVN interval caps the movie, cutscenes and gameplay at 30 fps, so follow the display at 60 fps.
+present_interval	display
+fps_target	60
+
+# ---- Shader split (shader_split.py; 853 GLSLC outputs in Data/NX/Shader/*.g1s, the elixir archives, and main) ----
+shader_groups	/Data/=data /Event/=event /Event_JP/=eventjp /Saves/=saves /Script/=script /DLC/=dlc
+shader_note	Atelier Sophie: The Alchemist of the Mysterious Book DX shaders

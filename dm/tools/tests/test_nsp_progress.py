@@ -75,6 +75,38 @@ class Json(unittest.TestCase):
         steps = [e['step'] for e in es if e['ev'] == 'step']
         self.assertEqual(steps, ['applegpu_g16g: compiling', 'applegpu_g16g: merging 3 batches (metal-pack)', 'prewarm: 2 R and M rows'])
 
+    def test_pipeline_eta_restarts_for_compute(self):
+        # Serial render batches, then the much smaller compute batches that run concurrently and finish out of order.
+        self.prog.stage('Pipeline archive')
+        lines = nsp.PsoLines()
+        with mock.patch.object(nsp.time, 'time', side_effect=lambda: self.now):
+            for seconds, line in [(0, 'render batch 1/35: 1000 bases, compiling or checking cache'),
+                                  (30, 'render batch 1/35: ready (compiled)'),
+                                  (1, 'compute batch 1/258: 16 compute pipelines, compiling or checking cache'),
+                                  (2, 'compute batch 2/258: ready (compiled)'),
+                                  (2, 'compute batch 1/258: ready (reused)'),
+                                  (2, 'compute batch 4/258: 16 compute pipelines, compiling or checking cache'),
+                                  (0, 'compute batch 3/258: ready (compiled)'),
+                                  (2, 'compute batch 4/258: ready (compiled)')]:
+                self.now += seconds
+                self.assertTrue(lines('pso_offline: applegpu_g17g: ' + line))
+        self.prog.end()
+        progress = [(e['step'], e['done'], e['total'], e['eta']) for e in self.events('progress') if e['done'] is not None]
+        self.assertEqual(progress[0], ('g17g: render', 0, 35, None))
+        self.assertEqual(progress[1], ('g17g: render', 1, 35, 34 * 30))
+        self.assertEqual(progress[2], ('g17g: compute', 0, 258, None))
+        self.assertEqual(progress[-1], ('g17g: compute', 4, 258, 254 * 2))
+
+    def test_pipeline_kinds_and_architectures(self):
+        self.prog.stage('app build')
+        lines = nsp.PsoLines()
+        for arch, kind, total in (('applegpu_g14s', 'render', 5), ('applegpu_g16g', 'compute', 2), ('g18p', 'render', 2)):
+            lines(f'pso_offline: {arch}: {kind} batch 1/{total}: 16 {"bases" if kind == "render" else "compute pipelines"}, compiling or checking cache')
+            self.now += 1
+            lines(f'pso_offline: {arch}: {kind} batch 1/{total}: ready (reused)')
+            e = self.events('progress')[-1]
+            self.assertEqual((e['step'], e['done'], e['total'], e['unit']), (f'{arch.removeprefix("applegpu_")}: {kind}', 1, total, 'batches'))
+
     def test_prewarm_batches_are_a_bar(self):
         self.prog.stage('Pipeline archive', step='applegpu_g16g (metal-tt)')
         lines = nsp.PsoLines()
@@ -94,16 +126,66 @@ class Json(unittest.TestCase):
             self.prog.stage('app build', step='starting')
             w = nsp.IpaWatch(Path(__file__).resolve().parents[3], t, t / 'G.ipa')
             for line in ('[12:00:00] pipeline archive for g18p (metal-tt; minutes when its inputs changed)',
-                         '[12:00:01] pso_offline: applegpu_g18p: batch 1/2: 1000 bases, compiling or checking cache',
-                         '[12:00:02] pso_offline: applegpu_g18p: batch 1/2: ready (compiled)',
-                         '[12:00:03] pso_offline: applegpu_g18p: merging 2 batches',
-                         '[12:00:04] pso_offline: prewarm: applegpu_g18p: prewarm-00.mtl4-json, metal-tt ...'):
+                         '[12:00:01] pso_offline: applegpu_g18p: render batch 1/1: 42 bases, compiling or checking cache',
+                         '[12:00:02] pso_offline: applegpu_g18p: render batch 1/1: ready (compiled)',
+                         '[12:00:03] pso_offline: applegpu_g18p: compute batch 1/1: 16 compute pipelines, compiling or checking cache',
+                         '[12:00:04] pso_offline: applegpu_g18p: compute batch 1/1: ready (reused)',
+                         '[12:00:05] pso_offline: applegpu_g18p: merging 2 batches',
+                         '[12:00:06] pso_offline: prewarm: applegpu_g18p: prewarm-00.mtl4-json, metal-tt ...'):
                 w.line(line); self.now += 1
         steps = [e['step'] for e in self.events('step')]
-        self.assertEqual(steps, ['pipeline archive (metal-tt)', 'applegpu_g18p: compiling', 'applegpu_g18p: merging 2 batches (metal-pack)',
-                                 'prewarm: applegpu_g18p: prewarm-00.mtl4-json, metal-tt ...'])
-        counts = [(e['done'], e['total'], e['unit']) for e in self.events('progress') if e['step'] == 'applegpu_g18p: compiling']
-        self.assertEqual(counts, [(0, 2, 'batches'), (1, 2, 'batches')])
+        self.assertEqual(steps, ['pipeline archive (metal-tt)', 'g18p: render', 'g18p: compute',
+                                 'applegpu_g18p: merging 2 batches (metal-pack)', 'prewarm: applegpu_g18p: prewarm-00.mtl4-json, metal-tt ...'])
+        counts = [(e['done'], e['total'], e['unit']) for e in self.events('progress') if e['step'] in ('g18p: render', 'g18p: compute')]
+        self.assertEqual(counts, [(0, 1, 'batches'), (1, 1, 'batches')] * 2)
+
+    def test_mac_prebuild_forwards_pairs_and_prewarm_counts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp); game = t / 'ex'; (game / 'RomFS').mkdir(parents=True)
+            (t / 'shader_pairs.tsv').write_text('v\tf\n')
+            g = mock.Mock(); g.table.side_effect = lambda n: t / n; g.get.return_value = ''
+            host_lines = [
+                (0, '[dm] [nvn-mtl] pipeline prebuild: 9591 shader pairs of /p/shader_pairs.tsv, 1 workers (tool)'),
+                (120, '[dm] [nvn-mtl] pipeline prebuild: 1000 of 9591 pairs, 900 built, 100 already archived, 0 left to the draws, 0 failed, 120 s'),
+                (10, '[dm] [nvn-mtl] [RED] pipeline prebuild: 2 pairs need a library file this app does not carry'),
+                (10, '[dm] [nvn-mtl] pipeline prebuild: 3 pairs whose base failed are left to the draws'),
+                (10, '[dm] [nvn-mtl] pipeline prebuild done: 9591 pairs, 9591 bases built, 0 already archived, 0 left to the draws, 0 failed, 150.0 s; 0 times'),
+                (1, '[dm] [nvn-mtl] pipeline prebuild: 14189 prewarm lines of /p/pso_manifest.tsv.gz in 14000 tasks, 1 workers'),
+                (10, '[dm] [nvn-mtl] pipeline prebuild: 2000 of 14189 prewarm lines, 1800 bases compiled, 50 already archived, 1 failed, 10 s'),
+                (10, "[dm] [nvn-mtl] pipeline prebuild: the prewarm lists' 14189 lines in 20.0 s: 13739 render pipelines"),
+                (1, '[dm] [nvn-mtl] pipeline prebuild: 5 captures found another of the same shader function under way (fn_claim)'),
+            ]
+            def fake_run(cmd, log, env=None, cwd=None, on_line=None):
+                for dt, ln in host_lines:
+                    self.now += dt
+                    if on_line: on_line(ln)
+            with mock.patch.object(nsp, 'run', fake_run), mock.patch.object(nsp.time, 'time', side_effect=lambda: self.now):
+                nsp.mac_run(t, game, t / 'patched', t / 'dmhost', t / 'font', t / 'msl', None, 'nvn', 'en-US', {}, t / 'logs', g)
+            steps = [e['step'] for e in self.events('step')]
+            self.assertEqual(steps, ['prewarming'])
+            progress = [(e['step'], e['done'], e['total'], e['unit'], e['eta']) for e in self.events('progress') if e['done'] is not None]
+            self.assertEqual(progress, [
+                ('building', 0, 9591, 'pairs', None),
+                ('building', 1000, 9591, 'pairs', 8591 * 120 / 1000),
+                ('building', 9591, 9591, 'pairs', None),
+                ('prewarming', 0, 14189, 'lines', None),
+                ('prewarming', 2000, 14189, 'lines', 12189 * 10 / 2000),
+                ('prewarming', 14189, 14189, 'lines', None),
+            ])
+            # Cached pairs skip straight to prewarming; an empty prewarm list emits no count or step change
+            self.out.seek(0); self.out.truncate(0)
+            host_lines = [
+                (0, '[dm] [nvn-mtl] pipeline prebuild: no pairs to build (prebuilt.tsv says it is done)'),
+                (1, '[dm] [nvn-mtl] pipeline prebuild: 0 prewarm lines of /p/pso_user.tsv in 0 tasks, 8 workers'),
+                (1, "[dm] [nvn-mtl] pipeline prebuild: the prewarm lists' 0 lines in 0.0 s: 0 render pipelines"),
+                (1, '[dm] [nvn-mtl] pipeline prebuild: 50 prewarm lines of /p/pso_manifest.tsv in 50 tasks, 8 workers'),
+                (5, '[dm] [nvn-mtl] pipeline prebuild: 25 of 50 prewarm lines, 25 bases compiled, 0 already archived, 0 failed, 5 s'),
+            ]
+            with mock.patch.object(nsp, 'run', fake_run), mock.patch.object(nsp.time, 'time', side_effect=lambda: self.now):
+                nsp.mac_run(t, game, t / 'patched', t / 'dmhost', t / 'font', t / 'msl', None, 'nvn', 'en-US', {}, t / 'logs', g)
+            self.assertEqual([e['step'] for e in self.events('step')], ['prewarming'])
+            progress = [(e['step'], e['done'], e['total'], e['unit']) for e in self.events('progress') if e['done'] is not None]
+            self.assertEqual(progress, [('prewarming', 0, 50, 'lines'), ('prewarming', 25, 50, 'lines')])
 
     def test_build_shaders_tail_and_regression_failure(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -155,6 +237,55 @@ class Json(unittest.TestCase):
         self.assertEqual([es[-2][k] for k in ('done', 'frac')], [3, 0.99])
         self.assertEqual(es[-1]['ev'], 'stage_end')
 
+    def test_stale_eta_expires_once_in_json(self):
+        with mock.patch.object(nsp.time, 'time', side_effect=lambda: self.now):
+            self.prog.stage('rewrite', done=0, total=4, unit='modules')
+            self.now += 18
+            self.prog.set(done=3)
+            self.assertEqual(self.events('progress')[-1]['eta'], 6.0)
+            # Before expiry, ticking does not emit extra progress events.
+            self.now += 3
+            self.prog._tick(OneTick())
+            self.assertEqual(len(self.events('progress')), 2)
+            # Once the 6 s forecast passes, the ticker clears eta exactly once.
+            self.now += 3
+            self.prog._tick(OneTick())
+            self.prog._tick(OneTick())
+            ps = self.events('progress')
+            self.assertEqual([(p['done'], p['eta']) for p in ps], [(0, None), (3, 6.0), (3, None)])
+            # A later count after expiry computes a fresh ETA; ending after expiry skips a redundant eta: null before stage_end.
+            self.prog.stage('compile', done=0, total=10, unit='batches')
+            self.now += 10
+            self.prog.set(done=1)
+            self.assertEqual(self.events('progress')[-1]['eta'], 90.0)
+            self.now += nsp.Progress.ETA_WINDOW   # 60 s without progress expires a long forecast too
+            self.prog._tick(OneTick())
+            self.assertIsNone(self.events('progress')[-1]['eta'])
+            self.now += 10
+            self.prog.set(done=2)   # (t0, 0) falls out of the 60 s window: 1 batch in 70 s → 8 left = 560 s
+            self.assertEqual(self.events('progress')[-1]['eta'], 560.0)
+            self.now += nsp.Progress.ETA_WINDOW
+            self.prog.end()
+            es = self.events()
+            self.assertEqual([(e['ev'], e.get('done'), e.get('eta')) for e in es[-2:]],
+                             [('progress', 2, 560.0), ('stage_end', None, None)])
+
+    def test_unchanged_polls_do_not_refresh_eta_samples(self):
+        with mock.patch.object(nsp.time, 'time', side_effect=lambda: self.now):
+            self.prog.stage('extract', done=0, total=10, unit='B')
+            for _ in range(70):
+                self.now += 1
+                self.prog.set(done=0)   # repeated unchanged polls keep the original (t0, 0) sample
+            self.now += 10
+            self.prog.set(done=2)
+            # 2 units in 80 s → 8 units left = 320 s
+            self.assertEqual(self.events('progress')[-1]['eta'], 320.0)
+            for _ in range(nsp.Progress.ETA_WINDOW):
+                self.now += 1
+                self.prog.set(done=2)   # polling the same count cannot keep the ETA alive past ETA_WINDOW
+            ps = self.events('progress')
+            self.assertEqual([(p['done'], p['eta']) for p in ps], [(0, None), (2, 320.0), (2, None)])
+
     def test_no_prompt(self):
         with mock.patch.object(nsp, 'in_ipython', return_value=True), mock.patch('builtins.input') as inp:
             with self.assertRaisesRegex(nsp.BuildError, 'does not prompt'): nsp.ask('NSP folder: ', 'the NSP folder')
@@ -187,6 +318,87 @@ class Json(unittest.TestCase):
         self.assertNotIn('; app:', es[3]['msg'])
         self.prog.mode = 'lines'; nsp.say_game(1, 'Zelda', '1.0', 'b', Path('/b/z.ipa'), None)   # the human modes get only the message
         self.assertNotIn('"ev"', self.out.getvalue().splitlines()[-1])
+
+    def test_extract_nup_keeps_byte_total_on_unpacking_and_counts_siblings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ex = Path(tmp) / 'extract'
+            watched = []
+            real_watch = self.prog.watch
+            def capture_watch(poll):
+                watched.append(poll); real_watch(poll)
+            def apply_poll():
+                r = watched[-1]()
+                if r: self.now += 1; self.prog.set(**r)
+                return r
+            counts = []
+            def fake_pack(n, k, base, app, dst, say=None, step=lambda s: None, note=None):
+                progs = dst / nsp.pack_nup.PROGRAMS
+                progs.mkdir(parents=True)
+                (progs / '2.img').write_bytes(b'x' * 9999)   # stale later image from an earlier build
+                step('checking the image')
+                self.assertIsNone(apply_poll())
+                step('unpacking')
+                (dst / 'RomFS.img.part').write_bytes(b'a' * 1000)
+                apply_poll()
+                counts.append(self.prog._count(self.prog.cur))
+                (dst / 'RomFS.img.part').unlink()
+                (dst / 'RomFS.img').write_bytes(b'a' * 1500)
+                self.assertIsNone(apply_poll())
+                step('unpacking')
+                (progs / '0.img.part').write_bytes(b'b' * 500)
+                apply_poll()
+                (progs / '0.img.part').unlink()
+                (progs / '0.img').write_bytes(b'b' * 1000)
+                (progs / '2.img.part').write_bytes(b'c' * 300)
+                apply_poll()
+                (progs / '2.img.part').unlink()
+                (progs / '2.img').write_bytes(b'c' * 1500)
+                return 'packed'
+            with mock.patch.object(self.prog, 'watch', side_effect=capture_watch), \
+                 mock.patch.object(nsp.pack_nup, 'sibling_romfs', return_value={2: [], 0: []}), \
+                 mock.patch.object(nsp.pack_nup, 'romfs_bytes', side_effect=AssertionError('sized twice')), \
+                 mock.patch.object(nsp.pack_nup, 'pack_version', side_effect=fake_pack):
+                nsp.extract_nup(ex, 'v0', object(), None, 0x0400, object(), total=4000)
+        by_step = [(e['step'], e['done'], e['total'], e['unit'], e['est'], e['frac']) for e in self.events('progress')]
+        self.assertIn(('checking the image', None, None, '', False, None), by_step)
+        unpack = [row for row in by_step if row[0] == 'unpacking' and row[1] is not None]
+        self.assertEqual(unpack, [
+            ('unpacking', 1000, 4000, 'B', True, 0.25),
+            ('unpacking', 2000, 4000, 'B', True, 0.5),
+            ('unpacking', 2800, 4000, 'B', True, 0.7),
+        ])
+        self.assertEqual(counts, ['1.0/~3.9 KB'])
+
+    def test_extract_dump_counts_sibling_images(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ex = Path(tmp) / 'extract'
+            watched = []
+            real_watch = self.prog.watch
+            def capture_watch(poll):
+                watched.append(poll); real_watch(poll)
+            def apply_poll():
+                r = watched[-1]()
+                if r: self.now += 1; self.prog.set(**r)
+                return r
+            def fake_pack(src, app, dst, say=None, under=None, siblings=None):
+                progs = dst / nsp.pack_nup.PROGRAMS
+                progs.mkdir(parents=True)
+                (dst / 'RomFS.img.part').write_bytes(b'a' * 600)
+                apply_poll()
+                (dst / 'RomFS.img.part').unlink()
+                (dst / 'RomFS.img').write_bytes(b'a' * 1000)
+                (progs / '0.img.part').write_bytes(b'b' * 500)
+                apply_poll()
+                (progs / '0.img.part').unlink()
+                (progs / '0.img').write_bytes(b'b' * 2000)
+            with mock.patch.object(self.prog, 'watch', side_effect=capture_watch), \
+                 mock.patch.object(nsp.pack_dump, 'pack_version', side_effect=fake_pack):
+                nsp.extract_dump(ex, 'v0', Path(tmp), 0x0400, total=3000, siblings={0: Path(tmp)})
+        counts = [(e['done'], e['total'], e['unit'], e['est'], e['frac']) for e in self.events('progress') if e['done'] is not None]
+        self.assertEqual(counts, [
+            (600, 3000, 'B', True, 0.2),
+            (1500, 3000, 'B', True, 0.5),
+        ])
 
 class ShadersStale(unittest.TestCase):
     """build_shaders tells a front end (event shaders_stale, json mode) that cached libraries cannot be reused, once, before it rebuilds them"""
@@ -306,6 +518,35 @@ class Cli(unittest.TestCase):
         self.assertIn('[RED] not a folder:', es[-1]['msg'])
 
 class HumanModes(unittest.TestCase):
+    def test_pipeline_bar_keeps_the_eta_in_view(self):
+        prog = nsp.Progress('bar')
+        with mock.patch.object(nsp, 'PROG', prog), mock.patch.object(nsp.threading, 'Thread'), mock.patch.object(nsp.time, 'time', return_value=0) as clock:
+            prog.plan(6); prog.stage('Pipeline archive')
+            lines = nsp.PsoLines()
+            lines('pso_offline: applegpu_g17g: compute batch 1/258: 16 compute pipelines, compiling or checking cache')
+            clock.return_value = 30
+            lines('pso_offline: applegpu_g17g: compute batch 1/258: ready (compiled)')
+            line = prog._line(prog.cur, 80)
+            self.assertLess(len(line), 80)
+            self.assertIn('1/258', line)
+            self.assertIn('ETA 2:08:30', line)
+            # Narrow widths drop the unit before clipping the ETA (also covering prewarm).
+            clock.return_value = 600
+            prog.set(step='prewarm (applegpu_g17g)', done=0, total=3, unit='batches')
+            clock.return_value = 630
+            prog.set(done=1)
+            pw_line = prog._line(prog.cur, 80)
+            self.assertLess(len(pw_line), 80)
+            self.assertIn('1/3', pw_line)
+            self.assertIn('ETA 1:00', pw_line)
+            # Between counts, ETA counts down and disappears once its forecast passes or reaches ETA_WINDOW, and when done >= total.
+            clock.return_value = 640
+            self.assertIn('ETA 0:50', prog._line(prog.cur, 80))
+            clock.return_value = 690
+            self.assertNotIn('ETA', prog._line(prog.cur, 80))
+            prog.set(done=3)
+            self.assertNotIn('ETA', prog._line(prog.cur, 80))
+
     def test_lines(self):
         for mode in ('bar', 'lines', 'off'):
             with self.subTest(mode=mode), contextlib.redirect_stdout(io.StringIO()) as out:

@@ -1,4 +1,4 @@
-# Tetris Effect: Connected 1.0.0, Unreal Engine 4.26.2, Nintendo SDK 10.4.0.
+# Tetris Effect: Connected 1.0.0 (UE 4.26.2, SDK 10.4.0) and 2.0.2.2 (UE 4.27, SDK 13.3.2).
 title_id	0100DE501433A000
 program_id	0100DE501433A000
 name	Tetris® Effect: Connected
@@ -6,8 +6,9 @@ ipa	TetrisEffectConnected.ipa
 app_category	public.app-category.games
 
 build	v0	1.0.0	main=02e64f62153c1f009b699806197e82db	subsdk0=2c35246689bc9c3d21b19cebedd74646	sdk=204eaef83fe5e5617d0787c8ef01a080
-package	v0
-shader_versions	v0
+build	v1310720	2.0.2.2	main=8838095f4f659f63cb45a00e62dfb887	subsdk0=a8cb97803f7f442a3b6cce1c7cd4ee4a	sdk=357efc198e728cb5d55265aff304f03c
+package	v1310720
+shader_versions	v1310720
 
 # subsdk0 supplies NintendoSDK_movie.
 modules	main subsdk0 sdk

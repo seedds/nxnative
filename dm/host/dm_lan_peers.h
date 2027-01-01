@@ -14,8 +14,8 @@
 // broadcast, cellular or a VPN. Two sources are merged, duplicates dropped, at most DM_LAN_PEER_CAP (16):
 //   HTTP discovery on Wi-Fi (lan_discovery.m). Every game process with LAN on serves GET DM_LAN_HTTP_PATH, which
 //   answers this protocol's capabilities as JSON, and advertises it as DM_LAN_SERVICE (_http._tcp, local.) with TXT
-//   nxproto, nxver, nxid (a random 16-hex-digit ID for the process), nxtitle (the title ID the host was built for,
-//   DM_GAME_ID, which the app's DMTitleID repeats; so a bare dmhost on the Mac has it too), nxlcid (the
+//   nxproto, nxver, nxid (a random 16-hex-digit ID for the process), nxtitle (the application's title ID,
+//   DM_GAME_APP_TITLE_ID, which the app's DMTitleID repeats; so a bare dmhost on the Mac has it too), nxlcid (the
 //   LocalCommunicationIds nn::ldn can use: those of the game's control data but 0 and -1, each once, the first replaced
 //   by the program ID when it is 0 or there is no control data, as hle_ldn.c resolves AutoLocalCommunicationId; 16
 //   uppercase hex digits each, comma separated) and path. Without a title ID the game neither advertises nor browses. It browses the same type. A service is

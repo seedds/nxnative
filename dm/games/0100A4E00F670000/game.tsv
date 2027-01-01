@@ -1,0 +1,32 @@
+# Barony 4.3.2 (Switch). OpenGL 3.2 (EGL), FMOD, Epic Online Services (NRO), Nintendo SDK 18.3.1.
+
+# ---- Identity ----
+title_id	0100A4E00F670000
+program_id	0100A4E00F670000
+name	Barony
+ipa	Barony.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v655360	4.3.2	main=b0d3f3c36d2b906195dcdef3e019c84d	sdk=ad9ee4518b1d8ca811fbdf35fc4f26d5
+package	v655360
+shader_versions	v655360
+
+# ---- Files ----
+# The host supplies EGL and OpenGL. subsdk0 (OpenGL), subsdk1 (Vulkan), subsdk2 (movie) and subsdk3 (GLSLC) are not needed.
+modules	main sdk
+romfs_marker	themes/merry/models.cache
+zip_store	.cache:.nro:.ogg:.ogv:.png:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MB of system resource. The 3.14 GiB startup heap fits the 3.25 GiB heap region; no address regions observed.
+mem_reserve	0x140000000
+mem_alias	0x50000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Graphics ----
+# After the opening story finishes (~85-90 s), press A at PRESS TO START and Yes on the tutorial prompt to compile the lazy minimap shader.
+gl_capture_route	90:A,94:A,98:A,102:A,106:A,110:A
+shader_note	Barony shaders

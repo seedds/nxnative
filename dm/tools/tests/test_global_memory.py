@@ -216,6 +216,237 @@ class GlobalMemory(unittest.TestCase):
                     self.assertIn('ATOM.CAS at 0x', result.stderr)
                     self.assertFalse((work / (name + '.spv')).exists())
 
+    def test_prmt_constant_selector(self):
+        # Constant-selector PRMT must fold into shift+mask ops with zero extract_bits (air.ubfe)
+        # and produce bit-exact results across generic packs, identity, zero-source, sign-extension, and F4E mode.
+        base = encoder()
+        prmt_base = int('001101101100' + '0' * 52, 2)   # InstEmit.PrmtI (InstTable.cs row 239)
+        def ldc(r, off): return base('Ldc') | (4 << 48) | (off << 20) | (7 << 16) | (255 << 8) | r
+        def ldg(rd, rbase, disp): return base('Ldg') | (4 << 48) | (1 << 45) | ((disp & 0xffffff) << 20) | (7 << 16) | (rbase << 8) | rd
+        def stg(rval, rbase, disp): return base('Stg') | (4 << 48) | (1 << 45) | ((disp & 0xffffff) << 20) | (7 << 16) | (rbase << 8) | rval
+        def prmti(rd, ra, imm16, rc, mode=0):
+            return prmt_base | ((mode & 0xf) << 48) | (rc << 39) | ((imm16 & 0xffff) << 20) | (7 << 16) | (ra << 8) | rd
+
+        # Load two runtime words from buffer[0] and buffer[1] (so constant folding cannot erase them):
+        # INIT[0] = 0xabcd0000, INIT[1] = 0xabcd0001
+        a_val, b_val = INIT[0], INIT[1]
+        cases = [
+            (0x7610, 0, False),  # half2 low/high pack: (a & 0xffff) | (b & 0xffff0000)
+            (0x5410, 0, False),  # (a & 0xffff) | (b << 16)
+            (0x7632, 0, False),  # (a >> 16) | (b & 0xffff0000)
+            (0x5432, 0, False),  # (a >> 16) | (b << 16)
+            (0x3210, 0, False),  # identity low
+            (0x7654, 0, False),  # identity high
+            (0x8880, 0, False),  # sign-extend byte 0 of a (0x00 -> 0x00)
+            (0xbbb3, 0, False),  # sign-extend byte 3 of a (0xab -> 0xff)
+            (0x4440, 0, True),   # high = RZ (constant 0) -> a & 0xff
+            (0x0001, 1, False),  # F4E s=1 -> bytes 1,2,3 of a + byte 0 of b
+            (0x0002, 2, False),  # B4E s=2 -> bytes 2,1,0 of a + byte 7 of b
+        ]
+        def ref_prmt(lo, hi, sel, mode):
+            out = 0
+            for i in range(4):
+                if mode == 0: k = (sel >> (i * 4)) & 0xf
+                elif mode == 1: k = (sel & 3) + i
+                elif mode == 2: k = ((sel & 3) - i) & 7
+                else: raise ValueError(mode)
+                src = hi if (k & 4) else lo
+                bv = (src >> ((k & 3) * 8)) & 0xff
+                if k & 8: bv = 0xff if (bv & 0x80) else 0
+                out |= bv << (i * 8)
+            return out
+
+        ops = [ldc(2, 0x140), ldc(3, 0x144), ldg(4, 2, 0), ldg(5, 2, 4)]
+        want = list(INIT)
+        for idx, (sel, mode, high_zero) in enumerate(cases):
+            rc = 255 if high_zero else 5
+            ops.append(prmti(6, 4, sel, rc, mode))
+            ops.append(stg(6, 2, (16 + idx) * 4))
+            want[16 + idx] = ref_prmt(a_val, 0 if high_zero else b_val, sel, mode)
+        ops.append(base('Exit') | (7 << 16) | 15)
+        words = []
+        for i, o in enumerate(ops):
+            if i % 3 == 0: words.append(0)
+            words.append(o)
+        code = struct.pack('<%dQ' % len(words), *words)
+
+        with tempfile.TemporaryDirectory(prefix='dm-prmt-const-') as tmp:
+            work = Path(tmp)
+            result = self.translate(work, 'prmt_const', code)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            spv = work / 'prmt_const.spv'
+            subprocess.run(['spirv-val', str(spv)], check=True)
+            msl = work / 'prmt_const.metal'
+            subprocess.run([str(SPIRV_CROSS), str(spv), *XC, '--output', str(msl)], check=True)
+            msl_text = msl.read_text()
+            self.assertNotIn('extract_bits', msl_text)
+            res = json.loads((work / 'prmt_const.res.json').read_text())
+            self.metal(work, 'prmt_const', msl, res['sbufs'], {0x140: 0, 0x144: 0, 0x148: 4096}, want, [])
+
+    def test_raw_coalesce_value_numbering_and_intra_region_base_sharing(self):
+        # Structural value numbering (pure ALU, read-only SSBO reloads, uniform-input Phis) and intra-region
+        # same-base sharing at LCD across >= 3 guarded blocks without hoisting across mega-loops.
+        base = encoder()
+        table = (RYU / 'Decoders/InstTable.cs').read_text()
+        def base_emit(emit):
+            found = re.search(r'Add\("([01x]{64})", InstName\.\w+\s*,\s*InstEmit\.' + emit + r'\s*,', table)
+            assert found, emit
+            return int(found[1].replace('x', '0'), 2)
+        shli = base_emit('ShlI')
+        def mov(r, n): return base('Mov32i') | ((n & 0xffffffff) << 20) | (7 << 16) | (15 << 12) | r
+        def ldc(r, off): return base('Ldc') | (4 << 48) | (off << 20) | (7 << 16) | (255 << 8) | r
+        def ldg32(rd, ra, disp=0): return base('Ldg') | (4 << 48) | (1 << 45) | ((disp & 0xffffff) << 20) | (7 << 16) | (ra << 8) | rd
+        def ldg64(rd, ra, disp=0): return base('Ldg') | (5 << 48) | (1 << 45) | ((disp & 0xffffff) << 20) | (7 << 16) | (ra << 8) | rd
+        def stg32(rv, ra, disp=0): return base('Stg') | (4 << 48) | (1 << 45) | ((disp & 0xffffff) << 20) | (7 << 16) | (ra << 8) | rv
+        def sts32(rv, ra, disp=0): return base('Sts') | (4 << 48) | ((disp & 0xffffff) << 20) | (7 << 16) | (ra << 8) | rv
+        def iadd(rd, ra, rb, cc=False, x=False):
+            return base('Iadd') | (int(cc) << 47) | (int(x) << 43) | (rb << 20) | (7 << 16) | (ra << 8) | rd
+        def iadd32i(rd, ra, imm): return base('Iadd32i') | ((imm & 0xffffffff) << 20) | (7 << 16) | (ra << 8) | rd
+        def shl_i(rd, ra, imm): return shli | ((imm & 0xfffff) << 20) | (7 << 16) | (ra << 8) | rd
+        def isetp_eq(pd, ra, rb): return base('Isetp') | (2 << 49) | (7 << 39) | (rb << 20) | (7 << 16) | (ra << 8) | (pd << 3) | 7
+        def pack_ops(items):
+            # items: ints (instructions) or ('label', name) or ('bra', pred, inv, target_name)
+            # Assign byte addresses accounting for 1 scheduling word per 3 instructions.
+            insts = []
+            labels = {}
+            for it in items:
+                if isinstance(it, tuple) and it[0] == 'label':
+                    labels[it[1]] = len(insts)
+                else:
+                    insts.append(it)
+            def byte_addr(idx):
+                return (idx + (idx // 3) + 1) * 8
+            words = []
+            for i, it in enumerate(insts):
+                if i % 3 == 0:
+                    words.append(0)
+                if isinstance(it, tuple) and it[0] == 'bra':
+                    _, pred, inv, tgt = it
+                    rel = byte_addr(labels[tgt]) - (byte_addr(i) + 8)
+                    op = base('Bra') | ((rel & 0xffffff) << 20) | (int(inv) << 19) | (pred << 16) | 15
+                    words.append(op)
+                else:
+                    words.append(it)
+            return struct.pack('<%dQ' % len(words), *words)
+
+        def add64_ptr_off(dst, ptr, off):
+            return [iadd(dst, ptr, off, cc=True), iadd(dst + 1, ptr + 1, 255, x=True)]
+
+        with tempfile.TemporaryDirectory(prefix='dm-raw-vn-share-') as tmp:
+            work = Path(tmp)
+            guest = (HI << 32) | LO
+
+            # 1) Pure-ALU + uniform-Phi value numbering coalesces two raw loads whose (idx << 2) offset is
+            #    recomputed independently inside a runtime branch and merged via Phi before the second load.
+            vn_ops = [
+                ldc(12, 0x140), ldc(13, 0x144),
+                ldg64(2, 12, 8),               # R2/R3 = raw pointer P
+                ldc(10, 0x154),                # R10 = runtime word index (e.g. 5)
+                shl_i(14, 10, 2),              # R14 = idx << 2
+                *add64_ptr_off(16, 2, 14),     # R16/R17 = P + (idx << 2)
+                ldg32(4, 16, 0),               # R4 = [P + (idx << 2)]
+                ldc(20, 0x150), mov(21, 1), isetp_eq(0, 20, 21),
+                ('bra', 0, True, 'skip_recomp'),
+                shl_i(14, 10, 2),              # distinct SSA R14 = idx << 2
+                ('label', 'skip_recomp'),
+                iadd32i(15, 14, 4),            # R15 = phi(R14) + 4
+                *add64_ptr_off(18, 2, 15),     # R18/R19 = P + (idx << 2) + 4
+                ldg32(5, 18, 0),               # R5 = [P + (idx << 2) + 4]
+                iadd(6, 4, 5),
+                stg32(6, 12, 0x20),            # out[8] = R4 + R5
+                base('Exit') | (7 << 16) | 15,
+            ]
+            res = self.translate(work, 'vn_phi', pack_ops(vn_ops))
+            self.assertEqual(res.returncode, 0, res.stderr)
+            spv, msl = work / 'vn_phi.spv', work / 'vn_phi.metal'
+            subprocess.run(['spirv-val', '--target-env', 'vulkan1.1', str(spv)], check=True)
+            subprocess.run([str(SPIRV_CROSS), *XC, str(spv), '--output', str(msl)], check=True)
+            msl_text = msl.read_text()
+            self.assertEqual(len(re.findall(r'\bdmsh_raw_base\(', msl_text)), 2, 'expected 1 dmsh_raw_base def + 1 call')
+            meta = json.loads((work / 'vn_phi.res.json').read_text())
+            for cond_val in (0, 1):
+                want = list(INIT)
+                want[2], want[3] = LO, HI
+                want[8] = (want[5] + want[6]) & 0xffffffff
+                c0 = {0x140: LO, 0x144: HI, 0x148: 4096, 0x150: cond_val, 0x154: 5}
+                self.metal(work, f'vn_phi_{cond_val}', msl, meta['sbufs'], c0, want,
+                           [f'w2={LO:#x}', f'w3={HI:#x}', f'guest={guest:#x}'])
+
+            # 2) Intra-region same-base sharing (Step 3): 3 distinct guarded blocks sharing one raw base pointer
+            #    pre-resolve it once with dmsh_raw_inv_base at their LCD and use dmsh_raw_base_fast in each block.
+            share_ops = [
+                ldc(12, 0x140), ldc(13, 0x144),
+                ldg64(2, 12, 8),               # R2/R3 = raw pointer P
+                mov(6, 0),                     # accumulator
+                mov(21, 1),
+            ]
+            for bi, (cond_off, idx_off) in enumerate(((0x150, 0x154), (0x160, 0x158), (0x164, 0x15c))):
+                lbl = f'skip_{bi}'
+                share_ops += [
+                    ldc(20, cond_off), isetp_eq(0, 20, 21),
+                    ('bra', 0, True, lbl),
+                    ldc(14, idx_off),          # dynamic word index
+                    shl_i(14, 14, 2),          # dynamic byte offset d_i = idx << 2
+                    *add64_ptr_off(16, 2, 14),
+                    ldg32(4, 16, 0),
+                    iadd32i(15, 14, 4),
+                    *add64_ptr_off(18, 2, 15),
+                    ldg32(5, 18, 0),
+                    iadd(6, 6, 4),
+                    iadd(6, 6, 5),
+                    ('label', lbl),
+                ]
+            share_ops += [
+                stg32(6, 12, 0x20),
+                base('Exit') | (7 << 16) | 15,
+            ]
+            res = self.translate(work, 'intra_share', pack_ops(share_ops))
+            self.assertEqual(res.returncode, 0, res.stderr)
+            spv, msl = work / 'intra_share.spv', work / 'intra_share.metal'
+            subprocess.run(['spirv-val', '--target-env', 'vulkan1.1', str(spv)], check=True)
+            subprocess.run([str(SPIRV_CROSS), *XC, str(spv), '--output', str(msl)], check=True)
+            msl_text = msl.read_text()
+            self.assertEqual(len(re.findall(r'\bdmsh_raw_inv_base\(', msl_text)), 2, 'expected 1 dmsh_raw_inv_base def + 1 call at LCD')
+            self.assertEqual(len(re.findall(r'\bdmsh_raw_base_fast\(', msl_text)), 4, 'expected 1 dmsh_raw_base_fast def + 3 calls')
+            meta = json.loads((work / 'intra_share.res.json').read_text())
+            want = list(INIT)
+            want[2], want[3] = LO, HI
+            want[8] = (want[4] + want[5] + want[10] + want[11] + want[16] + want[17]) & 0xffffffff
+            c0 = {0x140: LO, 0x144: HI, 0x148: 4096, 0x150: 1, 0x160: 1, 0x164: 1, 0x154: 4, 0x158: 10, 0x15c: 16}
+            self.metal(work, 'intra_share', msl, meta['sbufs'], c0, want,
+                       [f'w2={LO:#x}', f'w3={HI:#x}', f'guest={guest:#x}'])
+
+            # 3) Read-only SSBO reload + Phi coalescing (zero global/SSBO writes -> coalesces) vs
+            #    soundness guard (shader with STG -> stays conservatively uncoalesced across reloaded pointer).
+            def ro_reload_shader(with_global_write):
+                ops = [
+                    ldc(12, 0x140), ldc(13, 0x144),
+                    ldg64(2, 12, 8),           # R2/R3 = P from SSBO
+                    ldg32(4, 2, 0),            # R4 = [P + 0]
+                    ldc(20, 0x150), mov(21, 1), isetp_eq(0, 20, 21),
+                    ('bra', 0, True, 'skip_reload'),
+                    ldg64(2, 12, 8),           # reload P' from same SSBO + offset
+                    ('label', 'skip_reload'),
+                    mov(15, 4),
+                    *add64_ptr_off(18, 2, 15), # R18/R19 = phi(P, P') + 4
+                    ldg32(5, 18, 0),           # R5 = [phi(P, P') + 4]
+                    iadd(6, 4, 5),
+                ]
+                if with_global_write:
+                    ops.append(stg32(6, 12, 0x20))
+                else:
+                    ops += [mov(22, 0), sts32(6, 22, 0)]
+                ops.append(base('Exit') | (7 << 16) | 15)
+                return pack_ops(ops)
+
+            for name, with_write, want_calls in (('ro_sbuf_coalesce', False, 2), ('rw_sbuf_no_alias', True, 0)):
+                res = self.translate(work, name, ro_reload_shader(with_write))
+                self.assertEqual(res.returncode, 0, res.stderr)
+                spv, msl = work / f'{name}.spv', work / f'{name}.metal'
+                subprocess.run(['spirv-val', '--target-env', 'vulkan1.1', str(spv)], check=True)
+                subprocess.run([str(SPIRV_CROSS), *XC, str(spv), '--output', str(msl)], check=True)
+                self.assertEqual(len(re.findall(r'\bdmsh_raw_base\(', msl.read_text())), want_calls, name)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -16,7 +16,7 @@
 #   extract/v<version>/control.nacp, icon.jpg   from an extracted Control NCA (control/control.nacp, control/icon_*.dat; an Ounce 0400 program prefers control/Acd_1/), or loose adjacent files, when present
 # The title ID is the program ID in main.npdm. A repeat run keeps code modules that are the same and an image whose source tree, packer and image are unchanged (romfs_image.py --reuse).
 # Usage: pack_dump.py <dump folder> [--version N] [--work-dir DIR]   (exit 1 on error)
-import argparse, filecmp, shutil, subprocess, sys
+import argparse, filecmp, hashlib, json, os, shutil, struct, subprocess, sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'dm/tools'))
 import nacp as _nacp, npdm as _npdm, romfs_image
@@ -74,7 +74,22 @@ def updates(folder):   # {version: updates/<version>/}
     return {int(p.name): p for p in u.iterdir() if p.is_dir() and p.name.isdigit()} if u.is_dir() else {}
 
 
-def base_of(folder):   # the base game's folder: base/, or the folder itself when it holds the version directly; None when it has neither
+def programs(folder):
+    """{program index: its folder} of a KaiDump of a Nintendo Switch 2 Edition (game_switch1/ = program 0, game_switch2/ = the Switch 2 program, each with exefs/ and romfs/), else {}.
+    Returns {} cleanly on invalid or colliding main.npdm so boolean folder probes (is_dump) never raise."""
+    s1, s2 = folder / 'game_switch1', folder / 'game_switch2'
+    if not (is_version(s1) and is_version(s2)): return {}
+    try:
+        p1 = program_id(s1 / 'exefs/main.npdm') & 0xFFF
+        p2 = program_id(s2 / 'exefs/main.npdm') & 0xFFF
+    except (Error, OSError):
+        return {}
+    if p1 != 0 or p2 == 0: return {}
+    return {0: s1, p2: s2}
+
+
+def base_of(folder):   # the base game's folder: game_switch1/ of a KaiDump, base/, or the folder itself when it holds the version directly; None when it has neither
+    if programs(folder): return folder / 'game_switch1'
     if has_code(folder / 'base'): return folder / 'base'
     return folder if is_version(folder) else None
 
@@ -131,7 +146,7 @@ def control_sources(src, app=None):
     acd = ctrl / 'Acd_1'
     dirs = (acd, ctrl) if ounce and acd.is_dir() else (ctrl,)
     nacp_src = next((p for p in (*(d / 'control.nacp' for d in dirs), src / 'control.nacp') if p.is_file()), None)
-    icon_src = next((p for d in dirs if (p := pick_icon(d)) is not None), None)
+    icon_src = next((p for d in (*dirs, src) if (p := pick_icon(d)) is not None), None)   # KaiDump puts icon_<Language>.dat beside control.nacp
     if icon_src is None and (src / 'icon.jpg').is_file(): icon_src = src / 'icon.jpg'
     return {'control.nacp': nacp_src, 'icon.jpg': icon_src}
 
@@ -151,14 +166,84 @@ def _remove_entry(path):   # remove a generated file, symlink (without following
     else: path.unlink(missing_ok=True)
 
 
-def pack_version(src, app, out, say=print):   # one version's folder (base/ or updates/<version>/) → out/ExeFS, out/RomFS.img and control metadata
+def layered_entries(under, own):
+    """romfs_image.entries() for own's files laid over under's (own wins on collisions), skipping AppleDouble '._*' entries. Packs directly from the two trees without copying or linking."""
+    ents = [[b'', (os.fspath(under), os.fspath(own)), True, 0, 0]]
+    i = 0
+    while i < len(ents):
+        _, paths, isdir, _, _ = ents[i]
+        if isdir:
+            merged = {}
+            for root in paths:
+                for name, path, child_dir in romfs_image.children(root):
+                    if name.startswith(b'._'): continue
+                    prev = merged.get(name)
+                    if child_dir and prev is not None and prev[1]:
+                        merged[name] = (prev[0] + (path,), True)
+                    else:
+                        merged[name] = ((path,) if child_dir else path, child_dir)
+            kids = sorted(merged.items())
+            ents[i][3], ents[i][4] = len(ents), len(kids)
+            ents.extend([name, p, d, 0, 0] for name, (p, d) in kids)
+        i += 1
+    return ents
+
+
+def layered_digest(under, own, ents):
+    h = hashlib.sha256(Path(romfs_image.__file__).read_bytes() + Path(__file__).read_bytes())
+    h.update(os.fsencode(os.path.realpath(under)) + b'\0' + os.fsencode(os.path.realpath(own)) + b'\0')
+    for name, path, isdir, _, _ in ents:
+        h.update(struct.pack('<I?', len(name), isdir)); h.update(name)
+        ids = [romfs_image.file_identity(p) for p in path] if isdir else romfs_image.file_identity(path)
+        h.update(json.dumps(ids).encode() + b'\0')
+    return h.hexdigest()
+
+
+def layered_size(under, own):   # total bytes of the layered RomFS (own over under), for disk-space and progress estimates
+    return sum(os.stat(path).st_size for _, path, isdir, _, _ in layered_entries(under, own) if not isdir)
+
+
+def pack_layered(under, own, img, say=print):
+    img.parent.mkdir(parents=True, exist_ok=True)
+    dst = os.fspath(img)
+    ents = layered_entries(under, own)
+    digest = layered_digest(under, own, ents)
+    if romfs_image.reusable(dst, digest):
+        say(f'packing {own} over {under} → {img} (reused)')
+        return
+    say(f'packing {own} over {under} → {img}')
+    part = dst + '.part'
+    try:
+        romfs_image.write(ents, dst, romfs_image.copy_file)
+        if layered_digest(under, own, layered_entries(under, own)) != digest:
+            raise Error(f'{own}: RomFS changed while packing; run the packer again when its files are stable')
+        romfs_image.publish(part, dst, digest)
+    except BaseException:
+        try: Path(part).unlink(missing_ok=True)
+        except OSError: pass
+        raise
+    say(f'  {len(ents):,} entries, {img.stat().st_size / 2**30:.2f} GB')
+
+
+def pack_version(src, app, out, say=print, under=None, siblings=None):   # one version's folder → out/ExeFS, out/RomFS.img, control metadata and optional romfs_programs/<index>.img
     if not (src / 'exefs/main').is_file() or not (src / 'exefs/main.npdm').is_file() or not (src / 'romfs').is_dir(): raise Error(f'{src}: no exefs/main, exefs/main.npdm and romfs')
     if (pid := program_id(src / 'exefs/main.npdm')) != app: raise Error(f'{src}: program ID {pid:016X}, the base is {app:016X}')
     _remove_entry(out / 'extract.key')   # not nx_extract's output: an NSP build of this version extracts it again
     exefs(src / 'exefs', out / 'ExeFS')
     copy_control(src, out)
-    pack(src / 'romfs', out / 'RomFS.img', say)
-    for name in ('html', 'html.key', 'romfs_programs'): _remove_entry(out / name)
+    if under is not None: pack_layered(under, src / 'romfs', out / 'RomFS.img', say)
+    else: pack(src / 'romfs', out / 'RomFS.img', say)
+    progs = out / 'romfs_programs'
+    if siblings:
+        want = {f'{idx}.img': sd for idx, sd in sorted(siblings.items())}
+        for name, sd in want.items(): pack(sd, progs / name, say)
+        if progs.is_dir() and not progs.is_symlink():
+            keep = {entry for w in want for entry in (w, w + '.inputs.json', w + '.formats')}
+            for f in progs.iterdir():
+                if f.name not in keep: _remove_entry(f)
+    else:
+        _remove_entry(progs)
+    for name in ('html', 'html.key', 'romfs.layered'): _remove_entry(out / name)
 
 
 def pack_dlc(app, dlc, aoc, say=print, *, aoc_base=None):   # {DLC title ID: its RomFS folder} → aoc/<index>.img; images of DLC no longer in the folder go

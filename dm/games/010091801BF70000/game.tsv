@@ -1,0 +1,38 @@
+# Roots of Pacha 1.3.2.0 (Switch, v1310720), Unity 2021.3.26f1 IL2CPP, SDK 16.2.3, NVN.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	010091801BF70000
+program_id	010091801BF70000
+
+# ---- App ----
+name	Roots of Pacha
+ipa	RootsOfPacha.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v1310720	1.3.2.0	main=0bbf113bdbdfc6c07cc9fe8f092335f5	subsdk0=7c1a58cac01c4aa3935c6243f69cf0d3	sdk=835c229763ce5c1816a70f875bd70ccd
+package	v1310720
+shader_versions	v1310720
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/Main.assets.bank
+zip_store	.bank:.bundle:.dat:.json:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+# Leave room for Unity's later regions within the 4.375 GiB alias limit.
+stdalloc_cap	0x40000000
+
+# ---- Shader split ----
+# Match the near depth Unity sets at device creation.
+depth_mode	zero
+shader_groups	/Data/=data
+shader_note	Roots of Pacha shaders

@@ -1,0 +1,28 @@
+# Crysis 3 Remastered 1.3.0, CryEngine, SDK 10.8.0.
+# Format: see dm/games/README.md
+
+title_id	0100CD3010AE2000
+program_id	0100CD3010AE2000
+name	Crysis 3 Remastered
+ipa	Crysis3Remastered.ipa
+app_category	public.app-category.games
+
+build	v262144	1.3.0	main=53ea0196a4aeb260900e812de7fb0121	sdk=2f08862a30911f87a13b11f7dd0f509d
+package	v262144
+shader_versions	v262144
+
+modules	main sdk
+romfs_marker	c3/videos.pak
+zip_store	.bmp:.nro:.pak:.tga:.metallib
+
+# CryEngine tags pointers above bit 38.
+mem_reserve	0x140000000
+mem_alias	0x78000000
+mem_stack	0x10000000
+mem_39bit	on
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+depth_mode	zero
+shader_groups	/engine/=engine /c3/=c3 /patch/=patch
+shader_note	Crysis 3 Remastered shaders

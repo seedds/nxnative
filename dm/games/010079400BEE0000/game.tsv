@@ -1,0 +1,33 @@
+# The Room 1.1 (Switch, v65536), Unity 2017.2.1p3 IL2CPP, SDK 4.4.1, NVN.
+# Format: see dm/games/README.md
+
+title_id	010079400BEE0000
+program_id	010079400BEE0000
+name	The Room
+ipa	TheRoom.ipa
+app_category	public.app-category.puzzle-games
+
+build	v65536	1.1	main=a8799aec0a47364bad4e2d9ac9b6f234	subsdk0=d367871ea581edfb44fe7f9b934487de	sdk=9f834fc45b7849a9472b28f7167698f1
+package	v65536
+shader_versions	v65536
+
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/sharedassets0.assets.resS
+zip_store	.assets:.dat:.mp4:.resource:.ress:.metallib
+
+# The NPDM declares no system resource.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# Use the game's touch controls for the menus and puzzles.
+op_mode	handheld
+pad_layout	touch
+
+# Match the game's NVN depth mode when prebuilding pipelines.
+depth_mode	zero
+shader_groups	/Data/=data
+shader_note	The Room shaders

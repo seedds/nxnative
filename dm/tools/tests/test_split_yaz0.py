@@ -22,7 +22,7 @@ NATIVE = ss.yaz0_native()
 GUARD = bytes(range(256)) * 2   # after the n bytes: longer than the longest copy (0x111), so one that passes n cannot jump it
 
 
-def python_only(): return mock.patch.object(ss, '_YAZ0_NATIVE', False)
+def python_only(): return mock.patch.object(ss._comp, '_YAZ0_NATIVE', False)
 
 
 def compiler():   # what native_c.load needs to build: Xcode's clang on a Mac, cc on Linux
@@ -187,7 +187,7 @@ class Yaz0(unittest.TestCase):
         rnd = random.Random(6)
         for size, want in ((0x1887, False), (0x2000, True)):
             Counted.calls = 0
-            with python_only(), mock.patch.object(ss, 'YAZ0_RUNS', Counted(ss.YAZ0_RUNS)): self.assertFalse(differ(run(ss.yaz0, s := encode([rnd.randrange(256) for _ in range(size)])), run(reference, s)))
+            with python_only(), mock.patch.object(ss._comp, 'YAZ0_RUNS', Counted(ss._comp.YAZ0_RUNS)): self.assertFalse(differ(run(ss.yaz0, s := encode([rnd.randrange(256) for _ in range(size)])), run(reference, s)))
             with self.subTest(size=size): self.assertEqual(Counted.calls > 0, want)
 
     @unittest.skipUnless(compiler(), 'no C compiler: the Python decoder alone runs, and the tests above check it')
@@ -208,7 +208,7 @@ class Yaz0(unittest.TestCase):
         cases = ((s, [0]), (encode(items, 0), []), (encode(items, ss.YAZ0_RATIO * (len(s) - 16) + 1), []), (encode(items, len(reference(s)) + 1), [1]), (encode([(1, 3)] + items), [2]))
         for i, (t, want) in enumerate(cases):
             calls.clear()
-            with self.subTest(i=i), mock.patch.object(ss, 'yaz0_native', lambda: counted):
+            with self.subTest(i=i), mock.patch.object(ss._comp, 'yaz0_native', lambda: counted):
                 self.assertFalse(differ(run(ss.yaz0, t), run(reference, t))); self.assertEqual(calls, want)
 
     def test_native_disabled_by_env_and_pool_init(self):
@@ -218,18 +218,18 @@ class Yaz0(unittest.TestCase):
             ss.yaz0_native.cache_clear()
             try: self.assertIsNone(ss.yaz0_native())
             finally: ss.yaz0_native.cache_clear()
-        with mock.patch.multiple(ss, COMMON=None, TREES={}, ZDICTS={}, _YAZ0_NATIVE=True):
+        with mock.patch.multiple(ss._eng, COMMON=None, TREES={}), mock.patch.multiple(ss._comp, ZDICTS={}, _ZD={}, _YAZ0_NATIVE=True):
             ss._pool_init(None, {}, {}, [], yaz0_ok=False)
-            with mock.patch.object(ss, 'yaz0_native', side_effect=AssertionError('worker retried native build')):
+            with mock.patch.object(ss._comp, 'yaz0_native', side_effect=AssertionError('worker retried native build')):
                 self.assertEqual(ss.yaz0(s), b'\x01\x02\x03\x04')
 
     def test_fuzz_exercises_python_fallback_only(self):
         """fuzz_shader_split.check disables the native C decoder and restores _YAZ0_NATIVE afterwards"""
         seed = fz.seeds()['sarc-yaz0']
-        before = ss._YAZ0_NATIVE
-        with mock.patch.object(ss, 'yaz0_native', side_effect=AssertionError('fuzzer called native C decoder')):
+        before = ss._comp._YAZ0_NATIVE
+        with mock.patch.object(ss._comp, 'yaz0_native', side_effect=AssertionError('fuzzer called native C decoder')):
             fz.check(seed)
-        self.assertEqual(ss._YAZ0_NATIVE, before)
+        self.assertEqual(ss._comp._YAZ0_NATIVE, before)
 
     def test_shader_split_files_tracks_yaz0_sources(self):
         names = {p.relative_to(REPO).as_posix() for p in tool_inputs.shader_split_files(REPO)}

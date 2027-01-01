@@ -1,0 +1,36 @@
+# ZENONIA 1 1.1.1 (Switch v131072). Unity 6000.3.21f1 IL2CPP, FMOD, Nintendo SDK 22.2.5, NVN.
+
+# ---- Identity ----
+title_id	01006BE029808000
+program_id	01006BE029808000
+
+# ---- App ----
+name	ZENONIA 1
+ipa	Zenonia1.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v131072	1.1.1	main=762d8675772a20b77def64025dd0da25	subsdk0=bd9af3397f38608dba3f01510fd206e8	sdk=b33804825108340e4cad9d080a636a3f
+package	v131072
+shader_versions	v131072
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/resources.assets.resS
+zip_store	.assets:.bundle:.dat:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource. Unity reserves its own address regions.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	ZENONIA 1 shaders
+
+# The game sets NVN near = 0. Build offline pipeline bases for that mode.
+depth_mode	zero

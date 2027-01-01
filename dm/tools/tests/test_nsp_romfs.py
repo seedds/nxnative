@@ -159,6 +159,74 @@ class NativeDefaults(unittest.TestCase):
             self.assertEqual(nsp.packed_romfs(REPO, existing, title), source)
             self.assertEqual((source / path).read_bytes(), b'<Application/>')
 
+    def test_optional_defaults_follow_matched_profile_dir(self):
+        title = 0x01004B10157F2000
+        path = 'app_config/boot_config.xml'
+        profile = nsp.gamemod.load('01005CA01580E000')
+        bid = profile.builds()['v65536']['main']
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            make_image(root, 'app_config/region_asia.txt', b'ASIA')
+            main = root / 'ExeFS/main'
+            main.parent.mkdir()
+            main.write_bytes(b'NSO0' + bytes(0x3c) + bytes.fromhex(bid))
+            alias = nsp.same_build(root, title, {'extracted': True, 'updates': [(65536, root)]}, None, REPO, {})
+            self.assertEqual(alias[0].id, profile.id)
+            source = nsp.rfs.source(root)
+            self.assertEqual(nsp.packed_romfs(REPO, root, title), source)
+            packed = nsp.packed_romfs(REPO, root, title, profile_dir=alias[0].dir)
+            self.assertEqual((packed / path).read_bytes(), profile.table('romfs_defaults/' + path).read_bytes())
+            self.assertEqual((packed / 'app_config/region_asia.txt').read_bytes(), b'ASIA')
+            self.assertFalse((source / path).exists())
+
+            # Different update of the same aliased title (e.g., --package v0) still inherits game-bound defaults.
+            other_build = root / 'other-build'
+            make_image(other_build, 'app_config/region_asia.txt', b'ASIA')
+            (other_build / 'ExeFS').mkdir()
+            (other_build / 'ExeFS/main').write_bytes(b'NSO0' + bytes(0x4c))
+            packed_other = nsp.packed_romfs(REPO, other_build, title, profile_dir=alias[0].dir)
+            self.assertEqual((packed_other / path).read_bytes(), profile.table('romfs_defaults/' + path).read_bytes())
+
+            own = root / 'dm/games' / f'{title:016X}' / 'romfs_defaults' / path
+            own.parent.mkdir(parents=True)
+            own.write_bytes(b'<Application/>')
+            self.assertEqual((nsp.packed_romfs(root, root, title, profile_dir=alias[0].dir) / path).read_bytes(), own.read_bytes())
+
+            existing = root / 'custom'
+            make_image(existing, path, b'<Application custom="1"/>')
+            self.assertEqual(nsp.packed_romfs(REPO, existing, title, profile_dir=alias[0].dir), nsp.rfs.source(existing))
+
+    def test_table_defaults_follow_matched_profile_dir(self):
+        title = 0x0100E0A01DD2FFFF
+        profile = nsp.gamemod.load('0100E0A01DD20000')
+        path = 'Config/BGE.ini'
+        config = b'RefreshRate_Switch = 30\r\nPresentationInterval_Switch = 2\r\n'
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            make_image(root, path, config)
+            source = nsp.rfs.source(root)
+            self.assertEqual(nsp.packed_romfs(REPO, root, title), source)
+            packed = nsp.packed_romfs(REPO, root, title, profile_dir=profile.dir)
+            self.assertEqual((packed / path).read_bytes(), b'RefreshRate_Switch = 60\r\nPresentationInterval_Switch = 1\r\n')
+            self.assertEqual((source / path).read_bytes(), config)
+
+            # An edition's own *_defaults.tsv takes precedence over the matched profile's table, regardless of adapter order.
+            own_dir = root / 'dm/games' / f'{title:016X}'
+            own_dir.mkdir(parents=True)
+            (own_dir / 'ini_defaults.tsv').write_text(f'{path}\nRefreshRate_Switch\t30\t120\n')
+            other_profile = root / 'other_profile'
+            other_profile.mkdir()
+            (other_profile / 'feral_defaults.tsv').write_text('Software\\X\tFPS\t60\n')
+            packed_own = nsp.packed_romfs(root, root, title, profile_dir=other_profile)
+            self.assertEqual((packed_own / path).read_bytes(), b'RefreshRate_Switch = 120\r\nPresentationInterval_Switch = 2\r\n')
+
+            # Unrecognized values still fail closed to the stock image.
+            mismatch = root / 'mismatch'
+            make_image(mismatch, path, b'RefreshRate_Switch = 45\r\nPresentationInterval_Switch = 2\r\n')
+            with mock.patch.object(nsp, 'say') as say:
+                self.assertEqual(nsp.packed_romfs(REPO, mismatch, title, profile_dir=profile.dir), nsp.rfs.source(mismatch))
+            self.assertIn('Using the original game image', say.call_args.args[0])
+
     def test_pack_game_defaults_without_touching_original(self):
         with tempfile.TemporaryDirectory() as t:
             root = Path(t)
@@ -442,6 +510,152 @@ class UE3Defaults(unittest.TestCase):
                     self.assertEqual(nsp.packed_romfs(REPO, root, self.title), nsp.rfs.source(root))
                 self.assertIn('Coalesced_INT.bin', say.call_args.args[0])
                 self.assertFalse((root / 'RomFS.defaults.img').exists())
+
+
+class UpgradeSplit(unittest.TestCase):
+    title = 0x04007EF00011E001
+
+    @staticmethod
+    def _pack_tree(root, dst, files):
+        src = root / f'_src_{dst.stem}'
+        for rel, data in files.items():
+            p = src / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(data)
+        romfs_image.pack(src, dst)
+        return dst
+
+    def test_splits_flattened_upgrade_nup_and_reuses_outputs(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            game = root / 'v0'
+            game.mkdir()
+            self._pack_tree(root, game / 'RomFS.img', {
+                'System/Version.txt': b'1.9.0',
+                '.nrr/AllDll.Nin_Ounce_NVN2.nrr': b'NRR0' + bytes(60),
+                'Pack/Bootup.pack': b'base',
+            })
+            aoc3 = self._pack_tree(root, root / '3.img', {
+                'System/AoCUpgradeVersion.txt': b'17',
+                'Model/TexH.sbyml': b'texh',
+            })
+            with mock.patch.object(nsp, 'say'):
+                stub, keep_base = nsp.stage_upgrade_split(game, self.title, [aoc3])
+            self.assertIsNotNone(stub)
+            self.assertFalse(keep_base)
+            self.assertEqual(Path(stub), game / 'RomFS.upgrade_stub.img')
+            self.assertTrue((stub / '.nrr/AllDll.Nin_Ounce_NVN2.nrr').is_file())
+            self.assertFalse((stub / 'System/Version.txt').exists())
+            prog0 = game / nsp.pack_nup.PROGRAMS / '0.img'
+            self.assertTrue(prog0.is_file())
+            self.assertTrue((nsp.rfs.Path(prog0) / 'System/Version.txt').is_file())
+            self.assertTrue((nsp.rfs.source(game) / 'System/Version.txt').is_file())
+            # Repeat call (including on an existing build folder) reuses both outputs without re-cloning.
+            with mock.patch.object(nsp.pack_dump, 'clone', side_effect=AssertionError('should reuse')), \
+                 mock.patch.object(nsp, 'say'):
+                self.assertEqual(nsp.stage_upgrade_split(game, self.title, [aoc3]), (stub, False))
+
+    def test_skips_native_two_program_and_game_card_layouts(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            aoc3 = self._pack_tree(root, root / '3.img', {'System/AoCUpgradeVersion.txt': b'17'})
+            # Native 2-program layout: native romfs_programs/0.img without .staged marker.
+            g2 = root / 'two_prog'
+            (g2 / nsp.pack_nup.PROGRAMS).mkdir(parents=True)
+            self._pack_tree(root, g2 / 'RomFS.img', {'System/Version.txt': b'1.9.0', '.nrr/a.nrr': b'NRR0'})
+            (g2 / nsp.pack_nup.PROGRAMS / '0.img').write_bytes(b'native')
+            self.assertEqual(nsp.stage_upgrade_split(g2, self.title, [aoc3]), (None, False))
+            # Game Card merged layout: Model/TexH.sbyml already present in RomFS.img.
+            gc = root / 'card'
+            gc.mkdir()
+            self._pack_tree(root, gc / 'RomFS.img', {'System/Version.txt': b'1.9.0', '.nrr/a.nrr': b'NRR0', 'Model/TexH.sbyml': b'card'})
+            self.assertEqual(nsp.stage_upgrade_split(gc, self.title, [aoc3]), (None, False))
+            # Program 0 title ID: never split.
+            self.assertEqual(nsp.stage_upgrade_split(gc, 0x01007EF00011E000, [aoc3]), (None, False))
+
+    def test_splits_flattened_address_table_nup_with_region_lang_mask_stub(self):
+        title, marker = 0x040015100B514001, 'System/RegionLangMask.txt'
+        address_table = 'System/AddressTable/Product.120.Nin_NX_NVN.atbl.byml.zs'
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            game = root / 'v0'
+            game.mkdir()
+            self._pack_tree(root, game / 'RomFS.img', {
+                marker: bytes(144),
+                address_table: b'switch 1 address table',
+                'System/HeapSize/Product.Nin_NX_NVN.HeapDef.byml.zs': b'switch 1 heap sizes',
+                'Effect/Common.bfsha.zs': b'x' * 512,
+            })
+            aoc1 = self._pack_tree(root, root / '1.img', {
+                'System/AocUpgradeVersion.txt': b'3',
+                'System/HeapSize/Product.Nin_Ounce_NVN2.HeapDef.byml.zs': b'switch 2 heap sizes',
+            })
+            with mock.patch.object(nsp, 'say'):
+                stub, keep_base = nsp.stage_upgrade_split(game, title, [aoc1])
+            self.assertIsNotNone(stub)
+            self.assertTrue(keep_base)
+            self.assertEqual(Path(stub), game / 'RomFS.upgrade_stub.img')
+            self.assertEqual(sorted(p.relative_to(stub).as_posix() for p in stub.rglob('*') if p.is_file()), [marker])
+            self.assertEqual((stub / marker).read_bytes(), bytes(144))
+            prog0 = game / nsp.pack_nup.PROGRAMS / '0.img'
+            self.assertTrue(prog0.is_file())
+            self.assertTrue((nsp.rfs.Path(prog0) / address_table).is_file())
+            self.assertTrue((nsp.rfs.source(game) / 'System/AddressTable').is_dir())
+            # Repeat call (including on an existing build folder) reuses both outputs without re-cloning.
+            with mock.patch.object(nsp.pack_dump, 'clone', side_effect=AssertionError('should reuse')), \
+                 mock.patch.object(nsp, 'say'):
+                self.assertEqual(nsp.stage_upgrade_split(game, title, [aoc1]), (stub, True))
+            # Provisional profiles whose romfs_marker was the largest base file reconcile to the stub's RegionLangMask.txt.
+            pdir = root / f'{title:016X}'
+            pdir.mkdir()
+            (pdir / 'game.tsv').write_text(
+                f'title_id\t{title:016X}\nprogram_id\t{title:016X}\nmodules\tmain\nromfs_marker\tEffect/Common.bfsha.zs\n',
+                encoding='utf-8',
+            )
+            with mock.patch.object(nsp, 'say'):
+                g = nsp.reconcile_provisional_marker(nsp.gamemod.Game(pdir), stub)
+            self.assertEqual(g.get('romfs_marker'), marker)
+
+    def test_address_table_split_skips_layouts_that_need_no_split(self):
+        title, marker = 0x040015100B514001, 'System/RegionLangMask.txt'
+        switch2_heap = 'System/HeapSize/Product.Nin_Ounce_NVN2.HeapDef.byml.zs'
+        base = {marker: bytes(144), 'System/AddressTable/Product.120.Nin_NX_NVN.atbl.byml.zs': b'switch 1 address table',
+                'System/HeapSize/Product.Nin_NX_NVN.HeapDef.byml.zs': b'switch 1 heap sizes', 'Effect/Common.bfsha.zs': b'shaders'}
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            aoc1 = self._pack_tree(root, root / '1.img', {'System/AocUpgradeVersion.txt': b'3', switch2_heap: b'switch 2 heap sizes'})
+            def layout(name, files):   # a version folder holding files in its RomFS.img; each packs from a source folder of its own (_pack_tree names it after the image, which they all share)
+                game = root / name / 'v0'
+                game.mkdir(parents=True)
+                self._pack_tree(root / name, game / 'RomFS.img', files)
+                return game
+            # The add-on merged into the base: nothing apart to mount.
+            self.assertEqual(nsp.stage_upgrade_split(layout('merged', {**base, 'System/AocUpgradeVersion.txt': b'3'}), title, [aoc1]), (None, False))
+            # The flattened image already holds every file of the add-on's address table and heap sizes.
+            self.assertEqual(nsp.stage_upgrade_split(layout('has_switch2_files', {**base, switch2_heap: b'switch 2 heap sizes'}), title, [aoc1]), (None, False))
+            # Program 0's title ID, then a native two-program layout (native romfs_programs/0.img without the .staged mark).
+            game = layout('flattened', base)
+            self.assertEqual(nsp.stage_upgrade_split(game, 0x010015100B514000, [aoc1]), (None, False))
+            (game / nsp.pack_nup.PROGRAMS).mkdir()
+            (game / nsp.pack_nup.PROGRAMS / '0.img').write_bytes(b'native')
+            self.assertEqual(nsp.stage_upgrade_split(game, title, [aoc1]), (None, False))
+            # Missing System/AddressTable or missing System/RegionLangMask.txt.
+            self.assertEqual(nsp.stage_upgrade_split(layout('no_address_table', {marker: bytes(144), 'Effect/Common.bfsha.zs': b'shaders'}), title, [aoc1]), (None, False))
+            no_mask = {k: v for k, v in base.items() if k != marker}
+            self.assertEqual(nsp.stage_upgrade_split(layout('no_mask', no_mask), title, [aoc1]), (None, False))
+            # An add-on whose only file apart is under System/AddressTable is the upgrade add-on too.
+            aoc2 = self._pack_tree(root, root / '2.img', {'System/AocUpgradeVersion.txt': b'3', 'System/AddressTable/Product.121.Nin_Ounce_NVN2.atbl.byml.zs': b'switch 2 address table'})
+            with mock.patch.object(nsp, 'say'):
+                stub, keep_base = nsp.stage_upgrade_split(layout('flattened_table_apart', base), title, [aoc2])
+            self.assertIsNotNone(stub)
+            self.assertTrue(keep_base)
+            # The Breath of the Wild shape keeps its .nrr-only branch with keep_base_shaders=False.
+            botw = layout('breath_of_the_wild', {'System/Version.txt': b'1.9.0', '.nrr/a.nrr': b'NRR0'})
+            aoc3 = self._pack_tree(root, root / '3.img', {'System/AoCUpgradeVersion.txt': b'17'})
+            with mock.patch.object(nsp, 'say'):
+                botw_stub, botw_keep = nsp.stage_upgrade_split(botw, self.title, [aoc3])
+            self.assertIsNotNone(botw_stub)
+            self.assertFalse(botw_keep)
 
 
 if __name__ == '__main__':

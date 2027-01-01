@@ -211,7 +211,7 @@ class Apf(unittest.TestCase):
         bad = bytearray(good)
         struct.pack_into('<I', bad, 0xc, 0xffffffff)
         bad = resum(bad)
-        with mock.patch.object(ss, 'fnv1a32', wraps=ss.fnv1a32) as spy:
+        with mock.patch.object(ss._cont, 'fnv1a32', wraps=ss._cont.fnv1a32) as spy:
             (_, keys, _, extra), _ = self.scan('count.apf', bad)
         self.assertEqual(spy.call_count, 1)   # the header's sum only
         self.assertEqual((keys, extra[0]), ({}, 'unreadable'))

@@ -21,7 +21,7 @@ On the Mac (2026-10-29, a short gameplay check): the publisher logos and the int
 ## Shaders
 
 - **Current:** 127 shaders (49 vertex, 78 pixel), all translated for the Mac: 64 from the MonoGame effects in `main` (SpriteBatch's and the engine's) and 63 from the 14 XNB effects in `shader/` (`post`, `glow`, `palettize`, `eliteshield`, …). Read as MGFX effects: [MGFX effects in MonoGame XNB files](../../../docs/reference/shaders.md#mgfx-effects-in-monogame-xnb-files).
-- The prewarm list (`pso_manifest.tsv`) is empty: the NSP script's prebuild makes the bases of the 98 shader pairs (`shader_pairs.tsv`) before the first frame.
+- The prewarm list is [`pso_manifest.tsv.gz`](pso_manifest.tsv.gz). The NSP script's prebuild makes the bases of the 98 shader pairs (`shader_pairs.tsv`) before the first frame.
 
 ## Rendering
 
@@ -46,3 +46,7 @@ On the Mac (2026-10-29, a short gameplay check): the publisher logos and the int
 - iPhone: an IPA from this profile is not built or tested. Resident memory reaches 2.6 GB on the Mac in stage 1.
 - Only stage 1's start was played; later stages, the other modes (Arcade, Boss Rush, Battle), two players and the other languages are untested. The sound was not listened to.
 - `DrawTexture` with blending on is drawn without it (a red line); this game's draw has blending off.
+
+## iPad community report
+
+[Discussion #4230](https://github.com/seedds/nxnative/discussions/4230) reports **60 fps** on an 11-inch M4 iPad Pro (`iPad16,3`, 8 GB, iPadOS 27.2.1) from Dec 12–18 `main` (title, menu or intro only; gameplay remains untested).

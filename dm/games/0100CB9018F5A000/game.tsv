@@ -1,0 +1,30 @@
+# Another Code: Recollection 1.0.0, Unity 2021.2.9f1 IL2CPP, Nintendo SDK 13.3.2.
+title_id	0100CB9018F5A000
+program_id	0100CB9018F5A000
+name	Another Code: Recollection
+ipa	AnotherCodeRecollection.ipa
+app_category	public.app-category.games
+
+build	v0	1.0.0	main=ded0f920799151be1d8b6d6dd814e18e	subsdk0=a8cb97803f7f442a3b6cce1c7cd4ee4a	sdk=357efc198e728cb5d55265aff304f03c
+package	v0
+shader_versions	v0
+
+# subsdk0 supplies NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/cri/Voice.awb
+zip_store	.acb:.awb:.bundle:.dat:.unity3d:.webm:.metallib
+
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+# Leave address space for Unity's allocations alongside the SDK allocator.
+stdalloc_cap	0x40000000
+
+fps_target	60
+
+shader_groups	/Data/=data
+shader_note	Another Code: Recollection shaders
+# Unity sets the NVN near plane to zero during startup.
+depth_mode	zero

@@ -1,0 +1,31 @@
+# DELTARUNE (Switch 2), GameMaker Studio 2, Nintendo SDK 19.3.7.
+
+# ---- Identity ----
+title_id	0400303021AAC000
+program_id	0400303021AAC000
+name	DELTARUNE
+ipa	DELTARUNE.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v655360	v655360	main=8caba183d8d6da96f12fdc7a95dc8bae	subsdk1=da4d547fddc3345a9e818bffbbe1be6a	sdk=5e81e79381e8be36fe8bcf05ae18d6dd
+package	v655360
+shader_versions	v655360
+
+# ---- Files ----
+# The host supplies EGL and OpenGL. subsdk1 is NintendoSDK_movie.
+modules	main subsdk1 sdk
+romfs_marker	chapter1_ounce/game.win
+zip_store	.dat:.json:.mp4:.ogg:.win:.metallib
+
+# ---- Memory ----
+# The NPDM declares no system resource. The runner requests an 8.94 GiB heap in a 9 GiB heap region.
+mem_reserve	0x270000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x0
+
+# ---- Shaders ----
+shader_groups	/=romfs
+shader_note	GameMaker runner GLSL captured on the Mac and chapter GLSL read from game.win

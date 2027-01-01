@@ -1,8 +1,11 @@
 using Ryujinx.Graphics.Shader.Translation;
 using System;
+using System.Collections.Generic;
 
 namespace Ryujinx.Graphics.Shader
 {
+    public sealed record ShaderShard(string Name, string[] Functions, byte[] BinaryCode);
+
     public class ShaderProgram
     {
         public ShaderProgramInfo Info { get; }
@@ -10,6 +13,7 @@ namespace Ryujinx.Graphics.Shader
 
         public string Code { get; private set; }
         public byte[] BinaryCode { get; }
+        public IReadOnlyList<ShaderShard> Shards { get; set; }
 
         private ShaderProgram(ShaderProgramInfo info, TargetLanguage language)
         {

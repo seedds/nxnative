@@ -50,7 +50,7 @@ static void render_case(NvShader *fs, id<MTLRenderPipelineState> pso, uint64_t f
     if (!result || !target) return;
     res_add(result);
     state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
-    S.ubo[1][0] = (p_bind_buf){.addr=(uint64_t)mem, .size=16};
+    state_bind_ubo(&(p_bind_buf){.stage=1, .index=0, .addr=(uint64_t)mem, .size=16});
     R.has_rt=1; R.rt.n=1; R.rt.color[0]=&output; R.clear_c[0]=1; R.cc[0]=MTLClearColorMake(0, 0, 0, 1);
     draw_handles(fs, pso, 0); uint64_t before[2] = {bound(fs, 0), bound(fs, 1)}, pass = g_pass.serial;
     if (unrelated) mtl_sub_update(&second, (uint64_t)mem + 32, 8);
@@ -78,7 +78,7 @@ static void compute_case(NvShader *cs, id<MTLComputePipelineState> pso, int reve
     uint64_t first=(reverse?2:1)|(1ull<<20),second=(reverse?1:2)|(1ull<<20); memset(mem,0,64);memcpy(mem,&first,8);
     id<MTLBuffer> result=[g_dev newBufferWithLength:32 options:MTLResourceStorageModeShared];
     CHECK(result != nil, "compute readback storage allocated"); if (!result) return; res_add(result);
-    state_reset();memset(&R,0,sizeof R);mtl_sub_begin();S.ubo[5][0]=(p_bind_buf){.addr=(uint64_t)mem,.size=16};
+    state_reset();memset(&R,0,sizeof R);mtl_sub_begin();state_bind_ubo(&(p_bind_buf){.stage=5,.index=0,.addr=(uint64_t)mem,.size=16});
     for(int i=0;i<2;i++) {
         if(i)mtl_sub_update(&second,(uint64_t)mem,8);
         id<MTL4ComputeCommandEncoder> ce=dispatch_enc();enc_c_pso(ce,pso);
@@ -102,7 +102,7 @@ static void cross_sub_case(NvShader *cs, id<MTLComputePipelineState> pso, const 
 
     // Submission 1: initial build of a fresh UBO handle table.
     uint64_t builds0 = g_stat_htab_builds;
-    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin(); S.ubo[5][0] = (p_bind_buf){.addr = (uint64_t)ubo, .size = 16};
+    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin(); state_bind_ubo(&(p_bind_buf){.stage = 5, .index = 0, .addr = (uint64_t)ubo, .size = 16});
     id<MTL4ComputeCommandEncoder> ce = dispatch_enc(); enc_c_pso(ce, pso);
     CHECK(encode_args((id<MTLCommandEncoder>)ce, cs, 5, 0), "cross-sub 1 handle tables encoded");
     enc_c_args(ce, result.gpuAddress, 1); enc_c_dispatch(ce, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
@@ -115,7 +115,7 @@ static void cross_sub_case(NvShader *cs, id<MTLComputePipelineState> pso, const 
 
     // Submission 2 (shared arena continuation): unchanged UBO re-emits into new submission without rebuild or g_psnap_gen bump.
     memset(result.contents, 0, 16);
-    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin(); S.ubo[5][0] = (p_bind_buf){.addr = (uint64_t)ubo, .size = 16};
+    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin(); state_bind_ubo(&(p_bind_buf){.stage = 5, .index = 0, .addr = (uint64_t)ubo, .size = 16});
     ce = dispatch_enc(); enc_c_pso(ce, pso);
     CHECK(encode_args((id<MTLCommandEncoder>)ce, cs, 5, 0), "cross-sub 2 handle tables encoded");
     enc_c_args(ce, result.gpuAddress, 1); enc_c_dispatch(ce, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
@@ -127,7 +127,7 @@ static void cross_sub_case(NvShader *cs, id<MTLComputePipelineState> pso, const 
     // Submission 3 (reclaimed arena overwritten from offset 0 before htab_gpu): proves earlier arena slices are never reused.
     g_arena_next = nil;
     memset(result.contents, 0, 16);
-    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin(); S.ubo[5][0] = (p_bind_buf){.addr = (uint64_t)ubo, .size = 16};
+    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin(); state_bind_ubo(&(p_bind_buf){.stage = 5, .index = 0, .addr = (uint64_t)ubo, .size = 16});
     __unsafe_unretained id<MTLBuffer> scratch = nil;
     arena_at clobber = arena_take_u(4096, &scratch);
     memset(clobber.cpu, 0, 4096);
@@ -142,7 +142,7 @@ static void cross_sub_case(NvShader *cs, id<MTLComputePipelineState> pso, const 
     // Submission 4 (unrelated registration bumps g_reg_gen): resolved elements match, so re-emit without rebuild or g_psnap_gen bump.
     mtl_reg_tex(9, unrelated_tex, NULL);
     memset(result.contents, 0, 16);
-    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin(); S.ubo[5][0] = (p_bind_buf){.addr = (uint64_t)ubo, .size = 16};
+    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin(); state_bind_ubo(&(p_bind_buf){.stage = 5, .index = 0, .addr = (uint64_t)ubo, .size = 16});
     ce = dispatch_enc(); enc_c_pso(ce, pso);
     CHECK(encode_args((id<MTLCommandEncoder>)ce, cs, 5, 0), "cross-sub 4 handle tables encoded after unrelated registration");
     enc_c_args(ce, result.gpuAddress, 1); enc_c_dispatch(ce, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));

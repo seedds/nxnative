@@ -1,0 +1,31 @@
+# Atari 50: The Anniversary Celebration 1.0.11 (Switch), Bakesale Engine on NVN, Nintendo SDK 20.5.14.
+
+# ---- Identity ----
+title_id	010099801870E000
+program_id	010099801870E000
+name	Atari 50: The Anniversary Celebration
+ipa	Atari50TheAnniversaryCelebration.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v720896	1.0.11	main=033ea69ec365545aea3b2646c910c433	subsdk1=93cd993dfe54015e8ff6283a230acdb1	sdk=14113deb20490afc27a1ed12d6930d8b
+package	v720896
+shader_versions	v720896
+
+# ---- Files ----
+# The NVN renderer uses the GLSLC compiler in subsdk1. The OpenGL driver in subsdk0 is unused.
+modules	main subsdk1 sdk
+romfs_marker	assets/video/video_22-legacy.mpg
+zip_store	.j64:.jpg:.mpg:.ogg:.png:.sprite:.strings:.waves:.metallib
+
+# ---- Memory ----
+# The NPDM declares no system resource. The 3.14 GiB startup heap fits in the 3.25 GiB region.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/assets/=assets /nro/=nro /.nrr/=nrr
+shader_note	Atari 50: The Anniversary Celebration shaders

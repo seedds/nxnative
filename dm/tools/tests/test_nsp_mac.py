@@ -26,7 +26,7 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, self.tmp)
         self.sh, self.logs, self.ran = self.tmp / 'shader', self.tmp / 'logs', []
-        self.lib_bytes, self.omit_targets, self.omit_tables, self.fail_partial = b'lib', set(), set(), False
+        self.lib_bytes, self.nvn_inputs, self.omit_targets, self.omit_tables, self.fail_partial, self.layer_failed = b'lib', INPUTS, set(), set(), False, 0
         self.cas_used = [LIVE]   # the cache entries a full dmsh_build.py run lists as used
         self.logs.mkdir()
         for cm in (mock.patch.object(nsp, 'PROG', mock.Mock()), mock.patch.object(nsp, 'say', lambda m: None), mock.patch.object(nsp, 'run', self.fake_run)):
@@ -43,7 +43,8 @@ class Base(unittest.TestCase):
                 if target in self.omit_targets: continue
                 (o / api).mkdir(parents=True, exist_ok=True); (o / api / f'{api}_shaders.metallib').write_bytes(self.lib_bytes)
                 if target not in self.omit_tables: (o / api / f'{api}_shaders.tsv').write_text('# table\n')
-            log.write_text('macosx: 3 shaders\n' + ('iphoneos: 3 shaders\n' if '--ios' in a else ''))
+            suffix = f'; {self.layer_failed} failed' if self.layer_failed else ''
+            log.write_text(f'macosx: 3 shaders{suffix}\n' + (f'iphoneos: 3 shaders{suffix}\n' if '--ios' in a else ''))
             if self.fail_partial: raise nsp.BuildError('simulated translator failure after partial write')
         elif tool == 'own_compilers.py':   # a full dmsh_build.py run: the libraries, their stamp, and the profile's tables naming it
             outs = [self.sh / 'cache'] + ([Path(env['IOSOUT'])] if 'IOSOUT' in env else [])
@@ -51,11 +52,12 @@ class Base(unittest.TestCase):
             for o in outs:
                 d = o / f'b-{CHAIN}'; shutil.rmtree(d, ignore_errors=True); d.mkdir(parents=True)
                 target = 'mac' if o == self.sh / 'cache' else 'ios'
-                if target in targets: (d / 'k_b.metallib').write_bytes(b'lib')
+                if target in targets: (d / 'k_b.metallib').write_bytes(self.lib_bytes)
                 if target == 'mac': (d / 'k_b.metal').write_text('MSL'); (d / 'k_b.json').write_text('{}'); (d / '_b_cas.txt').write_text(''.join(x + '\n' for x in self.cas_used))
-                (o / f'b-{CHAIN}' / 'inputs.tsv').write_text(f'# stamp\ngame\t0100535012974000\ninputs\t{INPUTS}\n')
-            for n in ('c1_full.tsv', 'cb_extent.tsv'): (self.tmp / n).write_text(f'# chain b-{CHAIN} inputs {INPUTS} 2026-10-23T00:00:00+00:00\n')
+                (o / f'b-{CHAIN}' / 'inputs.tsv').write_text(f'# stamp\ngame\t0100535012974000\ninputs\t{self.nvn_inputs}\n')
+            for n in ('c1_full.tsv', 'cb_extent.tsv'): (self.tmp / n).write_text(f'# chain b-{CHAIN} inputs {self.nvn_inputs} 2026-10-23T00:00:00+00:00\n')
             log.write_text('shaders 1: ok 1\n')
+            if self.fail_partial: raise nsp.BuildError('simulated NVN failure after partial write')
 
 
 class Layer(Base):
@@ -148,6 +150,17 @@ class Layer(Base):
         self.assertTrue((self.sh / 'ios/vk/vk_shaders.metallib').is_file())   # the iPhone library stays, under its own (older) key
         self.assertEqual(nsp.reused(self.sh / 'ios/vk.key', 'K'), '3 shaders for the Mac and iOS')
 
+    def test_failed_shaders_reported_in_summary(self):
+        self.layer_failed = 5
+        try:
+            self.run_layer('gl', 'GL', False, 'K')
+        finally:
+            self.layer_failed = 0
+        expected_log = self.logs / 'gl_shaders.log'
+        self.assertEqual(nsp.PROG.end.call_args.args[0], f'3 shaders for the Mac and iOS; 5 failed, reasons in {expected_log}')
+        self.assertEqual(nsp.reused(self.sh / 'gl.key', 'K'), f'3 shaders for the Mac; 5 failed, reasons in {expected_log}')
+        self.assertEqual(nsp.reused(self.sh / 'ios/gl.key', 'K'), f'3 shaders for the Mac and iOS; 5 failed, reasons in {expected_log}')
+
     def test_missing_table_triggers_rebuild_and_keeps_targets_independent(self):
         for api, name in self.APIS:
             with self.subTest(api=api):
@@ -196,11 +209,15 @@ class Nvn(Base):
     def setUp(self):
         super().setUp()
         self.g = types.SimpleNamespace(table=lambda n: self.tmp / n, dir=self.tmp)
-        for cm in (mock.patch.object(nsp, 'fingerprint', lambda *a, **k: 'K'), mock.patch.object(nsp, 'chain_of', lambda repo: CHAIN)):   # one chain version for every game
+        self.nvn_key = 'K'
+        for cm in (mock.patch.object(nsp, 'fingerprint', lambda *a, **k: self.nvn_key), mock.patch.object(nsp, 'chain_of', lambda repo: CHAIN)):   # one chain version for every game
             cm.__enter__(); self.addCleanup(cm.__exit__, None, None, None)
 
-    def build(self, mac):
+    def build(self, mac, key='K', inputs=INPUTS, payload=b'lib'):
         self.ran.clear()
+        self.nvn_key = key
+        self.nvn_inputs = inputs
+        self.lib_bytes = payload
         return nsp.build_shaders(sys.executable, REPO, self.sh, REPO / 'dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate', {'WORK': str(self.tmp), 'IOSOUT': '/elsewhere'}, self.logs, self.g, pkg_key='P', mac=mac)
 
     def test_mac_only(self):   # no IOSOUT (not even the caller's), the Mac key beside the cache folder, not in it
@@ -235,6 +252,91 @@ class Nvn(Base):
         self.build(True)
         (self.sh / 'cache' / f'b-{CHAIN}.img').rename(self.sh / 'cache' / 'b-ba9876543210.img')
         self.build(False); self.assertEqual(self.ran[0][1]['DMSH_TARGETS'], 'ios')
+
+    def _lib_bytes(self, root):
+        return (nsp.shader_lib.view(root / f'b-{CHAIN}') / 'k_b.metallib').read_bytes()
+
+    def _table_heads(self):
+        return tuple((self.tmp / n).read_text().splitlines()[0] for n in ('c1_full.tsv', 'cb_extent.tsv'))
+
+    def test_ios_a_mac_b_mac_a_rebuilds_with_a_outputs(self):
+        in_a, in_b = 'aaaaaaaaaaaa', 'bbbbbbbbbbbb'
+        self.build(False, key='A', inputs=in_a, payload=b'lib-A')
+        self.build(True, key='B', inputs=in_b, payload=b'lib-B')
+        self.assertFalse((self.sh / 'ios' / f'b-{CHAIN}.key').exists())
+        self.assertEqual(self._lib_bytes(self.sh / 'cache'), b'lib-B')
+        self.assertTrue(all(f'inputs {in_b}' in h for h in self._table_heads()))
+
+        # Requesting Mac A must not hit any stale iOS key or serve B's library/tables.
+        self.assertEqual(self.build(True, key='A', inputs=in_a, payload=b'lib-A'), self.sh / 'cache')
+        self.assertEqual(len(self.ran), 1)
+        self.assertEqual(self._lib_bytes(self.sh / 'cache'), b'lib-A')
+        self.assertTrue(all(f'inputs {in_a}' in h for h in self._table_heads()))
+
+    def test_ios_a_mac_b_ios_a_rebuilds_with_a_tables_and_libs(self):
+        in_a, in_b = 'aaaaaaaaaaaa', 'bbbbbbbbbbbb'
+        self.build(False, key='A', inputs=in_a, payload=b'lib-A')
+        self.build(True, key='B', inputs=in_b, payload=b'lib-B')
+
+        # Requesting iOS A must rebuild so iOS libraries and reflection tables both match A.
+        self.assertEqual(self.build(False, key='A', inputs=in_a, payload=b'lib-A'), self.sh / 'ios')
+        self.assertEqual(len(self.ran), 1)
+        self.assertEqual(self.ran[0][1]['DMSH_TARGETS'], 'mac,ios')
+        self.assertEqual(self._lib_bytes(self.sh / 'ios'), b'lib-A')
+        self.assertEqual(self._lib_bytes(self.sh / 'cache'), b'lib-A')
+        self.assertTrue(all(f'inputs {in_a}' in h for h in self._table_heads()))
+
+    def test_preexisting_inconsistent_folder_never_falsely_reuses(self):
+        in_a, in_b = 'aaaaaaaaaaaa', 'bbbbbbbbbbbb'
+        kf = self.sh / 'ios' / f'b-{CHAIN}.key'
+
+        # Case 1: inputs.tsv stamps diverge between ios/b-<chain> (A) and cache/b-<chain> (B), with stale kf=A.
+        self.build(False, key='A', inputs=in_a, payload=b'lib-A')
+        self.build(True, key='B', inputs=in_b, payload=b'lib-B')
+        kf.write_text('A\n1 of 1 shaders ready\n')
+        self.build(True, key='A', inputs=in_a, payload=b'lib-A-mac')
+        self.assertEqual(len(self.ran), 1)
+        self.assertEqual(self._lib_bytes(self.sh / 'cache'), b'lib-A-mac')
+
+        self.build(True, key='B', inputs=in_b, payload=b'lib-B')
+        kf.write_text('A\n1 of 1 shaders ready\n')
+        self.build(False, key='A', inputs=in_a, payload=b'lib-A-ios')
+        self.assertEqual(len(self.ran), 1)
+        self.assertEqual(self._lib_bytes(self.sh / 'ios'), b'lib-A-ios')
+        self.assertTrue(all(f'inputs {in_a}' in h for h in self._table_heads()))
+
+        # Case 2: same inputs.tsv stamp (e.g. pkg_key changed) while kmac=B and stale kf=A.
+        self.build(False, key='A', inputs=in_a, payload=b'lib-A')
+        self.build(True, key='B', inputs=in_a, payload=b'lib-B')
+        kf.write_text('A\n1 of 1 shaders ready\n')
+        self.build(False, key='A', inputs=in_a, payload=b'lib-A-fresh')
+        self.assertEqual(len(self.ran), 1)
+        self.assertEqual(self._lib_bytes(self.sh / 'ios'), b'lib-A-fresh')
+
+    def test_ios_a_mac_a_ios_a_keeps_same_input_reuse(self):
+        in_a = 'aaaaaaaaaaaa'
+        self.build(False, key='A', inputs=in_a, payload=b'lib-A')
+        self.build(True, key='A', inputs=in_a, payload=b'lib-A')
+        self.assertEqual(len(self.ran), 1)
+        self.assertEqual(self.build(False, key='A', inputs=in_a, payload=b'lib-A'), self.sh / 'ios')
+        self.assertEqual(self.ran, [])
+        self.assertEqual(self.build(True, key='A', inputs=in_a, payload=b'lib-A'), self.sh / 'cache')
+        self.assertEqual(self.ran, [])
+
+    def test_failed_mac_b_invalidates_incompatible_ios_a_key(self):
+        in_a, in_b = 'aaaaaaaaaaaa', 'bbbbbbbbbbbb'
+        self.build(False, key='A', inputs=in_a, payload=b'lib-A')
+        self.fail_partial = True
+        try:
+            with self.assertRaises(nsp.BuildError):
+                self.build(True, key='B', inputs=in_b, payload=b'partial-B')
+        finally:
+            self.fail_partial = False
+        self.assertFalse((self.sh / 'ios' / f'b-{CHAIN}.key').exists())
+        self.build(False, key='A', inputs=in_a, payload=b'lib-A-rebuilt')
+        self.assertEqual(len(self.ran), 1)
+        self.assertEqual(self._lib_bytes(self.sh / 'ios'), b'lib-A-rebuilt')
+        self.assertTrue(all(f'inputs {in_a}' in h for h in self._table_heads()))
 
     def stale(self):   # two older chain versions' libraries and keys, in both library folders
         for old in ('157e1b96c8da', 'a78f966a7b38'):
@@ -328,39 +430,30 @@ class Nvn(Base):
             self.build_ios(False); self.assertEqual(self.ran, []); self.assertTrue(nsp.shader_lib.left_out_pulling(ios))   # no longer read: taken out with no build
 
     def test_who_reads_the_iphones_pulling_libraries(self):
-        def g(mtl4='off', pairs=False, gpu=''):
-            return types.SimpleNamespace(get=lambda k, d='': {'pso_mtl4': mtl4, 'pso_gpu': gpu}.get(k, d), table=lambda n: self.tmp / ('c1_full.tsv' if pairs else 'absent'))
+        def g(pairs=False):
+            return types.SimpleNamespace(get=lambda k, d='': d, table=lambda n: self.tmp / ('c1_full.tsv' if pairs else 'absent'))
         want = nsp.ios_wants_pulling
         self.build(True)   # the stand-in writes the file that stands for a game's shader pairs here
-        self.assertTrue(want(g(), 'none', False, {}))   # the player can turn on Metal 4/prebuild on the device
+        self.assertTrue(want(g(), 'none', False, {}))   # Metal 4/prebuild is on by default on iOS
         self.assertTrue(want(g(), 'none', True, {}))   # the Xcode copy phase takes them always
-        self.assertTrue(want(g('on'), 'none', False, {})); self.assertFalse(want(g('on'), 'none', False, {'IOS_PULL': '0'})); self.assertTrue(want(g(), 'none', False, {'IOS_PULL': '1'}))
+        self.assertFalse(want(g(), 'none', False, {'IOS_PULL': '0'}))
+        self.assertTrue(want(g(), 'none', False, {'IOS_PULL': '1'}))
         self.assertTrue(want(g(pairs=True), 'g18p', False, {}))   # the archive is made of them
+        self.assertTrue(want(g(pairs=True), 'g18p', False, {'IOS_PULL': '0'}))   # an offline archive always keeps pulling libraries
         self.assertTrue(want(g(), 'g18p', False, {}))   # no offline archive: runtime lists can still need pulling entries
-        self.assertEqual(nsp.ios_gpus('', g()), 'none'); self.assertEqual(nsp.ios_gpus('', g('on')), 'g18p'); self.assertEqual(nsp.ios_gpus('', g('on', gpu='g18p g17p')), 'g18p,g17p'); self.assertEqual(nsp.ios_gpus('g16p', g()), 'g16p')
-        self.assertEqual(nsp.ios_gpus('', g(), 'g19p'), 'none')
-        self.assertEqual(nsp.ios_gpus('', g('on'), 'g19p'), 'g19p')
-        self.assertEqual(nsp.ios_gpus('', g('on'), 'applegpu_g19p'), 'applegpu_g19p')
-        self.assertEqual(nsp.ios_gpus('', g('on'), 'g18p,g19p'), 'g18p,g19p')
-        self.assertEqual(nsp.ios_gpus('', g('on', gpu='g18p g17p'), 'g19p'), 'g19p')
-        self.assertEqual(nsp.ios_gpus('none', g('on'), 'g19p'), 'none')
-        self.assertEqual(nsp.ios_gpus('g17p', g('on'), 'g19p'), 'g17p')
-        for bad in ('none', 'g19p none', 'g19p;rm', 'g19p,', ',g19p', 'applegpu_none', 'g'):
+        self.assertEqual(nsp.ios_gpus(''), 'none')
+        self.assertEqual(nsp.ios_gpus('none'), 'none')
+        self.assertEqual(nsp.ios_gpus('g16p'), 'g16p')
+        self.assertEqual(nsp.ios_gpus('applegpu_g19p,g18p'), 'applegpu_g19p,g18p')
+        for bad in ('g19p none', 'g19p;rm', 'g19p,', ',g19p', 'applegpu_none', 'g'):
             with self.assertRaises(nsp.BuildError, msg=bad):
-                nsp.ios_gpus('', g('on'), bad)
-            with self.assertRaises(nsp.BuildError, msg=bad):
-                nsp.ios_gpus('', g(), bad)
-        self.assertEqual(nsp.parse_args(['--default-gpu', 'g19p']).default_gpu, 'g19p')
-        self.assertIsNone(nsp.parse_args([]).default_gpu)
-        # Early validation in main() rejects invalid --default-gpu / --gpu before scanning or extraction (even on --platform mac-app).
+                nsp.ios_gpus(bad)
+        # Early validation in main() rejects invalid --gpu before scanning or extraction.
         dump = self.tmp / 'dump_early_gpu'; (dump / 'exefs').mkdir(parents=True); (dump / 'romfs').mkdir()
-        for argv, msg in (([str(dump), '--platform', 'ios', '--default-gpu', 'none'], '--default-gpu / PSO_DEFAULT_GPU'),
-                          ([str(dump), '--platform', 'mac-app', '--default-gpu', 'bad!'], '--default-gpu / PSO_DEFAULT_GPU'),
-                          ([str(dump), '--platform', 'ios', '--gpu', 'bad!'], '--gpu / PSO_GPUS')):
-            with mock.patch.object(nsp, 'scan_dump', side_effect=AssertionError('went on')), \
-                 mock.patch.object(nsp, 'check_prereqs', side_effect=AssertionError('went on')), \
-                 self.assertRaisesRegex(nsp.BuildError, re.escape(msg)):
-                nsp.main(nsp.parse_args(argv))
+        with mock.patch.object(nsp, 'scan_dump', side_effect=AssertionError('went on')), \
+             mock.patch.object(nsp, 'check_prereqs', side_effect=AssertionError('went on')), \
+             self.assertRaisesRegex(nsp.BuildError, re.escape('--gpu / PSO_GPUS')):
+            nsp.main(nsp.parse_args([str(dump), '--platform', 'ios', '--gpu', 'bad!']))
 
     def test_old_chain_images_go_too(self):
         self.build(True)
@@ -542,6 +635,23 @@ class EnvFile(Base):
 
     def test_missing(self):
         with self.assertRaises(nsp.BuildError): nsp.env_file_pairs(self.tmp / 'none.txt')
+
+    def test_mac_run_romfs_overlay_merges_after_env_file(self):
+        work, game, patched = self.tmp / 'work', self.tmp / 'game', self.tmp / 'patched'
+        for d in (work, game / 'RomFS', patched): d.mkdir(parents=True)
+        g = types.SimpleNamespace(table=lambda n: self.tmp / n, get={}.get)
+        parts = {}
+        cmd = nsp.mac_run(work, game, patched, self.tmp / 'dmhost', self.tmp / 'font', self.tmp / 'msl', None, 'vulkan', 'en-US', {}, self.logs, g,
+                          parts=parts, romfs_overlay='/mods/a:/mods/b')
+        self.assertEqual(parts['env']['DM_ROMFS_OVERLAY'], '/mods/a:/mods/b')
+        self.assertIn('DM_ROMFS_OVERLAY=/mods/a:/mods/b', cmd)
+
+        ef = self.tmp / 'env.txt'; ef.write_text('DM_ROMFS_OVERLAY=/user/first\n')
+        parts2 = {}
+        cmd2 = nsp.mac_run(work, game, patched, self.tmp / 'dmhost', self.tmp / 'font', self.tmp / 'msl', None, 'vulkan', 'en-US', {}, self.logs, g,
+                           env_file=str(ef), parts=parts2, romfs_overlay='/mods/a:/mods/b')
+        self.assertEqual(parts2['env']['DM_ROMFS_OVERLAY'], '/user/first:/mods/a:/mods/b')
+        self.assertIn('DM_ROMFS_OVERLAY=/user/first:/mods/a:/mods/b', cmd2)
 
 
 if __name__ == '__main__':

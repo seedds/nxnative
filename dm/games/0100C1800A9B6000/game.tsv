@@ -1,0 +1,24 @@
+# GO VACATION, Switch 1.0.0 (v0), Nintendo SDK 3.7.0.
+title_id	0100C1800A9B6000
+program_id	0100C1800A9B6000
+name	GO VACATION
+ipa	GoVacation.ipa
+app_category	public.app-category.games
+
+build	v0	1.0.0	main=174471c5192f8647d804bd8c733c68d0	subsdk0=30fe832b279d4b7c7b63023c995db787	subsdk1=434bc9467960230aee33c2fad7940cc1	sdk=4fea41dd7345eca3a4ce829c398227a4
+package	v0
+shader_versions	v0
+
+modules	main subsdk0 subsdk1 sdk
+romfs_marker	DISC.DAT
+zip_store	.bfres:.bfsar:.bfsha:.bfttf:.dat:.mp4:.narc:.ptcl:.wta:.metallib
+
+# The NPDM declares 0 MB of system resource; the game allocates a 3.11 GB heap in the 3.25 GB region.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+shader_groups	/Sound/=sound /Bec/=bec /DataBase/=database /Layout/=layout /Effect/=effect /Ghost/=ghost /MessageStudio/=messagestudio /Shaders/=shaders /System/=system /KeyIcon/=keyicon /Raw/=raw /Font/=font /Movie/=movie /RIZ/=riz /SHD/=shd /DISC.DAT=disc
+shader_note	GO VACATION shaders

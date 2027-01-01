@@ -8,7 +8,7 @@
 //   · one context, used from the thread that made it current; GL calls are encoded into Metal as they come: one MTLCommandBuffer per frame on this layer's own queue,
 //     committed at eglSwapBuffers (signalling g_ev with its serial for the present path), a render encoder per stretch of draws into one framebuffer;
 //   · rendering keeps GL's orientation: images are stored bottom row first, viewports are flipped (negative height), the winding is reversed, and the present flips the
-//     window image (lower-left origin passed to mtl_present_ext); scissor rectangles and gl_FragCoord then need no change;
+//     window image (lower-left origin passed to mtl_present_ext); scissor rectangles and gl_FragCoord then need no change. glClipControl's upper-left origin leaves the viewport and winding unreversed;
 //   · the window surface is three textures registered with the NVN layer's present path (mtl_ext_tex), as the Vulkan layer's swapchain, plus a depth / stencil texture;
 //   · buffers are shared MTLBuffers; glBufferData on a buffer the GPU may still read gets a new one (orphaning, as GL drivers do);
 //   · textures are created on first use from the levels given so far (the game defines a texture level by level, and Metal needs the level count up front); an upload into a
@@ -134,23 +134,26 @@ enum {
     GL_ONE_MINUS_DST_COLOR, GL_SRC_ALPHA_SATURATE,
     GL_FRONT = 0x404, GL_BACK = 0x405, GL_FRONT_AND_BACK = 0x408,
     GL_CULL_FACE = 0xb44, GL_DEPTH_TEST = 0xb71, GL_STENCIL_TEST = 0xb90, GL_VIEWPORT = 0xba2, GL_BLEND = 0xbe2, GL_SCISSOR_TEST = 0xc11,
-    GL_UNPACK_ROW_LENGTH = 0xcf2, GL_UNPACK_ALIGNMENT = 0xcf5, GL_MAX_TEXTURE_SIZE = 0xd33, GL_INDEX_SHIFT = 0xd12, GL_INDEX_OFFSET = 0xd13,
+    GL_UNPACK_ROW_LENGTH = 0xcf2, GL_UNPACK_SKIP_ROWS = 0xcf3, GL_UNPACK_SKIP_PIXELS = 0xcf4, GL_UNPACK_ALIGNMENT = 0xcf5, GL_MAX_TEXTURE_SIZE = 0xd33, GL_INDEX_SHIFT = 0xd12, GL_INDEX_OFFSET = 0xd13,
     GL_TEXTURE_2D = 0xde1, GL_TEXTURE_BORDER_COLOR = 0x1004,
     GL_BYTE = 0x1400, GL_UNSIGNED_BYTE, GL_SHORT, GL_UNSIGNED_SHORT, GL_INT, GL_UNSIGNED_INT, GL_FLOAT, GL_HALF_FLOAT = 0x140b,
     GL_INVERT = 0x150a, GL_COLOR_INDEX = 0x1900, GL_STENCIL_INDEX = 0x1901, GL_DEPTH_COMPONENT = 0x1902, GL_RED = 0x1903, GL_GREEN, GL_BLUE, GL_ALPHA, GL_RGB, GL_RGBA,
     GL_LUMINANCE, GL_LUMINANCE_ALPHA,
     GL_KEEP = 0x1e00, GL_REPLACE, GL_INCR, GL_DECR, GL_VENDOR = 0x1f00, GL_RENDERER, GL_VERSION, GL_EXTENSIONS,
     GL_CLIP_DISTANCE0 = 0x3000, GL_MAX_CLIP_DISTANCES = 0xd32,
+    GL_LOWER_LEFT = 0x8ca1, GL_UPPER_LEFT, GL_CLIP_ORIGIN = 0x935c, GL_CLIP_DEPTH_MODE, GL_NEGATIVE_ONE_TO_ONE, GL_ZERO_TO_ONE,
     GL_NEAREST = 0x2600, GL_LINEAR, GL_NEAREST_MIPMAP_NEAREST = 0x2700, GL_LINEAR_MIPMAP_NEAREST, GL_NEAREST_MIPMAP_LINEAR, GL_LINEAR_MIPMAP_LINEAR,
     GL_TEXTURE_MAG_FILTER = 0x2800, GL_TEXTURE_MIN_FILTER, GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T, GL_CLAMP = 0x2900, GL_REPEAT,
     GL_FUNC_ADD = 0x8006, GL_MIN, GL_MAX, GL_FUNC_SUBTRACT = 0x800a, GL_FUNC_REVERSE_SUBTRACT,
     GL_UNSIGNED_SHORT_4_4_4_4 = 0x8033, GL_UNSIGNED_SHORT_5_5_5_1, GL_POLYGON_OFFSET_FILL = 0x8037,
     GL_RGB8 = 0x8051, GL_RGBA4 = 0x8056, GL_RGB5_A1, GL_RGBA8, GL_RGB10_A2, GL_RGBA16 = 0x805b,
     GL_TEXTURE_WRAP_R = 0x8072, GL_COLOR_TABLE = 0x80d0, GL_BGRA = 0x80e1,
+    GL_MAX_ELEMENTS_VERTICES = 0x80e8, GL_MAX_ELEMENTS_INDICES = 0x80e9,
     GL_CLAMP_TO_BORDER = 0x812d, GL_CLAMP_TO_EDGE = 0x812f, GL_TEXTURE_MIN_LOD = 0x813a, GL_TEXTURE_MAX_LOD, GL_TEXTURE_MAX_LEVEL = 0x813d,
+    GL_GENERATE_MIPMAP = 0x8191,
     GL_DEPTH_COMPONENT16 = 0x81a5, GL_DEPTH_COMPONENT24, GL_DEPTH_COMPONENT32,
     GL_MAJOR_VERSION = 0x821b, GL_MINOR_VERSION, GL_NUM_EXTENSIONS, GL_RG = 0x8227, GL_RG_INTEGER, GL_R8, GL_RG8 = 0x822b, GL_RG16, GL_R16F, GL_R32F, GL_RG16F, GL_RG32F,
-    GL_R16UI = 0x8234, GL_RG32UI = 0x823c, GL_RGBA32UI = 0x8d70, GL_RED_INTEGER = 0x8d94, GL_RGBA_INTEGER = 0x8d99,
+    GL_R16UI = 0x8234, GL_RG32UI = 0x823c, GL_RGBA32UI = 0x8d70, GL_RED_INTEGER = 0x8d94, GL_RGBA_INTEGER = 0x8d99, GL_INT_2_10_10_10_REV = 0x8d9f,
     GL_UNSIGNED_SHORT_5_6_5 = 0x8363, GL_UNSIGNED_INT_2_10_10_10_REV = 0x8368, GL_MIRRORED_REPEAT = 0x8370,
     GL_COMPRESSED_RGB_S3TC_DXT1 = 0x83f0, GL_COMPRESSED_RGBA_S3TC_DXT1, GL_COMPRESSED_RGBA_S3TC_DXT3, GL_COMPRESSED_RGBA_S3TC_DXT5,
     GL_TEXTURE0 = 0x84c0, GL_MAX_RENDERBUFFER_SIZE = 0x84e8, GL_DEPTH_STENCIL = 0x84f9, GL_UNSIGNED_INT_24_8 = 0x84fa, GL_MAX_TEXTURE_LOD_BIAS = 0x84fd,
@@ -173,10 +176,18 @@ enum {
     GL_SHADER_BINARY_FORMATS = 0x8df8, GL_NUM_SHADER_BINARY_FORMATS, GL_SHADER_COMPILER,
     GL_MAX_VERTEX_UNIFORM_VECTORS = 0x8dfb, GL_MAX_VARYING_VECTORS, GL_MAX_FRAGMENT_UNIFORM_VECTORS,
     GL_COMPRESSED_RGBA_BPTC_UNORM = 0x8e8c, GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM, GL_COMPRESSED_RGB_BPTC_SIGNED_FLOAT, GL_COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT,
+    GL_COMPRESSED_R11_EAC = 0x9270, GL_COMPRESSED_SIGNED_R11_EAC, GL_COMPRESSED_RG11_EAC, GL_COMPRESSED_SIGNED_RG11_EAC,
+    GL_COMPRESSED_RGB8_ETC2, GL_COMPRESSED_SRGB8_ETC2, GL_COMPRESSED_RGB8_PUNCHTHROUGH_ALPHA1_ETC2, GL_COMPRESSED_SRGB8_PUNCHTHROUGH_ALPHA1_ETC2,
+    GL_COMPRESSED_RGBA8_ETC2_EAC, GL_COMPRESSED_SRGB8_ALPHA8_ETC2_EAC,
     GL_COMPRESSED_RGBA_ASTC_4x4 = 0x93b0, GL_COMPRESSED_SRGB8_ALPHA8_ASTC_4x4 = 0x93d0,
+    GL_PROGRAM_BINARY_RETRIEVABLE_HINT = 0x8257, GL_PROGRAM_SEPARABLE = 0x8258,
+    GL_PROGRAM_BINARY_LENGTH = 0x8741, GL_NUM_PROGRAM_BINARY_FORMATS = 0x87fe, GL_PROGRAM_BINARY_FORMATS = 0x87ff,
     GL_DEPTH_STENCIL_ATTACHMENT = 0x821a,
     GL_BLEND_COLOR = 0x8005, GL_SAMPLE_MASK = 0x8e51, GL_MAX_SAMPLE_MASK_WORDS = 0x8e59,
     GL_QUERY_RESULT = 0x8866, GL_QUERY_RESULT_AVAILABLE, GL_SAMPLES_PASSED = 0x8914, GL_TIMESTAMP = 0x8e28,
+    GL_READ_ONLY = 0x88b8, GL_WRITE_ONLY = 0x88b9, GL_READ_WRITE = 0x88ba,
+    GL_PIXEL_PACK_BUFFER = 0x88eb, GL_PIXEL_UNPACK_BUFFER = 0x88ec, GL_PIXEL_PACK_BUFFER_BINDING = 0x88ed, GL_PIXEL_UNPACK_BUFFER_BINDING = 0x88ef,
+    GL_GEOMETRY_SHADER = 0x8dd9,
     GL_ANY_SAMPLES_PASSED = 0x8c2f, GL_ANY_SAMPLES_PASSED_CONSERVATIVE = 0x8d6a,
     GL_CW = 0x900, GL_CCW, GL_POINT_SIZE = 0xb11, GL_POINT_SIZE_RANGE, GL_CULL_FACE_MODE = 0xb45, GL_FRONT_FACE, GL_SCISSOR_BOX = 0xc10, GL_PACK_ALIGNMENT = 0xd05,
     GL_MAX_VIEWPORT_DIMS = 0xd3a, GL_COLOR = 0x1800, GL_DEPTH, GL_STENCIL, GL_ZERO = 0, GL_ONE = 1,
@@ -222,6 +233,8 @@ static uint64_t g_serial = 1;                    // serial of the command buffer
 static _Atomic uint64_t g_done;                  // highest serial whose command buffer has completed
 static id<MTLCommandBuffer> g_cb;
 static NSMutableSet<id<MTLSamplerState>> *g_cb_samplers;   // argument buffers do not retain the sampler states they reference
+static __unsafe_unretained id g_cb_smp_fast[16];
+static int g_cb_smp_n;
 static id<MTLRenderCommandEncoder> g_enc;
 static _Atomic uint64_t g_n_draw, g_n_pass, g_n_up, g_n_blit, g_n_pso, g_n_cb;
 static _Atomic uint64_t g_sk_prog, g_sk_pass, g_sk_attr, g_sk_pso;   // draws dropped in draw_setup, by reason
@@ -435,8 +448,10 @@ static id<MTLBuffer> arena_alloc(size_t n, size_t *off) {
 static id<MTLCommandBuffer> g_last_cb; static pthread_mutex_t g_last_mu = PTHREAD_MUTEX_INITIALIZER;
 static void cb_commit_one(id<MTLCommandBuffer> cb) {
     if (cb == g_cb && g_cb_samplers.count) {
-        NSSet *samplers = g_cb_samplers; g_cb_samplers = nil;
+        NSSet *samplers = g_cb_samplers; g_cb_samplers = nil; g_cb_smp_n = 0;
         [cb addCompletedHandler:^(id<MTLCommandBuffer> done) { (void)done; (void)samplers.count; }];
+    } else if (cb == g_cb) {
+        g_cb_smp_n = 0;
     }
     pthread_mutex_lock(&g_last_mu); [cb commit]; g_last_cb = cb; pthread_mutex_unlock(&g_last_mu); g_n_cb++;
 }
@@ -486,7 +501,7 @@ static void *name_at(void ***tab, uint32_t *n, uint32_t *cap, uint32_t k, size_t
 // use: serial of the last command buffer that read it; immutable: made by glBufferStorage (LÖVE's persistently mapped streams), never orphaned, the game keeps a pointer into it.
 // created: made by glCreateBuffers or bound at least once (DSA rejects names that glGenBuffers only reserved);
 // refs: 1 for the name-table slot (g_bufs) plus one per live context binding, VAO binding or buffer-texture attachment (OpenGL §5.1.3).
-typedef struct { __strong id<MTLBuffer> mb; size_t size; uint64_t use; int immutable; uint8_t dynamic_storage, created; unsigned refs; } buf_t;
+typedef struct { __strong id<MTLBuffer> mb; size_t size; uint64_t use, write_use; int immutable; GLenum usage; uint8_t dynamic_storage, created, mapped; void *map_ptr; unsigned refs; } buf_t;
 typedef struct { GLuint name; buf_t *obj; } buf_bind_t;
 NAMES(buf_t, g_bufs, g_nbufs, g_capbufs)
 static buf_t *buf_of(GLuint n) { return n && n < g_nbufs ? g_bufs[n] : NULL; }
@@ -508,29 +523,56 @@ static const samp_p SAMP_P0 = {.minf = GL_NEAREST_MIPMAP_LINEAR, .magf = GL_LINE
 // A texture: target, format, levels given so far (pend[face][level], until the Metal texture is made), its sampling parameters. d: depth (3D) or layers (2D array);
 // slevels: the level count glTexStorage gave (LÖVE allocates every level up front); swz: GL_TEXTURE_SWIZZLE_R..A (LÖVE's LA8 is RG8 read as R, R, R, G in a core profile)
 #define MAXLV 16
-typedef struct { void *data; size_t pitch, size; uint32_t w, h; } level_t;
+typedef struct { void *data; size_t pitch, size; uint32_t w, h, d; } level_t;
 typedef struct {
     GLenum target; int made, fmt, levels, slevels; uint32_t w, h, d; uint64_t use, gen;
     level_t pend[6][MAXLV]; int defined;   // defined: bit per level whose face(s) were given
     __strong id<MTLTexture> tex, linear_rt; __strong id<MTLSamplerState> smp;   // smp: the Metal sampler of its own parameters, made again when smp_dirty
-    samp_p sp; GLint maxlv, swz[4]; int smp_dirty;
+    samp_p sp; GLint maxlv, swz[4]; int smp_dirty, gen_mip;
     GLint ifmt;   // GL base image format, including RGB images expanded to RGBA in Metal
     buf_t *buffer;   // for GL_TEXTURE_BUFFER, the object survives until the texture is detached
-    unsigned refs;   // 1 for g_texs slot plus one per framebuffer attachment (OpenGL §5.1.3)
+    unsigned refs;   // 1 for g_texs slot plus one per live context texture-unit binding or framebuffer attachment (OpenGL §5.1.3)
 } tex_t;
+typedef struct { GLuint name; tex_t *obj; } tex_bind_t;
 NAMES(tex_t, g_texs, g_ntexs, g_captexs)
 static tex_t *tex_of(GLuint n) { return n && n < g_ntexs ? g_texs[n] : NULL; }
+static void tex_release(tex_t *t);
+static void tex_bind_set(tex_bind_t *slot, GLuint name, tex_t *obj) {
+    if (obj) obj->refs++;
+    tex_release(slot->obj);
+    slot->name = name;
+    slot->obj = obj;
+}
 static GLuint tex_new(void) { GLuint n = name_new((void ***)&g_texs, &g_ntexs, &g_captexs, sizeof(tex_t)); g_texs[n]->refs = 1; return n; }
 static tex_t *tex_at(GLuint n) { tex_t *t = name_at((void ***)&g_texs, &g_ntexs, &g_captexs, n, sizeof(tex_t)); if (!t->refs) t->refs = 1; return t; }
 // A sampler object (glGenSamplers): its parameters only; glBindSampler puts it on a unit (Mega Man Legacy Collection sets its filters and wraps on one per unit, none on its textures)
-typedef struct { samp_p sp; } so_t;
+// refs: 1 for g_sos slot plus one per live context sampler-unit binding (OpenGL §5.1.3)
+typedef struct { samp_p sp; unsigned refs; } so_t;
+typedef struct { GLuint name; so_t *obj; } so_bind_t;
 NAMES(so_t, g_sos, g_nsos, g_capsos)
 static so_t *so_of(GLuint n) { return n && n < g_nsos ? g_sos[n] : NULL; }
+static void so_release(so_t *s) { if (s && --s->refs == 0) free(s); }
+static void so_bind_set(so_bind_t *slot, GLuint name, so_t *obj) {
+    if (obj) obj->refs++;
+    so_release(slot->obj);
+    slot->name = name;
+    slot->obj = obj;
+}
+static GLuint so_new(void) { GLuint n = name_new((void ***)&g_sos, &g_nsos, &g_capsos, sizeof(so_t)); g_sos[n]->sp = SAMP_P0; g_sos[n]->refs = 1; return n; }
 
 // ifmt: the internal format glRenderbufferStorage was given, which GL_RENDERBUFFER_INTERNAL_FORMAT reports (0 before any storage: GL's initial value, GL_RGBA, or GL_RGBA4 in OpenGL ES)
-typedef struct { int fmt; GLint ifmt; uint32_t w, h; __strong id<MTLTexture> tex, linear_rt; uint64_t gen; unsigned refs; } rb_t;
+// refs: 1 for g_rbs slot plus one per live context GL_RENDERBUFFER binding or framebuffer attachment (OpenGL §5.1.3)
+typedef struct { int fmt; GLint ifmt; uint32_t w, h; __strong id<MTLTexture> tex, linear_rt; uint64_t gen; uint8_t bound; unsigned refs; } rb_t;
+typedef struct { GLuint name; rb_t *obj; } rb_bind_t;
 NAMES(rb_t, g_rbs, g_nrbs, g_caprbs)
 static rb_t *rb_of(GLuint n) { return n && n < g_nrbs ? g_rbs[n] : NULL; }
+static void rb_release(rb_t *r);
+static void rb_bind_set(rb_bind_t *slot, GLuint name, rb_t *obj) {
+    if (obj) obj->refs++;
+    rb_release(slot->obj);
+    slot->name = name;
+    slot->obj = obj;
+}
 static GLuint rb_new(void) { GLuint n = name_new((void ***)&g_rbs, &g_nrbs, &g_caprbs, sizeof(rb_t)); g_rbs[n]->refs = 1; return n; }
 static rb_t *rb_at(GLuint n) { rb_t *r = name_at((void ***)&g_rbs, &g_nrbs, &g_caprbs, n, sizeof(rb_t)); if (!r->refs) r->refs = 1; return r; }
 
@@ -550,7 +592,7 @@ static fb_t *fb_of(GLuint n) { return n && n < g_nfbs ? g_fbs[n] : NULL; }
 // divisor. A draw reads an attribute through its binding (vb_of), so every attribute on a binding follows a change to it.
 typedef struct { uint8_t on, size, norm, bind; GLenum type; uint32_t rel; } vattr_t;
 typedef struct { buf_bind_t buf; GLsizei stride; uint8_t div, client; uint64_t off; } vbind_t;
-typedef struct { vattr_t a[16]; vbind_t b[16]; buf_bind_t ebo; } vao_t;
+typedef struct { vattr_t a[16]; vbind_t b[16]; buf_bind_t ebo; uint8_t bound; } vao_t;
 static vbind_t *vb_of(vao_t *v, int i) { int b = v->a[i].bind; return &v->b[b ? b - 1 : i]; }
 static void vao_release_buffers(vao_t *v) {
     buf_bind_set(&v->ebo, 0, NULL);
@@ -563,17 +605,17 @@ static vao_t g_vao0;   // the default vertex array (GL core has none, the compat
 typedef struct { GLenum type; char *src; size_t len; char key[17]; const shinfo *si; __strong id<MTLFunction> fn, no_depth; int compiled, refs, deleted; } shader_t;
 typedef struct {
     char name[48]; uint8_t type; uint16_t count; int32_t off[2]; uint16_t stride[2];
-    int slot[2], sampler[2]; uint16_t samp_count[2]; GLint unit, *array_units;
+    int slot[2], sampler[2]; uint16_t samp_count[2]; GLint unit, *array_units, loc;
 } puni_t;   // [0] vertex, [1] fragment
 typedef struct {
     uint32_t vf[16]; uint16_t stride[16]; uint8_t div[16];
     uint32_t cpf[NGL_COLORS], dpf, spf;
-    uint8_t mask[NGL_COLORS], blend, bsrc, bdst, bsa, bda, eqc, eqa, reserved;
+    uint8_t mask[NGL_COLORS], blend, bsrc[NGL_COLORS], bdst[NGL_COLORS], bsa[NGL_COLORS], bda[NGL_COLORS], eqc[NGL_COLORS], eqa[NGL_COLORS], reserved[3];
 } pkey_t;
 typedef struct { pkey_t k; void *pso; } pent_t;   // pso: a retained id<MTLRenderPipelineState>, NULL = failed
 // amap: the game's attribute index of each Metal vertex input (glBindAttribLocation before the link, else the input's own number, which glGetAttribLocation returns);
 // LÖVE binds VertexPosition, VertexTexCoord, VertexColor and ConstantColor to 0–3 in every program
-typedef struct { char name[48]; int index; } abind_t;
+typedef struct { char *name; int index; } abind_t;
 // A linked uniform block: argument slot per stage (−1 if absent), size and the GL binding point (declared in GLSL or set by glUniformBlockBinding).
 typedef struct { char name[48]; int slot[2]; uint32_t size; int binding; } pblk_t;
 // A member of a named block, as GL lists it after the default uniforms (glGetActiveUniform, glGetActiveUniformsiv): its block index in blk, offset and reflected layout
@@ -581,11 +623,11 @@ typedef struct { char name[96]; int blk; uint32_t off; uint16_t count, stride, m
 // vs, fs: the attached shaders, each counted in its refs; deleted: glDeleteProgram flagged it while current (it goes at the next glUseProgram of another);
 // what the link took from them (si, fn, the uniform table) is the program's own, so attaching, detaching or deleting a shader later leaves the linked program as it is
 typedef struct {
-    GLuint vs, fs; int linked, deleted, validated; char validation_log[160]; const shinfo *si[2]; __strong id<MTLFunction> fn[2], no_depth;
+    GLuint vs, fs, other; int linked, deleted, validated; char validation_log[160]; const shinfo *si[2]; __strong id<MTLFunction> fn[2], no_depth;
     int nu; puni_t *u; uint8_t *ub[2]; uint64_t ub_gen[2]; uint32_t serial;
     __strong id<MTLArgumentEncoder> ae[2]; __strong id<MTLBuffer> ub_buf[2]; size_t ub_off[2]; uint64_t ub_serial[2], ub_written_gen[2];
     pent_t *pc; int npc, cappc;
-    abind_t bind[16]; int nbind; int8_t amap[16];
+    abind_t *bind; int nbind, capbind; int8_t amap[16];
     pblk_t *blk; int nblk;
     pbm_t *bm; int nbm;
 } prog_t;
@@ -620,43 +662,60 @@ typedef struct { GLenum func, fail, zfail, pass; GLint ref; GLuint mask, wmask; 
 #define STFACE0 {0x207 /* ALWAYS */, GL_KEEP, GL_KEEP, GL_KEEP, 0, 0xffffffff, 0xffffffff}
 #define NCLIP 8
 typedef struct {
-    buf_bind_t array_buf, uniform_buf, texture_buf, unpack_buf;
-    GLuint rb, fb, read_fb, prog, vao; int unit;
+    buf_bind_t array_buf, uniform_buf, texture_buf, pack_buf, unpack_buf;
+    rb_bind_t rb;
+    GLuint fb, read_fb, prog, vao; int unit;
     struct { buf_bind_t buf; GLintptr off; GLsizeiptr size; } ubo[NUBO];   // glBindBufferRange / Base (size 0: the whole buffer)
-    struct { GLuint t2d, tcube, t3d, t2da, tbuf, samp; } units[NUNITS];   // samp: the sampler object bound to the unit (glBindSampler), 0 for the texture's own parameters
+    struct { tex_bind_t t2d, tcube, t3d, t2da, tbuf; so_bind_t samp; } units[NUNITS];   // samp: the sampler object bound to the unit (glBindSampler), 0 for the texture's own parameters
     float clear_c[4], blend_c[4]; double clear_d; int clear_s;
-    uint8_t cmask[NGL_COLORS], default_draw, default_read;
-    uint8_t dmask, depth, blend, cull, scissor, stencil, poffset, poffset_line, lines, srgb;   // lines: glPolygonMode GL_LINE
+    uint8_t cmask[NGL_COLORS], default_read;
+    GLenum default_draw;
+    uint8_t dmask, depth, blend, cull, scissor, stencil, poffset, poffset_line, lines, srgb;   // blend: bit i per draw buffer; lines: glPolygonMode GL_LINE
     uint8_t clip[NCLIP];   // shader-written clipping distances enabled in this context
-    GLenum dfunc, cull_face, front, bsrc, bdst, bsa, bda, eqc, eqa;
+    GLenum clip_origin, clip_depth;   // glClipControl
+    GLenum dfunc, cull_face, front, bsrc[NGL_COLORS], bdst[NGL_COLORS], bsa[NGL_COLORS], bda[NGL_COLORS], eqc[NGL_COLORS], eqa[NGL_COLORS];
     uint8_t sample_mask_on; GLbitfield sample_mask;
     uint8_t restart, restart_fixed; GLuint restart_index;
     stface_t st[2];   // [0] front faces, [1] back faces
     GLint vp[4], sc[4]; float pfactor, punits, psize, dnear, dfar;
     float va[16][4];
-    int unpack_align, unpack_row, pack_align, unpack_swap;
+    int unpack_align, unpack_row, unpack_skip_rows, unpack_skip_pixels, pack_align, unpack_swap;
     uint32_t palette[256]; int npalette, color_table, index_shift, index_offset;
     int swap_interval;
 } gl_state;
-#define GL_STATE_DEFAULT { .cmask = {0xf, 0xf, 0xf, 0xf, 0xf, 0xf, 0xf, 0xf}, .default_draw = 1, .default_read = 1, \
-       .dmask = 1, .dfunc = 0x201, .cull_face = GL_BACK, .front = GL_CCW, .bsrc = 1, .bdst = 0, .bsa = 1, .bda = 0, .eqc = GL_FUNC_ADD, .eqa = GL_FUNC_ADD, \
+#define GL_STATE_DEFAULT { .cmask = {0xf, 0xf, 0xf, 0xf, 0xf, 0xf, 0xf, 0xf}, .default_draw = GL_BACK, .default_read = 1, \
+       .clip_origin = GL_LOWER_LEFT, .clip_depth = GL_NEGATIVE_ONE_TO_ONE, \
+       .dmask = 1, .dfunc = 0x201, .cull_face = GL_BACK, .front = GL_CCW, \
+       .bsrc = {1, 1, 1, 1, 1, 1, 1, 1}, .bsa = {1, 1, 1, 1, 1, 1, 1, 1}, \
+       .eqc = {GL_FUNC_ADD, GL_FUNC_ADD, GL_FUNC_ADD, GL_FUNC_ADD, GL_FUNC_ADD, GL_FUNC_ADD, GL_FUNC_ADD, GL_FUNC_ADD}, \
+       .eqa = {GL_FUNC_ADD, GL_FUNC_ADD, GL_FUNC_ADD, GL_FUNC_ADD, GL_FUNC_ADD, GL_FUNC_ADD, GL_FUNC_ADD, GL_FUNC_ADD}, \
        .st = {STFACE0, STFACE0}, .clear_d = 1, .unpack_align = 4, .pack_align = 4, \
        .swap_interval = 1, .psize = 1, .dfar = 1, .sample_mask = UINT32_MAX, \
        .va = {{0, 0, 0, 1}, {0, 0, 0, 1}, {0, 0, 0, 1}, {0, 0, 0, 1}, {0, 0, 0, 1}, {0, 0, 0, 1}, {0, 0, 0, 1}, {0, 0, 0, 1}, \
               {0, 0, 0, 1}, {0, 0, 0, 1}, {0, 0, 0, 1}, {0, 0, 0, 1}, {0, 0, 0, 1}, {0, 0, 0, 1}, {0, 0, 0, 1}, {0, 0, 0, 1}}}
-static void state_release_buffers(gl_state *s) {
+static void state_release_objects(gl_state *s) {
     buf_bind_set(&s->array_buf, 0, NULL);
     buf_bind_set(&s->uniform_buf, 0, NULL);
     buf_bind_set(&s->texture_buf, 0, NULL);
+    buf_bind_set(&s->pack_buf, 0, NULL);
     buf_bind_set(&s->unpack_buf, 0, NULL);
     for (int i = 0; i < NUBO; i++) {
         buf_bind_set(&s->ubo[i].buf, 0, NULL);
         s->ubo[i].off = 0; s->ubo[i].size = 0;
     }
+    rb_bind_set(&s->rb, 0, NULL);
+    for (int u = 0; u < NUNITS; u++) {
+        tex_bind_set(&s->units[u].t2d, 0, NULL);
+        tex_bind_set(&s->units[u].tcube, 0, NULL);
+        tex_bind_set(&s->units[u].t3d, 0, NULL);
+        tex_bind_set(&s->units[u].t2da, 0, NULL);
+        tex_bind_set(&s->units[u].tbuf, 0, NULL);
+        so_bind_set(&s->units[u].samp, 0, NULL);
+    }
 }
 static gl_state S = GL_STATE_DEFAULT;
 static vao_t *cur_vao(void) { return S.vao && S.vao < g_nvaos && g_vaos[S.vao] ? g_vaos[S.vao] : &g_vao0; }
-static GLuint *unit_slot(int unit, GLenum target) {   // a unit's binding of a texture target (a cube face names the cube); NULL for a target this layer does not have
+static tex_bind_t *unit_slot(int unit, GLenum target) {   // a unit's binding of a texture target (a cube face names the cube); NULL for a target this layer does not have
     if (target >= GL_TEXTURE_CUBE_MAP_POSITIVE_X && target <= GL_TEXTURE_CUBE_MAP_NEGATIVE_Z) target = GL_TEXTURE_CUBE_MAP;
     if (unit < 0 || unit >= NUNITS) return NULL;
     switch (target) {
@@ -666,7 +725,7 @@ static GLuint *unit_slot(int unit, GLenum target) {   // a unit's binding of a t
     }
     return NULL;
 }
-static tex_t *bound_tex(GLenum target) { GLuint *s = unit_slot(S.unit, target); return s ? tex_of(*s) : NULL; }
+static tex_t *bound_tex(GLenum target) { tex_bind_t *s = unit_slot(S.unit, target); return s ? s->obj : NULL; }
 
 // ---------- The window surface ----------
 #define NWIN 3
@@ -737,7 +796,10 @@ typedef struct { MTLPixelFormat pf; uint8_t bytes, bw, bh, kind; MTLTextureSwizz
 #define SW0 SWZ(Red, Green, Blue, Alpha)
 enum { F_RGBA8, F_BGRA8, F_SRGBA8, F_R8, F_RG8, F_L8, F_A8, F_LA8, F_RGBA16F, F_RGBA32F, F_R16F, F_RG16F, F_R32F, F_RG32F, F_RG11B10F, F_RGB10A2, F_RGBA16,
        F_D16, F_D32F, F_D32FS8, F_S8, F_BC1_RGB, F_BC1, F_BC2, F_BC3, F_BC1_SRGB, F_BC2_SRGB, F_BC3_SRGB, F_BC4, F_BC4S, F_BC5, F_BC5S, F_BC7, F_BC7_SRGB, F_BC6S, F_BC6U,
-       F_ASTC4, F_ASTC4_SRGB, F_R16UI, F_RG32UI, F_RGBA32UI, F_RG16, F_N };
+       F_ETC2_RGB8, F_ETC2_SRGB8, F_ETC2_RGB8A1, F_ETC2_SRGB8A1, F_EAC_RGBA8, F_EAC_SRGBA8, F_EAC_R11, F_EAC_R11S, F_EAC_RG11, F_EAC_RG11S,
+       F_ASTC4x4, F_ASTC5x4, F_ASTC5x5, F_ASTC6x5, F_ASTC6x6, F_ASTC8x5, F_ASTC8x6, F_ASTC8x8, F_ASTC10x5, F_ASTC10x6, F_ASTC10x8, F_ASTC10x10, F_ASTC12x10, F_ASTC12x12,
+       F_ASTC4x4_SRGB, F_ASTC5x4_SRGB, F_ASTC5x5_SRGB, F_ASTC6x5_SRGB, F_ASTC6x6_SRGB, F_ASTC8x5_SRGB, F_ASTC8x6_SRGB, F_ASTC8x8_SRGB, F_ASTC10x5_SRGB, F_ASTC10x6_SRGB, F_ASTC10x8_SRGB, F_ASTC10x10_SRGB, F_ASTC12x10_SRGB, F_ASTC12x12_SRGB,
+       F_R16UI, F_RG32UI, F_RGBA32UI, F_RG16, F_N };
 static const fmt_t g_fmt[F_N] = {
     [F_RGBA8] = {MTLPixelFormatRGBA8Unorm, 4, 1, 1, K_COL, SW0, "RGBA8"}, [F_BGRA8] = {MTLPixelFormatBGRA8Unorm, 4, 1, 1, K_COL, SW0, "BGRA8"},
     [F_SRGBA8] = {MTLPixelFormatRGBA8Unorm_sRGB, 4, 1, 1, K_COL, SW0, "SRGB8_ALPHA8"},
@@ -761,7 +823,25 @@ static const fmt_t g_fmt[F_N] = {
     [F_BC7] = {MTLPixelFormatBC7_RGBAUnorm, 16, 4, 4, K_BLOCK, SW0, "BPTC"}, [F_BC7_SRGB] = {MTLPixelFormatBC7_RGBAUnorm_sRGB, 16, 4, 4, K_BLOCK, SW0, "BPTC sRGB"},
     [F_BC6S] = {MTLPixelFormatBC6H_RGBFloat, 16, 4, 4, K_BLOCK, SW0, "BPTC signed float"},
     [F_BC6U] = {MTLPixelFormatBC6H_RGBUfloat, 16, 4, 4, K_BLOCK, SW0, "BPTC unsigned float"},
-    [F_ASTC4] = {MTLPixelFormatASTC_4x4_LDR, 16, 4, 4, K_BLOCK, SW0, "ASTC 4x4"}, [F_ASTC4_SRGB] = {MTLPixelFormatASTC_4x4_sRGB, 16, 4, 4, K_BLOCK, SW0, "ASTC 4x4 sRGB"},
+    [F_ETC2_RGB8] = {MTLPixelFormatETC2_RGB8, 8, 4, 4, K_BLOCK, SW0, "ETC2 RGB8"}, [F_ETC2_SRGB8] = {MTLPixelFormatETC2_RGB8_sRGB, 8, 4, 4, K_BLOCK, SW0, "ETC2 sRGB8"},
+    [F_ETC2_RGB8A1] = {MTLPixelFormatETC2_RGB8A1, 8, 4, 4, K_BLOCK, SW0, "ETC2 RGB8A1"}, [F_ETC2_SRGB8A1] = {MTLPixelFormatETC2_RGB8A1_sRGB, 8, 4, 4, K_BLOCK, SW0, "ETC2 sRGB8A1"},
+    [F_EAC_RGBA8] = {MTLPixelFormatEAC_RGBA8, 16, 4, 4, K_BLOCK, SW0, "EAC RGBA8"}, [F_EAC_SRGBA8] = {MTLPixelFormatEAC_RGBA8_sRGB, 16, 4, 4, K_BLOCK, SW0, "EAC sRGBA8"},
+    [F_EAC_R11] = {MTLPixelFormatEAC_R11Unorm, 8, 4, 4, K_BLOCK, SW0, "EAC R11"}, [F_EAC_R11S] = {MTLPixelFormatEAC_R11Snorm, 8, 4, 4, K_BLOCK, SW0, "EAC R11 signed"},
+    [F_EAC_RG11] = {MTLPixelFormatEAC_RG11Unorm, 16, 4, 4, K_BLOCK, SW0, "EAC RG11"}, [F_EAC_RG11S] = {MTLPixelFormatEAC_RG11Snorm, 16, 4, 4, K_BLOCK, SW0, "EAC RG11 signed"},
+    [F_ASTC4x4] = {MTLPixelFormatASTC_4x4_LDR, 16, 4, 4, K_BLOCK, SW0, "ASTC 4x4"}, [F_ASTC5x4] = {MTLPixelFormatASTC_5x4_LDR, 16, 5, 4, K_BLOCK, SW0, "ASTC 5x4"},
+    [F_ASTC5x5] = {MTLPixelFormatASTC_5x5_LDR, 16, 5, 5, K_BLOCK, SW0, "ASTC 5x5"}, [F_ASTC6x5] = {MTLPixelFormatASTC_6x5_LDR, 16, 6, 5, K_BLOCK, SW0, "ASTC 6x5"},
+    [F_ASTC6x6] = {MTLPixelFormatASTC_6x6_LDR, 16, 6, 6, K_BLOCK, SW0, "ASTC 6x6"}, [F_ASTC8x5] = {MTLPixelFormatASTC_8x5_LDR, 16, 8, 5, K_BLOCK, SW0, "ASTC 8x5"},
+    [F_ASTC8x6] = {MTLPixelFormatASTC_8x6_LDR, 16, 8, 6, K_BLOCK, SW0, "ASTC 8x6"}, [F_ASTC8x8] = {MTLPixelFormatASTC_8x8_LDR, 16, 8, 8, K_BLOCK, SW0, "ASTC 8x8"},
+    [F_ASTC10x5] = {MTLPixelFormatASTC_10x5_LDR, 16, 10, 5, K_BLOCK, SW0, "ASTC 10x5"}, [F_ASTC10x6] = {MTLPixelFormatASTC_10x6_LDR, 16, 10, 6, K_BLOCK, SW0, "ASTC 10x6"},
+    [F_ASTC10x8] = {MTLPixelFormatASTC_10x8_LDR, 16, 10, 8, K_BLOCK, SW0, "ASTC 10x8"}, [F_ASTC10x10] = {MTLPixelFormatASTC_10x10_LDR, 16, 10, 10, K_BLOCK, SW0, "ASTC 10x10"},
+    [F_ASTC12x10] = {MTLPixelFormatASTC_12x10_LDR, 16, 12, 10, K_BLOCK, SW0, "ASTC 12x10"}, [F_ASTC12x12] = {MTLPixelFormatASTC_12x12_LDR, 16, 12, 12, K_BLOCK, SW0, "ASTC 12x12"},
+    [F_ASTC4x4_SRGB] = {MTLPixelFormatASTC_4x4_sRGB, 16, 4, 4, K_BLOCK, SW0, "ASTC 4x4 sRGB"}, [F_ASTC5x4_SRGB] = {MTLPixelFormatASTC_5x4_sRGB, 16, 5, 4, K_BLOCK, SW0, "ASTC 5x4 sRGB"},
+    [F_ASTC5x5_SRGB] = {MTLPixelFormatASTC_5x5_sRGB, 16, 5, 5, K_BLOCK, SW0, "ASTC 5x5 sRGB"}, [F_ASTC6x5_SRGB] = {MTLPixelFormatASTC_6x5_sRGB, 16, 6, 5, K_BLOCK, SW0, "ASTC 6x5 sRGB"},
+    [F_ASTC6x6_SRGB] = {MTLPixelFormatASTC_6x6_sRGB, 16, 6, 6, K_BLOCK, SW0, "ASTC 6x6 sRGB"}, [F_ASTC8x5_SRGB] = {MTLPixelFormatASTC_8x5_sRGB, 16, 8, 5, K_BLOCK, SW0, "ASTC 8x5 sRGB"},
+    [F_ASTC8x6_SRGB] = {MTLPixelFormatASTC_8x6_sRGB, 16, 8, 6, K_BLOCK, SW0, "ASTC 8x6 sRGB"}, [F_ASTC8x8_SRGB] = {MTLPixelFormatASTC_8x8_sRGB, 16, 8, 8, K_BLOCK, SW0, "ASTC 8x8 sRGB"},
+    [F_ASTC10x5_SRGB] = {MTLPixelFormatASTC_10x5_sRGB, 16, 10, 5, K_BLOCK, SW0, "ASTC 10x5 sRGB"}, [F_ASTC10x6_SRGB] = {MTLPixelFormatASTC_10x6_sRGB, 16, 10, 6, K_BLOCK, SW0, "ASTC 10x6 sRGB"},
+    [F_ASTC10x8_SRGB] = {MTLPixelFormatASTC_10x8_sRGB, 16, 10, 8, K_BLOCK, SW0, "ASTC 10x8 sRGB"}, [F_ASTC10x10_SRGB] = {MTLPixelFormatASTC_10x10_sRGB, 16, 10, 10, K_BLOCK, SW0, "ASTC 10x10 sRGB"},
+    [F_ASTC12x10_SRGB] = {MTLPixelFormatASTC_12x10_sRGB, 16, 12, 10, K_BLOCK, SW0, "ASTC 12x10 sRGB"}, [F_ASTC12x12_SRGB] = {MTLPixelFormatASTC_12x12_sRGB, 16, 12, 12, K_BLOCK, SW0, "ASTC 12x12 sRGB"},
     [F_RG32UI] = {MTLPixelFormatRG32Uint, 8, 1, 1, K_COL, SW0, "RG32UI"}, [F_RGBA32UI] = {MTLPixelFormatRGBA32Uint, 16, 1, 1, K_COL, SW0, "RGBA32UI"},
     [F_R16UI] = {MTLPixelFormatR16Uint, 2, 1, 1, K_COL, SW0, "R16UI"},
 };
@@ -797,7 +877,9 @@ static int fmt_pick(GLint ifmt, GLenum format, GLenum type, int *cv) {
         case GL_ALPHA: return F_A8;
         case GL_LUMINANCE_ALPHA: case 2: return F_LA8;
         case GL_RGBA16F: if (fl && !rg) { *cv = CV_NONE; } return F_RGBA16F;
+        case GL_RGB16F: if ((format && format != GL_RGBA) || (fl && !rg)) *cv = CV_NONE; return F_RGBA16F;
         case GL_RGBA32F: return F_RGBA32F;
+        case GL_RGB32F: if (format && format != GL_RGBA) *cv = CV_NONE; return F_RGBA32F;
         case GL_R16F: return F_R16F;
         case GL_RG16F: return F_RG16F;
         case GL_R32F: return F_R32F;
@@ -827,8 +909,20 @@ static int fmt_pick(GLint ifmt, GLenum format, GLenum type, int *cv) {
         case GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM: return F_BC7_SRGB;
         case GL_COMPRESSED_RGB_BPTC_SIGNED_FLOAT: return F_BC6S;
         case GL_COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT: return F_BC6U;
-        case GL_COMPRESSED_RGBA_ASTC_4x4: return F_ASTC4;
-        case GL_COMPRESSED_SRGB8_ALPHA8_ASTC_4x4: return F_ASTC4_SRGB;
+        case GL_COMPRESSED_R11_EAC: return F_EAC_R11;
+        case GL_COMPRESSED_SIGNED_R11_EAC: return F_EAC_R11S;
+        case GL_COMPRESSED_RG11_EAC: return F_EAC_RG11;
+        case GL_COMPRESSED_SIGNED_RG11_EAC: return F_EAC_RG11S;
+        case GL_COMPRESSED_RGB8_ETC2: return F_ETC2_RGB8;
+        case GL_COMPRESSED_SRGB8_ETC2: return F_ETC2_SRGB8;
+        case GL_COMPRESSED_RGB8_PUNCHTHROUGH_ALPHA1_ETC2: return F_ETC2_RGB8A1;
+        case GL_COMPRESSED_SRGB8_PUNCHTHROUGH_ALPHA1_ETC2: return F_ETC2_SRGB8A1;
+        case GL_COMPRESSED_RGBA8_ETC2_EAC: return F_EAC_RGBA8;
+        case GL_COMPRESSED_SRGB8_ALPHA8_ETC2_EAC: return F_EAC_SRGBA8;
+        case GL_COMPRESSED_RGBA_ASTC_4x4 ... GL_COMPRESSED_RGBA_ASTC_4x4 + 13:
+            return F_ASTC4x4 + (ifmt - GL_COMPRESSED_RGBA_ASTC_4x4);
+        case GL_COMPRESSED_SRGB8_ALPHA8_ASTC_4x4 ... GL_COMPRESSED_SRGB8_ALPHA8_ASTC_4x4 + 13:
+            return F_ASTC4x4_SRGB + (ifmt - GL_COMPRESSED_SRGB8_ALPHA8_ASTC_4x4);
     }
     return -1;
 }
@@ -853,11 +947,12 @@ static int packed_pixel_index(GLenum type) {
 }
 
 // Unpack row geometry for a client pointer or GL_PIXEL_UNPACK_BUFFER upload.
-static size_t unpack_layout(uint32_t w, uint32_t h, GLenum format, GLenum type, int f, int cv, int *comps_out, int *tbytes_out, size_t *sp_out) {
+static size_t unpack_layout(uint32_t w, uint32_t h, GLenum format, GLenum type, int f, int cv, int *comps_out, int *tbytes_out, size_t *sp_out, size_t *skip_out) {
     if (g_fmt[f].kind == K_BLOCK) {
         if (comps_out) *comps_out = 0;
         if (tbytes_out) *tbytes_out = 0;
         if (sp_out) *sp_out = 0;
+        if (skip_out) *skip_out = 0;
         return fmt_pitch(f, w) * fmt_rows(f, h);
     }
     static const int comps_of[] = {[GL_RED - GL_RED] = 1, [GL_GREEN - GL_RED] = 1, [GL_BLUE - GL_RED] = 1, [GL_ALPHA - GL_RED] = 1, [GL_RGB - GL_RED] = 3, [GL_RGBA - GL_RED] = 4,
@@ -877,26 +972,28 @@ static size_t unpack_layout(uint32_t w, uint32_t h, GLenum format, GLenum type, 
     size_t row = (size_t)w * comps * tbytes;
     size_t sp = (size_t)(S.unpack_row ? S.unpack_row : w) * comps * tbytes;
     sp = (sp + S.unpack_align - 1) / S.unpack_align * S.unpack_align;
+    size_t skip = (size_t)S.unpack_skip_rows * sp + (size_t)S.unpack_skip_pixels * comps * tbytes;
     if (comps_out) *comps_out = comps;
     if (tbytes_out) *tbytes_out = tbytes;
     if (sp_out) *sp_out = sp;
-    return w && h ? sp * (h - 1) + row : 0;
+    if (skip_out) *skip_out = skip;
+    return w && h ? skip + sp * (h - 1) + row : 0;
 }
 
-// The given pixels (GL unpack rules: rows of unpack_row or w pixels, each row aligned to unpack_align) → the Metal texture's bytes, rows packed. NULL data → zeros
+// The given pixels (GL unpack rules: rows of unpack_row or w pixels, each row aligned to unpack_align, offset by unpack_skip_rows/pixels) → the Metal texture's bytes, rows packed. NULL data → zeros
 static void *pixels_convert(const void *src, uint32_t w, uint32_t h, GLenum format, GLenum type, int f, int cv, size_t *pitch_out) {
     size_t dp = fmt_pitch(f, w), rows = fmt_rows(f, h);
     uint8_t *dst = zalloc(dp * rows + 1); *pitch_out = dp;
     if (!src) return dst;
     if (g_fmt[f].kind == K_BLOCK) { memcpy(dst, src, dp * rows); return dst; }   // compressed data has no unpack rows
-    int comps, tbytes; size_t sp;
-    unpack_layout(w, h, format, type, f, cv, &comps, &tbytes, &sp);
+    int comps, tbytes; size_t sp, skip;
+    unpack_layout(w, h, format, type, f, cv, &comps, &tbytes, &sp, &skip);
     if (cv == CV_COPY && (format == GL_RED || format == GL_RG) &&
         ((type >= GL_BYTE && type <= GL_FLOAT) || type == GL_HALF_FLOAT) &&
         (f == F_RGBA8 || f == F_SRGBA8 || f == F_RGBA16 || f == F_RGBA16F || f == F_RGBA32F))
         cv = CV_CONVERT;
     if (f == F_RG16 && (format != GL_RG || type != GL_UNSIGNED_SHORT)) cv = CV_CONVERT;
-    const uint8_t *source = src;
+    const uint8_t *source = (const uint8_t *)src + skip;
     // GL_UNPACK_SWAP_BYTES: each 2- or 4-byte element of the source in the other byte order (DOOM 3's light images are RGB565 stored big-endian), swapped into a copy
     // of the rows as given, each row without its alignment padding
     uint8_t *swapped = NULL;
@@ -986,8 +1083,7 @@ static id<MTLSamplerState> samp_state(const samp_p *p, const tex_t *t) {
     return s;
 }
 // The Metal sampler a draw uses for texture t on a unit: the bound sampler object's parameters when there is one, else the texture's own (kept on the texture until they change)
-static id<MTLSamplerState> tex_sampler(tex_t *t, GLuint samp) {
-    so_t *so = so_of(samp);
+static id<MTLSamplerState> tex_sampler(tex_t *t, so_t *so) {
     if (so) return samp_state(&so->sp, t);
     if (t->smp_dirty || !t->smp) { t->smp = samp_state(&t->sp, t); t->smp_dirty = 0; }
     return t->smp;
@@ -1058,10 +1154,19 @@ static int tex_make(tex_t *t, int rt) {
     if (t->made) return t->tex != nil;
     if (t->fmt < 0 || !t->w || !t->h) return 0;
     int faces = tex_faces(t), lv = 0, vol = t->target == GL_TEXTURE_3D, arr = t->target == GL_TEXTURE_2D_ARRAY;
-    if (arr && !t->d) return 0;
+    if ((arr || vol) && !t->d) return 0;
     uint32_t full = 1; for (uint32_t m = umax(umax(t->w, t->h), vol ? t->d : 1); m > 1; m >>= 1) full++;
     if (t->slevels) lv = (int)umin(umin((uint32_t)t->slevels, full), MAXLV);
-    else { while (lv < MAXLV && lv < (int)full && (t->defined >> lv & 1)) lv++; if (!lv) lv = 1; }
+    else {
+        while (lv < MAXLV && lv < (int)full && (t->defined >> lv & 1)) {
+            level_t *p = &t->pend[0][lv];
+            uint32_t lw = umax(1, t->w >> lv), lh = umax(1, (faces == 6 ? t->w : t->h) >> lv);
+            uint32_t ld = arr ? t->d : vol ? umax(1, t->d >> lv) : 1;
+            if (p->w != lw || p->h != lh || (p->d && p->d != ld)) break;
+            lv++;
+        }
+        if (!lv) lv = 1;
+    }
     const fmt_t *m = &g_fmt[t->fmt];
     @autoreleasepool {
         MTLTextureDescriptor *td = [MTLTextureDescriptor new];
@@ -1087,8 +1192,10 @@ static int tex_make(tex_t *t, int rt) {
             level_t *p = &t->pend[f][l];
             if (p->data) {
                 size_t layer = p->pitch * fmt_rows(t->fmt, p->h);
-                for (uint32_t k = 0; k < (arr ? t->d : 1); k++)
-                    tex_write(t, arr ? k : f, l, 0, 0, 0, p->w, p->h, (uint8_t *)p->data + k * layer, p->pitch);
+                uint32_t slices = arr ? t->d : vol ? umax(1, t->d >> l) : 1;
+                if (p->d && p->d < slices) slices = p->d;
+                for (uint32_t k = 0; k < slices; k++)
+                    tex_write(t, arr ? (int)k : f, l, 0, 0, vol ? k : 0, p->w, p->h, (uint8_t *)p->data + k * layer, p->pitch);
             }
         }
     }
@@ -1127,27 +1234,29 @@ static void tex_write(tex_t *t, int face, int lv, uint32_t x, uint32_t y, uint32
 }
 static int tex_image_cube_face(GLenum target) { return target >= GL_TEXTURE_CUBE_MAP_POSITIVE_X && target <= GL_TEXTURE_CUBE_MAP_NEGATIVE_Z; }
 static tex_t *tex_image_bound(GLenum target) {
-    return target == GL_TEXTURE_2D || target == GL_TEXTURE_2D_ARRAY || tex_image_cube_face(target) ? bound_tex(target) : NULL;
+    return target == GL_TEXTURE_2D || target == GL_TEXTURE_2D_ARRAY || target == GL_TEXTURE_3D || tex_image_cube_face(target) ? bound_tex(target) : NULL;
 }
-// glTexImage2D / glCompressedTexImage2D: the level's bytes, converted
+static void tex_clear_flush(const tex_t *t);
+// glTexImage2D / glTexImage3D / glCompressedTexImage2D / glCompressedTexImage3D: the level's bytes, converted
 static void tex_image(tex_t *t, GLenum target, GLint level, GLint ifmt, int f, uint32_t w, uint32_t h, uint32_t depth, void *conv, size_t pitch) {
     int face = tex_image_cube_face(target) ? (int)(target - GL_TEXTURE_CUBE_MAP_POSITIVE_X) : 0;
-    if (!t || level < 0 || level >= MAXLV) { RED1("glTexImage2D target %#x level %d with no texture bound", target, level); free(conv); return; }
-    uint32_t w0 = level ? w << level : w, h0 = level ? h << level : h;
+    if (!t || level < 0 || level >= MAXLV) { RED1("glTexImage target %#x level %d with no texture bound", target, level); free(conv); return; }
+    tex_clear_flush(t);
+    uint32_t w0 = level ? w << level : w, h0 = level ? h << level : h, d0 = target == GL_TEXTURE_3D && level ? depth << level : depth;
     if (level == 0 && (t->fmt != f || t->w != w || t->h != h || t->d != depth) && (t->made || t->defined)) tex_drop(t);   // level 0 respecified: a new texture
-    if (!t->made && !t->defined) { t->fmt = f; t->w = level ? umax(w0, 1) : w; t->h = level ? umax(h0, 1) : h; t->d = depth; }
+    if (!t->made && !t->defined) { t->fmt = f; t->w = level ? umax(w0, 1) : w; t->h = level ? umax(h0, 1) : h; t->d = target == GL_TEXTURE_3D && level ? umax(d0, 1) : depth; }
     if (t->fmt != f) { RED1("texture level %d in format %s, its level 0 in %s", level, g_fmt[f].name, g_fmt[t->fmt].name); free(conv); return; }
     if (!level) t->ifmt = ifmt;
     if (t->made && level < t->levels && t->tex) {
         if (conv) for (uint32_t k = 0; k < depth; k++)
-            tex_write(t, target == GL_TEXTURE_2D_ARRAY ? k : face, level, 0, 0, 0, w, h, (uint8_t *)conv + k * pitch * fmt_rows(f, h), pitch);
+            tex_write(t, target == GL_TEXTURE_2D_ARRAY ? (int)k : face, level, 0, 0, target == GL_TEXTURE_3D ? k : 0, w, h, (uint8_t *)conv + k * pitch * fmt_rows(f, h), pitch);
         free(conv); return;
     }
     if (t->made) { RED1("texture level %d given after the texture was made with %d levels: ignored", level, t->levels); free(conv); return; }
     level_t *l = &t->pend[face][level]; lv_free(l);
-    *l = (level_t){conv, pitch, pitch * fmt_rows(f, h) * depth, w, h};
+    *l = (level_t){conv, pitch, pitch * fmt_rows(f, h) * depth, w, h, depth};
     int faces = t->target == GL_TEXTURE_CUBE_MAP ? 6 : 1, all = 1;
-    for (int k = 0; k < faces; k++) all &= faces == 1 || t->pend[k][level].data != NULL || (level == 0 && !conv);
+    for (int k = 0; k < faces; k++) all &= faces == 1 || t->pend[k][level].w || (level == 0 && !conv);   // w: given, with or without data
     if (all) t->defined |= 1 << level;
 }
 
@@ -1155,7 +1264,7 @@ static void tex_image(tex_t *t, GLenum target, GLint level, GLint ifmt, int f, u
 // The pass being encoded: framebuffer name, its attachments' generation (a changed attachment ends the pass), clears waiting for the pass to begin
 static struct { GLuint fb; uint64_t gen; int open, visibility; uint32_t w, h; MTLPixelFormat cpf[NGL_COLORS], dpf, spf; } P;
 static struct { int bits; uint8_t colors; float c[NGL_COLORS][4]; double d; int s; GLuint fb; } g_pend_clear;
-static struct { void *pso; void *dss; int cull, wind, fill, vp[4], sc[4], sref[2]; float pf, pu, dn, df, blend_c[4]; } E;   // encoder state set so far (NULL / -1 = unset)
+static struct { void *pso; void *dss; int cull, wind, fill, up, vp[4], sc[4], sref[2]; float pf, pu, dn, df, blend_c[4]; } E;   // encoder state set so far (NULL / -1 = unset)
 
 // One visibility result per render pass. Queries sharing the pass retain the same sample count and combine their passes after completion.
 typedef struct {
@@ -1221,7 +1330,7 @@ static void pass_end(void) {
     if (g_enc) { [g_enc endEncoding]; g_enc = nil; }
     P.open = P.visibility = 0;
 }
-static void enc_reset(void) { memset(&E, 0, sizeof E); E.cull = E.wind = E.fill = E.sref[0] = E.sref[1] = -1; E.vp[2] = E.sc[2] = -1; E.pf = E.pu = E.dn = E.df = E.blend_c[0] = NAN; }
+static void enc_reset(void) { memset(&E, 0, sizeof E); E.cull = E.wind = E.fill = E.up = E.sref[0] = E.sref[1] = -1; E.vp[2] = E.sc[2] = -1; E.pf = E.pu = E.dn = E.df = E.blend_c[0] = NAN; }
 // A partial clear can bind one draw buffer at output 0 for the clear shader.
 // Ordinary draws use the framebuffer's full draw table (only == -1).
 static void pass_begin(int only) {
@@ -1299,6 +1408,15 @@ static int pass_ensure(void) {
 static void clears_flush(void) {
     if (g_pend_clear.bits) { GLuint keep = S.fb; S.fb = g_pend_clear.fb; pass_end(); pass_begin(-1); pass_end(); S.fb = keep; }
 }
+// Before the CPU writes texture t or mipmaps are made from it: a clear that waits for the next pass and covers t comes first in GL's order, so it is encoded now. Later it would wipe the
+// upload. A clear of the window or of other images goes on waiting: clearing and then uploading is common, and costs no pass of its own
+static void tex_clear_flush(const tex_t *t) {
+    const fb_t *f = g_pend_clear.bits ? fb_of(g_pend_clear.fb) : NULL;
+    if (!f) return;
+    int hit = (g_pend_clear.bits & (GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT)) && (f->depth.tex == t || f->stencil.tex == t);
+    for (int i = 0; i < NGL_COLORS; i++) if ((g_pend_clear.colors >> i & 1) && f->draw[i]) hit |= f->col[f->draw[i] - 1].tex == t;
+    if (hit) clears_flush();
+}
 // Detach a deleted texture (kind=1) or renderbuffer (kind=2) from a currently bound framebuffer,
 // flushing any pending clear on that framebuffer and closing an open pass first.
 static void fb_detach_obj(GLuint fb, int kind, const void *obj) {
@@ -1344,9 +1462,12 @@ static MTLVertexFormat vfmt_of(const vattr_t *a) {
         case GL_SHORT: return no ? ssn[n - 1] : ss[n - 1];
         case GL_UNSIGNED_INT: return ui[n - 1];
         case GL_INT: return si[n - 1];
+        case GL_INT_2_10_10_10_REV: return a->size == 4 && no ? MTLVertexFormatInt1010102Normalized : MTLVertexFormatInvalid;
+        case GL_UNSIGNED_INT_2_10_10_10_REV: return a->size == 4 && no ? MTLVertexFormatUInt1010102Normalized : MTLVertexFormatInvalid;
     }
     return MTLVertexFormatInvalid;
 }
+// Bytes per component (packed 2_10_10_10_REV is 4 components in 4 bytes, so 1 byte/component yields 4 bytes when multiplied by size 4)
 static int vtype_bytes(GLenum t) { return t == GL_FLOAT || t == GL_INT || t == GL_UNSIGNED_INT ? 4 : t == GL_HALF_FLOAT || t == GL_SHORT || t == GL_UNSIGNED_SHORT ? 2 : 1; }
 // What a draw's pipeline takes of an attribute (vertex slot s): its format, and its binding's stride and divisor. Stride 0 is a constant fetch (pso_get),
 // which has no divisor, so one pipeline serves either
@@ -1407,11 +1528,11 @@ static id<MTLRenderPipelineState> pso_get(prog_t *p, const pkey_t *k) {
             MTLRenderPipelineColorAttachmentDescriptor *ca = pd.colorAttachments[i];
             ca.pixelFormat = (MTLPixelFormat)k->cpf[i];
             ca.writeMask = p->fn[1] ? mtl_color_mask(k->mask[i]) : MTLColorWriteMaskNone;
-            if (k->blend && !color_is_uint(ca.pixelFormat)) {
+            if ((k->blend >> i & 1) && !color_is_uint(ca.pixelFormat)) {
                 ca.blendingEnabled = YES;
-                ca.sourceRGBBlendFactor = bf_of(bdecode(k->bsrc)); ca.destinationRGBBlendFactor = bf_of(bdecode(k->bdst));
-                ca.sourceAlphaBlendFactor = bf_of(bdecode(k->bsa)); ca.destinationAlphaBlendFactor = bf_of(bdecode(k->bda));
-                ca.rgbBlendOperation = (MTLBlendOperation)k->eqc; ca.alphaBlendOperation = (MTLBlendOperation)k->eqa;
+                ca.sourceRGBBlendFactor = bf_of(bdecode(k->bsrc[i])); ca.destinationRGBBlendFactor = bf_of(bdecode(k->bdst[i]));
+                ca.sourceAlphaBlendFactor = bf_of(bdecode(k->bsa[i])); ca.destinationAlphaBlendFactor = bf_of(bdecode(k->bda[i]));
+                ca.rgbBlendOperation = (MTLBlendOperation)k->eqc[i]; ca.alphaBlendOperation = (MTLBlendOperation)k->eqa[i];
             }
         }
         pd.depthAttachmentPixelFormat = (MTLPixelFormat)k->dpf; pd.stencilAttachmentPixelFormat = (MTLPixelFormat)k->spf;
@@ -1530,15 +1651,15 @@ static void ff_bind(void) {
     ff_fu f = {0};
     id<MTLTexture> texture = g_tex0;
     id<MTLSamplerState> sampler = g_samp0;
-    tex_t *t = tex_of(S.units[0].t2d);
-    so_t *so = so_of(S.units[0].samp);
+    tex_t *t = S.units[0].t2d.obj;
+    so_t *so = S.units[0].samp.obj;
     if ((F.tex2d & 1) && t && ff_texture_complete(t, so ? so->sp.minf : t->sp.minf) && t->tex) {
         GLenum mode = F.env[0];
         f.tex = 1; f.env = mode == GL_REPLACE ? 1 : mode == GL_DECAL ? 2 : mode == GL_BLEND ? 3 : mode == GL_ADD ? 4 : 0;
         f.has_c = t->fmt != F_A8;
         f.has_a = t->fmt != F_L8 && t->fmt != F_BC1_RGB && t->ifmt != GL_RGB && t->ifmt != GL_RGB8 && t->ifmt != GL_RGB565 && t->ifmt != 3;
         memcpy(f.envc, F.envc[0], sizeof f.envc);
-        texture = t->tex; sampler = tex_sampler(t, S.units[0].samp); t->use = g_serial;
+        texture = t->tex; sampler = tex_sampler(t, so); t->use = g_serial;
     }
     if (F.tex2d & ~1u) RED1("GL_TEXTURE_2D enabled on texture unit %d: the fixed pipeline textures from unit 0 only", __builtin_ctz(F.tex2d & ~1u));
     if (F.atest) { f.atest = 1; f.afunc = (int32_t)(F.afunc - GL_NEVER); f.aref = F.aref; }
@@ -1562,8 +1683,8 @@ static prog_t *ff_prog(void) {
         g_ffp.linked = 1;
         GLOG("fixed pipeline: the first draw with no program current");
     }
-    tex_t *t = tex_of(S.units[0].t2d);
-    so_t *so = so_of(S.units[0].samp);
+    tex_t *t = S.units[0].t2d.obj;
+    so_t *so = S.units[0].samp.obj;
     if ((F.tex2d & 1) && t && ff_texture_complete(t, so ? so->sp.minf : t->sp.minf) && !t->made) tex_make(t, 0);
     return &g_ffp;
 }
@@ -1571,13 +1692,15 @@ static prog_t *ff_prog(void) {
 // ---------- Drawing ----------
 static void enc_state(void) {
     id<MTLRenderCommandEncoder> e = g_enc;
-    // GL viewport (lower-left origin) → flipped Metal viewport (see the file header); the scissor rectangle is the same rows
+    // GL viewport (lower-left origin) → flipped Metal viewport (see the file header); the scissor rectangle is the same rows. An upper-left clip origin (glClipControl)
+    // negates y within the viewport, which leaves Metal's own
     int vp[4] = {S.vp[0], S.vp[1], S.vp[2], S.vp[3]};
     if (!vp[2] && !vp[3]) { vp[2] = P.w; vp[3] = P.h; }
     // The depth range maps clip-space z (0..w from --fixup-clipspace) onto [S.dnear, S.dfar], matching GL's [-w, w] -> [n, f].
-    if (memcmp(vp, E.vp, sizeof vp) || E.dn != S.dnear || E.df != S.dfar) {
-        memcpy(E.vp, vp, sizeof vp); E.dn = S.dnear; E.df = S.dfar;
-        [e setViewport:(MTLViewport){vp[0], vp[1] + vp[3], vp[2], -vp[3], S.dnear, S.dfar}];
+    int up = S.clip_origin == GL_UPPER_LEFT;
+    if (memcmp(vp, E.vp, sizeof vp) || E.up != up || E.dn != S.dnear || E.df != S.dfar) {
+        memcpy(E.vp, vp, sizeof vp); E.up = up; E.dn = S.dnear; E.df = S.dfar;
+        [e setViewport:(MTLViewport){vp[0], up ? vp[1] : vp[1] + vp[3], vp[2], up ? vp[3] : -vp[3], S.dnear, S.dfar}];
     }
     int sc[4] = {0, 0, (int)P.w, (int)P.h};
     if (S.scissor) {
@@ -1589,7 +1712,8 @@ static void enc_state(void) {
     int cull = !S.cull ? MTLCullModeNone : S.cull_face == GL_FRONT ? MTLCullModeFront : S.cull_face == GL_BACK ? MTLCullModeBack : MTLCullModeNone;
     if (S.cull && S.cull_face == GL_FRONT_AND_BACK) RED1("culling front and back faces not implemented");
     if (cull != E.cull) { E.cull = cull; [e setCullMode:(MTLCullMode)cull]; }
-    int wind = S.front == GL_CW ? MTLWindingCounterClockwise : MTLWindingClockwise;   // GL's winding, reversed by the y flip
+    // GL's winding, reversed by the y flip. An upper-left origin has no flip, and GL changes the sign of a polygon's area with it: a triangle keeps its face
+    int wind = (S.front == GL_CW) != up ? MTLWindingCounterClockwise : MTLWindingClockwise;
     if (E.wind != wind) { E.wind = wind; [e setFrontFacingWinding:(MTLWinding)wind]; }
     if (E.fill != S.lines) { E.fill = S.lines; [e setTriangleFillMode:S.lines ? MTLTriangleFillModeLines : MTLTriangleFillModeFill]; }
     int off = S.lines ? S.poffset_line : S.poffset;   // GL offsets a polygon by the offset enable of the mode it is drawn in
@@ -1598,7 +1722,10 @@ static void enc_state(void) {
     if (S.stencil && ((int)(S.st[0].ref & 0xff) != E.sref[0] || (int)(S.st[1].ref & 0xff) != E.sref[1])) {
         E.sref[0] = S.st[0].ref & 0xff; E.sref[1] = S.st[1].ref & 0xff; [e setStencilFrontReferenceValue:E.sref[0] backReferenceValue:E.sref[1]];
     }
-    if (S.blend && (bcode(S.bsrc) >= 11 || bcode(S.bdst) >= 11 || bcode(S.bsa) >= 11 || bcode(S.bda) >= 11)) {
+    int need_bc = 0;
+    if (S.blend) for (int i = 0; i < NGL_COLORS; i++)
+        if ((S.blend >> i & 1) && P.cpf[i] && (bcode(S.bsrc[i]) >= 11 || bcode(S.bdst[i]) >= 11 || bcode(S.bsa[i]) >= 11 || bcode(S.bda[i]) >= 11)) { need_bc = 1; break; }
+    if (need_bc) {
         const float *c = S.blend_c;
         if (c[0] != E.blend_c[0] || c[1] != E.blend_c[1] || c[2] != E.blend_c[2] || c[3] != E.blend_c[3]) {
             memcpy(E.blend_c, c, sizeof E.blend_c);
@@ -1621,8 +1748,21 @@ static id<MTLBuffer> blk_buffer(const pblk_t *b, size_t *mo) {
     if (len) memcpy((uint8_t *)mb.contents + *mo, (const uint8_t *)x->mb.contents + off, len);
     return mb;
 }
+static inline void cb_keep_sampler(__unsafe_unretained id<MTLSamplerState> sm) {
+    for (int i = 0; i < g_cb_smp_n; i++) if (g_cb_smp_fast[i] == sm) return;
+    if (g_cb_smp_n < 16) g_cb_smp_fast[g_cb_smp_n++] = sm;
+    if (!g_cb_samplers) g_cb_samplers = [NSMutableSet new];
+    [g_cb_samplers addObject:sm];
+}
+static inline void res_batch_push(id<MTLRenderCommandEncoder> e, __unsafe_unretained id<MTLResource> buf[64], int *n, __unsafe_unretained id<MTLResource> r, int st) {
+    for (int i = 0; i < *n; i++) if (buf[i] == r) return;
+    if (*n == 64) { [e useResources:buf count:64 usage:MTLResourceUsageRead stages:st ? MTLRenderStageFragment : MTLRenderStageVertex]; *n = 0; }
+    buf[(*n)++] = r;
+}
 static void bind_uniforms_textures(prog_t *p) {
     id<MTLRenderCommandEncoder> e = g_enc;
+    __unsafe_unretained id<MTLResource> rbuf[2][64];
+    int rn[2] = {0, 0};
     for (int st = 0; st < 2; st++) {
         const shinfo *si = p->si[st];
         id<MTLArgumentEncoder> ae = p->ae[st];
@@ -1638,14 +1778,14 @@ static void bind_uniforms_textures(prog_t *p) {
                 p->ub_serial[st] = g_serial; p->ub_written_gen[st] = p->ub_gen[st];
             }
             [ae setBuffer:p->ub_buf[st] offset:p->ub_off[st] atIndex:si->ub_slot];
-            [e useResource:p->ub_buf[st] usage:MTLResourceUsageRead stages:st ? MTLRenderStageFragment : MTLRenderStageVertex];
+            res_batch_push(e, rbuf[st], &rn[st], p->ub_buf[st], st);
         }
     }
     for (int i = 0; i < p->nblk; i++) {
         const pblk_t *b = &p->blk[i]; size_t mo; id<MTLBuffer> mb = blk_buffer(b, &mo);
         for (int st = 0; st < 2; st++) if (b->slot[st] >= 0) {
             [p->ae[st] setBuffer:mb offset:mo atIndex:b->slot[st]];
-            [e useResource:mb usage:MTLResourceUsageRead stages:st ? MTLRenderStageFragment : MTLRenderStageVertex];
+            res_batch_push(e, rbuf[st], &rn[st], mb, st);
         }
     }
     for (int i = 0; i < p->nu; i++) {
@@ -1656,10 +1796,11 @@ static void bind_uniforms_textures(prog_t *p) {
             if (unit < 0 || unit >= NUNITS) unit = 0;
             GLenum target = u->type == T_SAMPCUBE ? GL_TEXTURE_CUBE_MAP : u->type == T_SAMP3D ? GL_TEXTURE_3D :
                             u->type == T_SAMP2DARR ? GL_TEXTURE_2D_ARRAY : u->type == T_SAMPBUF ? GL_TEXTURE_BUFFER : GL_TEXTURE_2D;
-            tex_t *t = tex_of(*unit_slot(unit, target));
+            tex_bind_t *slot = unit_slot(unit, target);
+            tex_t *t = slot ? slot->obj : NULL;
             id<MTLTexture> tx = nil; id<MTLSamplerState> sm = g_samp0;
             if (target == GL_TEXTURE_BUFFER) tx = texture_buffer(t);
-            else if (t && (t->made || tex_make(t, 0)) && t->tex) { tx = t->tex; sm = tex_sampler(t, S.units[unit].samp); t->use = g_serial; }
+            else if (t && (t->made || tex_make(t, 0)) && t->tex) { tx = t->tex; sm = tex_sampler(t, S.units[unit].samp.obj); t->use = g_serial; }
             if (!tx) tx = u->type == T_SAMPCUBE ? g_cube0 : u->type == T_SAMP3D ? g_tex3d0 :
                           u->type == T_SAMP2DARR ? g_arr0 : u->type == T_USAMP2D ? g_uint0 : g_tex0;
             static int dl = -1; if (dl < 0) dl = getenv("DM_GL_DRAWLOG") != NULL;
@@ -1673,13 +1814,14 @@ static void bind_uniforms_textures(prog_t *p) {
                 [p->ae[st] setTexture:tx atIndex:u->slot[st] + k];
                 if (u->sampler[st] >= 0 && sm) {
                     [p->ae[st] setSamplerState:sm atIndex:u->sampler[st] + k];
-                    if (!g_cb_samplers) g_cb_samplers = [NSMutableSet new];
-                    [g_cb_samplers addObject:sm];
+                    cb_keep_sampler(sm);
                 }
-                [e useResource:tx usage:MTLResourceUsageRead stages:st ? MTLRenderStageFragment : MTLRenderStageVertex];
+                res_batch_push(e, rbuf[st], &rn[st], tx, st);
             }
         }
     }
+    for (int st = 0; st < 2; st++)
+        if (rn[st]) [e useResources:rbuf[st] count:(NSUInteger)rn[st] usage:MTLResourceUsageRead stages:st ? MTLRenderStageFragment : MTLRenderStageVertex];
 }
 static int g_dl_mode, g_dl_n, g_dl_inst, g_dl_elems;   // the draw call being set up, for the DM_GL_DRAWLOG line
 // The vertex range copied from client memory: draw_arrays' first..first+count, or the range of an indexed draw's indices plus its base vertex.
@@ -1737,10 +1879,14 @@ static int draw_setup(void) {
         }
     }
     for (int i = 0; i < NGL_COLORS; i++) if (P.cpf[i]) {
-        k.cpf[i] = (uint32_t)P.cpf[i]; k.mask[i] = S.cmask[i]; k.blend = S.blend;
+        k.cpf[i] = (uint32_t)P.cpf[i]; k.mask[i] = S.cmask[i];
+        if ((S.blend >> i & 1) && !color_is_uint(P.cpf[i])) {
+            k.blend |= (uint8_t)(1u << i);
+            k.bsrc[i] = bcode(S.bsrc[i]); k.bdst[i] = bcode(S.bdst[i]); k.bsa[i] = bcode(S.bsa[i]); k.bda[i] = bcode(S.bda[i]);
+            k.eqc[i] = (uint8_t)beq_of(S.eqc[i]); k.eqa[i] = (uint8_t)beq_of(S.eqa[i]);
+        }
     }
     k.dpf = (uint32_t)P.dpf; k.spf = (uint32_t)P.spf;
-    if (k.blend) { k.bsrc = bcode(S.bsrc); k.bdst = bcode(S.bdst); k.bsa = bcode(S.bsa); k.bda = bcode(S.bda); k.eqc = beq_of(S.eqc); k.eqa = beq_of(S.eqa); }
     id<MTLRenderPipelineState> pso = pso_get(p, &k);
     if (!pso) { g_sk_pso++; return 0; }
     id<MTLRenderCommandEncoder> e = g_enc;
@@ -1776,7 +1922,7 @@ static int draw_setup(void) {
                 for (int k = 0; k < p->nu; k++) GLOG("   uniform %s type %u count %u unit %d (offset vertex %d fragment %d)", p->u[k].name, p->u[k].type, p->u[k].count, p->u[k].unit, p->u[k].off[0], p->u[k].off[1]); } }
           // The textures the samplers point at: a full-screen composite of a 1280x720 surface must show that size in unit 0
           { char line[512]; size_t o = 0;
-            for (int i = 0; i < 16; i++) { GLuint tn = S.units[i].t2d; tex_t *t = tex_of(tn); if (!t || !t->tex) continue;
+            for (int i = 0; i < 16; i++) { GLuint tn = S.units[i].t2d.name; tex_t *t = S.units[i].t2d.obj; if (!t || !t->tex) continue;
               o += snprintf(line + o, sizeof line - o, "%s%d: tex %u %ux%u fmt %lu", o ? ", " : "", i, tn, (unsigned)t->tex.width, (unsigned)t->tex.height, (unsigned long)t->tex.pixelFormat); }
             GLOG("   samplers %s", line); }
           // The first three vertices of every active attribute: where a black frame's quads actually are and which part of a texture they read
@@ -1888,7 +2034,7 @@ GLB(glDrawElementsInstancedBaseVertex, void, GLenum mode, GLsizei count, GLenum 
 
 // ---------- Clears ----------
 static uint8_t draw_colors(void) {
-    if (!S.fb) return S.default_draw;
+    if (!S.fb) return S.default_draw != 0;
     fb_t *f = fb_of(S.fb);
     uint8_t active = 0;
     if (f) for (int i = 0; i < NGL_COLORS; i++) if (f->draw[i] && f->col[f->draw[i] - 1].kind) active |= 1u << i;
@@ -1913,14 +2059,24 @@ static void clear_quad(int bits, const GLfloat *color, unsigned cmask) {
             if (nc < 16) { ck[nc] = key; cache[nc++] = pso; }
         }
         if (!pso) return;
-        MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new];
-        if ((bits & GL_DEPTH_BUFFER_BIT) && P.dpf) { dd.depthCompareFunction = MTLCompareFunctionAlways; dd.depthWriteEnabled = YES; }
-        if ((bits & GL_STENCIL_BUFFER_BIT) && P.spf) {
-            MTLStencilDescriptor *s = [MTLStencilDescriptor new]; s.stencilCompareFunction = MTLCompareFunctionAlways; s.depthStencilPassOperation = MTLStencilOperationReplace;
-            s.writeMask = S.st[0].wmask & 0xff; dd.frontFaceStencil = s; dd.backFaceStencil = s;
+        int d_clr = ((bits & GL_DEPTH_BUFFER_BIT) && P.dpf) != 0;
+        int s_clr = ((bits & GL_STENCIL_BUFFER_BIT) && P.spf) != 0;
+        uint32_t dkey = ((uint32_t)d_clr << 10) | ((uint32_t)s_clr << 9) | (s_clr ? (uint32_t)(S.st[0].wmask & 0xff) : 0u);
+        static __strong id<MTLDepthStencilState> dcache[32]; static uint32_t dck[32]; static int ndc;
+        id<MTLDepthStencilState> dss = nil;
+        for (int i = 0; i < ndc; i++) if (dck[i] == dkey) { dss = dcache[i]; break; }
+        if (!dss) {
+            MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new];
+            if (d_clr) { dd.depthCompareFunction = MTLCompareFunctionAlways; dd.depthWriteEnabled = YES; }
+            if (s_clr) {
+                MTLStencilDescriptor *s = [MTLStencilDescriptor new]; s.stencilCompareFunction = MTLCompareFunctionAlways; s.depthStencilPassOperation = MTLStencilOperationReplace;
+                s.writeMask = S.st[0].wmask & 0xff; dd.frontFaceStencil = s; dd.backFaceStencil = s;
+            }
+            dss = [g_dev newDepthStencilStateWithDescriptor:dd];
+            if (ndc < 32) { dck[ndc] = dkey; dcache[ndc++] = dss; }
         }
         id<MTLRenderCommandEncoder> e = g_enc;
-        [e setRenderPipelineState:pso]; [e setDepthStencilState:[g_dev newDepthStencilStateWithDescriptor:dd]];
+        [e setRenderPipelineState:pso]; [e setDepthStencilState:dss];
         [e setCullMode:MTLCullModeNone]; [e setTriangleFillMode:MTLTriangleFillModeFill]; [e setStencilReferenceValue:S.clear_s & 0xff];
         [e setViewport:(MTLViewport){0, 0, P.w, P.h, 0, 1}];
         int sc[4] = {0, 0, (int)P.w, (int)P.h};
@@ -1997,13 +2153,14 @@ GLB(glClearBufferfv, void, GLenum buffer, GLint drawbuffer, const GLfloat *v) {
 // ---------- State ----------
 static uint8_t *cap_of(GLenum cap) {
     if (cap >= GL_CLIP_DISTANCE0 && cap < GL_CLIP_DISTANCE0 + NCLIP) return &S.clip[cap - GL_CLIP_DISTANCE0];
-    switch (cap) { case GL_DEPTH_TEST: return &S.depth; case GL_BLEND: return &S.blend; case GL_CULL_FACE: return &S.cull; case GL_SCISSOR_TEST: return &S.scissor;
+    switch (cap) { case GL_DEPTH_TEST: return &S.depth; case GL_CULL_FACE: return &S.cull; case GL_SCISSOR_TEST: return &S.scissor;
                    case GL_STENCIL_TEST: return &S.stencil; case GL_SAMPLE_MASK: return &S.sample_mask_on;
                    case 0x8f9d /* PRIMITIVE_RESTART */: return &S.restart; case 0x8d69 /* PRIMITIVE_RESTART_FIXED_INDEX */: return &S.restart_fixed;
                    case GL_POLYGON_OFFSET_FILL: return &S.poffset; case 0x2a02 /* POLYGON_OFFSET_LINE */: return &S.poffset_line; }
     return NULL;
 }
 static void cap_set(GLenum cap, int on) {
+    if (cap == GL_BLEND) { S.blend = on ? (uint8_t)((1u << NGL_COLORS) - 1) : 0; return; }
     uint8_t *c = cap_of(cap);
     if (c) { *c = on; return; }
     if (cap == GL_COLOR_TABLE) { S.color_table = on; return; }
@@ -2014,20 +2171,34 @@ static void cap_set(GLenum cap, int on) {
     // The fixed pipeline implements texture unit 0 and the alpha test; a light, the texture-coordinate generators, colour material and normal normalization are not
     // implemented, so switching one of them on is reported and switching it off, which cannot change a draw, is not (as for the lighting and the fog above)
     if (!on && ((cap >= 0x4000 && cap <= 0x4007) /* LIGHT0..7 */ || (cap >= 0x0c60 && cap <= 0x0c63) /* TEXTURE_GEN_S / T / R / Q */
-                || cap == 0x0b57 /* COLOR_MATERIAL */ || cap == 0x0ba1 /* NORMALIZE */)) return;
+                || cap == 0x0b57 /* COLOR_MATERIAL */ || cap == 0x0ba1 /* NORMALIZE */
+                || cap == 0x809e /* SAMPLE_ALPHA_TO_COVERAGE: off by default */)) return;
     if (cap == GL_FRAMEBUFFER_SRGB) {
         if (S.srgb != on) { clears_flush(); pass_end(); S.srgb = on; }
         return;
     }
     if (cap == 0x809d /* MULTISAMPLE */ || cap == 0x8642 /* PROGRAM_POINT_SIZE */ || cap == 0x884f /* TEXTURE_CUBE_MAP_SEAMLESS */
         || cap == 0x864f /* DEPTH_CLAMP: Metal clamps to the depth range already */
+        || cap == 0x0b20 /* LINE_SMOOTH: Metal has no separate smoothed-line rasterizer */
+        || cap == 0x0bd0 /* DITHER: Metal has no separate dither switch */
         || cap == 0x92e0 /* DEBUG_OUTPUT */ || cap == 0x8242 /* DEBUG_OUTPUT_SYNCHRONOUS */) return;
     static GLenum seen[32]; static int n;
     for (int i = 0; i < n; i++) if (seen[i] == cap) return;
     if (n < 32) { seen[n++] = cap; GLOG("[RED] gl%s(%#x) not implemented", on ? "Enable" : "Disable", cap); }
 }
+static void cap_set_i(GLenum cap, GLuint index, int on, const char *fn) {
+    if (cap == GL_BLEND) {
+        if (index >= NGL_COLORS) { gl_error_at(GL_INVALID_VALUE, fn); return; }
+        if (on) S.blend |= (uint8_t)(1u << index); else S.blend &= (uint8_t)~(1u << index);
+        return;
+    }
+    RED1("%s(%#x, %u) not implemented", fn, cap, index);
+    gl_error_at(GL_INVALID_ENUM, fn);
+}
 GLB(glEnable, void, GLenum cap) { cap_set(cap, 1); }
 GLB(glDisable, void, GLenum cap) { cap_set(cap, 0); }
+GLB(glEnablei, void, GLenum cap, GLuint index) { cap_set_i(cap, index, 1, __func__); }
+GLB(glDisablei, void, GLenum cap, GLuint index) { cap_set_i(cap, index, 0, __func__); }
 GL(glPrimitiveRestartIndex, void, GLuint index) { S.restart_index = index; }
 static uint8_t color_mask(uint32_t r, uint32_t g, uint32_t b, uint32_t a) {
     return (r & 0xff ? 1 : 0) | (g & 0xff ? 2 : 0) | (b & 0xff ? 4 : 0) | (a & 0xff ? 8 : 0);
@@ -2039,10 +2210,22 @@ GL(glColorMaski, void, GLuint buf, uint32_t r, uint32_t g, uint32_t b, uint32_t 
 }
 GL(glDepthMask, void, uint32_t m) { S.dmask = (m & 0xff) != 0; }
 GL(glDepthFunc, void, GLenum f) { if (f >= GL_NEVER && f <= GL_NEVER + 7) S.dfunc = f; }
-GL(glBlendFunc, void, GLenum s, GLenum d) { S.bsrc = S.bsa = s; S.bdst = S.bda = d; }
-GL(glBlendFuncSeparate, void, GLenum sc, GLenum dc, GLenum sa, GLenum da) { S.bsrc = sc; S.bdst = dc; S.bsa = sa; S.bda = da; }
-GL(glBlendEquation, void, GLenum e) { S.eqc = S.eqa = e; }
-GL(glBlendEquationSeparate, void, GLenum c, GLenum a) { S.eqc = c; S.eqa = a; }
+GL(glBlendFunc, void, GLenum s, GLenum d) { for (int i = 0; i < NGL_COLORS; i++) { S.bsrc[i] = S.bsa[i] = s; S.bdst[i] = S.bda[i] = d; } }
+GL(glBlendFuncSeparate, void, GLenum sc, GLenum dc, GLenum sa, GLenum da) { for (int i = 0; i < NGL_COLORS; i++) { S.bsrc[i] = sc; S.bdst[i] = dc; S.bsa[i] = sa; S.bda[i] = da; } }
+static void blend_func_i(GLuint buf, GLenum sc, GLenum dc, GLenum sa, GLenum da, const char *fn) {
+    if (buf >= NGL_COLORS) { gl_error_at(GL_INVALID_VALUE, fn); return; }
+    S.bsrc[buf] = sc; S.bdst[buf] = dc; S.bsa[buf] = sa; S.bda[buf] = da;
+}
+GL(glBlendFunci, void, GLuint buf, GLenum s, GLenum d) { blend_func_i(buf, s, d, s, d, __func__); }
+GL(glBlendFuncSeparatei, void, GLuint buf, GLenum sc, GLenum dc, GLenum sa, GLenum da) { blend_func_i(buf, sc, dc, sa, da, __func__); }
+GL(glBlendEquation, void, GLenum e) { for (int i = 0; i < NGL_COLORS; i++) S.eqc[i] = S.eqa[i] = e; }
+GL(glBlendEquationSeparate, void, GLenum c, GLenum a) { for (int i = 0; i < NGL_COLORS; i++) { S.eqc[i] = c; S.eqa[i] = a; } }
+static void blend_eq_i(GLuint buf, GLenum c, GLenum a, const char *fn) {
+    if (buf >= NGL_COLORS) { gl_error_at(GL_INVALID_VALUE, fn); return; }
+    S.eqc[buf] = c; S.eqa[buf] = a;
+}
+GL(glBlendEquationi, void, GLuint buf, GLenum e) { blend_eq_i(buf, e, e, __func__); }
+GL(glBlendEquationSeparatei, void, GLuint buf, GLenum c, GLenum a) { blend_eq_i(buf, c, a, __func__); }
 GL(glBlendColor, void, GLfloat r, GLfloat g, GLfloat b, GLfloat a) {
     S.blend_c[0] = r; S.blend_c[1] = g; S.blend_c[2] = b; S.blend_c[3] = a;
 }
@@ -2053,6 +2236,13 @@ GL(glSampleMaski, void, GLuint index, GLbitfield mask) {
 }
 GL(glCullFace, void, GLenum m) { S.cull_face = m; }
 GL(glFrontFace, void, GLenum m) { if (m == GL_CW || m == GL_CCW) S.front = m; }
+// Which way clip-space y points and which clip z is inside (GL 4.5, ARB / EXT_clip_control): (UPPER_LEFT, ZERO_TO_ONE) is Direct3D's clip space. The origin is in enc_state. The shaders
+// always take clip z from -w..w to 0..w (--fixup-clipspace), so a ZERO_TO_ONE depth lands in the far half of the depth range: draws keep their order, a depth read back is not GL's
+GL(glClipControl, void, GLenum origin, GLenum depth) {
+    if ((origin != GL_LOWER_LEFT && origin != GL_UPPER_LEFT) || (depth != GL_NEGATIVE_ONE_TO_ONE && depth != GL_ZERO_TO_ONE)) { gl_error(GL_INVALID_ENUM); return; }
+    if (depth == GL_ZERO_TO_ONE) RED1("glClipControl(%#x, GL_ZERO_TO_ONE): the depth mode is not implemented, depths take the far half of the range", origin);
+    S.clip_origin = origin; S.clip_depth = depth;
+}
 // Points are as big as the vertex shader's point size output says (Metal has no fixed size). Wireframe is Metal's triangle fill mode, for both faces (DOOM 3 sets it once while it
 // puts its state in order); points for polygons and a mode for one face only are not implemented
 GL(glPointSize, void, GLfloat s) { S.psize = s; }
@@ -2089,10 +2279,12 @@ GL(glViewport, void, GLint x, GLint y, GLsizei w, GLsizei h) { S.vp[0] = x; S.vp
 GL(glScissor, void, GLint x, GLint y, GLsizei w, GLsizei h) { S.sc[0] = x; S.sc[1] = y; S.sc[2] = w; S.sc[3] = h; }
 GL(glPixelStorei, void, GLenum p, GLint v) {
     if (p == GL_UNPACK_ALIGNMENT && (v == 1 || v == 2 || v == 4 || v == 8)) S.unpack_align = v;
-    else if (p == GL_UNPACK_ROW_LENGTH) S.unpack_row = v;
+    else if (p == GL_UNPACK_ROW_LENGTH) { if (v < 0) { gl_error(GL_INVALID_VALUE); return; } S.unpack_row = v; }
+    else if (p == GL_UNPACK_SKIP_ROWS) { if (v < 0) { gl_error(GL_INVALID_VALUE); return; } S.unpack_skip_rows = v; }
+    else if (p == GL_UNPACK_SKIP_PIXELS) { if (v < 0) { gl_error(GL_INVALID_VALUE); return; } S.unpack_skip_pixels = v; }
     else if (p == GL_PACK_ALIGNMENT && (v == 1 || v == 2 || v == 4 || v == 8)) S.pack_align = v;
     else if (p == 0xcf0) S.unpack_swap = v != 0;   // UNPACK_SWAP_BYTES (pixels_convert)
-    else if (p >= 0xcf1 && p <= 0xcf4 && !v) {}   // LSB_FIRST, SKIP_ROWS, SKIP_PIXELS at their defaults
+    else if (p == 0xcf1 && !v) {}   // LSB_FIRST at its default
     else RED1("glPixelStorei(%#x, %d) not implemented", p, v);
 }
 // Colour-index images through a palette (GL's compatibility pixel transfer: glColorTable, GL_INDEX_SHIFT / GL_INDEX_OFFSET); the game's texture loader sets a palette for its
@@ -2179,7 +2371,13 @@ GLB(glQueryCounter, void, GLuint name, GLenum target) {
 static int query_result(GLuint name, GLenum p, uint64_t *v) {
     gl_query_t *q = query_of(name);
     if (!q || !q->target || query_active(q)) { gl_error(GL_INVALID_OPERATION); return 0; }
-    if (p == GL_QUERY_RESULT_AVAILABLE) { *v = q->serial <= atomic_load(&g_done); return 1; }
+    if (p == GL_QUERY_RESULT_AVAILABLE) {
+        *v = q->serial <= atomic_load(&g_done);
+        // Its passes are still being recorded: submit them, as ARB_occlusion_query asks of the first poll of a result that is not ready, so that a loop on this ends without a glFlush.
+        // Later polls, and those of an earlier frame's query, find the work submitted and cost no commit
+        if (q->serial == g_serial) { dm_gfx_enter(); cb_commit(); dm_gfx_leave(); }
+        return 1;
+    }
     if (p != GL_QUERY_RESULT) { gl_error(GL_INVALID_ENUM); return 0; }
     if (q->target == GL_TIMESTAMP) {
         if (q->timestamp) {
@@ -2219,7 +2417,8 @@ GL(glPopGroupMarkerEXT, void, void) {}
 GL(glObjectLabel, void, GLenum id, GLuint name, GLsizei len, const GLchar *label) { (void)id; (void)name; (void)len; (void)label; }
 
 // ---------- Queries ----------
-static const char *const g_exts[] = {"GL_ARB_ES3_2_compatibility", "GL_ARB_ES3_compatibility", "GL_ARB_texture_compression_bptc", "GL_ARB_texture_compression_rgtc",
+// Nintendo's GLEW loads the ES 2.0 compatibility entry points through this extension even in a desktop GL 4.5 context.
+static const char *const g_exts[] = {"GL_ARB_ES3_2_compatibility", "GL_ARB_ES3_compatibility", "GL_ARB_ES2_compatibility", "GL_ARB_texture_compression_bptc", "GL_ARB_texture_compression_rgtc",
     "GL_EXT_texture_compression_s3tc", "GL_EXT_texture_filter_anisotropic", "GL_ARB_vertex_array_object", "GL_ARB_direct_state_access", "GL_ARB_half_float_vertex",
     "GL_ARB_framebuffer_object", "GL_ARB_texture_float", "GL_EXT_texture_sRGB", "GL_KHR_texture_compression_astc_ldr", "GL_NV_shadow_samplers_cube",
     // core in GL 4.5, named by a renderer that checks for them (DOOM 3 stops with "<name> not available" without the ones it needs); their functions are the core ones (gl_lookup)
@@ -2245,6 +2444,7 @@ GL(glGetString, const char *, GLenum n) {
 GL(glGetStringi, const char *, GLenum n, GLuint i) { return n == GL_EXTENSIONS && i < (GLuint)NEXTS ? g_exts[i] : NULL; }
 GL(glMaxShaderCompilerThreadsARB, void, GLuint n) { (void)n; }   // ARB_parallel_shader_compile: shaders are built offline
 GL(glIsEnabled, uint32_t, GLenum cap) {
+    if (cap == GL_BLEND) return S.blend & 1;
     uint8_t *c = cap_of(cap);
     if (c) return *c;
     if (cap == GL_FRAMEBUFFER_SRGB) return S.srgb;
@@ -2252,6 +2452,15 @@ GL(glIsEnabled, uint32_t, GLenum cap) {
     if (cap == GL_TEXTURE_2D) return S.unit < 32 ? (F.tex2d >> S.unit & 1) : 0;
     if (cap == GL_ALPHA_TEST) return F.atest;
     RED1("glIsEnabled(%#x) not implemented (false)", cap);
+    return 0;
+}
+GL(glIsEnabledi, uint32_t, GLenum cap, GLuint index) {
+    if (cap == GL_BLEND) {
+        if (index >= NGL_COLORS) { gl_error(GL_INVALID_VALUE); return 0; }
+        return S.blend >> index & 1;
+    }
+    RED1("glIsEnabledi(%#x, %u) not implemented (false)", cap, index);
+    gl_error(GL_INVALID_ENUM);
     return 0;
 }
 static const uint8_t g_format_bits[F_N][6] = {
@@ -2281,12 +2490,29 @@ static GLint framebuffer_component_bits(unsigned component) {
     int format = attachment_format(a);
     return format >= 0 ? g_format_bits[format][component] : 0;
 }
+// Compressed formats supported by fmt_pick (BC1-7, RGTC, ETC2/EAC, and all 14 KHR_texture_compression_astc_ldr LDR/sRGB block sizes).
+static const GLint g_compressed_fmts[] = {
+    GL_COMPRESSED_RGB_S3TC_DXT1, GL_COMPRESSED_RGBA_S3TC_DXT1, GL_COMPRESSED_RGBA_S3TC_DXT3, GL_COMPRESSED_RGBA_S3TC_DXT5,
+    GL_COMPRESSED_SRGB_S3TC_DXT1, GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT1, GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT3, GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT5,
+    GL_COMPRESSED_RED_RGTC1, GL_COMPRESSED_SIGNED_RED_RGTC1, GL_COMPRESSED_RG_RGTC2, GL_COMPRESSED_SIGNED_RG_RGTC2,
+    GL_COMPRESSED_RGBA_BPTC_UNORM, GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM, GL_COMPRESSED_RGB_BPTC_SIGNED_FLOAT, GL_COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT,
+    GL_COMPRESSED_R11_EAC, GL_COMPRESSED_SIGNED_R11_EAC, GL_COMPRESSED_RG11_EAC, GL_COMPRESSED_SIGNED_RG11_EAC,
+    GL_COMPRESSED_RGB8_ETC2, GL_COMPRESSED_SRGB8_ETC2, GL_COMPRESSED_RGB8_PUNCHTHROUGH_ALPHA1_ETC2, GL_COMPRESSED_SRGB8_PUNCHTHROUGH_ALPHA1_ETC2,
+    GL_COMPRESSED_RGBA8_ETC2_EAC, GL_COMPRESSED_SRGB8_ALPHA8_ETC2_EAC,
+    GL_COMPRESSED_RGBA_ASTC_4x4, 0x93b1, 0x93b2, 0x93b3, 0x93b4, 0x93b5, 0x93b6, 0x93b7, 0x93b8, 0x93b9, 0x93ba, 0x93bb, 0x93bc, 0x93bd,
+    GL_COMPRESSED_SRGB8_ALPHA8_ASTC_4x4, 0x93d1, 0x93d2, 0x93d3, 0x93d4, 0x93d5, 0x93d6, 0x93d7, 0x93d8, 0x93d9, 0x93da, 0x93db, 0x93dc, 0x93dd,
+};
+#define NCOMPRESSED_FMTS (int)(sizeof g_compressed_fmts / sizeof *g_compressed_fmts)
+
 GL(glGetIntegerv, void, GLenum p, GLint *v) {
+    if (!v) return;
     switch (p) {
         case GL_NUM_EXTENSIONS: *v = NEXTS; return;
         case GL_SHADER_COMPILER: *v = 1; return;   // GLSL sources are translated to Metal
-        case GL_NUM_SHADER_BINARY_FORMATS: *v = 0; return;
-        case GL_SHADER_BINARY_FORMATS: return;   // the list is empty
+        case GL_NUM_SHADER_BINARY_FORMATS: case GL_NUM_PROGRAM_BINARY_FORMATS: *v = 0; return;
+        case GL_SHADER_BINARY_FORMATS: case GL_PROGRAM_BINARY_FORMATS: return;   // the list is empty
+        case 0x86a2 /* NUM_COMPRESSED_TEXTURE_FORMATS */: *v = NCOMPRESSED_FMTS; return;
+        case 0x86a3 /* COMPRESSED_TEXTURE_FORMATS */: memcpy(v, g_compressed_fmts, sizeof g_compressed_fmts); return;
         case 0xd52: case 0xd53: case 0xd54: case 0xd55: case 0xd56: case 0xd57:
             *v = framebuffer_component_bits(p - 0xd52); return;   // RED_BITS through STENCIL_BITS
         case GL_MAJOR_VERSION: *v = g_ctx_es ? g_ctx_es->major : 4; return;
@@ -2299,18 +2525,29 @@ GL(glGetIntegerv, void, GLenum p, GLint *v) {
         case GL_MAX_TEXTURE_SIZE: case GL_MAX_RENDERBUFFER_SIZE: case GL_MAX_CUBE_MAP_TEXTURE_SIZE: *v = 16384; return;
         case GL_MAX_3D_TEXTURE_SIZE: case GL_MAX_ARRAY_TEXTURE_LAYERS: *v = 2048; return;
         case GL_MAX_TEXTURE_BUFFER_SIZE: *v = (GLint)texture_buffer_limit(); return;
-        case GL_TEXTURE_BINDING_BUFFER: *v = (GLint)S.units[S.unit].tbuf; return;
+        case GL_TEXTURE_BINDING_BUFFER: *v = (GLint)S.units[S.unit].tbuf.name; return;
         case GL_MAX_VIEWPORT_DIMS: v[0] = v[1] = 16384; return;
+        case GL_MAX_ELEMENTS_VERTICES: case GL_MAX_ELEMENTS_INDICES: *v = 1048576; return;
         case GL_MAX_COLOR_ATTACHMENTS: case GL_MAX_DRAW_BUFFERS: *v = NGL_COLORS; return;
+        case 0x0c01: case 0x8825: {   // GL_DRAW_BUFFER and GL_DRAW_BUFFER0
+            const fb_t *f = fb_of(S.fb);
+            *v = f ? (f->draw[0] ? GL_COLOR_ATTACHMENT0 + f->draw[0] - 1 : 0) : S.default_draw;
+            return;
+        }
         case GL_MAX_VERTEX_ATTRIBS: case 0x82da: *v = 16; return;   // and MAX_VERTEX_ATTRIB_BINDINGS (vao_t)
         case 0x82d9: *v = 2047; return;   // MAX_VERTEX_ATTRIB_RELATIVE_OFFSET, GL's minimum
         case GL_MAX_TEXTURE_IMAGE_UNITS: *v = 32; return;
         case 0x8b4c: *v = 16; return;   // MAX_VERTEX_TEXTURE_IMAGE_UNITS: the slots a translated shader's table can name (gl_shaders.py)
         case 0x8871: *v = 8; return;   // MAX_TEXTURE_COORDS: the compatibility profile's texture coordinate sets
+        case 0x8a2b: case 0x8a2c: case 0x8a2d: *v = 16; return;   // MAX_VERTEX / GEOMETRY / FRAGMENT_UNIFORM_BLOCKS
+        case 0x8a2e: *v = NUBO; return;   // MAX_COMBINED_UNIFORM_BLOCKS
         case 0x8a2f: *v = NUBO; return;   // MAX_UNIFORM_BUFFER_BINDINGS
         case 0x8a30: *v = 65536; return;   // MAX_UNIFORM_BLOCK_SIZE
         case 0x8a34: *v = 256; return;   // UNIFORM_BUFFER_OFFSET_ALIGNMENT, as NVIDIA's driver reports it
         case GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS: *v = NUNITS; return;
+        // Desktop component limits correspond to the ES vector limits below.
+        case 0x8b49: case 0x8b4a: *v = 4096; return;   // MAX_FRAGMENT / VERTEX_UNIFORM_COMPONENTS
+        case 0x8b4b: *v = 124; return;   // MAX_VARYING_COMPONENTS
         case GL_MAX_VERTEX_UNIFORM_VECTORS: case GL_MAX_FRAGMENT_UNIFORM_VECTORS: *v = 1024; return;
         case GL_MAX_VARYING_VECTORS: *v = 31; return;
         case GL_MAX_SAMPLES: *v = 8; return;
@@ -2320,13 +2557,15 @@ GL(glGetIntegerv, void, GLenum p, GLint *v) {
         case GL_SCISSOR_BOX: memcpy(v, S.sc, sizeof S.sc); return;
         case GL_CULL_FACE_MODE: *v = S.cull_face; return;
         case GL_FRONT_FACE: *v = S.front; return;
+        case GL_CLIP_ORIGIN: *v = (GLint)S.clip_origin; return;
+        case GL_CLIP_DEPTH_MODE: *v = (GLint)S.clip_depth; return;
         // The blend, depth and stencil state the draws are built with; the BACK queries read the back faces' stencil state (S.st[1])
-        case 0x80c9: case 0x0be1: *v = (GLint)S.bsrc; return;   // BLEND_SRC_RGB, and the compatibility profile's BLEND_SRC
-        case 0x80c8: case 0x0be0: *v = (GLint)S.bdst; return;   // BLEND_DST_RGB, BLEND_DST
-        case 0x80cb: *v = (GLint)S.bsa; return;   // BLEND_SRC_ALPHA
-        case 0x80ca: *v = (GLint)S.bda; return;   // BLEND_DST_ALPHA
-        case 0x8009: *v = (GLint)S.eqc; return;   // BLEND_EQUATION_RGB (BLEND_EQUATION)
-        case 0x883d: *v = (GLint)S.eqa; return;   // BLEND_EQUATION_ALPHA
+        case 0x80c9: case 0x0be1: *v = (GLint)S.bsrc[0]; return;   // BLEND_SRC_RGB, and the compatibility profile's BLEND_SRC
+        case 0x80c8: case 0x0be0: *v = (GLint)S.bdst[0]; return;   // BLEND_DST_RGB, BLEND_DST
+        case 0x80cb: *v = (GLint)S.bsa[0]; return;   // BLEND_SRC_ALPHA
+        case 0x80ca: *v = (GLint)S.bda[0]; return;   // BLEND_DST_ALPHA
+        case 0x8009: *v = (GLint)S.eqc[0]; return;   // BLEND_EQUATION_RGB (BLEND_EQUATION)
+        case 0x883d: *v = (GLint)S.eqa[0]; return;   // BLEND_EQUATION_ALPHA
         case 0x0b74: *v = (GLint)S.dfunc; return;   // DEPTH_FUNC
         case 0x0b92: case 0x8800: *v = (GLint)S.st[p != 0x0b92].func; return;    // STENCIL_FUNC, STENCIL_BACK_FUNC
         case 0x0b93: case 0x8ca4: *v = (GLint)S.st[p != 0x0b93].mask; return;    // STENCIL_VALUE_MASK, STENCIL_BACK_VALUE_MASK
@@ -2340,30 +2579,62 @@ GL(glGetIntegerv, void, GLenum p, GLint *v) {
         case 0x0b98: case 0x8ca5: *v = (GLint)S.st[p != 0x0b98].wmask; return;   // STENCIL_WRITEMASK, STENCIL_BACK_WRITEMASK
         case GL_FRAMEBUFFER_BINDING: *v = S.fb; return;   // and DRAW_FRAMEBUFFER_BINDING
         case GL_READ_FRAMEBUFFER_BINDING: *v = S.read_fb; return;
-        case GL_RENDERBUFFER_BINDING: *v = S.rb; return;
+        case GL_RENDERBUFFER_BINDING: *v = S.rb.name; return;
         case GL_CURRENT_PROGRAM: *v = S.prog; return;
         case 0x8894: *v = S.array_buf.name; return;   // ARRAY_BUFFER_BINDING
         case 0x8895: *v = cur_vao()->ebo.name; return;   // ELEMENT_ARRAY_BUFFER_BINDING
         case 0x8a28: *v = S.uniform_buf.name; return;   // UNIFORM_BUFFER_BINDING
-        case 0x88ef: *v = S.unpack_buf.name; return;    // PIXEL_UNPACK_BUFFER_BINDING
+        case GL_PIXEL_PACK_BUFFER_BINDING: *v = S.pack_buf.name; return;
+        case GL_PIXEL_UNPACK_BUFFER_BINDING: *v = S.unpack_buf.name; return;
         case 0x85b5: *v = S.vao; return;   // VERTEX_ARRAY_BINDING
-        case 0x8069: *v = S.units[S.unit].t2d; return;   // TEXTURE_BINDING_2D
-        case GL_TEXTURE_BINDING_CUBE_MAP: *v = S.units[S.unit].tcube; return;
-        case GL_TEXTURE_BINDING_3D: *v = S.units[S.unit].t3d; return;
-        case GL_TEXTURE_BINDING_2D_ARRAY: *v = S.units[S.unit].t2da; return;
+        case 0x8069: *v = S.units[S.unit].t2d.name; return;   // TEXTURE_BINDING_2D
+        case GL_TEXTURE_BINDING_CUBE_MAP: *v = S.units[S.unit].tcube.name; return;
+        case GL_TEXTURE_BINDING_3D: *v = S.units[S.unit].t3d.name; return;
+        case GL_TEXTURE_BINDING_2D_ARRAY: *v = S.units[S.unit].t2da.name; return;
         case 0x84e0: *v = GL_TEXTURE0 + S.unit; return;   // ACTIVE_TEXTURE
         case GL_MAX_TEXTURE_MAX_ANISOTROPY: *v = 16; return;
+        case GL_UNPACK_ROW_LENGTH: *v = S.unpack_row; return;
+        case GL_UNPACK_SKIP_ROWS: *v = S.unpack_skip_rows; return;
+        case GL_UNPACK_SKIP_PIXELS: *v = S.unpack_skip_pixels; return;
         case GL_UNPACK_ALIGNMENT: *v = S.unpack_align; return;
         case GL_PACK_ALIGNMENT: *v = S.pack_align; return;
     }
     static GLenum seen[32]; static int n;
     int known = 0; for (int i = 0; i < n; i++) known |= seen[i] == p;
     if (!known && n < 32) { seen[n++] = p; GLOG("[RED] glGetIntegerv(%#x) not implemented (0)", p); }
-    *v = 0;
+    if (v) *v = 0;
+}
+GL(glGetIntegeri_v, void, GLenum target, GLuint index, GLint *v) {
+    switch (target) {
+        case 0x8a28:   // GL_UNIFORM_BUFFER_BINDING
+            if (index >= NUBO) { gl_error(GL_INVALID_VALUE); return; }
+            if (v) *v = (GLint)S.ubo[index].buf.name;
+            return;
+        case 0x8a29:   // GL_UNIFORM_BUFFER_START
+            if (index >= NUBO) { gl_error(GL_INVALID_VALUE); return; }
+            if (v) *v = (GLint)S.ubo[index].off;
+            return;
+        case 0x8a2a:   // GL_UNIFORM_BUFFER_SIZE
+            if (index >= NUBO) { gl_error(GL_INVALID_VALUE); return; }
+            if (v) *v = (GLint)S.ubo[index].size;
+            return;
+        case 0x80c9: case 0x0be1: if (index >= NGL_COLORS) { gl_error(GL_INVALID_VALUE); return; } if (v) *v = (GLint)S.bsrc[index]; return;
+        case 0x80c8: case 0x0be0: if (index >= NGL_COLORS) { gl_error(GL_INVALID_VALUE); return; } if (v) *v = (GLint)S.bdst[index]; return;
+        case 0x80cb: if (index >= NGL_COLORS) { gl_error(GL_INVALID_VALUE); return; } if (v) *v = (GLint)S.bsa[index]; return;
+        case 0x80ca: if (index >= NGL_COLORS) { gl_error(GL_INVALID_VALUE); return; } if (v) *v = (GLint)S.bda[index]; return;
+        case 0x8009: if (index >= NGL_COLORS) { gl_error(GL_INVALID_VALUE); return; } if (v) *v = (GLint)S.eqc[index]; return;
+        case 0x883d: if (index >= NGL_COLORS) { gl_error(GL_INVALID_VALUE); return; } if (v) *v = (GLint)S.eqa[index]; return;
+    }
+    RED1("glGetIntegeri_v(%#x, %u) not implemented", target, index); gl_error(GL_INVALID_ENUM);
 }
 GL(glGetBooleanv, void, GLenum p, uint8_t *v) {
+    if (!v) return;
     switch (p) {
-        case GL_SHADER_BINARY_FORMATS: return;
+        case GL_SHADER_BINARY_FORMATS: case GL_PROGRAM_BINARY_FORMATS: return;
+        case 0x86a3 /* COMPRESSED_TEXTURE_FORMATS */:
+            for (int i = 0; i < NCOMPRESSED_FMTS; i++) v[i] = g_compressed_fmts[i] != 0;
+            return;
+        case GL_BLEND: *v = S.blend & 1; return;
         case 0x0b72: *v = S.dmask; return;   // DEPTH_WRITEMASK
         case 0x0c23: for (int i = 0; i < 4; i++) v[i] = S.cmask[0] >> i & 1; return;   // COLOR_WRITEMASK
         case GL_FRAMEBUFFER_SRGB: *v = S.srgb; return;
@@ -2371,10 +2642,27 @@ GL(glGetBooleanv, void, GLenum p, uint8_t *v) {
     uint8_t *c = cap_of(p); if (c) { *v = *c; return; }
     GLint iv[4] = {0}; h_glGetIntegerv(p, iv); *v = iv[0] != 0;
 }
+GL(glGetBooleani_v, void, GLenum target, GLuint index, uint8_t *v) {
+    if (target == GL_BLEND) {
+        if (index >= NGL_COLORS) { gl_error(GL_INVALID_VALUE); return; }
+        if (v) *v = S.blend >> index & 1;
+        return;
+    }
+    if (target == 0x0c23 /* COLOR_WRITEMASK */) {
+        if (index >= NGL_COLORS) { gl_error(GL_INVALID_VALUE); return; }
+        if (v) for (int i = 0; i < 4; i++) v[i] = S.cmask[index] >> i & 1;
+        return;
+    }
+    RED1("glGetBooleani_v(%#x, %u) not implemented", target, index); gl_error(GL_INVALID_ENUM);
+}
 GL(glGetFloatv, void, GLenum p, GLfloat *v) {
+    if (!v) return;
     switch (p) {
-        case GL_NUM_SHADER_BINARY_FORMATS: *v = 0; return;
-        case GL_SHADER_BINARY_FORMATS: return;
+        case GL_NUM_SHADER_BINARY_FORMATS: case GL_NUM_PROGRAM_BINARY_FORMATS: *v = 0; return;
+        case GL_SHADER_BINARY_FORMATS: case GL_PROGRAM_BINARY_FORMATS: return;
+        case 0x86a3 /* COMPRESSED_TEXTURE_FORMATS */:
+            for (int i = 0; i < NCOMPRESSED_FMTS; i++) v[i] = (GLfloat)g_compressed_fmts[i];
+            return;
         case 0x0b70: v[0] = S.dnear; v[1] = S.dfar; return;   // DEPTH_RANGE
         case GL_MAX_TEXTURE_LOD_BIAS: *v = 15; return;
         case GL_MAX_TEXTURE_MAX_ANISOTROPY: *v = 16; return;
@@ -2405,7 +2693,7 @@ GL(glDeleteBuffers, void, GLsizei n, const GLuint *b) {
         buf_t *x = buf_of(b[i]); if (!x) continue;
         g_bufs[b[i]] = NULL;
         for (int j = 0; j < NUNITS; j++) {
-            tex_t *t = tex_of(S.units[j].tbuf);
+            tex_t *t = S.units[j].tbuf.obj;
             if (t && t->buffer == x) texture_buffer_attach(t, NULL);
         }
         vao_t *v = cur_vao();
@@ -2413,6 +2701,7 @@ GL(glDeleteBuffers, void, GLsizei n, const GLuint *b) {
         if (S.uniform_buf.obj == x) buf_bind_set(&S.uniform_buf, 0, NULL);
         if (v->ebo.obj == x) buf_bind_set(&v->ebo, 0, NULL);
         if (S.texture_buf.obj == x) buf_bind_set(&S.texture_buf, 0, NULL);
+        if (S.pack_buf.obj == x) buf_bind_set(&S.pack_buf, 0, NULL);
         if (S.unpack_buf.obj == x) buf_bind_set(&S.unpack_buf, 0, NULL);
         for (int j = 0; j < NUBO; j++) if (S.ubo[j].buf.obj == x) {
             buf_bind_set(&S.ubo[j].buf, 0, NULL); S.ubo[j].off = 0; S.ubo[j].size = 0;
@@ -2427,7 +2716,8 @@ GL(glBindBuffer, void, GLenum target, GLuint b) {
     else if (target == GL_ELEMENT_ARRAY_BUFFER) buf_bind_set(&cur_vao()->ebo, b, obj);
     else if (target == GL_UNIFORM_BUFFER) buf_bind_set(&S.uniform_buf, b, obj);
     else if (target == GL_TEXTURE_BUFFER) buf_bind_set(&S.texture_buf, b, obj);
-    else if (target == 0x88ec) buf_bind_set(&S.unpack_buf, b, obj);   // PIXEL_UNPACK_BUFFER
+    else if (target == GL_PIXEL_PACK_BUFFER) buf_bind_set(&S.pack_buf, b, obj);
+    else if (target == GL_PIXEL_UNPACK_BUFFER) buf_bind_set(&S.unpack_buf, b, obj);
     else { RED1("glBindBuffer target %#x not implemented", target); return; }
     if (obj) obj->created = 1;
 }
@@ -2446,46 +2736,71 @@ GL(glBindBufferBase, void, GLenum target, GLuint index, GLuint b) { ubo_bind(tar
 static buf_t *bound_buf(GLenum target) {
     return target == GL_ARRAY_BUFFER ? S.array_buf.obj : target == GL_ELEMENT_ARRAY_BUFFER ? cur_vao()->ebo.obj :
            target == GL_UNIFORM_BUFFER ? S.uniform_buf.obj : target == GL_TEXTURE_BUFFER ? S.texture_buf.obj :
-           target == 0x88ec ? S.unpack_buf.obj : NULL;
+           target == GL_PIXEL_PACK_BUFFER ? S.pack_buf.obj : target == GL_PIXEL_UNPACK_BUFFER ? S.unpack_buf.obj : NULL;
+}
+GL(glIsBuffer, uint32_t, GLuint b) { buf_t *x = buf_of(b); return x && x->created; }
+GL(glGetBufferParameteriv, void, GLenum target, GLenum p, GLint *v) {
+    buf_t *b = bound_buf(target);
+    if (!b) { gl_error(GL_INVALID_OPERATION); return; }
+    switch (p) {
+        case 0x8764: *v = (GLint)b->size; return;            // GL_BUFFER_SIZE
+        case 0x8765: *v = (GLint)(b->usage ? b->usage : 0x88e4); return;   // GL_BUFFER_USAGE (initial GL_STATIC_DRAW)
+        case 0x88bc: *v = b->mapped; return;                 // GL_BUFFER_MAPPED
+        case 0x821f: *v = b->immutable != 0; return;         // GL_BUFFER_IMMUTABLE_STORAGE
+    }
+    RED1("glGetBufferParameteriv(%#x) not implemented", p); *v = 0;
+}
+GL(glGetBufferPointerv, void, GLenum target, GLenum p, void **v) {
+    buf_t *b = bound_buf(target);
+    if (!b) { gl_error(GL_INVALID_OPERATION); return; }
+    if (p != 0x88bd) { gl_error(GL_INVALID_ENUM); return; }   // GL_BUFFER_MAP_POINTER
+    *v = b->mapped ? b->map_ptr : NULL;
 }
 static int buf_usage_valid(GLenum usage) {
     return (usage >= 0x88e0 && usage <= 0x88e2) || (usage >= 0x88e4 && usage <= 0x88e6) || (usage >= 0x88e8 && usage <= 0x88ea);   // STREAM/STATIC/DYNAMIC _DRAW/_READ/_COPY
 }
 // Orphaning: data for a buffer a pending command buffer may still read goes into a new MTLBuffer, so draws already encoded keep the old contents
-static void buf_data(buf_t *b, GLsizeiptr size, const void *data, const char *fn) {
+static void buf_data(buf_t *b, GLsizeiptr size, const void *data, GLenum usage, const char *fn) {
     if (size < 0) { gl_error_at(GL_INVALID_VALUE, fn); return; }
     if (b->immutable) { gl_error_at(GL_INVALID_OPERATION, fn); return; }
-    if (size == 0) { b->mb = nil; b->size = 0; return; }
+    if (size == 0) { b->mb = nil; b->size = 0; b->use = 0; b->write_use = 0; b->usage = usage; b->mapped = 0; b->map_ptr = NULL; return; }
     @autoreleasepool {
-        if (!b->mb || b->mb.length < (NSUInteger)size || b->use > atomic_load(&g_done) || b->mb.length > (NSUInteger)size * 2 + 4096)
-            b->mb = [g_dev newBufferWithLength:(size + 15) & ~(GLsizeiptr)15 options:MTLResourceStorageModeShared];
-        b->size = size; b->use = 0;
+        if (!b->mb || b->mb.length < (NSUInteger)size || b->use > atomic_load(&g_done) || b->mb.length > (NSUInteger)size * 2 + 4096) {
+            id<MTLBuffer> nb = [g_dev newBufferWithLength:((NSUInteger)size + 15) & ~(NSUInteger)15 options:MTLResourceStorageModeShared];
+            if (!nb) { gl_error_at(GL_OUT_OF_MEMORY, fn); return; }
+            b->mb = nb;
+        }
+        b->size = size; b->use = 0; b->write_use = 0; b->usage = usage; b->mapped = 0; b->map_ptr = NULL;
         if (data) memcpy(b->mb.contents, data, size); else memset(b->mb.contents, 0, size);
     }
 }
 GLB(glBufferData, void, GLenum target, GLsizeiptr size, const void *data, GLenum usage) {
-    (void)usage;
     buf_t *b = bound_buf(target);
     if (!b) { RED1("glBufferData with no buffer bound to %#x", target); return; }
-    buf_data(b, size, data, __func__);
+    buf_data(b, size, data, usage, __func__);
 }
 GLB(glNamedBufferData, void, GLuint name, GLsizeiptr size, const void *data, GLenum usage) {
     buf_t *b = buf_of(name);
     if (!b || !b->created) { gl_error(GL_INVALID_OPERATION); return; }
     if (!buf_usage_valid(usage)) { gl_error(GL_INVALID_ENUM); return; }
-    buf_data(b, size, data, __func__);
+    buf_data(b, size, data, usage, __func__);
 }
 // Immutable storage that stays mapped: the game writes into the MTLBuffer's own memory and fences what the GPU still reads (LÖVE's StreamBufferPersistentMapSync)
 static void buf_storage(buf_t *b, GLsizeiptr size, const void *data, GLbitfield flags, const char *fn) {
     if (size <= 0) { gl_error_at(GL_INVALID_VALUE, fn); return; }
     if (b->immutable) { gl_error_at(GL_INVALID_OPERATION, fn); return; }
-    @autoreleasepool { b->mb = [g_dev newBufferWithLength:(size + 15) & ~(GLsizeiptr)15 options:MTLResourceStorageModeShared]; }
-    b->size = size; b->use = 0; b->immutable = 1; b->dynamic_storage = (flags & GL_DYNAMIC_STORAGE_BIT) != 0;
+    @autoreleasepool {
+        id<MTLBuffer> nb = [g_dev newBufferWithLength:((NSUInteger)size + 15) & ~(NSUInteger)15 options:MTLResourceStorageModeShared];
+        if (!nb) { gl_error_at(GL_OUT_OF_MEMORY, fn); return; }
+        b->mb = nb;
+    }
+    b->size = size; b->use = 0; b->write_use = 0; b->mapped = 0; b->map_ptr = NULL;
+    b->immutable = 1; b->dynamic_storage = (flags & GL_DYNAMIC_STORAGE_BIT) != 0;
     if (data) memcpy(b->mb.contents, data, size);
 }
 GLB(glBufferStorage, void, GLenum target, GLsizeiptr size, const void *data, GLbitfield flags) {
     buf_t *b = bound_buf(target);
-    if (!b || size <= 0) { RED1("glBufferStorage(%#x, %ld) with no buffer bound", target, (long)size); return; }
+    if (!b) { RED1("glBufferStorage(%#x, %ld) with no buffer bound", target, (long)size); return; }
     buf_storage(b, size, data, flags, __func__);
 }
 GLB(glNamedBufferStorage, void, GLuint name, GLsizeiptr size, const void *data, GLbitfield flags) {
@@ -2497,7 +2812,7 @@ static int sync_wait(id<MTLSharedEvent> event, uint64_t serial, uint64_t timeout
 static uint64_t g_map_wait_ns = 10000000000ull;   // 10 s cap on synchronized buffer GPU waits
 // Submit the recording command buffer only when it holds b's last use, then wait for that serial before modifying b's shared memory.
 static int buf_wait_gpu(buf_t *b, const char *fn, GLenum target, GLintptr off, GLsizeiptr len) {
-    uint64_t serial = b->use;
+    uint64_t serial = b->use > b->write_use ? b->use : b->write_use;
     if (serial >= g_serial) {
         dm_gfx_enter();
         if (g_cb) cb_commit();
@@ -2508,7 +2823,7 @@ static int buf_wait_gpu(buf_t *b, const char *fn, GLenum target, GLintptr off, G
         gl_error_at(GL_OUT_OF_MEMORY, fn);
         return 0;
     }
-    b->use = 0;
+    b->use = 0; b->write_use = 0;
     return 1;
 }
 // In command order: mutable buffers in flight orphan into a copy; permitted immutable storage keeps its MTLBuffer stable and waits for its last-use serial
@@ -2517,7 +2832,10 @@ static void buf_subdata(buf_t *b, GLintptr off, GLsizeiptr size, const void *dat
     if (off < 0 || size < 0 || (size_t)off > b->size || (size_t)size > b->size - (size_t)off) { RED1("%s(%#x, %ld, %ld) outside the buffer", fn, tag, (long)off, (long)size); gl_error_at(GL_INVALID_VALUE, fn); return; }
     if (b->immutable && !b->dynamic_storage) { gl_error_at(GL_INVALID_OPERATION, fn); return; }   // OpenGL 4.6 Core §6.2: forbidden even when size == 0
     if (!size) return;
-    if (b->use > atomic_load(&g_done)) {
+    uint64_t done = atomic_load(&g_done);
+    if (b->write_use > done) {
+        if (!buf_wait_gpu(b, fn, tag, off, size)) return;
+    } else if (b->use > done) {
         if (b->immutable) {
             if (!buf_wait_gpu(b, fn, tag, off, size)) return;
         } else {
@@ -2536,19 +2854,39 @@ GLB(glNamedBufferSubData, void, GLuint name, GLintptr off, GLsizeiptr size, cons
     buf_subdata(b, off, size, data, __func__, name);
 }
 // The mapping is the MTLBuffer's own memory: a persistent or unsynchronized mapping is the game's to fence; invalidating a whole mutable buffer in flight orphans it, as glBufferData does;
-// an ordinary synchronized write map submits the recording command buffer when needed and waits for the buffer's last-use serial before returning writable memory.
+// an ordinary synchronized write map (or a read map after a GPU write such as a PIXEL_PACK_BUFFER readback) submits the recording command buffer when needed and waits for the buffer's last-use serial.
 static void *buf_map(buf_t *b, GLintptr off, GLsizeiptr len, GLbitfield access, const char *fn, GLenum tag) {
     if (!b || !b->mb) { RED1("%s(%#x, %ld, %ld) with no buffer storage", fn, tag, (long)off, (long)len); gl_error_at(GL_INVALID_OPERATION, fn); return NULL; }
     if (off < 0 || len <= 0 || (size_t)off > b->size || (size_t)len > b->size - (size_t)off) { RED1("%s(%#x, %ld, %ld) outside the buffer", fn, tag, (long)off, (long)len); gl_error_at(GL_INVALID_VALUE, fn); return NULL; }
-    if (b->use > atomic_load(&g_done) && (access & GL_MAP_WRITE_BIT)) {
+    uint64_t done = atomic_load(&g_done);
+    if ((b->use > done && (access & GL_MAP_WRITE_BIT)) || (b->write_use > done && (access & GL_MAP_READ_BIT))) {
         if (!b->immutable && (access & GL_MAP_INVALIDATE_BUFFER_BIT) && !(access & GL_MAP_READ_BIT)) {
             @autoreleasepool { b->mb = [g_dev newBufferWithLength:b->mb.length options:MTLResourceStorageModeShared]; }
-            b->use = 0;
+            b->use = 0; b->write_use = 0;
         } else if (!(access & (GL_MAP_PERSISTENT_BIT | GL_MAP_UNSYNCHRONIZED_BIT))) {
             if (!buf_wait_gpu(b, fn, tag, off, len)) return NULL;
         }
     }
-    return (uint8_t *)b->mb.contents + off;
+    b->mapped = 1;
+    b->map_ptr = (uint8_t *)b->mb.contents + off;
+    return b->map_ptr;
+}
+static GLbitfield map_access_bits(GLenum access, const char *fn) {
+    if (access == GL_READ_ONLY) return GL_MAP_READ_BIT;
+    if (access == GL_WRITE_ONLY) return GL_MAP_WRITE_BIT;
+    if (access == GL_READ_WRITE) return GL_MAP_READ_BIT | GL_MAP_WRITE_BIT;
+    gl_error_at(GL_INVALID_ENUM, fn); return 0;
+}
+GLB(glMapBuffer, void *, GLenum target, GLenum access) {
+    GLbitfield bits = map_access_bits(access, __func__); if (!bits) return NULL;
+    buf_t *b = bound_buf(target);
+    return buf_map(b, 0, b ? (GLsizeiptr)b->size : 0, bits, __func__, target);
+}
+GLB(glMapNamedBuffer, void *, GLuint name, GLenum access) {
+    GLbitfield bits = map_access_bits(access, __func__); if (!bits) return NULL;
+    buf_t *b = buf_of(name);
+    if (!b || !b->created) { gl_error(GL_INVALID_OPERATION); return NULL; }
+    return buf_map(b, 0, (GLsizeiptr)b->size, bits, __func__, name);
 }
 GLB(glMapBufferRange, void *, GLenum target, GLintptr off, GLsizeiptr len, GLbitfield access) {
     return buf_map(bound_buf(target), off, len, access, __func__, target);
@@ -2558,18 +2896,24 @@ GLB(glMapNamedBufferRange, void *, GLuint name, GLintptr off, GLsizeiptr len, GL
     if (!b || !b->created) { gl_error(GL_INVALID_OPERATION); return NULL; }
     return buf_map(b, off, len, access, __func__, name);
 }
-GL(glUnmapBuffer, uint32_t, GLenum target) { (void)target; return 1; }
+GL(glUnmapBuffer, uint32_t, GLenum target) {
+    buf_t *b = bound_buf(target);
+    if (b) { b->mapped = 0; b->map_ptr = NULL; }
+    return 1;
+}
 GL(glUnmapNamedBuffer, uint32_t, GLuint name) {
     buf_t *b = buf_of(name);
     if (!b || !b->created) { gl_error(GL_INVALID_OPERATION); return 0; }
+    b->mapped = 0; b->map_ptr = NULL;
     return 1;
 }
-GL(glGetBufferSubData, void, GLenum target, GLintptr off, GLsizeiptr size, void *data) {
+GLB(glGetBufferSubData, void, GLenum target, GLintptr off, GLsizeiptr size, void *data) {
     buf_t *b = bound_buf(target);
     if (!b || !b->mb) { gl_error(GL_INVALID_OPERATION); return; }
     if (off < 0 || size < 0 || (size_t)off > b->size || (size_t)size > b->size - (size_t)off) {
         gl_error(GL_INVALID_VALUE); return;
     }
+    if (size && b->write_use > atomic_load(&g_done) && !buf_wait_gpu(b, __func__, target, off, size)) return;
     if (size) memcpy(data, (const uint8_t *)b->mb.contents + off, size);
 }
 GL(glFlushMappedBufferRange, void, GLenum target, GLintptr off, GLsizeiptr len) { (void)target; (void)off; (void)len; }   // shared memory: nothing to flush
@@ -2692,7 +3036,11 @@ GL(glDeleteVertexArrays, void, GLsizei n, const GLuint *v) {
         if (S.vao == v[i]) S.vao = 0;
     }
 }
-GL(glBindVertexArray, void, GLuint v) { S.vao = v; }
+GL(glBindVertexArray, void, GLuint v) {
+    S.vao = v;
+    if (v && v < g_nvaos && g_vaos[v]) g_vaos[v]->bound = 1;
+}
+GL(glIsVertexArray, uint32_t, GLuint v) { return v && v < g_nvaos && g_vaos[v] && g_vaos[v]->bound; }
 GL(glEnableVertexAttribArray, void, GLuint i) { if (i < 16) cur_vao()->a[i].on = 1; }
 GL(glDisableVertexAttribArray, void, GLuint i) { if (i < 16) cur_vao()->a[i].on = 0; }
 GL(glEnableVertexArrayAttrib, void, GLuint vao, GLuint i) { vao_t *v = vao && vao < g_nvaos && g_vaos[vao] ? g_vaos[vao] : &g_vao0; if (i < 16) v->a[i].on = 1; }
@@ -2836,6 +3184,7 @@ GL(glAlphaFunc, void, GLenum f, GLfloat ref) { if (f >= GL_NEVER && f <= GL_NEVE
 
 // ---------- Textures ----------
 GL(glGenTextures, void, GLsizei n, GLuint *out) { for (GLsizei i = 0; i < n; i++) out[i] = tex_new(); }
+GL(glIsTexture, uint32_t, GLuint t) { tex_t *x = tex_of(t); return x && x->target != 0; }
 GL(glCreateTextures, void, GLenum target, GLsizei n, GLuint *out) {
     int supported = target == GL_TEXTURE_2D || target == GL_TEXTURE_CUBE_MAP || target == GL_TEXTURE_3D || target == GL_TEXTURE_2D_ARRAY || target == GL_TEXTURE_BUFFER;
     int unimpl = target == 0x0de0 /* 1D */ || target == 0x8c18 /* 1D_ARRAY */ || target == 0x84f5 /* RECTANGLE */ ||
@@ -2850,14 +3199,16 @@ GL(glCreateTextures, void, GLenum target, GLsizei n, GLuint *out) {
 }
 GLB(glDeleteTextures, void, GLsizei n, const GLuint *t) {
     // OpenGL §5.1.2–3 / §9.2.3: unbind from current context's texture units and detach from currently bound draw/read FBOs;
-    // unbound FBOs (and other contexts' FBOs) retain the texture until replaced or destroyed.
+    // other shared contexts and unbound FBOs retain the texture until replaced or destroyed.
     for (GLsizei i = 0; i < n; i++) {
         tex_t *x = tex_of(t[i]); if (!x) continue;
         g_texs[t[i]] = NULL;
         for (int u = 0; u < NUNITS; u++) {
-            if (S.units[u].t2d == t[i]) S.units[u].t2d = 0; if (S.units[u].tcube == t[i]) S.units[u].tcube = 0;
-            if (S.units[u].t3d == t[i]) S.units[u].t3d = 0; if (S.units[u].t2da == t[i]) S.units[u].t2da = 0;
-            if (S.units[u].tbuf == t[i]) S.units[u].tbuf = 0;
+            if (S.units[u].t2d.obj == x) tex_bind_set(&S.units[u].t2d, 0, NULL);
+            if (S.units[u].tcube.obj == x) tex_bind_set(&S.units[u].tcube, 0, NULL);
+            if (S.units[u].t3d.obj == x) tex_bind_set(&S.units[u].t3d, 0, NULL);
+            if (S.units[u].t2da.obj == x) tex_bind_set(&S.units[u].t2da, 0, NULL);
+            if (S.units[u].tbuf.obj == x) tex_bind_set(&S.units[u].tbuf, 0, NULL);
         }
         if (S.fb) fb_detach_obj(S.fb, 1, x);
         if (S.read_fb && S.read_fb != S.fb) fb_detach_obj(S.read_fb, 1, x);
@@ -2866,7 +3217,7 @@ GLB(glDeleteTextures, void, GLsizei n, const GLuint *t) {
 }
 GL(glActiveTexture, void, GLenum u) { if (u >= GL_TEXTURE0 && u < GL_TEXTURE0 + NUNITS) S.unit = u - GL_TEXTURE0; }
 GL(glBindTexture, void, GLenum target, GLuint t) {
-    GLuint *slot = target == GL_TEXTURE_2D || target == GL_TEXTURE_CUBE_MAP || target == GL_TEXTURE_3D || target == GL_TEXTURE_2D_ARRAY || target == GL_TEXTURE_BUFFER ? unit_slot(S.unit, target) : NULL;
+    tex_bind_t *slot = target == GL_TEXTURE_2D || target == GL_TEXTURE_CUBE_MAP || target == GL_TEXTURE_3D || target == GL_TEXTURE_2D_ARRAY || target == GL_TEXTURE_BUFFER ? unit_slot(S.unit, target) : NULL;
     if (!slot) { RED1("texture target %#x not implemented", target); return; }
     tex_t *x = tex_of(t);
     if (t && !x) {   // a name glGenTextures never gave: GL makes the texture on its first bind
@@ -2874,7 +3225,26 @@ GL(glBindTexture, void, GLenum target, GLuint t) {
         x = tex_at(t);
     }
     if (x && !x->target) tex_init_params(x, target);
-    *slot = t;
+    tex_bind_set(slot, t, x);
+}
+// OpenGL 4.4 multi-bind: bind textures[0..count-1] to units first..first+count-1 by each texture's own target; NULL or 0 unbinds every target on that unit
+GL(glBindTextures, void, GLuint first, GLsizei count, const GLuint *textures) {
+    if (count < 0) { gl_error(GL_INVALID_VALUE); return; }
+    if (first >= NUNITS || (GLuint)count > (GLuint)NUNITS - first) { gl_error(GL_INVALID_OPERATION); return; }
+    for (GLsizei i = 0; i < count; i++) {
+        GLuint u = first + (GLuint)i, name = textures ? textures[i] : 0;
+        if (!name) {
+            tex_bind_set(&S.units[u].t2d, 0, NULL); tex_bind_set(&S.units[u].tcube, 0, NULL);
+            tex_bind_set(&S.units[u].t3d, 0, NULL); tex_bind_set(&S.units[u].t2da, 0, NULL);
+            tex_bind_set(&S.units[u].tbuf, 0, NULL);
+            continue;
+        }
+        tex_t *x = tex_of(name);
+        if (!x || !x->target) { gl_error(GL_INVALID_OPERATION); continue; }
+        tex_bind_t *slot = unit_slot((int)u, x->target);
+        if (!slot) { RED1("glBindTextures: texture target %#x not implemented", x->target); continue; }
+        tex_bind_set(slot, name, x);
+    }
 }
 static void tex_buffer_set(tex_t *t, GLenum internal_format, GLuint name) {
     buf_t *b = buf_of(name);
@@ -2924,6 +3294,7 @@ static void tex_param_obj(tex_t *t, GLenum p, const float *v) {
     switch (p) {
         case GL_TEXTURE_MAX_LEVEL: t->maxlv = i; t->smp_dirty = 1; break;
         case 0x813c: break;   // BASE_LEVEL
+        case GL_GENERATE_MIPMAP: t->gen_mip = i != 0; break;
         case GL_TEXTURE_SWIZZLE_R: case GL_TEXTURE_SWIZZLE_R + 1: case GL_TEXTURE_SWIZZLE_R + 2: case GL_TEXTURE_SWIZZLE_A:
             tex_set_swz(t, p - GL_TEXTURE_SWIZZLE_R, i); break;
         default: RED1("glTexParameter(%#x) not implemented", p); break;
@@ -2961,20 +3332,23 @@ GL(glTextureParameterfv, void, GLuint name, GLenum p, const GLfloat *v) {
 
 // ---------- Sampler objects ----------
 GL(glGenSamplers, void, GLsizei n, GLuint *out) {
-    for (GLsizei i = 0; i < n; i++) { out[i] = name_new((void ***)&g_sos, &g_nsos, &g_capsos, sizeof(so_t)); g_sos[out[i]]->sp = SAMP_P0; }
+    for (GLsizei i = 0; i < n; i++) out[i] = so_new();
 }
-GL(glDeleteSamplers, void, GLsizei n, const GLuint *s) {   // a deleted sampler is unbound from every unit it was on
+GL(glDeleteSamplers, void, GLsizei n, const GLuint *s) {   // OpenGL §5.1.2–3: unbind from current context; other shared contexts retain the sampler until unbound
     for (GLsizei i = 0; i < n; i++) {
-        if (!so_of(s[i])) continue;
-        free(g_sos[s[i]]); g_sos[s[i]] = NULL;
-        for (int u = 0; u < NUNITS; u++) if (S.units[u].samp == s[i]) S.units[u].samp = 0;
+        so_t *x = so_of(s[i]); if (!x) continue;
+        g_sos[s[i]] = NULL;
+        for (int u = 0; u < NUNITS; u++)
+            if (S.units[u].samp.obj == x) so_bind_set(&S.units[u].samp, 0, NULL);
+        so_release(x);
     }
 }
 GL(glIsSampler, uint32_t, GLuint s) { return so_of(s) != NULL; }
 GL(glBindSampler, void, GLuint unit, GLuint s) {
     if (unit >= NUNITS) { RED1("glBindSampler on unit %u: the layer has %d", unit, NUNITS); return; }
-    if (s && !so_of(s)) { RED1("glBindSampler of sampler %u, which glGenSamplers did not give", s); return; }
-    S.units[unit].samp = s;
+    so_t *o = so_of(s);
+    if (s && !o) { RED1("glBindSampler of sampler %u, which glGenSamplers did not give", s); return; }
+    so_bind_set(&S.units[unit].samp, s, o);
 }
 static void so_param(GLuint s, GLenum p, const float *v) {
     so_t *o = so_of(s);
@@ -2997,7 +3371,7 @@ static int sub_cv(int f, GLenum format, GLenum type) {
     return type == GL_UNSIGNED_SHORT_5_6_5 ? CV_565 : type == GL_UNSIGNED_SHORT_4_4_4_4 ? CV_4444 : type == GL_UNSIGNED_SHORT_5_5_5_1 ? CV_5551 :
            format == GL_RGB ? CV_RGB8 : format == GL_COLOR_INDEX ? CV_INDEX : CV_COPY;
 }
-// With GL_PIXEL_UNPACK_BUFFER bound, an upload's pointer is a byte offset into it.
+// With GL_PIXEL_UNPACK_BUFFER bound, an upload's pointer is a byte offset into it. The CPU reads the bytes here, so it waits for what the GPU still has to write there (glReadPixels)
 static int unpack_resolve(const void *p, size_t need, const void **out) {
     if (!S.unpack_buf.obj) { *out = p; return 1; }
     buf_t *b = S.unpack_buf.obj;
@@ -3008,9 +3382,11 @@ static int unpack_resolve(const void *p, size_t need, const void **out) {
         gl_error(GL_INVALID_OPERATION);
         return 0;
     }
+    if (need && b->write_use > atomic_load(&g_done) && !buf_wait_gpu(b, "texture upload", GL_PIXEL_UNPACK_BUFFER, (GLintptr)off, (GLsizeiptr)need)) return 0;
     *out = (const uint8_t *)b->mb.contents + off;
     return 1;
 }
+static void tex_generate_mipmap(tex_t *t);
 // glTexImage2D, glTexSubImage2D and glTextureSubImage2D take nine arguments, the last on the stack, which the big-stack entry does not carry: they pack them here, on the game's stack, and enter there
 typedef struct { GLenum target; GLint level, ifmt, x, y; GLsizei w, h; GLenum format, type; const void *pixels; GLsizei size; int sub, compressed, dsa; GLuint tex_name; } teximg_args;
 static void teximg_impl(const teximg_args *a) __attribute__((used));
@@ -3032,9 +3408,10 @@ static void teximg_impl(const teximg_args *a) {
             } else if (!t || t->fmt < 0 || a->level < 0 || a->w <= 0 || a->h <= 0) return;
             int f = t->fmt, cv = sub_cv(f, a->format, a->type);   // the data is converted to the texture's format
             const void *src = a->pixels;
-            size_t need = unpack_layout(a->w, a->h, a->format, a->type, f, cv, NULL, NULL, NULL);
+            size_t need = unpack_layout(a->w, a->h, a->format, a->type, f, cv, NULL, NULL, NULL, NULL);
             if (!unpack_resolve(a->pixels, need, &src)) return;
             size_t pitch; void *conv = pixels_convert(src, a->w, a->h, a->format, a->type, f, cv, &pitch);
+            tex_clear_flush(t);
             if (!t->made) {   // into a level not made yet: patch the pending copy
                 level_t *l = &t->pend[face][a->level < MAXLV ? a->level : 0];
                 if (l->data && a->x + a->w <= (GLint)l->w && a->y + a->h <= (GLint)l->h && g_fmt[f].kind != K_BLOCK)
@@ -3043,6 +3420,7 @@ static void teximg_impl(const teximg_args *a) {
             }
             if (t->made && t->tex && a->level < t->levels) tex_write(t, face, a->level, a->x, a->y, 0, a->w, a->h, conv, pitch);
             free(conv);
+            if (t->gen_mip && a->level == 0 && g_fmt[f].kind == K_COL) tex_generate_mipmap(t);
             return;
         }
         int cv, f = fmt_pick(a->ifmt, a->format, a->type, &cv);
@@ -3053,7 +3431,7 @@ static void teximg_impl(const teximg_args *a) {
             if (g_fmt[f].kind != K_BLOCK || (size_t)a->size < need) { RED1("glCompressedTexImage2D: %d bytes for %dx%d %s (%zu expected)", a->size, a->w, a->h, g_fmt[f].name, need); return; }
             if (!unpack_resolve(a->pixels, need, &src)) return;
         } else if (cv != CV_NONE) {
-            size_t need = unpack_layout(a->w, a->h, a->format, a->type, f, cv, NULL, NULL, NULL);
+            size_t need = unpack_layout(a->w, a->h, a->format, a->type, f, cv, NULL, NULL, NULL, NULL);
             if (!unpack_resolve(a->pixels, need, &src)) return;
         }
         if (cv == CV_NONE && (src || S.unpack_buf.obj)) { RED1("texture data of format %#x type %#x into %s not converted (zeros)", a->format, a->type, g_fmt[f].name); }
@@ -3063,6 +3441,7 @@ static void teximg_impl(const teximg_args *a) {
         else conv = pixels_convert(cv == CV_NONE ? NULL : src, a->w, a->h, a->format, a->type, f, cv, &pitch);
         tex_t *t = a->dsa ? tex_of(a->tex_name) : tex_image_bound(a->target);
         tex_image(t, a->target, a->level, a->ifmt, f, a->w, a->h, 1, src || a->compressed ? conv : (free(conv), (void *)NULL), pitch);
+        if (t && t->gen_mip && a->level == 0 && (src || a->compressed) && g_fmt[f].kind == K_COL) tex_generate_mipmap(t);
     }
 }
 GL_SPLIT_STACK(glTexImage2D, void, 8, GLenum target, GLint level, GLint ifmt, GLsizei w, GLsizei h, GLint border, GLenum format, GLenum type, const void *pixels) {
@@ -3243,23 +3622,61 @@ GLB(glClearTexImage, void, GLuint name, GLint level, GLenum format, GLenum type,
 }
 GL(glTexStorage2D, void, GLenum target, GLsizei levels, GLenum ifmt, GLsizei w, GLsizei h) { tex_storage(target, levels, ifmt, w, h, 1); }
 GL(glTexStorage3D, void, GLenum target, GLsizei levels, GLenum ifmt, GLsizei w, GLsizei h, GLsizei d) { tex_storage(target, levels, ifmt, w, h, d); }
-// 3D and array textures (LÖVE makes a 1x1x1 one of each at start for its default textures): data through glTexSubImage3D, a layer (or a 3D slice) at a time.
-// glTexSubImage3D's last three arguments are on the stack: 64-bit here, so the Apple and AAPCS64 stack layouts agree
-typedef struct { GLenum target; GLint level, x, y, z; GLsizei w, h, d; GLenum format, type; const void *pixels; } tex3d_args;
+// 3D and 2D-array textures: level-by-level specification via glTexImage3D (matching glTexImage2D / glCompressedTexImage3D, so mipmapped uncompressed arrays and volumes
+// keep every level before the Metal texture is made on first use; Tomb Raider VI: The Angel of Darkness defines mipmapped 2D arrays this way) and partial uploads via glTexSubImage3D.
+// Their trailing arguments are on the stack: 64-bit here, so the Apple and AAPCS64 stack layouts agree.
+typedef struct { GLenum target; GLint level, ifmt, x, y, z; GLsizei w, h, d; GLenum format, type; const void *pixels; int sub; } tex3d_args;
 static void tex3d_impl(const tex3d_args *a) __attribute__((used));
 BIGSTUB(tex3d_impl);
 static void tex3d_impl(const tex3d_args *a) {
     @autoreleasepool {
+        if (!a->sub) {
+            if (a->target != GL_TEXTURE_3D && a->target != GL_TEXTURE_2D_ARRAY) { gl_error(GL_INVALID_ENUM); return; }
+            tex_t *t = bound_tex(a->target);
+            if (!t || t->slevels) { gl_error(GL_INVALID_OPERATION); return; }
+            int cv, f = fmt_pick(a->ifmt, a->format, a->type, &cv);
+            if (f < 0) { RED1("glTexImage3D internal format %#x (format %#x, type %#x) not mapped", a->ifmt, a->format, a->type); return; }
+            if (g_fmt[f].kind == K_BLOCK) { gl_error(GL_INVALID_OPERATION); return; }
+            const void *src = a->pixels;
+            if (cv != CV_NONE && (a->pixels || S.unpack_buf.obj)) {
+                size_t need = unpack_layout(a->w, a->h * a->d, a->format, a->type, f, cv, NULL, NULL, NULL, NULL);
+                if (!unpack_resolve(a->pixels, need, &src)) return;
+            }
+            if (cv == CV_NONE && (src || S.unpack_buf.obj)) RED1("texture data of format %#x type %#x into %s not converted (zeros)", a->format, a->type, g_fmt[f].name);
+            size_t pitch = fmt_pitch(f, a->w);
+            void *conv = NULL;
+            if (src && a->w > 0 && a->h > 0 && a->d > 0)
+                conv = pixels_convert(cv == CV_NONE ? NULL : src, a->w, a->h * a->d, a->format, a->type, f, cv, &pitch);
+            tex_image(t, a->target, a->level, a->ifmt, f, (uint32_t)a->w, (uint32_t)a->h, (uint32_t)a->d, conv, pitch);
+            return;
+        }
         tex_t *t = bound_tex(a->target);
-        if (!t || t->fmt < 0 || a->w <= 0 || a->h <= 0 || a->d <= 0) return;
+        if (!t || t->fmt < 0 || a->level < 0 || a->level >= MAXLV || a->x < 0 || a->y < 0 || a->z < 0 || a->w <= 0 || a->h <= 0 || a->d <= 0) return;
         int f = t->fmt, cv = sub_cv(f, a->format, a->type);
         const void *src = a->pixels;
-        size_t need = unpack_layout(a->w, a->h * a->d, a->format, a->type, f, cv, NULL, NULL, NULL);
+        size_t need = unpack_layout(a->w, a->h * a->d, a->format, a->type, f, cv, NULL, NULL, NULL, NULL);
         if (!unpack_resolve(a->pixels, need, &src) || !src) return;
-        if (!t->made) tex_make(t, 0);
-        if (!t->tex || a->level >= t->levels) return;
         size_t pitch; void *conv = pixels_convert(src, a->w, a->h * a->d, a->format, a->type, f, cv, &pitch);   // the layers one after the other
         size_t layer = pitch * fmt_rows(f, a->h);
+        tex_clear_flush(t);
+        // Before the Metal texture is made, patch the pending level in place so levels defined afterwards (allocate + fill level 0, then level 1, ...) are kept
+        if (!t->made && !t->slevels) {
+            level_t *l = &t->pend[0][a->level];
+            uint32_t lw = umax(1, t->w >> a->level), lh = umax(1, t->h >> a->level);
+            uint32_t ld = t->target == GL_TEXTURE_3D ? umax(1, t->d >> a->level) : t->d;
+            if (l->w == lw && l->h == lh && l->d == ld && g_fmt[f].kind != K_BLOCK &&
+                (uint64_t)a->x + (uint64_t)a->w <= lw && (uint64_t)a->y + (uint64_t)a->h <= lh && (uint64_t)a->z + (uint64_t)a->d <= ld) {
+                if (!l->data) l->data = zalloc(l->size);
+                size_t ll = l->pitch * fmt_rows(f, lh), off = (size_t)a->y * l->pitch + (size_t)a->x * g_fmt[f].bytes;
+                size_t row_bytes = (size_t)a->w * g_fmt[f].bytes;
+                for (GLsizei k = 0; k < a->d; k++) for (GLsizei r = 0; r < a->h; r++)
+                    memcpy((uint8_t *)l->data + (size_t)(a->z + k) * ll + off + (size_t)r * l->pitch,
+                           (const uint8_t *)conv + (size_t)k * layer + (size_t)r * pitch, row_bytes);
+                free(conv); return;
+            }
+        }
+        if (!t->made) tex_make(t, 0);
+        if (!t->tex || a->level >= t->levels) { free(conv); return; }
         for (GLsizei k = 0; k < a->d; k++) {
             if (t->target == GL_TEXTURE_3D) tex_write(t, 0, a->level, a->x, a->y, a->z + k, a->w, a->h, (uint8_t *)conv + k * layer, pitch);
             else tex_write(t, a->z + k, a->level, a->x, a->y, 0, a->w, a->h, (uint8_t *)conv + k * layer, pitch);
@@ -3268,13 +3685,12 @@ static void tex3d_impl(const tex3d_args *a) {
     }
 }
 GL_SPLIT_STACK(glTexSubImage3D, void, 24, GLenum target, GLint level, GLint x, GLint y, GLint z, GLsizei w, GLsizei h, GLsizei d, uint64_t format, uint64_t type, const void *pixels) {
-    tex3d_args a = {target, level, x, y, z, w, h, d, (GLenum)format, (GLenum)type, pixels}; ((void (*)(const tex3d_args *))(const void *)tex3d_impl_bs)(&a);
+    tex3d_args a = {target, level, 0, x, y, z, w, h, d, (GLenum)format, (GLenum)type, pixels, 1}; ((void (*)(const tex3d_args *))(const void *)tex3d_impl_bs)(&a);
 }
 GL_SPLIT_STACK(glTexImage3D, void, 16, GLenum target, GLint level, GLint ifmt, GLsizei w, GLsizei h, GLsizei d, GLint border, GLenum format, uint64_t type, const void *pixels) {
-    (void)border;
-    if (level) { RED1("glTexImage3D of level %d not implemented", level); return; }
-    tex_storage(target, 1, (GLenum)ifmt, w, h, d);
-    if (pixels) h_glTexSubImage3D(target, 0, 0, 0, 0, w, h, d, format, type, pixels);
+    if (level < 0 || level >= MAXLV || border || w < 0 || h < 0 || d < 0 ||
+        (uint32_t)w > (16384u >> level) || (uint32_t)h > (16384u >> level) || d > 2048) { gl_error(GL_INVALID_VALUE); return; }
+    tex3d_args a = {target, level, ifmt, 0, 0, 0, w, h, d, format, (GLenum)type, pixels, 0}; ((void (*)(const tex3d_args *))(const void *)tex3d_impl_bs)(&a);
 }
 // glCompressedTexImage3D / glCompressedTexSubImage3D into 2D arrays, and glCompressedTexSubImage2D into a 2D texture or a cube face (its image calls go through teximg_impl):
 // each layer has its own rounded block rows, even when a mip is smaller than one block. Their last argument(s) are on the stack (64-bit here, as glTexSubImage3D's), so they pack
@@ -3360,29 +3776,44 @@ GL_SPLIT_STACK(glCompressedTextureSubImage2D, void, 8, GLuint name, GLint level,
     compressed_call((compressed_args){.format = format, .level = level, .x = x, .y = y, .w = w, .h = h, .d = 1, .size = size, .data = data, .sub = 1, .dims = 2, .dsa = 1, .tex_name = name});
 }
 // Mipmaps from level 0, in command order (after the draws that rendered level 0 this frame): a texture of one level gets its full chain first, level 0 copied over
+static void tex_generate_mipmap(tex_t *t) {
+    if (!t) return;
+    tex_clear_flush(t);
+    if ((!t->made && !tex_make(t, 0)) || !t->tex) return;
+    if (g_fmt[t->fmt].kind != K_COL) { RED1("glGenerateMipmap of a %s texture not implemented", g_fmt[t->fmt].name); return; }
+    if (t->levels == 1 && (t->slevels || umax(umax(t->w, t->h), t->target == GL_TEXTURE_3D ? t->d : 1) <= 1)) return;
+    id<MTLCommandBuffer> cb;
+    if (t->use >= g_serial) { pass_end(); cb = cb_get(); } else { cb = [g_q commandBuffer]; cb.label = @"gl mipmaps"; }
+    id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+    if (t->levels == 1) {
+        // slevels asks tex_make for every level; clear it again so the texture stays mutable (glTexStorage textures returned above)
+        id<MTLTexture> old = t->tex; t->made = 0; t->tex = nil; t->defined = 0; t->slevels = MAXLV;
+        tex_make(t, old.storageMode == MTLStorageModePrivate);
+        t->slevels = 0;
+        if (!t->tex) { [b endEncoding]; return; }
+        t->defined = (1 << t->levels) - 1;
+        [b copyFromTexture:old sourceSlice:0 sourceLevel:0 toTexture:t->tex destinationSlice:0 destinationLevel:0
+                sliceCount:t->target == GL_TEXTURE_2D_ARRAY ? t->d : (uint32_t)tex_faces(t) levelCount:1];
+        t->gen++;
+    }
+    if (t->levels > 1) [b generateMipmapsForTexture:t->tex];
+    [b endEncoding]; g_n_blit++; t->use = g_serial;
+    if (cb != g_cb) { dm_gfx_enter(); cb_commit_one(cb); dm_gfx_leave(); }
+}
 static void mip_impl(GLenum target) __attribute__((used));
 BIGSTUB(mip_impl);
-static void mip_impl(GLenum target) {
+static void mip_impl(GLenum target) { @autoreleasepool { tex_generate_mipmap(bound_tex(target)); } }
+static void mip_dsa_impl(GLuint name) __attribute__((used));
+BIGSTUB(mip_dsa_impl);
+static void mip_dsa_impl(GLuint name) {
     @autoreleasepool {
-        tex_t *t = bound_tex(target);
-        if (!t || (!t->made && !tex_make(t, 0)) || !t->tex) return;
-        if (g_fmt[t->fmt].kind != K_COL) { RED1("glGenerateMipmap of a %s texture not implemented", g_fmt[t->fmt].name); return; }
-        id<MTLCommandBuffer> cb;
-        if (t->use >= g_serial) { pass_end(); cb = cb_get(); } else { cb = [g_q commandBuffer]; cb.label = @"gl mipmaps"; }
-        id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
-        if (t->levels == 1 && umax(t->w, t->h) > 1) {
-            id<MTLTexture> old = t->tex; t->made = 0; t->tex = nil; t->defined = 0; t->slevels = MAXLV;
-            tex_make(t, old.storageMode == MTLStorageModePrivate);
-            if (!t->tex) { [b endEncoding]; return; }
-            for (int f = 0; f < tex_faces(t); f++) [b copyFromTexture:old sourceSlice:f sourceLevel:0 toTexture:t->tex destinationSlice:f destinationLevel:0 sliceCount:1 levelCount:1];
-            t->gen++;
-        }
-        if (t->levels > 1) [b generateMipmapsForTexture:t->tex];
-        [b endEncoding]; g_n_blit++; t->use = g_serial;
-        if (cb != g_cb) { dm_gfx_enter(); cb_commit_one(cb); dm_gfx_leave(); }
+        tex_t *t = tex_of(name);
+        if (!t || !t->target || t->target == GL_TEXTURE_BUFFER) { gl_error(GL_INVALID_OPERATION); return; }
+        tex_generate_mipmap(t);
     }
 }
 GL(glGenerateMipmap, void, GLenum target) { ((void (*)(GLenum))(const void *)mip_impl_bs)(target); }
+GL(glGenerateTextureMipmap, void, GLuint name) { ((void (*)(GLuint))(const void *)mip_dsa_impl_bs)(name); }
 
 // ---------- Framebuffers and renderbuffers ----------
 static void fb_init(GLuint name) { fb_t *f = fb_of(name); f->draw[0] = f->read = 1; }
@@ -3536,11 +3967,12 @@ GLB(glDrawBuffers, void, GLsizei n, const GLenum *b) {
         draw[i] = (uint8_t)index; used |= 1u << index;
     }
     fb_t *f = fb_of(S.fb);
-    if (f ? !memcmp(f->draw, draw, sizeof draw) : S.default_draw == draw[0]) return;
+    GLenum window_draw = n ? b[0] : 0;
+    if (f ? !memcmp(f->draw, draw, sizeof draw) : S.default_draw == window_draw) return;
     if (g_pend_clear.fb == S.fb) clears_flush();
     if (P.open && P.fb == S.fb) pass_end();
     if (f) { memcpy(f->draw, draw, sizeof draw); f->gen++; }
-    else S.default_draw = draw[0];
+    else S.default_draw = window_draw;
 }
 GLB(glDrawBuffer, void, GLenum b) { h_glDrawBuffers(1, &b); }
 GL(glReadBuffer, void, GLenum b) {
@@ -3551,15 +3983,20 @@ GL(glReadBuffer, void, GLenum b) {
     else S.default_read = (uint8_t)index;
 }
 GL(glInvalidateFramebuffer, void, GLenum target, GLsizei n, const GLenum *att) { (void)target; (void)n; (void)att; }   // the contents are kept (a store action)
+GL(glInvalidateSubFramebuffer, void, GLenum target, GLsizei n, const GLenum *att, GLint x, GLint y, GLsizei w, GLsizei h) { (void)target; (void)n; (void)att; (void)x; (void)y; (void)w; (void)h; }
+GL(glInvalidateTexImage, void, GLuint texture, GLint level) { (void)texture; (void)level; }
+GL_SPLIT_STACK(glInvalidateTexSubImage, void, 8, GLuint texture, GLint level, GLint x, GLint y, GLint z, GLsizei w, GLsizei h, GLsizei d) { (void)texture; (void)level; (void)x; (void)y; (void)z; (void)w; (void)h; (void)d; }
+GL(glInvalidateBufferData, void, GLuint buffer) { (void)buffer; }
+GL(glInvalidateBufferSubData, void, GLuint buffer, GLintptr off, GLsizeiptr len) { (void)buffer; (void)off; (void)len; }
 GL(glDiscardFramebufferEXT, void, GLenum target, GLsizei n, const GLenum *att) { (void)target; (void)n; (void)att; }
 GL(glGenRenderbuffers, void, GLsizei n, GLuint *out) { for (GLsizei i = 0; i < n; i++) out[i] = rb_new(); }
 GLB(glDeleteRenderbuffers, void, GLsizei n, const GLuint *r) {
     // OpenGL §5.1.2–3 / §9.2.3–4: unbind from GL_RENDERBUFFER and detach from currently bound draw/read FBOs;
-    // unbound FBOs (and other contexts' FBOs) retain the renderbuffer until replaced or destroyed.
+    // other shared contexts and unbound FBOs retain the renderbuffer until replaced or destroyed.
     for (GLsizei i = 0; i < n; i++) {
         rb_t *x = rb_of(r[i]); if (!x) continue;
         g_rbs[r[i]] = NULL;
-        if (S.rb == r[i]) S.rb = 0;
+        if (S.rb.obj == x) rb_bind_set(&S.rb, 0, NULL);
         if (S.fb) fb_detach_obj(S.fb, 2, x);
         if (S.read_fb && S.read_fb != S.fb) fb_detach_obj(S.read_fb, 2, x);
         rb_release(x);
@@ -3567,16 +4004,19 @@ GLB(glDeleteRenderbuffers, void, GLsizei n, const GLuint *r) {
 }
 GL(glBindRenderbuffer, void, GLenum target, GLuint r) {   // a name glGenRenderbuffers never gave is made at its first bind, as glBindFramebuffer's
     (void)target;
-    if (r && !rb_of(r)) { if (r > 1u << 20) { RED1("glBindRenderbuffer of name %u", r); return; } rb_at(r); }
-    S.rb = r;
+    rb_t *x = rb_of(r);
+    if (r && !x) { if (r > 1u << 20) { RED1("glBindRenderbuffer of name %u", r); return; } x = rb_at(r); }
+    if (x) x->bound = 1;
+    rb_bind_set(&S.rb, r, x);
 }
+GL(glIsRenderbuffer, uint32_t, GLuint r) { rb_t *rb = rb_of(r); return rb && rb->bound; }
 static void h_glRenderbufferStorage(GLenum target, GLenum ifmt, GLsizei w, GLsizei h);
 GLB(glRenderbufferStorageMultisample, void, GLenum target, GLsizei samples, GLenum ifmt, GLsizei w, GLsizei h) {
     if (samples > 1) RED1("multisampled renderbuffer (%d samples): made with one sample", samples);
     h_glRenderbufferStorage(target, ifmt, w, h);
 }
 GL(glGetRenderbufferParameteriv, void, GLenum target, GLenum p, GLint *v) {
-    (void)target; rb_t *r = rb_of(S.rb);
+    (void)target; rb_t *r = S.rb.obj;
     switch (p) {
         case GL_RENDERBUFFER_SAMPLES: *v = 0; return;
         case GL_RENDERBUFFER_WIDTH: *v = r ? (GLint)r->w : 0; return;
@@ -3588,7 +4028,7 @@ GL(glGetRenderbufferParameteriv, void, GLenum target, GLenum p, GLint *v) {
     RED1("glGetRenderbufferParameteriv(%#x) not implemented", p); *v = 0;
 }
 GLB(glRenderbufferStorage, void, GLenum target, GLenum ifmt, GLsizei w, GLsizei h) {
-    (void)target; rb_t *r = rb_of(S.rb);
+    (void)target; rb_t *r = S.rb.obj;
     int cv, f = fmt_pick((GLint)ifmt, GL_RGBA, GL_UNSIGNED_BYTE, &cv);
     if (!r || f < 0 || w <= 0 || h <= 0) { RED1("glRenderbufferStorage(%#x, %dx%d) not implemented", ifmt, w, h); return; }
     @autoreleasepool {
@@ -3596,7 +4036,7 @@ GLB(glRenderbufferStorage, void, GLenum target, GLenum ifmt, GLsizei w, GLsizei 
         td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead; td.storageMode = MTLStorageModePrivate;
         r->linear_rt = nil; r->tex = [g_dev newTextureWithDescriptor:td]; r->fmt = f; r->ifmt = (GLint)ifmt; r->w = w; r->h = h; r->gen++;
     }
-    OLOG("renderbuffer %u: %dx%d %s", S.rb, w, h, g_fmt[f].name);
+    OLOG("renderbuffer %u: %dx%d %s", S.rb.name, w, h, g_fmt[f].name);
 }
 static int att_same(att_t a, att_t b) { return a.kind == b.kind && a.name == b.name && a.level == b.level && a.face == b.face && a.tex == b.tex && a.rb == b.rb; }
 static void fb_attach_obj(GLuint fb, GLenum attachment, int kind, GLuint name, int level, int face, int dsa) {
@@ -3626,14 +4066,22 @@ static void fb_attach_obj(GLuint fb, GLenum attachment, int kind, GLuint name, i
         a = (att_t){kind, name, level, face, t, r};
     }
     if (att_same(*slot, a) && (!both || att_same(f->stencil, a))) return;
-    // A pending clear addresses the images that were attached at glClear, even when the framebuffer name stays bound.
+    // A pending clear and the open pass address the images attached until now, even when the framebuffer name stays bound. The pass ends here because pass_ensure can miss the change:
+    // fb_gen is a sum, and an image that leaves takes its own count out of it.
     if (g_pend_clear.bits && g_pend_clear.fb == fb) clears_flush();
+    if (P.open && P.fb == fb) pass_end();
     att_set(slot, a);
     if (both) att_set(&f->stencil, a);
     f->gen++;
 }
 static void fb_attach(GLenum target, GLenum attachment, int kind, GLuint name, int level, int face) {
     fb_attach_obj(target == GL_READ_FRAMEBUFFER ? S.read_fb : S.fb, attachment, kind, name, level, face, 0);
+}
+GLB(glFramebufferTexture1D, void, GLenum target, GLenum att, GLenum textarget, GLuint t, GLint level) {
+    (void)textarget;
+    if (!t) { fb_attach(target, att, 1, 0, 0, 0); return; }
+    RED1("glFramebufferTexture1D(%#x, %#x, %u, %d) not implemented", target, att, t, level);
+    gl_error(GL_INVALID_OPERATION);
 }
 GLB(glFramebufferTexture2D, void, GLenum target, GLenum att, GLenum textarget, GLuint t, GLint level) {
     int face = textarget >= GL_TEXTURE_CUBE_MAP_POSITIVE_X && textarget <= GL_TEXTURE_CUBE_MAP_NEGATIVE_Z ? (int)(textarget - GL_TEXTURE_CUBE_MAP_POSITIVE_X) : 0;
@@ -3891,7 +4339,9 @@ static void readpix_impl(const readpix_args *a) __attribute__((used));
 BIGSTUB(readpix_impl);
 static void readpix_impl(const readpix_args *a) {
     @autoreleasepool {
-        if (!a->data || (!a->target && (a->w <= 0 || a->h <= 0))) return;
+        buf_t *pb = S.pack_buf.obj;
+        const char *fn = a->target ? "glGetTexImage" : "glReadPixels";
+        if ((!pb && !a->data) || (!a->target && (a->w <= 0 || a->h <= 0))) return;
         int lv, sl;
         id<MTLTexture> src;
         readpix_args tex = *a;
@@ -3904,7 +4354,7 @@ static void readpix_impl(const readpix_args *a) {
             if (!t || (!t->made && !tex_make(t, 0))) return;
             lv = a->level; sl = cube ? (int)(a->target - GL_TEXTURE_CUBE_MAP_POSITIVE_X) : 0;
             if (lv < 0 || lv >= t->levels) { gl_error(GL_INVALID_VALUE); return; }
-            src = t->tex;
+            src = t->tex; t->use = g_serial;   // a copy into a pixel buffer runs with the frame: an upload after it goes behind it
             tex.w = (GLsizei)umax(1, t->w >> lv); tex.h = (GLsizei)umax(1, t->h >> lv);
             a = &tex;
         }
@@ -3914,6 +4364,8 @@ static void readpix_impl(const readpix_args *a) {
             (pf == MTLPixelFormatBC1_RGBA || pf == MTLPixelFormatBC2_RGBA || pf == MTLPixelFormatBC3_RGBA || pf == MTLPixelFormatBC4_RUnorm);
         decompress &= a->format == GL_RGBA && a->type == GL_UNSIGNED_BYTE;
         if (a->format == GL_RGBA && a->type == GL_UNSIGNED_BYTE && (pf == MTLPixelFormatRGBA8Unorm || pf == MTLPixelFormatRGBA8Unorm_sRGB || bgra)) bytes = 4;
+        if (a->format == GL_RGBA && a->type == GL_HALF_FLOAT && pf == MTLPixelFormatRGBA16Float) bytes = 8;
+        if (a->format == GL_RGBA && a->type == GL_FLOAT && pf == MTLPixelFormatRGBA32Float) bytes = 16;
         if (decompress) bytes = 4;
         if (a->format == GL_RED_INTEGER && a->type == GL_UNSIGNED_SHORT && pf == MTLPixelFormatR16Uint) bytes = 2;
         if (a->type == GL_UNSIGNED_INT) {
@@ -3921,18 +4373,39 @@ static void readpix_impl(const readpix_args *a) {
             if (a->format == GL_RGBA_INTEGER && pf == MTLPixelFormatRGBA32Uint) bytes = 16;
         }
         if (!bytes) {
-            RED1("%s(%#x, %#x) of a %lu image not implemented", a->target ? "glGetTexImage" : "glReadPixels",
+            RED1("%s(%#x, %#x) of a %lu image not implemented", fn,
                  a->format, a->type, src ? (unsigned long)src.pixelFormat : 0ul); return;
         }
+        size_t pitch = (size_t)a->w * bytes;
+        size_t dp = (pitch + S.pack_align - 1) / S.pack_align * S.pack_align;
+        size_t pbo_off = pb ? (size_t)(uintptr_t)a->data : 0;
+        if (pb) {
+            size_t need = (size_t)(a->h - 1) * dp + pitch;
+            if (!pb->mb || pbo_off > pb->size || need > pb->size - pbo_off) { gl_error_at(GL_INVALID_OPERATION, fn); return; }
+        }
         if (g_pend_clear.bits) clears_flush();
-        size_t pitch = (size_t)a->w * bytes; id<MTLBuffer> out = [g_dev newBufferWithLength:pitch * a->h options:MTLResourceStorageModeShared];
-        if (!out) { gl_error_at(GL_OUT_OF_MEMORY, a->target ? "glGetTexImage" : "glReadPixels"); return; }
+        // Direct GPU blit into GL_PIXEL_PACK_BUFFER avoids stalling the frame on double-buffered async readbacks (Barony's HDR exposure PBOs);
+        // glMapBuffer / glMapBufferRange / glGetBufferSubData synchronize on pb->write_use when the CPU reads the buffer.
+        if (pb && !bgra && !decompress && dp == pitch) {
+            dm_gfx_enter();
+            pass_end();
+            id<MTLCommandBuffer> cb = cb_get();
+            id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+            [b copyFromTexture:src sourceSlice:sl sourceLevel:lv sourceOrigin:MTLOriginMake(a->x, a->y, 0) sourceSize:MTLSizeMake(a->w, a->h, 1) toBuffer:pb->mb destinationOffset:pbo_off
+                destinationBytesPerRow:pitch destinationBytesPerImage:pitch * a->h];
+            [b endEncoding];
+            pb->use = pb->write_use = g_serial;
+            dm_gfx_leave();
+            return;
+        }
+        id<MTLBuffer> out = [g_dev newBufferWithLength:pitch * a->h options:MTLResourceStorageModeShared];
+        if (!out) { gl_error_at(GL_OUT_OF_MEMORY, fn); return; }
         static id<MTLComputePipelineState> decode;
         if (decompress && !decode) {
-            id<MTLFunction> fn = [g_util newFunctionWithName:@"read_bc_rgba8"];
-            if (!fn) { RED1("compressed texture readback kernel is missing"); return; }
+            id<MTLFunction> fn_dec = [g_util newFunctionWithName:@"read_bc_rgba8"];
+            if (!fn_dec) { RED1("compressed texture readback kernel is missing"); return; }
             NSError *error = nil;
-            decode = [g_dev newComputePipelineStateWithFunction:fn error:&error];
+            decode = [g_dev newComputePipelineStateWithFunction:fn_dec error:&error];
             if (!decode) { RED1("compressed texture readback: %s", error.localizedDescription.UTF8String); return; }
         }
         dm_gfx_enter();
@@ -3954,9 +4427,10 @@ static void readpix_impl(const readpix_args *a) {
         cb_commit(); [cb waitUntilCompleted];
         dm_gfx_leave();
         if (cb.status != MTLCommandBufferStatusCompleted) return;
-        size_t dp = (pitch + S.pack_align - 1) / S.pack_align * S.pack_align;
+        uint8_t *dst = pb ? (uint8_t *)pb->mb.contents + pbo_off : (uint8_t *)a->data;
+        if (pb) pb->write_use = 0;
         for (GLsizei r = 0; r < a->h; r++) {
-            uint8_t *d = (uint8_t *)a->data + r * dp; const uint8_t *s = (const uint8_t *)out.contents + r * pitch;
+            uint8_t *d = dst + r * dp; const uint8_t *s = (const uint8_t *)out.contents + r * pitch;
             if (!bgra) memcpy(d, s, pitch);
             else for (GLsizei x = 0; x < a->w; x++) { d[4 * x] = s[4 * x + 2]; d[4 * x + 1] = s[4 * x + 1]; d[4 * x + 2] = s[4 * x]; d[4 * x + 3] = s[4 * x + 3]; }
         }
@@ -4090,6 +4564,7 @@ static void sh_compile_capture(shader_t *s, const char *stage, const char *sourc
 #endif
 
 static void sh_capture(shader_t *s) {
+    if (!s->len) return;   // 0 bytes of GLSL cannot translate (gl_shaders.py)
     const char *stage = s->type == GL_VERTEX_SHADER ? "vert" : "frag";
     char path[PATH_MAX], temp[sizeof path + 32];
     if (snprintf(path, sizeof path, "%s/%s.%s", g_capture_dir, s->key, stage) >= (int)sizeof path) {
@@ -4141,6 +4616,11 @@ GLB(glCompileShader, void, GLuint sh) {
     g_compiles++;
     uint8_t h[CC_SHA256_DIGEST_LENGTH]; CC_SHA256(s->src, (CC_LONG)s->len, h);
     for (int i = 0; i < 8; i++) snprintf(s->key + 2 * i, 3, "%02x", h[i]);
+    if (s->type != GL_VERTEX_SHADER && s->type != GL_FRAGMENT_SHADER) {
+        s->si = NULL; s->fn = nil; s->no_depth = nil; s->compiled = 0;
+        RED1("shader stage %#x (%s) is not implemented", s->type, s->key);
+        return;
+    }
     int frag = s->type == GL_FRAGMENT_SHADER;
     s->si = sh_find(s->key, frag);
     @autoreleasepool {
@@ -4192,16 +4672,16 @@ GL(glDeleteShader, void, GLuint sh) {
 GL(glAttachShader, void, GLuint pr, GLuint sh) {
     if (!SP_CHECK(pr, 1) || !SP_CHECK(sh, 0)) return;
     prog_t *p = prog_of(pr); shader_t *s = shader_of(sh);
-    GLuint *slot = s->type == GL_VERTEX_SHADER ? &p->vs : &p->fs;
+    GLuint *slot = s->type == GL_VERTEX_SHADER ? &p->vs : s->type == GL_FRAGMENT_SHADER ? &p->fs : &p->other;
     if (*slot == sh) { gl_error(GL_INVALID_OPERATION); return; }
-    if (*slot) RED1("program %u: a second %s shader (%u) replaces the first (%u): desktop GL links both, the shader tables have one per stage", pr, s->type == GL_VERTEX_SHADER ? "vertex" : "fragment", sh, *slot);
+    if (*slot && (slot == &p->vs || slot == &p->fs)) RED1("program %u: a second %s shader (%u) replaces the first (%u): desktop GL links both, the shader tables have one per stage", pr, s->type == GL_VERTEX_SHADER ? "vertex" : "fragment", sh, *slot);
     shader_release(slot); *slot = sh; s->refs++;
 }
 GL(glDetachShader, void, GLuint pr, GLuint sh) {
     if (!SP_CHECK(pr, 1) || !SP_CHECK(sh, 0)) return;
     prog_t *p = prog_of(pr);
     OLOG("DetachShader %u from %u", sh, pr);
-    if (p->vs == sh) shader_release(&p->vs); else if (p->fs == sh) shader_release(&p->fs); else gl_error(GL_INVALID_OPERATION);   // not attached to it
+    if (p->vs == sh) shader_release(&p->vs); else if (p->fs == sh) shader_release(&p->fs); else if (p->other == sh) shader_release(&p->other); else gl_error(GL_INVALID_OPERATION);   // not attached to it
 }
 static void prog_clear(prog_t *p) {
     for (int i = 0; i < p->nu; i++) free(p->u[i].array_units);
@@ -4212,12 +4692,38 @@ static void prog_clear(prog_t *p) {
     free(p->ub[0]); free(p->ub[1]); p->ub[0] = p->ub[1] = NULL; p->fn[0] = p->fn[1] = p->no_depth = nil; p->linked = 0;
     for (int st = 0; st < 2; st++) { p->ae[st] = nil; p->ub_buf[st] = nil; p->ub_serial[st] = p->ub_written_gen[st] = 0; }
 }
-// Uniforms are merged by name over both stages, as GL links them; a location is (uniform index + 1) × 4096 + array element (uni_loc, uni_of)
+// OpenGL 4.1 / ES 3.0 program binary entry points exist even when GL_NUM_PROGRAM_BINARY_FORMATS is 0 so callers fall back to GLSL source.
+GL(glGetProgramBinary, void, GLuint pr, GLsizei cap, GLsizei *len, GLenum *fmt, void *bin) {
+    (void)len; (void)fmt; (void)bin;
+    if (!SP_CHECK(pr, 1)) return;
+    gl_error(cap < 0 ? GL_INVALID_VALUE : GL_INVALID_OPERATION);
+}
+GL(glProgramBinary, void, GLuint pr, GLenum fmt, const void *bin, GLsizei len) {
+    (void)fmt; (void)bin;
+    if (!SP_CHECK(pr, 1)) return;
+    gl_error(len < 0 ? GL_INVALID_VALUE : GL_INVALID_ENUM);
+}
+GL(glProgramParameteri, void, GLuint pr, GLenum pname, GLint val) {
+    if (!SP_CHECK(pr, 1)) return;
+    if (pname == GL_PROGRAM_BINARY_RETRIEVABLE_HINT) { if (val != 0 && val != 1) gl_error(GL_INVALID_VALUE); return; }
+    if (pname == GL_PROGRAM_SEPARABLE) {
+        if (val != 0 && val != 1) { gl_error(GL_INVALID_VALUE); return; }
+        if (val) RED1("glProgramParameteri(GL_PROGRAM_SEPARABLE, 1) not implemented");
+        return;
+    }
+    gl_error(GL_INVALID_ENUM);
+}
+// Uniforms are merged by name over both stages, as GL links them; locations are consecutive integers starting at 1 (uni_loc, uni_of)
 GLB(glLinkProgram, void, GLuint pr) {
     static uint32_t serials;
     if (!SP_CHECK(pr, 1)) return;
     prog_t *p = prog_of(pr);
     prog_clear(p);
+    if (p->other) {
+        shader_t *os = shader_of(p->other);
+        RED1("program %u: unsupported shader stage %#x attached, its draws are skipped", pr, os ? os->type : 0u);
+        return;
+    }
     shader_t *vs = shader_of(p->vs), *fs = shader_of(p->fs);
     // A program with a vertex shader alone links in desktop GL: its draws rasterize and write depth and stencil, their colour is undefined (DOOM 3's shadow volumes,
     // drawn with colour writes off). Its fragment stage is the empty one here, and its pipelines have no fragment function and write no colour (pso_get)
@@ -4251,8 +4757,11 @@ GLB(glLinkProgram, void, GLuint pr) {
             }
         }
     }
+    GLint next_loc = 1;
     for (int i = 0; i < p->nu; i++) {
         puni_t *u = &p->u[i];
+        u->loc = next_loc;
+        next_loc += u->count ? u->count : 1;
         if (!is_samp(u->type)) continue;
         if (u->count) {
             u->array_units = zalloc(u->count * sizeof *u->array_units);
@@ -4303,8 +4812,18 @@ GL(glBindAttribLocation, void, GLuint pr, GLuint index, const GLchar *name) {   
     if (index >= 16) { gl_error(GL_INVALID_VALUE); return; }   // GL_MAX_VERTEX_ATTRIBS
     prog_t *p = prog_of(pr); if (!name) return;
     int j = 0; while (j < p->nbind && strcmp(p->bind[j].name, name)) j++;
-    if (j == 16) { RED1("more than 16 attribute bindings in a program"); return; }
-    if (j == p->nbind) { strlcpy(p->bind[j].name, name, sizeof p->bind[j].name); p->nbind++; }
+    // GL_MAX_VERTEX_ATTRIBS limits locations. Any number of names can share them before link selects the active inputs.
+    if (j == p->nbind) {
+        if (j == p->capbind) {
+            int cap = j ? 2 * j : 8;
+            abind_t *bindings = realloc(p->bind, cap * sizeof *bindings);
+            if (!bindings) { gl_error(GL_OUT_OF_MEMORY); return; }
+            p->bind = bindings; p->capbind = cap;
+        }
+        p->bind[j].name = strdup(name);
+        if (!p->bind[j].name) { gl_error(GL_OUT_OF_MEMORY); return; }
+        p->nbind++;
+    }
     p->bind[j].index = (int)index;
 }
 // Validation is a snapshot of the linked executable and its active samplers' current units. Different sampler types cannot share a unit, and each stage must fit its limits.
@@ -4342,7 +4861,7 @@ GL(glGetProgramiv, void, GLuint pr, GLenum p, GLint *v) {
         }
         case 0x8a35: { int m = 0; for (int i = 0; i < x->nblk; i++) m = (int)umax(m, (uint32_t)strlen(x->blk[i].name) + 1); *v = m; return; }   // ACTIVE_UNIFORM_BLOCK_MAX_NAME_LENGTH
         case 0x8a36: *v = x->nblk; return;   // ACTIVE_UNIFORM_BLOCKS
-        case GL_ATTACHED_SHADERS: *v = (x->vs != 0) + (x->fs != 0); return;
+        case GL_ATTACHED_SHADERS: *v = (x->vs != 0) + (x->fs != 0) + (x->other != 0); return;
         case GL_ACTIVE_ATTRIBUTES:
         case GL_ACTIVE_ATTRIBUTE_MAX_LENGTH: {
             const shinfo *vs = x->linked ? x->si[0] : NULL;
@@ -4353,11 +4872,15 @@ GL(glGetProgramiv, void, GLuint pr, GLenum p, GLint *v) {
             return;
         }
         case GL_DELETE_STATUS: *v = x->deleted; return;
+        case GL_PROGRAM_BINARY_LENGTH: *v = 0; return;
     }
     RED1("glGetProgramiv(%#x) not implemented", p); *v = 0;
 }
 static void prog_free(GLuint pr) {   // the program goes, and its attachments with it
-    prog_t *p = &g_sps[pr]->p; prog_clear(p); shader_release(&p->vs); shader_release(&p->fs); free(g_sps[pr]); g_sps[pr] = NULL;
+    prog_t *p = &g_sps[pr]->p;
+    for (int i = 0; i < p->nbind; i++) free(p->bind[i].name);
+    free(p->bind);
+    prog_clear(p); shader_release(&p->vs); shader_release(&p->fs); shader_release(&p->other); free(g_sps[pr]); g_sps[pr] = NULL;
 }
 static int program_current(GLuint name);
 // As in GL, the current program deleted stays in use, its draws going on, until another is made current
@@ -4416,6 +4939,34 @@ GL(glGetActiveUniform, void, GLuint pr, GLuint index, GLsizei size, GLsizei *len
     if (count) *count = ucount ? ucount : 1;
     if (type) *type = g_tenums[utype];
 }
+GL(glGetActiveUniformName, void, GLuint pr, GLuint index, GLsizei size, GLsizei *len, GLchar *name) {
+    if (!SP_CHECK(pr, 1)) return;
+    if (size < 0) { gl_error(GL_INVALID_VALUE); return; }
+    const char *un; int ucount, utype;
+    if (!active_uniform(prog_of(pr), index, &un, &ucount, &utype)) { gl_error(GL_INVALID_VALUE); return; }
+    char nm[128];
+    snprintf(nm, sizeof nm, "%s%s", un, ucount ? "[0]" : "");
+    if (name && size > 0) strlcpy(name, nm, (size_t)size);
+    if (len) *len = name && size > 0 ? (GLsizei)umin((uint32_t)strlen(nm), (uint32_t)size - 1) : 0;
+}
+GL(glGetUniformIndices, void, GLuint pr, GLsizei count, const GLchar *const *names, GLuint *indices) {
+    if (!SP_CHECK(pr, 1)) return;
+    if (count < 0) { gl_error(GL_INVALID_VALUE); return; }
+    prog_t *p = prog_of(pr);
+    for (GLsizei k = 0; k < count; k++) {
+        indices[k] = 0xffffffffu;
+        if (!p->linked || !names || !names[k]) continue;
+        char want[128]; strlcpy(want, names[k], sizeof want);
+        size_t wl = strlen(want);
+        int want_arr = wl >= 3 && !strcmp(want + wl - 3, "[0]");
+        if (want_arr) want[wl - 3] = 0;
+        for (GLuint i = 0; i < (GLuint)(p->nu + p->nbm); i++) {
+            const char *un; int ucount, utype;
+            if (!active_uniform(p, i, &un, &ucount, &utype)) continue;
+            if (!strcmp(un, want) && (!want_arr || ucount)) { indices[k] = i; break; }
+        }
+    }
+}
 // A property of each of n active uniforms: a default uniform has no block (index, offset and strides -1); a block member has its block index and reflected layout
 GL(glGetActiveUniformsiv, void, GLuint pr, GLsizei n, const GLuint *idx, GLenum pname, GLint *v) {
     if (!SP_CHECK(pr, 1)) return;
@@ -4450,20 +5001,27 @@ GL(glGetShaderPrecisionFormat, void, GLenum stage, GLenum prec, GLint *range, GL
     if (range) { range[0] = fl ? 127 : 31; range[1] = fl ? 127 : 30; }
     if (precision) *precision = fl ? 23 : 0;
 }
-// No uniform has location 0, though GL allows it: a game may take 0 for "not found" (Mega Man Legacy Collection loads u_flip's location and skips its glUniform1f when it is 0,
-// main+0x77b28, so its pictures stayed upside down while u_flip was a program's first uniform)
-static GLint uni_loc(int i, int el) { return (i + 1) * 4096 + el; }
+// Consecutive 1-based locations (OpenGL §7.6: array elements take consecutive locations, and skipping 0 avoids games like Mega Man Legacy Collection that treat 0 as
+// "not found", while keeping locations small enough for engines like Eigengrau's Core Engine that store locations in int8_t).
+static GLint uni_loc(const prog_t *p, int i, int el) { return p->u[i].loc + el; }
 static int uni_of(const prog_t *p, GLint loc, int *el) {   // the uniform index of loc in p, or -1; el: its array element
-    if (!p || !p->linked || loc < 4096 || loc / 4096 - 1 >= p->nu) return -1;
-    if (el) *el = loc % 4096;
-    return loc / 4096 - 1;
+    if (!p || !p->linked || loc < 1) return -1;
+    for (int i = 0; i < p->nu; i++) {
+        int n = p->u[i].count ? p->u[i].count : 1;
+        if (loc >= p->u[i].loc && loc < p->u[i].loc + n) {
+            if (el) *el = loc - p->u[i].loc;
+            return i;
+        }
+    }
+    return -1;
 }
 GL(glGetUniformLocation, GLint, GLuint pr, const GLchar *name) {
     prog_t *p = prog_of(pr); if (!p || !p->linked) return -1;
     char nm[64]; strlcpy(nm, name, sizeof nm); int elem = 0;
-    char *br = strchr(nm, '[');
-    if (br) { elem = atoi(br + 1); *br = 0; }
-    for (int i = 0; i < p->nu; i++) if (!strcmp(p->u[i].name, nm)) return (elem < 0 || elem >= (p->u[i].count ? p->u[i].count : 1)) ? -1 : uni_loc(i, elem);
+    // Only a trailing index selects a leaf array element. Keep lights[1].color intact.
+    char *br = strrchr(nm, '[');
+    if (br && nm[strlen(nm) - 1] == ']') { elem = atoi(br + 1); *br = 0; }
+    for (int i = 0; i < p->nu; i++) if (!strcmp(p->u[i].name, nm)) return (elem < 0 || elem >= (p->u[i].count ? p->u[i].count : 1)) ? -1 : uni_loc(p, i, elem);
     return -1;
 }
 // Named uniform blocks: an index is the block's place in the program's list (prog_t.blk), GL_INVALID_INDEX for a name it has not
@@ -4478,6 +5036,14 @@ GL(glUniformBlockBinding, void, GLuint pr, GLuint index, GLuint binding) {
     prog_t *p = prog_of(pr);
     if (index >= (GLuint)p->nblk || binding >= NUBO) { gl_error(GL_INVALID_VALUE); return; }
     p->blk[index].binding = binding;
+}
+GL(glGetActiveUniformBlockName, void, GLuint pr, GLuint index, GLsizei size, GLsizei *len, GLchar *name) {
+    if (!SP_CHECK(pr, 1)) return;
+    prog_t *p = prog_of(pr);
+    if (size < 0 || index >= (GLuint)p->nblk) { gl_error(GL_INVALID_VALUE); return; }
+    const char *bn = p->blk[index].name;
+    if (name && size > 0) strlcpy(name, bn, (size_t)size);
+    if (len) *len = name && size > 0 ? (GLsizei)umin((uint32_t)strlen(bn), (uint32_t)size - 1) : 0;
 }
 GL(glGetActiveUniformBlockiv, void, GLuint pr, GLuint index, GLenum pname, GLint *v) {
     if (!SP_CHECK(pr, 1)) return;
@@ -4862,7 +5428,7 @@ static void context_free(gl_context *c) {
     gl_context *keep = g_loaded_context == c ? &g_default_context : g_loaded_context;
     context_activate(c);
     h_glUseProgram(0);
-    state_release_buffers(&S);
+    state_release_objects(&S);
     vao_release_buffers(&g_vao0);
     for (uint32_t i = 1; i < g_nfbs; i++) if (g_fbs[i]) { fb_release_attachments(g_fbs[i]); free(g_fbs[i]); }
     for (uint32_t i = 1; i < g_nvaos; i++) if (g_vaos[i]) { vao_release_buffers(g_vaos[i]); free(g_vaos[i]); }
@@ -4878,7 +5444,7 @@ static void context_free(gl_context *c) {
         for (GLuint i = 1; i < g_ntexs; i++) h_glDeleteTextures(1, &i);
         for (GLuint i = 1; i < g_nrbs; i++) h_glDeleteRenderbuffers(1, &i);
         for (GLuint i = 1; i < g_nbufs; i++) h_glDeleteBuffers(1, &i);
-        for (GLuint i = 1; i < g_nsos; i++) free(g_sos[i]);
+        for (GLuint i = 1; i < g_nsos; i++) h_glDeleteSamplers(1, &i);
         free(g_sps); free(g_texs); free(g_rbs); free(g_bufs); free(g_sos);
         if (g_syncs) {
             CFSetApplyFunction(g_syncs, sync_free, NULL);

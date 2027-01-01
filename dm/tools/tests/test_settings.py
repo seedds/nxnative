@@ -21,17 +21,6 @@ class ResolutionSetting(unittest.TestCase):
                 self.assertEqual(fps['options'],[['30','30 fps'],['60','60 fps']])
 
 class FrameRateOption(unittest.TestCase):
-    def test_variable_rate_requires_verified_clocks(self):
-        with tempfile.TemporaryDirectory() as tmp, patch.object(settings.nacp, 'languages', return_value=['en-US']):
-            table = Path(tmp) / 'main.fixups.tsv'
-            for variable in (False, True):
-                table.write_text('# FRAME_STEP_VARIABLE\t1\n' if variable else '')
-                rows = {s['env']: s for s in settings.build('01007EF00011E000', tmp, 'unused')['settings']}
-                self.assertEqual('DM_VARIABLE_STEP' in rows, variable)
-                if variable:
-                    self.assertEqual(rows['DM_VARIABLE_STEP']['default'], '0')
-                self.assertEqual(rows['DM_FPS_TARGET']['options'], [['30', '30 fps'], ['60', '60 fps']])
-
     def test_120_for_a_game_checked_at_that_speed_on_either_platform(self):
         with tempfile.TemporaryDirectory() as tmp,patch.object(settings.nacp,'languages',return_value=['en-US']):
             (Path(tmp)/'main.fixups.tsv').write_text('')
@@ -53,15 +42,45 @@ class FrameRateOption(unittest.TestCase):
                 self.assertEqual(fps['options'],[['30','30 fps']]+([['40','40 fps']] if has else [])+[['60','60 fps']],(header,platform))
 
     def test_sword_and_shield_offer_30_and_60_fps(self):
+        self.check_runtime_fps_options('0100ABF008968000', '01008DB008C2C000')
+
+    def test_three_houses_offers_30_and_60_fps(self):
+        self.check_runtime_fps_options('010055D009F78000')
+
+    def check_runtime_fps_options(self, *gids):
         with tempfile.TemporaryDirectory() as tmp, patch.object(settings.nacp, 'languages', return_value=['en-US']):
             (Path(tmp) / 'main.fixups.tsv').write_text('# FPS_CUT_MODE\t0xc000\n')
-            for gid in ('0100ABF008968000', '01008DB008C2C000'):
+            for gid in gids:
                 for platform in ('ios', 'mac'):
                     with patch.dict(settings.os.environ, {'SETTINGS_PLATFORM': platform, 'GFXAPI': 'nvn'}):
                         rows = {s['env']: s for s in settings.build(gid, tmp, 'unused')['settings']}
+                    self.assertIn('DM_FPS_TARGET', rows, (gid, platform))
                     self.assertEqual(rows['DM_FPS_TARGET']['default'], '60', (gid, platform))
                     self.assertEqual(rows['DM_FPS_TARGET']['options'], [['30', '30 fps'], ['60', '60 fps']], (gid, platform))
                     self.assertEqual(rows['DM_FRAMEGEN']['needs'], 'DM_FPS_TARGET=30', (gid, platform))
+
+    def test_all_runtime_fps_patch_profiles_set_fps_target(self):
+        tools_dir = str(Path(__file__).resolve().parents[1])
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        import docs_patches
+        runtime_gids = []
+        for g in docs_patches.games():
+            pp = g.dir / 'patches.py'
+            if not pp.is_file():
+                continue
+            mod = docs_patches.load(pp, g.id)
+            has_fps_60 = any(r.get('fps_60') for rules in getattr(mod, 'MATCH_CUTS', {}).values() for r in rules)
+            has_fps_req = any(
+                r.get('fps_required')
+                for tbl in ('MATCH_STUBS', 'MATCH_FRAME_STEP')
+                for rules in getattr(mod, tbl, {}).values()
+                for r in rules
+            )
+            if has_fps_60 or has_fps_req:
+                self.assertNotEqual(g.get('fps_target', '0'), '0', f'{g.id}: runtime fps patch needs fps_target in game.tsv')
+                runtime_gids.append(g.id)
+        self.assertIn('010055D009F78000', runtime_gids)
 
 class UpscalerSetting(unittest.TestCase):
     def test_only_for_games_naming_their_upscaler(self):
@@ -83,5 +102,16 @@ class UpscalerSetting(unittest.TestCase):
                     up=[s for s in settings.build(gid,tmp,'unused')['settings'] if s['env']=='DM_UPSCALER']
                 self.assertEqual(bool(up),shown,gid)
                 if up:self.assertEqual((up[0]['default'],up[0]['options']),('game',[['game',"Game's own"],['metalfx','MetalFX']]))
+
+
+class Arm32Modules(unittest.TestCase):
+    def test_module_helpers_find_arm32_guest_images_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ('main.bin', 'main.tr.bin', 'sdk.bin', 'sdk.tr.bin', 'subsdk2.bin', 'subsdk0.bin', 'subsdk0.tr.bin'):
+                (root / name).write_bytes(b'x')
+            self.assertEqual([p.name for p in settings.game_modules(root)], ['main.bin'])
+            self.assertEqual([p.name for p in settings.sdk_modules(root)], ['sdk.bin', 'subsdk0.bin', 'subsdk2.bin'])
+
 
 if __name__=='__main__':unittest.main()

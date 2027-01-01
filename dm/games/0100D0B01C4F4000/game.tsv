@@ -1,0 +1,40 @@
+# MGS4 Master Collection, Unity launcher (program 0).
+
+# ---- Identity ----
+title_id	0100D0B01C4F4000
+program_id	0100D0B01C4F4000
+
+# ---- App ----
+name	METAL GEAR SOLID 4: Guns of the Patriots - Master Collection Version
+ipa	MetalGearSolid4MasterCollectionVersion.ipa
+app_category	public.app-category.games
+
+programs	1=0100D0B01C4F4001 2=0100D0B01C4F4002 3=0100D0B01C4F4003
+
+# ---- Versions ----
+build	v393216	1.4.4	main=b3033a2042d33201ca895c1b08111d29	subsdk0=14765b1d77b12d8654ea87a61c65e2b1	sdk=f118ae1c2e7728471aaf1a0d58484968
+package	v393216
+shader_versions	v393216
+
+# ---- Files ----
+# every module main imports from
+modules	main subsdk0 sdk
+romfs_marker	Data/sharedassets0.assets.resS
+zip_store	.assets:.bundle:.dat:.ress:.metallib
+
+# ---- Memory ----
+# the NPDM declares 16 MB of system resource (virtual address memory) and main never sets a heap: a 5 GB block with a 4.375 GB alias region, where the game maps its memory itself
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# the NPDM declares 16 MB of system resource
+sys_resource	0x1000000
+
+# ---- Graphics ----
+# nvnDeviceSetDepthMode with near = 0: the pipeline bases made before the game runs are made for that mode
+depth_mode	zero
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	METAL GEAR SOLID 4: Guns of the Patriots - Master Collection Version shaders

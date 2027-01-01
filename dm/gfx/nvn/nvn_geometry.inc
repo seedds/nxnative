@@ -96,7 +96,7 @@ static id<MTLRenderPipelineState> geo_capture_pso(NvShader *vs) {
     id<MTLRenderPipelineState> ps = hm_get_id(&g_pso, &k);
     if (ps || hm_get_id(&g_pso_fail, &k)) return ps;
     NSError *e = nil;
-    ps = pso_build_dev(pso_desc(&k, vs, nil, nil, 0), !k.border, &e);   // a vertex shader that samples declares the border corrections' constant: specialized, as every device pipeline's (fn_dev_b)
+    ps = pso_build_dev_sb(pso_desc(&k, vs, nil, nil, 0), pso_off(&k, nil, 0), sb_pair_of(&k, vs, nil), &e);
     if (ps) hm_put_id(&g_pso, &k, ps);
     else { hm_put_id(&g_pso_fail, &k, NSNull.null); MLOG("[RED] geometry vertex capture %s: %s", vs->key, e.localizedDescription.UTF8String); }
     return ps;
@@ -139,12 +139,17 @@ static __attribute__((noinline, cold)) void vertex_dump(__unsafe_unretained NvSh
     memcpy((uint8_t *)output.contents + offset, &gc, sizeof gc);
     p_draw range = {.first = (int32_t)lo, .count = (int32_t)span, .instances = 1, .base_instance = (int32_t)(info[3] & UINT32_MAX)};
     vbuf_prepare(&vs->rf, &range, NULL);   // the vertices the capture reads: streams it reads past get zeros there (vbuf_need)
-    if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
-    MTL4RenderPassDescriptor *rd = [MTL4RenderPassDescriptor new]; rd.renderTargetWidth = rd.renderTargetHeight = rd.defaultRasterSampleCount = 1;
-    id<MTL4RenderCommandEncoder> en = enc_r_begin(rd); enc_r_pso(en, ps);
-    { int bad = bind_vbufs(en, &vs->rf, &range, NULL); if (bad >= 0) { RED_ONCE(158, "vertex stream %d's buffer %#llx is in no memory pool; draw skipped", bad, (unsigned long long)S.vbuf[bad].address); enc_r_end(en); return; } }
-    vconv_bind(en, vs, 1, &range, NULL); args_dirty_all(); encode_args(en, vs, 0, 1); enc_r_vbuf(en, 13, gpu);
-    enc_r_draw_instanced(en, MTLPrimitiveTypePoint, lo, span, 1, (uint32_t)info[3]); enc_r_end(en);
+    ub_padded_prepare_sh(vs, 0, 1);
+    id<MTL4RenderCommandEncoder> en;
+    for (int tries = 0;; tries++) {
+        en = side_render(); enc_r_pso(en, ps);
+        { int bad = bind_vbufs(en, &vs->rf, &range, NULL); if (bad >= 0) { RED_ONCE(158, "vertex stream %d's buffer %#llx is in no memory pool; draw skipped", bad, (unsigned long long)S.vbuf[bad].address); side_end(); return; } }
+        vconv_bind(en, vs, 1, &range, NULL); args_dirty_all(); encode_args(en, vs, 0, 1);
+        if (!side_lost(tries)) break;
+    }
+    if (!g_side_enc) return;
+    enc_r_vbuf(en, 13, gpu);
+    enc_r_draw_instanced(en, MTLPrimitiveTypePoint, lo, span, 1, (uint32_t)info[3]); side_end();
     mdi_wait();
     char filename[1200]; if (all) snprintf(filename,sizeof filename,"%s_%04u_%s.bin",path,number,vs->key); else strlcpy(filename,path,sizeof filename);
     FILE *f = fopen(filename, "wb"); if (f) { uint32_t header[4] = {lo, (uint32_t)span, all ? 4u : 144u, (uint32_t)info[3]}; fwrite(header, sizeof header, 1, f);
@@ -230,8 +235,6 @@ static int geo_split(NvProg *pr, const p_draw *dw, const p_draw_idx *di, int cou
 }
 
 static void geo_draw_(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0, uint32_t primitive_base);
-static int g_geo_split_compute = -1, g_geo_full_colors = -1, g_geo_pack_legacy = -1;
-static int geo_pack_legacy(void) { if (g_geo_pack_legacy < 0) { const char *e = getenv("DM_NVN_GEOMETRY_PACK"); g_geo_pack_legacy = e && !strcmp(e, "legacy"); } return g_geo_pack_legacy; }
 static uint64_t g_geo_pack_small, g_geo_pack_large;
 static uint64_t g_geo_color_omits;
 // Keep CPU primitive maps and unique capture IDs, never vertex results or GPU
@@ -249,9 +252,7 @@ static nvn_hmap g_geo_ix = {.klen = sizeof(geo_ix_key)};
 static geo_ix_ent *g_geo_ix_first, *g_geo_ix_last;
 static size_t g_geo_ix_bytes;
 static uint64_t g_geo_ix_hits, g_geo_ix_misses;
-static int g_geo_ix_on = -1;
 enum { GEO_IX_BYTES = 32 << 20, GEO_IX_ENTRIES = 4096 };
-static int geo_ix_on(void) { if (g_geo_ix_on < 0) { const char *e=getenv("DM_NVN_GEOMETRY_INDEX_CACHE");g_geo_ix_on=!e||strcmp(e,"0"); }return g_geo_ix_on; }
 static void geo_ix_unlink(geo_ix_ent *e) {
     if(e->prev)e->prev->next=e->next;else g_geo_ix_first=e->next;
     if(e->next)e->next->prev=e->prev;else g_geo_ix_last=e->prev;
@@ -261,13 +262,11 @@ static void geo_ix_front(geo_ix_ent *e) {
 }
 static void geo_ix_drop(geo_ix_ent *e) {geo_ix_unlink(e);nvn_hm_del(&g_geo_ix,&e->key);g_geo_ix_bytes-=e->bytes;free(e);}
 static geo_ix_ent *geo_ix_get(const geo_ix_key *key,const void *raw,size_t raw_n) {
-    if(!geo_ix_on())return NULL;
     geo_ix_ent *e=nvn_hm_get(&g_geo_ix,key);
     if(e&&e->raw_n==raw_n&&!memcmp(e->data,raw,raw_n)){geo_ix_unlink(e);geo_ix_front(e);g_geo_ix_hits++;return e;}
     if(e)geo_ix_drop(e);g_geo_ix_misses++;return NULL;
 }
 static void geo_ix_put(const geo_ix_key *key,const void *raw,size_t raw_n,uint32_t lo,uint32_t hi,size_t nu,const void *map,size_t words,const void *unique,size_t n_unique) {
-    if(!geo_ix_on())return;
     size_t bytes=sizeof(geo_ix_ent)+raw_n+(words+n_unique)*4;
     if(bytes>GEO_IX_BYTES)return;
     geo_ix_ent *old=nvn_hm_get(&g_geo_ix,key);if(old)geo_ix_drop(old);
@@ -279,8 +278,7 @@ static void geo_ix_put(const geo_ix_key *key,const void *raw,size_t raw_n,uint32
 }
 static int geo_color_omit_(void);
 static int geo_color_omit(void) {
-    if (g_geo_full_colors < 0) { const char *e = getenv("DM_NVN_GEOMETRY_COLOR"); g_geo_full_colors = e && !strcmp(e, "full"); }
-    if (g_geo_full_colors || !R.has_rt || !R.rt.depth || R.clear_d || R.clear_s) return 0;
+    if (!R.has_rt || !R.rt.depth || R.clear_d || R.clear_s) return 0;
     // The answer of the last call with the same targets (each tex_t with its serial, so another texture at the same address does not match), views, clears and color
     // mask: resolving every attachment's Metal texture a draw was about 15 % of a mesh draw's time in Donkey Kong Bananza
     // A byte key: the target record's bytes as they lie (padding included: unequal padding of an equal record only costs a recompute), then the serials, mask and clears
@@ -375,9 +373,7 @@ static NvShader *geo_lean_pick(NvProg *pr, NvShader *gs, int topology, int insta
     }
     __unsafe_unretained NvShader *lean = base->geo_lean_v[topology];
     if (!lean || !lean->geo_slot || lean->geo_vertices != (uint32_t)nvn_geo_width(topology) || lean->geo_invocations != 1) return NULL;
-    if (!lean->geo_pso && !lean->geo_pso_failed) { NSError *e = nil; lean->geo_pso = dev_cps(fn_dev(lean->fn), &e);
-        if (!lean->geo_pso || lean->geo_pso.maxTotalThreadsPerThreadgroup < 32) { lean->geo_pso = nil; lean->geo_pso_failed = 1; MLOG("[RED] lean geometry compute %s: %s; the full kernel draws", lean->key, e ? e.localizedDescription.UTF8String : "no 32-thread group"); } }
-    if (!lean->geo_pso) return NULL;
+    if (!geo_pso_for(lean, "lean geometry compute", 32, 1)) return NULL;
     if (!g_geo_lean_k[2]) {
         static int failed;
         if (failed) return NULL;
@@ -416,8 +412,8 @@ static uint32_t geo_mesh_prims(id<MTLFunction> f) {
 }
 static struct { NvShader *vs, *lean; id<MTLFunction> f; } g_geo_mesh_last;
 // Why a geometry draw took the compute path (geo_mesh_fn, geo_mesh_draw, geo_draw_), counted per pair for the log's "geometry compute path" line (mtl_geocomp_stats)
-enum { GCP_OFF, GCP_PRIM, GCP_INST, GCP_IND, GCP_INDEX, GCP_RAST, GCP_VS, GCP_STAGES, GCP_LEAN, GCP_NOLIB, GCP_IB, GCP_PSO, GCP_SPLIT, GCP_N };
-static const char *const g_gcp_name[GCP_N] = {"mesh draws off", "not a triangle list", "instanced", "indirect", "restart or index type", "rasterizer discard or transform feedback",
+enum { GCP_OFF, GCP_PRIM, GCP_IND, GCP_SHORT, GCP_INST, GCP_INDEX, GCP_RAST, GCP_VS, GCP_STAGES, GCP_LEAN, GCP_NOLIB, GCP_IB, GCP_PSO, GCP_SPLIT, GCP_N };
+static const char *const g_gcp_name[GCP_N] = {"mesh draws off", "not a triangle list", "indirect", "fewer than three vertices or indices", "instanced", "restart or index type", "rasterizer discard or transform feedback",
     "vertex shader without a pulling entry", "tessellation or mesh stages", "no lean kernel", "no mesh library (recorded as a G row)", "index buffer outside a Metal buffer", "mesh pipeline being built", "depth split"};
 static int g_geo_why;   // the reason of the last geo_mesh_fn / geo_mesh_draw that gave the compute path
 static uint64_t g_gcp[GCP_N];
@@ -453,7 +449,9 @@ static id<MTLFunction> geo_mesh_fn(NvProg *pr, const p_draw *dw, const p_draw_id
     if (!geo_mesh_on()) { g_geo_why = GCP_OFF; return nil; }
     int prim = dw ? dw->prim : di->prim, instances = dw ? dw->instances : di->instances, count = dw ? dw->count : di->count;
     NvShader *vs = pr->sh[0];
-    int why = prim != 4 || count < 3 ? GCP_PRIM : instances > 1 ? GCP_INST : (dw ? dw->ind : di->ind) ? GCP_IND : di && (di->itype < 0 || di->itype > 2) ? GCP_INDEX :
+    // An indirect draw leaves count at zero in the recording. Its actual count is in the argument buffer.
+    int why = prim != 4 ? GCP_PRIM : (dw ? dw->ind : di->ind) ? GCP_IND : count < 3 ? GCP_SHORT : instances > 1 ? GCP_INST :
+              di && (di->itype < 0 || di->itype > 2) ? GCP_INDEX :
               S.rast_discard || S.tf_on || (!pr->sh[1] && (!R.has_rt || !R.rt.depth)) ? GCP_RAST :
               !vs || !vs->has_pull || vs->layer_out || vs->discard_fn || !vs->fn ? GCP_VS : pr->sh[3] || pr->sh[4] ? GCP_STAGES : -1;
     if (why >= 0) { g_geo_why = why; return nil; }
@@ -490,8 +488,13 @@ static id<MTLFunction> mtk_nop_fragment(void);
 static NSObject *g_pso_mesh_building;
 // The draw's mesh pipeline for mesh function fn (the draw's own, or its run twin), or nil while it is built in the background (or when it failed)
 static id<MTLRenderPipelineState> geo_mesh_pso_for(NvProg *pr, id<MTLFunction> fn, int run) {
-    NvShader *vs = pr->sh[0], *fs = pr->sh[1];
+    NvShader *vs = pr->sh[0], *fs = pr->sh[1], *lean = g_geo_mesh.lean;
     pso_key k; pso_key_fill(&k, vs, fs, g_pass.cfmt, g_pass.dfmt, g_pass.sfmt, g_pass.samples, 0);
+    k.border = border_need(vs, 0) || border_need(lean, 2) || border_need(fs, 1);
+    k.sparse = sbuf_sparse_need_sh(vs, 0) || sbuf_sparse_need_sh(lean, 2) || sbuf_sparse_need_sh(fs, 1) ? 2 : 0;
+    k.pool_mark_off = ((vs && vs->rf.pool) || (lean && lean->rf.pool) || (fs && fs->rf.pool)) &&
+                      !(vs && vs->rf.img_pool_rw) && !(lean && lean->rf.img_pool_rw) && !(fs && fs->rf.img_pool_rw) && pool_mark_off();
+    k.sb_checked = sb_checked_need3(vs, lean, fs);
     memset(k.attr, 0, sizeof k.attr); memset(k.attr_hi, 0, sizeof k.attr_hi); memset(k.stream, 0, sizeof k.stream);   // the pipeline pulls its streams: no vertex layout in it
     k.fsfn = (__bridge void *)fn;
     // The last built pipeline's key: depth-prepass mesh draws (Donkey Kong Bananza's map: 1,900-8,000 a frame) ask for the same pipeline draw after draw without the lock and hash lookup
@@ -502,9 +505,16 @@ static id<MTLRenderPipelineState> geo_mesh_pso_for(NvProg *pr, id<MTLFunction> f
     os_unfair_lock_unlock(&g_pso_mesh_lock);
     if (!ps) {
         MTLRenderPipelineDescriptor *d = pso_desc(&k, vs, fs, nil, 0);
+        if (pso_desc_has_src1_mrt(d)) {
+            MLOG("[RED] geometry mesh pipeline: vertex %s fragment %s: dual-source blending with multiple render targets is unsupported on mesh pipelines", vs->key, fs ? fs->key : "-");
+            os_unfair_lock_lock(&g_pso_mesh_lock); hm_put_id(&g_pso_mesh, &k, NSNull.null); os_unfair_lock_unlock(&g_pso_mesh_lock);
+            return nil;
+        }
         MTLMeshRenderPipelineDescriptor *m = [MTLMeshRenderPipelineDescriptor new];
         uint64_t off = pso_off(&k, fs, 0);
-        m.meshFunction = fn_dev_b(fn, off & FN_OFF_MASK); m.fragmentFunction = fn_dev_b(d.fragmentFunction ?: mtk_nop_fragment(), off);
+        uint32_t sb_m = sb_mask_for(vs, k.sb_checked) & sb_mask_for(lean, k.sb_checked);
+        uint32_t sb_f = sb_mask_for(fs, k.sb_checked);
+        m.meshFunction = fn_dev_b_sb(fn, off & FN_OFF_MASK, sb_m); m.fragmentFunction = fn_dev_b_sb(d.fragmentFunction ?: mtk_nop_fragment(), off, sb_f);
         m.rasterSampleCount = d.rasterSampleCount; m.alphaToCoverageEnabled = d.alphaToCoverageEnabled;
         for (int i = 0; i < 8; i++) m.colorAttachments[i] = d.colorAttachments[i];
         m.depthAttachmentPixelFormat = d.depthAttachmentPixelFormat; m.stencilAttachmentPixelFormat = d.stencilAttachmentPixelFormat;
@@ -633,12 +643,12 @@ static int geo_mesh_take(id<MTL4RenderCommandEncoder> en) {
     uint32_t tris = g_geo_mesh.a.count / 3; g_mrun.groups += (tris + g_mrun.prims - 1) / g_mrun.prims; r->group_end = g_mrun.groups;
     return 1;
 }
-// The geometry stage's block of the last mesh draw (geo_mesh_encode) and the stage's non-UBO/SSBO binding generation when that draw ended (geo_mesh_draw):
+// The geometry stage's block of the last mesh draw (geo_mesh_bind) and the stage's non-UBO/SSBO binding generation after it:
 // the next mesh draw of the same lean shader with that generation unchanged patches that block (g_args_geo_only) instead of encoding it in full.
 static struct { const void *sh, *ab; size_t off; uint64_t gen; } g_gme;
-// The draw itself (draw() calls it with its pipeline, the vertex and fragment arguments and the pulling layout bound): the kernel's arguments, with vb_info
-// m0 = (0, 1 instance) and m1.x = the draw's triangles, and the draw's index source
-static void geo_mesh_encode(id<MTLRenderCommandEncoder> en_) {
+// Bind the geometry stage's arguments before draw_body()'s pass-end check so a texture upgrade in encode_args
+// re-encodes the draw in a fresh render pass instead of drawing onto the ended pass / active blit compute encoder.
+static void geo_mesh_bind(id<MTLRenderCommandEncoder> en_) {
     id<MTL4RenderCommandEncoder> en = (id<MTL4RenderCommandEncoder>)en_;
     uint32_t tris = g_geo_mesh.a.count / 3;
     __unsafe_unretained id<MTLBuffer> b; arena_at at = arena_take_u(64, &b); (void)b;
@@ -648,12 +658,17 @@ static void geo_mesh_encode(id<MTLRenderCommandEncoder> en_) {
     args_sync_dirty();
     __unsafe_unretained NvShader *lean = g_geo_mesh.lean;
     if (lean->rf.sblen && !lean->ab_gnp) ab_gix_build(lean);
-    int sblen_ok = !lean->rf.sblen || (lean->ab_sblen_ok && lean->ab_sblen_cpu && lean->ab_sblen_epoch == g_arena_epoch);
+    int sblen_ok = !lean->rf.sblen || (!g_args_sblen_keep && lean->ab_sblen_skipped && !atomic_load_explicit(&lean->sb_live, memory_order_relaxed)) || (lean->ab_sblen_ok && lean->ab_sblen_cpu && lean->ab_sblen_epoch == g_arena_epoch);
     int geo_patch = !g_res_check_on && g_gme.sh == (__bridge const void *)lean && g_gme.gen == g_args_ngen[2] && sblen_ok && lean->ab_buf && (__bridge const void *)lean->ab_buf == g_gme.ab && lean->ab_off == g_gme.off;
     if (!geo_patch) args_dirty(2);
     g_args_mesh = GEO_MESH_GS_SLOT; g_args_geo_only = geo_patch; encode_args(en, lean, 2, 0); g_args_geo_only = 0; g_args_mesh = 0; args_dirty(2);
-    g_gme.sh = (__bridge const void *)lean; g_gme.ab = (__bridge const void *)lean->ab_buf; g_gme.off = lean->ab_off; g_gme.gen = 0;
+    if ((id)g_enc == (id)en) { g_gme.sh = (__bridge const void *)lean; g_gme.ab = (__bridge const void *)lean->ab_buf; g_gme.off = lean->ab_off; g_gme.gen = g_args_ngen[2]; }
     memcpy(g_geo_bind, save, sizeof save);
+}
+// The draw itself (draw_body() calls it with its pipeline, vertex/geometry/fragment arguments and pulling layout bound)
+static void geo_mesh_encode(id<MTLRenderCommandEncoder> en_) {
+    id<MTL4RenderCommandEncoder> en = (id<MTL4RenderCommandEncoder>)en_;
+    uint32_t tris = g_geo_mesh.a.count / 3;
     if (geo_mesh_take(en)) return;   // drawn with its run, which sets the mesh stage's table itself (geo_mesh_flush_)
     enc_r_mesh_table(en);
     uint32_t pg = g_geo_mesh.prims;
@@ -675,11 +690,12 @@ static NSUInteger mtk_payload_len(const NvShader *ts) { return !ts ? 16 : mtk_sp
 static void draw_(const p_draw *dw, const p_draw_idx *di);
 static uint64_t g_mtk_n, g_mtk_wait;
 static nvn_hmap g_pso_mtk = {.klen = sizeof(pso_key)};   // only the submit thread uses it: prewarm workers build pipelines (mtk_build) and the submit thread claims them (warm_claim)
+static nvn_hmap g_pso_mtk_evict = {.klen = sizeof(pso_key)}, g_pso_mtk_warm = {.klen = sizeof(pso_key)};
 // A mesh pipeline must have a fragment function, where a vertex one need not (validateWithDevice). A task / mesh program with no pixel shader draws depth only (Ocarina of Time's foliage shadows).
-// Noted for Metal 4 (fn4_note) so that such a pipeline goes through the compiler and the archive like the others
+// Noted for Metal 4 (fn4_note) and tagged with lib_tag so depth-only mesh pipelines get a stable archive key (arch_key), enter indexed archives, and do not invalidate warm_keys.bin (#4007)
 static id<MTLFunction> mtk_nop_fragment(void) {
     static id<MTLFunction> fn; static dispatch_once_t once;
-    dispatch_once(&once, ^{ NSError *e = nil; id<MTLLibrary> l = dev_lib(@"fragment void dm_mesh_nop() {}", &e);
+    dispatch_once(&once, ^{ NSError *e = nil; id<MTLLibrary> l = lib_tag(dev_lib(@"fragment void dm_mesh_nop() {}", &e), @"dm_mesh_nop");
         fn = fn4_note([l newFunctionWithName:@"dm_mesh_nop"], l, @"dm_mesh_nop", nil); if (!fn) MLOG("[RED] the empty fragment function did not compile: %s", e.localizedDescription.UTF8String); });
     return fn;
 }
@@ -690,8 +706,8 @@ static id<MTLFunction> mtk_nop_fragment(void) {
 // firmware-detected GPU lockups across M3 Pro, M4 Pro, M5 Max and M6 on macOS 26.6 and 27.2.x (Ocarina of Time #3274 / #3275). Whole Metal 4 mesh
 // pipelines (both compiled directly and reloaded from the archive via arch_lookup) keep full mesh state and run without hangs. Its depth / stencil
 // formats are not named (Metal 4 pipelines serve any). nil when a function has no Metal 4 descriptor (fn4_of: the diagnostic fragment overrides)
-static MTL4MeshRenderPipelineDescriptor *mtk_desc4(MTLRenderPipelineDescriptor *d, NvShader *ts, NvShader *ms, id<MTLFunction> ff, uint64_t off) {
-    MTL4FunctionDescriptor *mf = fn4_of_b(ms->fn, off & FN_OFF_MASK), *of = ts ? fn4_of_b(ts->fn, off & FN_OFF_MASK) : fn4_of(ms->mesh_obj), *f4 = fn4_of_b(ff, off);
+static MTL4MeshRenderPipelineDescriptor *mtk_desc4_sb(MTLRenderPipelineDescriptor *d, NvShader *ts, NvShader *ms, id<MTLFunction> ff, uint64_t off, uint32_t sb_t, uint32_t sb_m, uint32_t sb_f) {
+    MTL4FunctionDescriptor *mf = fn4_of_b_sb(ms->fn, off & FN_OFF_MASK, sb_m), *of = ts ? fn4_of_b_sb(ts->fn, off & FN_OFF_MASK, sb_t) : fn4_of(ms->mesh_obj), *f4 = fn4_of_b_sb(ff, off, sb_f);
     if (!mf || !of || !f4) return nil;
     MTL4MeshRenderPipelineDescriptor *m = [MTL4MeshRenderPipelineDescriptor new];
     m.meshFunctionDescriptor = mf; m.fragmentFunctionDescriptor = f4; m.maxTotalThreadsPerMeshThreadgroup = ms->mesh_threads;
@@ -699,6 +715,10 @@ static MTL4MeshRenderPipelineDescriptor *mtk_desc4(MTLRenderPipelineDescriptor *
     m.rasterSampleCount = d.rasterSampleCount; m.alphaToCoverageState = d.alphaToCoverageEnabled ? MTL4AlphaToCoverageStateEnabled : MTL4AlphaToCoverageStateDisabled;
     for (int i = 0; i < 8; i++) pso_col4(m.colorAttachments[i], d.colorAttachments[i]);
     return m;
+}
+static MTL4MeshRenderPipelineDescriptor *mtk_desc4(MTLRenderPipelineDescriptor *d, NvShader *ts, NvShader *ms, id<MTLFunction> ff, uint64_t off) {
+    uint32_t sb = (off & FN_OFF_SB) ? 0xFFFFFFFFu : 0u;
+    return mtk_desc4_sb(d, ts, ms, ff, off, sb, sb, sb);
 }
 // A native mesh pipeline for key k (mesh shader ms, optional task shader ts, optional pixel shader fs), on any thread, kept in the pipeline archive as compute pipelines are
 // (cps_new). With the Metal 4 compiler it is looked up in the archive files (the app's bundle among them): a hit costs a lookup, where a build took 1.9-5 s on an iPad Pro (M5)
@@ -711,33 +731,65 @@ static id<MTLRenderPipelineState> mtk_build(const pso_key *k, NvShader *ts, NvSh
     if (!k || !ms || !ms->fn || (!ts && !ms->mesh_obj)) return nil;
     MTLRenderPipelineDescriptor *d = pso_desc(k, nil, fs, nil, 0);
     if (!pso_desc_formats_valid(d, NULL, NULL)) return nil;
+    if (pso_desc_has_src1_mrt(d)) {
+        if (error) *error = [NSError errorWithDomain:@"nxnative.NVN.Pipeline" code:3 userInfo:@{NSLocalizedDescriptionKey: @"dual-source blending with multiple render targets is unsupported on mesh pipelines"}];
+        return nil;
+    }
     id<MTLFunction> ff = d.fragmentFunction ?: mtk_nop_fragment();
     pso4_init();
     uint64_t off = pso_off(k, fs, 0);
-    MTL4MeshRenderPipelineDescriptor *m4 = g_comp4 ? mtk_desc4(d, ts, ms, ff, off) : nil;
+    uint32_t sb_t = sb_mask_for(ts, k->sb_checked), sb_m = sb_mask_for(ms, k->sb_checked), sb_f = sb_mask_for(fs, k->sb_checked);
+    MTL4MeshRenderPipelineDescriptor *m4 = g_comp4 ? mtk_desc4_sb(d, ts, ms, ff, off, sb_t, sb_m, sb_f) : nil;
     if (m4) {
-        id<MTLRenderPipelineState> ps = nil; int from_run = 0;
-        ps = arch_lookup(m4, 0, &from_run);   // a period of mesh pipelines alone is a p file (no vertex layout)
+        id<MTLRenderPipelineState> ps = nil; int from_run = 0; MTL4PipelineDescriptor *fb_used = nil;
+        ps = arch_lookup_sparse_ex(m4, 0, &from_run, NULL, &fb_used);   // a period of mesh pipelines alone is a p file (no vertex layout)
         if (ps) {
             g_mtk_arch++; if (archived) *archived = 1;
-            if (from_run && g_compact_enabled && atomic_load(&g_warm_running)) arch_harvest(m4, 1);
+            if (from_run && g_compact_enabled && atomic_load(&g_warm_running)) arch_harvest(fb_used ?: m4, 1);
             return ps;
         }
         if (g_pre_tool) {
             // The prebuild tool keeps nothing and only wants the archive capture: capture directly on the worker thread instead
             // of compiling via MTLDevice (dev_mps, a plain compile) and then compiling a second time serially on arch_harvest_q.
-            ps = arch_capture(m4, error, 0, NULL);
+            ps = arch_capture_sparse(m4, error, 0, NULL);
             if (ps) g_mtk_built++;
             return ps;
         }
     }
-    MTLMeshRenderPipelineDescriptor *m = [MTLMeshRenderPipelineDescriptor new];
-    m.meshFunction = fn_dev_b(ms->fn, off & FN_OFF_MASK); m.fragmentFunction = fn_dev_b(ff, off); m.maxTotalThreadsPerMeshThreadgroup = ms->mesh_threads;
-    m.objectFunction = ts ? fn_dev_b(ts->fn, off & FN_OFF_MASK) : fn_dev(ms->mesh_obj); m.payloadMemoryLength = mtk_payload_len(ts); m.maxTotalThreadsPerObjectThreadgroup = ts ? ts->mesh_threads : 1;
-    m.rasterSampleCount = d.rasterSampleCount; m.alphaToCoverageEnabled = d.alphaToCoverageEnabled;
-    for (int i = 0; i < 8; i++) m.colorAttachments[i] = d.colorAttachments[i];
-    m.depthAttachmentPixelFormat = d.depthAttachmentPixelFormat; m.stencilAttachmentPixelFormat = d.stencilAttachmentPixelFormat;
-    id<MTLRenderPipelineState> ps = dev_mps(m, error);
+    MTL4FunctionDescriptor *tfd = (off & FN_OFF_SPARSE) && ts ? fn4_of_b_sb(ts->fn, off & FN_OFF_MASK, sb_t) : nil;
+    MTL4FunctionDescriptor *mfd = (off & FN_OFF_SPARSE) ? fn4_of_b_sb(ms->fn, off & FN_OFF_MASK, sb_m) : nil;
+    MTL4FunctionDescriptor *ffd = (off & FN_OFF_SPARSE) ? fn4_of_b_sb(ff, off, sb_f) : nil;
+    int has_sp = fd_sparse_off_true(tfd) || fd_sparse_off_true(mfd) || fd_sparse_off_true(ffd);
+    MTL4MeshRenderPipelineDescriptor *m4_fb = m4 ? (MTL4MeshRenderPipelineDescriptor *)mtl4_desc_sparse_off_false(m4) : nil;
+    id<MTLRenderPipelineState> (^build_dev_mesh)(uint64_t, NSError **) = ^id<MTLRenderPipelineState>(uint64_t o, NSError **err) {
+        MTLMeshRenderPipelineDescriptor *m = [MTLMeshRenderPipelineDescriptor new];
+        m.meshFunction = fn_dev_b_sb(ms->fn, o & FN_OFF_MASK, sb_m); m.fragmentFunction = fn_dev_b_sb(ff, o, sb_f); m.maxTotalThreadsPerMeshThreadgroup = ms->mesh_threads;
+        m.objectFunction = ts ? fn_dev_b_sb(ts->fn, o & FN_OFF_MASK, sb_t) : fn_dev(ms->mesh_obj); m.payloadMemoryLength = mtk_payload_len(ts); m.maxTotalThreadsPerObjectThreadgroup = ts ? ts->mesh_threads : 1;
+        m.rasterSampleCount = d.rasterSampleCount; m.alphaToCoverageEnabled = d.alphaToCoverageEnabled;
+        for (int i = 0; i < 8; i++) m.colorAttachments[i] = d.colorAttachments[i];
+        m.depthAttachmentPixelFormat = d.depthAttachmentPixelFormat; m.stencilAttachmentPixelFormat = d.stencilAttachmentPixelFormat;
+        return dev_mps(m, err);
+    };
+    if (has_sp && sparse_stage_known_bad(tfd, mfd, ffd)) {
+        id<MTLRenderPipelineState> ps = build_dev_mesh(off & ~(uint64_t)FN_OFF_SPARSE, error);
+        if (ps) { if (m4) { g_mtk_built++; arch_harvest(m4_fb ?: m4, 0); } else g_mtk_dev++; }
+        return ps;
+    }
+    NSError *e1 = nil;
+    id<MTLRenderPipelineState> ps = build_dev_mesh(off, &e1);
+    if (!ps && has_sp && err_compiler_died(e1)) {
+        NSError *e2 = nil;
+        ps = build_dev_mesh(off & ~(uint64_t)FN_OFF_SPARSE, &e2);
+        if (ps) {
+            sparse_stage_mark_bad(tfd, mfd, ffd);
+            MLOG("task / mesh pipeline compiled with dm_sparse_off=false after compiler crash");
+            if (m4) { g_mtk_built++; arch_harvest(m4_fb ?: m4, 0); } else g_mtk_dev++;
+            return ps;
+        }
+        if (error) *error = e2 ?: e1;
+        return nil;
+    }
+    if (error && e1) *error = e1;
     if (ps) { if (m4) { g_mtk_built++; arch_harvest(m4, 0); } else g_mtk_dev++; }
     return ps;
 }
@@ -745,22 +797,27 @@ static void mtk_bind_key(pso_key *k, NvShader *ts, NvShader *ms, NvShader *fs) {
     k->vs = (__bridge void *)ms; k->fs = (__bridge void *)fs;
     k->fsfn = (__bridge void *)(ts ? ts->fn : ms ? ms->fn : nil);   // the third function, distinct from a specialized fragment
 }
-static void mtk_claim(pso_key *k, NvShader *ts, NvShader *ms, NvShader *fs, id<MTLRenderPipelineState> ps) {
+static void mtk_claim(pso_key *k, NvShader *ts, NvShader *ms, NvShader *fs, id<MTLRenderPipelineState> ps, int archived) {
     if (!ms || !ms->fn || !ps) return;
     mtk_bind_key(k, ts, ms, fs);
-    id current = hm_get_id(&g_pso_mtk, k);
-    if (!current || current == NSNull.null) hm_put_id(&g_pso_mtk, k, ps);
+    id current = (__bridge id)pso_gen_peek(&g_pso_mtk, &g_pso_mtk_warm, k);
+    if (!current || current == NSNull.null) pso_gen_put(&g_pso_mtk, &g_pso_mtk_evict, &g_pso_mtk_warm, k, ps, archived && !g_compact_enabled);
 }
 static id<MTLRenderPipelineState> mtk_pso(NvProg *raster) {
     if (!raster || !g_mtk.ms || !g_mtk.ms->fn) return nil;
     NvShader *ts = g_mtk.ts, *ms = g_mtk.ms, *fs = raster->sh[1];
+    if (fs && fs->rf.pv_mask && !pv_hw()) {
+        static int pv_mtk_red;
+        if (pv_mtk_red++ < 4) MLOG("[RED] native mesh shader %s paired with LDTRAM pixel shader %s on pre-Apple10 GPU (vertex_value<T> requires Apple10+)", ms->key, fs->key);
+    }
     pso_key k; pso_key_fill(&k, ms, fs, g_pass.cfmt, g_pass.dfmt, g_pass.sfmt, g_pass.samples, 0);
     k.border |= border_need(ts, 3);
     if (ts && ts->rf.pool && pool_mark_off()) k.pool_mark_off = 1;
-    k.sparse |= sbuf_sparse_need_sh(ts, 3);
+    if (sbuf_sparse_need_sh(ts, 3)) k.sparse = 2;
+    k.sb_checked = sb_checked_need3(ts, ms, fs);
     memset(k.attr, 0, sizeof k.attr); memset(k.attr_hi, 0, sizeof k.attr_hi); memset(k.stream, 0, sizeof k.stream);
     mtk_bind_key(&k, ts, ms, fs);
-    id ps = hm_get_id(&g_pso_mtk, &k);
+    id ps = (__bridge id)pso_gen_get(&g_pso_mtk, &g_pso_mtk_evict, &g_pso_mtk_warm, &k);
     if (ps) return ps == NSNull.null ? nil : ps;
     NSError *error = nil; uint64_t start = bp_now(); int archived = 0;
     ps = mtk_build(&k, ts, ms, fs, &error, &archived);
@@ -770,9 +827,10 @@ static id<MTLRenderPipelineState> mtk_pso(NvProg *raster) {
     if (!ps) {
         MLOG("[RED] task / mesh pipeline failed: task %s mesh %s fragment %s: %s", task, ms->key, fs ? fs->key : "-",
              error ? error.localizedDescription.UTF8String : "invalid depth/stencil formats");
-        hm_put_id(&g_pso_mtk, &k, NSNull.null); return nil;
+        pso_gen_put(&g_pso_mtk, &g_pso_mtk_evict, &g_pso_mtk_warm, &k, NSNull.null, 0); return nil;
     }
-    hm_put_id(&g_pso_mtk, &k, ps);
+    int evictable = archived && !(g_compact_enabled && atomic_load_explicit(&g_warm_running, memory_order_relaxed));
+    pso_gen_put(&g_pso_mtk, &g_pso_mtk_evict, &g_pso_mtk_warm, &k, ps, evictable);
     k.fsfn = NULL;   // The third function has its own key column; this is not a specialized fragment.
     pso_skey sk; char hex[sizeof sk * 2 + 1];
     pso_skey_from(&k, ms, fs, 0, NULL, &sk); pso_skey_hex(&sk, hex);
@@ -831,10 +889,8 @@ static void mtk_encode(id<MTLRenderCommandEncoder> en_) {
     uint64_t draw_gpu = g_mtk.ind_rec;
     if (!g_mtk.ind) { id<MTLBuffer> b; size_t o = arena_alloc(16, &b); uint32_t rec[2] = {g_mtk.count, g_mtk.first}; memcpy((uint8_t *)b.contents + o, rec, 8); draw_gpu = b.gpuAddress + o; }
     [en setArgumentTable:g_ot atStages:MTLRenderStageObject];
-    if (ts) encode_args(en, ts, 3, 0);
     za_check(draw_gpu, "object table slot", DMSH_MESH_DRAW_SLOT);
     if (rec_on()) rec_table_op(RO_T_ADDR, g_ot, draw_gpu, DMSH_MESH_DRAW_SLOT); else [g_ot setAddress:draw_gpu atIndex:DMSH_MESH_DRAW_SLOT];
-    encode_args(en, ms, 4, 1);
     if (mtk_spill(ts)) {   // the task's payload slices: word 0 their count, the slices from word 4 (mesh_tasks_draw drained indirect draws, so g_mtk.count is exact)
         uint64_t slice = ((uint64_t)ts->mesh_payload + 15u) & ~15ull;
         uint32_t cap = g_mtk.count;
@@ -871,17 +927,31 @@ static void mesh_tasks_draw(const p_draw *dw) {
     ua_prepare_prog(pr, 1u << 3 | 1u << 4);
     image_prepare(pr, 1u << 3 | 1u << 4);
     if (g_nubd && (g_enc || ubd_lazy()) && ((ts && ubd_conflict_sh(ts, 3)) || ubd_conflict_sh(ms, 4))) { g_ubd_conflicts++; rp_end(); ubd_land(); }   // as draw_ does for its stages
-    if (g_enc && g_pass_vbar) rp_end();   // an in-pass vertex barrier does not order task/mesh stages
+    if (g_enc && g_rp.vbar) rp_end();   // an in-pass vertex barrier does not order task/mesh stages
     rt_sub_check(pr);   // check task/mesh/fragment stages before draw_() swaps in the pixel-only stand-in
     NvProg *raster = pr->geo_lean_raster;   // the pixel stage alone
     if (!raster || raster->sh[1] != pr->sh[1] || raster->sh[0]) { raster = [NvProg new]; raster->sh[1] = pr->sh[1]; pr->geo_lean_raster = raster; }
     uint32_t first = (uint32_t)dw->first, count = (uint32_t)dw->count;
+    uint32_t dim[3] = {1, 1, 1};
     uint64_t ind = 0, ind_rec = 0;
+    int is3d = (dw->prim == DM_PRIM_MESH_TASKS_3D);
+    if (!dw->ind) {
+        if (is3d) {
+            if (dw->instances <= 0 || dw->base_instance <= 0) return;
+            dim[0] = (uint32_t)dw->count; dim[1] = (uint32_t)dw->instances; dim[2] = (uint32_t)dw->base_instance;
+            count = (uint32_t)((uint64_t)dim[0] * dim[1] * dim[2]); first = 0;
+            if (!count) return;
+        } else { dim[0] = count; }
+    }
+    __unsafe_unretained id<MTLBuffer> c0_buf = nil; uint64_t c0_gpu = 0; uint8_t *c0_cpu = NULL;
     if (mtk_spill(ts)) {
         if (dw->ind) {   // size the spill buffer to the exact GPU-written count (as tg_spill does in nvn_mtl.m dispatch) and draw directly from {count, first}
             mdi_wait();
-            if (!nvn_host_readable(dw->ind, 8)) { RED_ONCE(176, "indirect DrawMeshTasks of %s with payload in a device buffer: its record at %#llx is in an unmapped page of a sparse pool; skipped", ts->key, (unsigned long long)dw->ind); return; }
-            uint32_t rec[2]; memcpy(rec, (const void *)(uintptr_t)dw->ind, 8); count = rec[0]; first = rec[1];
+            size_t rlen = is3d ? 12 : 8;
+            if (!nvn_host_readable(dw->ind, rlen)) { RED_ONCE(176, "indirect DrawMeshTasks of %s with payload in a device buffer: its record at %#llx is in an unmapped page of a sparse pool; skipped", ts->key, (unsigned long long)dw->ind); return; }
+            uint32_t rec[3] = {0, 0, 1}; memcpy(rec, (const void *)(uintptr_t)dw->ind, rlen);
+            if (is3d) { dim[0] = rec[0]; dim[1] = rec[1]; dim[2] = rec[2]; count = rec[0] * rec[1] * rec[2]; first = 0; }
+            else { count = rec[0]; first = rec[1]; dim[0] = count; }
             static int once; if (!once++) MLOG("task shader %s: indirect draw with %u-byte payload in a device buffer; the replay waits for the GPU to read its %u workgroups", ts->key, ts->mesh_payload, count);
             if (!count) return;
         }
@@ -889,16 +959,30 @@ static void mesh_tasks_draw(const p_draw *dw) {
         if ((uint64_t)count > (g_dev.maxBufferLength - (4u << 20)) / slice) {
             RED_ONCE(177, "DrawMeshTasks of %s: %u workgroups of %llu-byte payload exceed Metal's largest buffer; skipped", ts->key, count, (unsigned long long)slice); return; }
     } else if (dw->ind) { void *mb; uint64_t mo;
-        if (!mdx_find(dw->ind, dw->ind, &ind)) { mdx_run(dw, NULL); if (!mdx_find(dw->ind, dw->ind, &ind)) ind = 0; }
-        if (!ind || !mtl_gpu_addr(dw->ind, 8, &mb, &mo, &ind_rec)) { RED_ONCE(154, "DrawMeshTasksIndirect record at %#llx is in no memory pool: draw skipped", (unsigned long long)dw->ind); return; }
+        uint64_t mkey = is3d ? dw->ind + 1 : dw->ind;
+        uint64_t site = is3d && g_exec_cur ? mdx_site(g_exec_cur, g_ret, g_ret_n) : 0;
+        uint32_t mwords = is3d ? 3u : 0u;
+        if (!mdx_find_ex(dw->ind, mkey, mwords, 0, &ind) || (is3d && !mdx_find_c0(dw->ind, site, &c0_buf, &c0_gpu, &c0_cpu))) {
+            uint64_t r = mdx_run(dw, NULL);
+            if (!mdx_find_ex(dw->ind, mkey, mwords, 0, &ind) && r) ind = r;
+            if (is3d && !mdx_find_c0(dw->ind, site, &c0_buf, &c0_gpu, &c0_cpu)) c0_cpu = NULL;
+        }
+        if (!ind || (!is3d && !mtl_gpu_addr(dw->ind, 8, &mb, &mo, &ind_rec))) { RED_ONCE(154, "DrawMeshTasksIndirect record at %#llx is in no memory pool: draw skipped", (unsigned long long)dw->ind); return; }
+        if (is3d) {
+            ind_rec = ind + 32;   // mdx_mask wrote {count, 0} at +32 for DMSH_MESH_DRAW_SLOT (3D source holds {x, y, z}, not {count, first})
+            if (!c0_cpu) { mdi_wait(); if (nvn_host_readable(dw->ind, 12)) memcpy(dim, (const void *)(uintptr_t)dw->ind, 12); }
+        }
     }
     PD("m %llu mesh tasks task=%s mesh=%s fs=%s first=%d count=%d indirect=%#llx", g_stat_pass + !g_enc, ts ? ts->key : "-", ms->key, pr->sh[1] ? pr->sh[1]->key : "-", (int)first, (int)count, (unsigned long long)dw->ind);   // the draw_ below is a stand-in triangle
     g_mtk.on = 1; g_mtk.miss = 0; g_mtk.ts = ts; g_mtk.ms = ms; g_mtk.first = first; g_mtk.count = count;
     g_mtk.ind = ind; g_mtk.ind_rec = ind_rec;
+    memcpy(g_mtk_dim, dim, sizeof dim);
+    g_mtk_c0_buf = (__bridge void *)c0_buf; g_mtk_c0_gpu = c0_gpu; g_mtk_c0_cpu = c0_cpu;
     g_geo_program = raster;
     p_draw triangle = {.prim = 4, .count = 3, .instances = 1};
     draw_(&triangle, NULL);
     g_geo_program = nil; g_mtk.on = 0;
+    g_mtk_c0_buf = NULL; g_mtk_c0_gpu = 0; g_mtk_c0_cpu = NULL;
     if (g_mtk.miss) { g_mtk_wait++; return; }
     swrite_note(pr);
     if (!g_mtk_n++) MLOG("task / mesh: first draw, task %s mesh %s fragment %s, %u workgroups from %u%s", ts ? ts->key : "-", ms->key, pr->sh[1] ? pr->sh[1]->key : "-", g_mtk.count, g_mtk.first, ind ? " (indirect)" : "");
@@ -912,8 +996,8 @@ static int geo_mesh_draw(__unsafe_unretained NvProg *pr, const p_draw *dw, const
     // stage-2 bindings or an indexed draw's index buffer. Land conflicting inline updates before encoding, as native task/mesh
     // draws do for their stages; shadowable uniform reads keep their deferral.
     __unsafe_unretained NvShader *lean = pr->sh[2]->geo_lean_v[3];
-    if (g_nubd && (g_enc || ubd_lazy()) && (ubd_conflict_sh(lean, 2) || (di && di->ibuf && ubd_hits(di->ibuf, di->ibuf + ((uint64_t)di->count << di->itype))))) { g_ubd_conflicts++; rp_end(); ubd_land(); }
-    if (g_enc && g_pass_vbar) rp_end();   // an in-pass vertex barrier does not order mesh stages
+    if (g_nubd && (g_enc || ubd_lazy()) && (ubd_conflict_sh(lean, 2) || (di && di->ibuf && di->count > 0 && ubd_overlaps_phys(di->ibuf, di->ibuf + ((uint64_t)di->count << ((unsigned)di->itype <= 2 ? (unsigned)di->itype : 2u)))))) { g_ubd_conflicts++; rp_end(); ubd_land(); }
+    if (g_enc && g_rp.vbar) rp_end();   // an in-pass vertex barrier does not order mesh stages
     rt_sub_check(pr);   // check the real program including geometry stage before draw() swaps in raster
     uint32_t bi = (uint32_t)(dw ? dw->base_instance : di->base_instance);
     NvProg *raster = pr->geo_lean_raster;
@@ -926,10 +1010,11 @@ static int geo_mesh_draw(__unsafe_unretained NvProg *pr, const p_draw *dw, const
     g_geo_omit_colors = geo_color_omit();
     draw(&synthetic, NULL);
     g_geo_omit_colors = 0;
-    // The draw bound the geometry stage's arguments in the vertex table and the vertex stage's for its raster program: those stages encode again. The fragment stage's block is the one
-    // the raster program's fragment shader had, from the same bindings, so it stays: re-encoded at every mesh draw, it moved in the frame arena and its address split every run (geo_mesh_ft_change)
-    { uint64_t f = g_args_gen[1], fn1 = g_args_ngen[1]; g_geo_program = nil; g_geo_mesh.on = 0; args_dirty_all(); if (!g_geo_mesh.miss) { g_args_gen[1] = f; g_args_ngen[1] = fn1; g_gme.gen = g_args_ngen[2]; } }   // the fragment bindings' generation, as the draw wrote its block
-    if (g_geo_mesh.miss) { g_geo_mesh_wait++; g_geo_why = GCP_PSO; return 0; }
+    // Stages 0 and 1 encoded normally into their own argument-table slots, and geo_mesh_bind() already dirtied stage 2
+    // after encoding the lean kernel with temporary g_geo_bind/g_args_mesh state: leave all other stage generations intact
+    // so vertex/fragment argument blocks (including push constants) stay reusable across mesh draws and runs.
+    g_geo_program = nil; g_geo_mesh.on = 0;
+    if (g_geo_mesh.miss) { g_gme.gen = 0; g_geo_mesh_wait++; g_geo_why = GCP_PSO; return 0; }
     // the kernel's storage writes, noted as its arguments were encoded (always: geo_mesh_encode), so a drain's list of later writes holds them (g_wr_tracked, drw_valid)
     swrite_note(pr); udc_note_draw(pr, 0); g_wr_epoch++; g_wr_tracked++; g_mdx_epoch++;
     if (!g_geo_mesh_n++) MLOG("geometry mesh: first mesh draw, vertex %s kernel %s, %u triangles", pr->sh[0]->key, g_geo_mesh.lean->key, g_geo_mesh.a.count / 3);
@@ -993,13 +1078,6 @@ static void geo_run_note(geo_run_access *u, const geo_access *a) {
 }
 static int g_geo_nrun;
 static uint64_t g_geo_dependency_splits;
-static int g_geo_query_run = -1;
-static int g_geo_cut_on = -1;
-static int geo_cut_on(void) { if(g_geo_cut_on<0){const char *e=getenv("DM_NVN_GEOMETRY_CUT");g_geo_cut_on=!e||atoi(e);}return g_geo_cut_on; }
-static int geo_query_run(void) {
-    if (g_geo_query_run < 0) { const char *e = getenv("DM_NVN_GEOMETRY_QUERY_RUN"); g_geo_query_run = !e || strcmp(e, "0"); }
-    return g_geo_query_run;
-}
 // 1: j is ready; 0: this draw draws nothing; -1: cannot join an open run.
 static int geo_prep(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0, geo_job *j, int may_wait, uint32_t primitive_base) {
     *j = (geo_job){.pr = pr, .vs = pr ? pr->sh[0] : nil, .gs = pr ? pr->sh[2] : nil,
@@ -1049,9 +1127,7 @@ static int geo_prep(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0, geo_jo
     if (lean) gs = lean;
     uint32_t record = lean ? gs->geo_words : GEO_CAPTURE_WORDS;
     id<MTLRenderPipelineState> capture = geo_capture_pso(vs); if (!capture) return 0;
-    if (!gs->geo_pso) { NSError *e = nil; gs->geo_pso = dev_cps(fn_dev(gs->fn), &e);   // fn_dev: a kernel that samples has the border corrections' constant (kept)
-        if (!gs->geo_pso) { MLOG("[RED] geometry compute %s: %s", gs->key, e.localizedDescription.UTF8String); return 0; } }
-    if (gs->geo_pso.maxTotalThreadsPerThreadgroup < 32) { MLOG("[RED] geometry kernel cannot run a 32-thread group"); return 0; }
+    if (!geo_pso_for(gs, "geometry compute", 32, 0)) return 0;
 
     uint32_t lo = UINT32_MAX, hi = 0; size_t nu = 0;
     int restart = di0 && S.restart.on;
@@ -1064,7 +1140,7 @@ static int geo_prep(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0, geo_jo
     geo_ix_key ixkey={.address=j->di.ibuf,.count=count,.type=j->di.itype,.prim=prim,.restart=restart,.restart_index=restart?restart_index:0};
     geo_ix_ent *cached=di0?geo_ix_get(&ixkey,(const void *)(uintptr_t)j->di.ibuf,raw_n):NULL;
     uint32_t *order=NULL;const uint8_t *source=(const uint8_t *)(uintptr_t)j->di.ibuf;
-    int keep=di0&&geo_ix_on();
+    int keep=di0!=NULL;
     if(cached){lo=cached->lo;hi=cached->hi;nu=cached->nu;}
     else {
       order=malloc((size_t)count*4+(keep?raw_n:0));
@@ -1125,6 +1201,8 @@ static int geo_prep(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0, geo_jo
         #define GEO_BIG(N, G) do { b0 = (b0 + 255) & ~255ull; (G) = b0; b0 += (N); } while (0)
         GEO_BIG(input_size, j->input); GEO_BIG(output_size, j->output); GEO_BIG(raw_size, j->raw); GEO_BIG(packed_size, j->packed); GEO_BIG(count_size, j->cnt);
         #undef GEO_BIG
+        // Hoisting saves encoder switches on small draws; stop hoisting instead of allocating another large private scratch block (and wiring it in res_commit) for a draw that can reuse the submission's existing block after geo_big_reset.
+        if (!may_wait && !geo_big_fits(b0)) { free(order); free(ids); return 0; }
         uint64_t big = geo_big_take(b0); j->input += big; j->output += big; j->raw += big; j->packed += big; j->cnt += big; }
     total -= input_size + output_size + raw_size + packed_size + count_size;
     id<MTLBuffer> scratch; size_t off = arena_alloc((size_t)total, &scratch);
@@ -1184,13 +1262,13 @@ static int geo_prep(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0, geo_jo
     if (may_wait) vbuf_prepare(NULL, NULL, NULL);   // the run's captures bind later (geo_capture_one), so their streams are not bounded by their draws' ranges
     return 1;
 }
-// The index compaction's pipelines: count, parallel scan, write, fused small draw, legacy scan (geo_pack.metal); NULL when they cannot be built (logged)
+// The index compaction's pipelines: count, parallel scan, write, fused small draw (geo_pack.metal); NULL when they cannot be built (logged)
 static id<MTLComputePipelineState> __strong *geo_pack_psos(void) {
-    static id<MTLComputePipelineState> pack[5];
-    if (!pack[4]) { NSError *e = nil; id<MTLLibrary> lib = host_lib("geo_pack", &e);
-        const char *fn[5] = {"geo_pack_count", "geo_pack_scan", "geo_pack_write", "geo_pack_small", "geo_pack_scan_legacy"};
-        for (int i = 0; i < 5 && lib; i++) if (!(pack[i] = dev_cps([lib newFunctionWithName:@(fn[i])], &e))) break;
-        if (!pack[4]) { for (int i = 0; i < 5; i++) pack[i] = nil; MLOG("[RED] geometry index compaction: %s", e.localizedDescription.UTF8String); return NULL; } }
+    static id<MTLComputePipelineState> pack[4];
+    if (!pack[3]) { NSError *e = nil; id<MTLLibrary> lib = host_lib("geo_pack", &e);
+        const char *fn[4] = {"geo_pack_count", "geo_pack_scan", "geo_pack_write", "geo_pack_small"};
+        for (int i = 0; i < 4 && lib; i++) if (!(pack[i] = dev_cps([lib newFunctionWithName:@(fn[i])], &e))) break;
+        if (!pack[3]) { for (int i = 0; i < 4; i++) pack[i] = nil; MLOG("[RED] geometry index compaction: %s", e.localizedDescription.UTF8String); return NULL; } }
     return pack;
 }
 // A geometry stage fed by the GPU: a tessellated draw's triangles (nvn_tess.inc), as many as its expansion kernel listed. The CPU knows only an upper bound,
@@ -1208,27 +1286,27 @@ static uint64_t geo_gpu_kernels(NvProg *pr, NvShader *__strong *gs_out, NvShader
     }
     NvShader *gs = base->geo_bg_v[topology], *reader = geo_reader_get(base);
     if (!gs || !reader) return 0;
-    if (!gs->geo_pso) { NSError *e = nil; gs->geo_pso = dev_cps(fn_dev(gs->fn), &e);
-        if (!gs->geo_pso) { MLOG("[RED] geometry compute %s: %s", gs->key, e.localizedDescription.UTF8String); return 0; } }
-    if (gs->geo_pso.maxTotalThreadsPerThreadgroup < 32) return 0;
+    if (!geo_pso_for(gs, "geometry compute", 32, 0)) return 0;
     *gs_out = gs; *reader_out = reader;
     uint64_t inv = MAX(gs->geo_invocations, 1u), emits = gs->geo_index_stride ? gs->geo_vertices : 0, words = gs->geo_output == 7 ? 3 : gs->geo_output == 6 ? 2 : 1;
     return 3ull * GEO_CAPTURE_WORDS * 4 + inv * (emits ? emits * gs->geo_stride * 4 + gs->geo_index_stride * 4 + emits * words * 4 + 5 : 0);
 }
 static uint64_t g_geo_iota, g_geo_iota_n;   // the identity map (0, 1, 2, ...), grown on demand and kept
+static int geo_iota_ensure(uint64_t nv) {
+    if (g_geo_iota_n >= nv) return 1;
+    static NSMutableArray<id<MTLBuffer>> *maps; uint64_t n = MAX(nv, 3ull << 16);
+    id<MTLBuffer> b = [g_dev newBufferWithLength:n * 4 options:MTLResourceStorageModeShared];
+    if (!b) return 0;
+    uint32_t *p = b.contents; for (uint64_t i = 0; i < n; i++) p[i] = (uint32_t)i;
+    if (!maps) maps = [NSMutableArray array];
+    [maps addObject:b]; res_add(b); g_geo_iota = b.gpuAddress; g_geo_iota_n = n;   // older, smaller ones are kept (and resident): work in flight may still read them
+    return 1;
+}
 static int geo_prep_gpu(NvProg *pr, NvShader *vs, NvShader *gs, NvShader *reader, uint32_t max_tris, uint32_t first_instance, geo_job *j) {
     *j = (geo_job){.pr = pr, .vs = vs, .gs = gs, .reader = reader, .dw = {.prim = 4, .instances = 1, .base_instance = (int32_t)first_instance}};
     id<MTLRenderPipelineState> capture = geo_capture_pso(vs); if (!capture) return 0;
     uint64_t nv = 3ull * max_tris, inv = MAX(gs->geo_invocations, 1u), groups = (uint64_t)max_tris * inv;
-    if (!max_tris || groups > UINT32_MAX) return 0;
-    if (g_geo_iota_n < nv) {
-        static NSMutableArray<id<MTLBuffer>> *maps; uint64_t n = MAX(nv, 3ull << 16);
-        id<MTLBuffer> b = [g_dev newBufferWithLength:n * 4 options:MTLResourceStorageModeShared];
-        if (!b) return 0;
-        uint32_t *p = b.contents; for (uint64_t i = 0; i < n; i++) p[i] = (uint32_t)i;
-        if (!maps) maps = [NSMutableArray array];
-        [maps addObject:b]; res_add(b); g_geo_iota = b.gpuAddress; g_geo_iota_n = n;   // older, smaller ones are kept (and resident): work in flight may still read them
-    }
+    if (!max_tris || groups > UINT32_MAX || !geo_iota_ensure(nv)) return 0;
     uint32_t emits = gs->geo_index_stride ? gs->geo_vertices : 0;
     uint64_t input_size = nv * GEO_CAPTURE_WORDS * 4;
     uint64_t output_size = emits ? groups * emits * gs->geo_stride * 4 : 4;
@@ -1269,10 +1347,16 @@ static int geo_prep_gpu(NvProg *pr, NvShader *vs, NvShader *gs, NvShader *reader
     return 1;
 }
 // Its geometry kernel and compaction, with the threadgroup counts the GPU wrote, in an open compute encoder after its capture
-static void geo_gs_gpu(id<MTL4ComputeCommandEncoder> ce, const geo_job *j, id<MTLComputePipelineState> __strong *pack) {
+// (the helper encoder, g_side_enc; opened here when it is closed)
+static void geo_gs_gpu(const geo_job *j, id<MTLComputePipelineState> __strong *pack) {
+    id<MTL4ComputeCommandEncoder> ce;
     g_draw_binst = j->first_instance;
     g_geo_bind[0] = j->input; g_geo_bind[1] = j->output; g_geo_bind[2] = j->raw; g_geo_bind[3] = j->info; g_geo_bind[4] = j->map;
-    args_dirty_all(); encode_args(ce, j->gs, 2, 0); enc_c_pso(ce, j->gs->geo_pso);
+    ub_padded_prepare_sh(j->gs, 2, 1);
+    for (int tries = 0;; tries++) { ce = g_side_enc ?: side_compute(); args_dirty_all(); encode_args(ce, j->gs, 2, 0); if (!side_lost(tries)) break; }
+    if (!g_side_enc) return;
+    id<MTLComputePipelineState> gps = geo_pso_for(j->gs, "geometry compute", 32, 0); if (!gps) return;
+    enc_c_pso(ce, gps);
     enc_c_dispatch_indirect(ce, j->gs_dispatch, MTLSizeMake(32, 1, 1));
     swrite_note(j->pr); udc_note_draw(j->pr, 0); g_wr_epoch++; g_wr_tracked++; g_mdx_epoch++;
     if (!j->emits) return;
@@ -1283,17 +1367,26 @@ static void geo_gs_gpu(id<MTL4ComputeCommandEncoder> ce, const geo_job *j, id<MT
         else enc_c_dispatch_indirect(ce, j->pack_dispatch, MTLSizeMake(64, 1, 1));
     }
 }
-static void geo_capture_one(id<MTL4RenderCommandEncoder> re, const geo_job *j) {
+static void geo_capture_one(const geo_job *j) {   // in the helper pass (g_side_enc), opened here when it is closed
     if (!j->capture_words) return;
     g_draw_binst = j->first_instance;
     memset(g_vbuf_need, 0, sizeof g_vbuf_need);   // a later draw's bounds do not apply here (geo_prepare)
-    enc_r_pso(re, j->capture);
+    ub_padded_prepare_sh(j->vs, 0, 1);
+    id<MTL4RenderCommandEncoder> re;
+    g_sb_flip = 0;
+  for (int tries = 0;; tries++) {
+    re = g_side_enc ?: side_render(); enc_r_pso(re, j->capture);
     {   // the capture shares its encoder with the job's other stages, which read what it writes: it is not skipped alone, and the stream's slot keeps an earlier buffer
         int bad = bind_vbufs(re, &j->vs->rf, NULL, NULL);
         if (bad >= 0) RED_ONCE(160, "vertex stream %d's buffer %#llx is in no memory pool; a geometry capture reads the buffer bound before", bad, (unsigned long long)S.vbuf[bad].address);
     }
     vconv_bind(re, j->vs, 1, &j->vertex_range, NULL);
-    args_dirty_all(); encode_args(re, j->vs, 0, 1); enc_r_vbuf(re, 13, j->capture_info);
+    args_dirty_all(); encode_args(re, j->vs, 0, 1);
+    if (!side_lost(tries)) break;
+  }
+    if (!g_side_enc) return;
+    if (__builtin_expect(g_sb_flip, 0)) { g_sb_flip = 0; id<MTLRenderPipelineState> rps = geo_capture_pso(j->vs); if (rps) enc_r_pso(re, rps); }
+    enc_r_vbuf(re, 13, j->capture_info);
     if (j->nruns) for (size_t r = 0; r < j->nruns; r++) {
         if (r) enc_r_vbuf(re, 13, j->capture_info + r * sizeof(nvn_geo_capture));
         enc_r_draw_indexed(re, MTLPrimitiveTypePoint, j->runs[2 * r + 1], MTLIndexTypeUInt32, j->capture_ix + (uint64_t)j->runs[2 * r] * 4, (j->nu - j->runs[2 * r]) * 4, j->di.instances, j->di.base_vertex, j->first_instance);
@@ -1301,10 +1394,15 @@ static void geo_capture_one(id<MTL4RenderCommandEncoder> re, const geo_job *j) {
     else if (j->has_di) enc_r_draw_indexed(re, MTLPrimitiveTypePoint, j->unique_count, MTLIndexTypeUInt32, j->capture_ix, j->nu * 4, j->di.instances, j->di.base_vertex, j->first_instance);
     else enc_r_draw_instanced(re, MTLPrimitiveTypePoint, j->dw.first, j->dw.count, j->dw.instances, j->first_instance);
 }
-static void geo_gs_one(id<MTL4ComputeCommandEncoder> ce, const geo_job *j) {
+static void geo_gs_one(const geo_job *j) {   // in the helper encoder, as geo_gs_gpu
+    id<MTL4ComputeCommandEncoder> ce;
     g_draw_binst = j->first_instance;
     g_geo_bind[0] = j->input; g_geo_bind[1] = j->output; g_geo_bind[2] = j->raw; g_geo_bind[3] = j->info; g_geo_bind[4] = j->compact_map ? j->compact_map : j->map;
-    args_dirty_all(); encode_args(ce, j->gs, 2, 0); enc_c_pso(ce, j->gs->geo_pso);
+    ub_padded_prepare_sh(j->gs, 2, 1);
+    for (int tries = 0;; tries++) { ce = g_side_enc ?: side_compute(); args_dirty_all(); encode_args(ce, j->gs, 2, 0); if (!side_lost(tries)) break; }
+    if (!g_side_enc) return;
+    id<MTLComputePipelineState> gps = geo_pso_for(j->gs, "geometry compute", 32, 0); if (!gps) return;
+    enc_c_pso(ce, gps);
     enc_c_dispatch(ce, MTLSizeMake((j->np + 31) / 32, j->dw.instances, j->gs->geo_invocations), MTLSizeMake(32, 1, 1));
     if (j->lean) {
         [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
@@ -1317,7 +1415,7 @@ static void geo_gs_one(id<MTL4ComputeCommandEncoder> ce, const geo_job *j) {
 static void geo_raster(const geo_job *j, int last_in_run) {
     g_geo_bind[1] = j->output;
     if (S.tf_on) tf_geometry(j->reader, j->packed, j->args, j->gs->geo_output == 1 ? 1 : j->gs->geo_output == 6 ? 2 : 3, j->first_instance);
-    if (S.rast_discard || !j->emits) { if (last_in_run && g_enc_geo_nocolor) rp_end(); return; }
+    if (S.rast_discard || !j->emits) { if (last_in_run && g_rp.geo_nocolor) rp_end(); return; }
     NvProg *pr = j->pr, *raster = pr->geo_raster;
     if (!raster || raster->sh[0] != j->reader || raster->sh[1] != pr->sh[1]) {
         raster = [NvProg new]; raster->sh[0] = j->reader; raster->sh[1] = pr->sh[1]; pr->geo_raster = raster;
@@ -1331,7 +1429,7 @@ static void geo_raster(const geo_job *j, int last_in_run) {
     draw(&synthetic, NULL);
     g_geo_omit_colors = 0; g_geo_program = nil; g_geo_vrange = NULL; g_geo_count = 0; args_dirty_all();
     // Ordinary draws may enable color writes, so they must open their own pass.
-    if (last_in_run && g_enc_geo_nocolor) rp_end();
+    if (last_in_run && g_rp.geo_nocolor) rp_end();
     static int once; if (!once++) MLOG("geometry compute: vertex %s, geometry %s, %llu input primitives, %d instances", j->vs->key, j->gs->key, (unsigned long long)j->np, j->dw.instances);
 }
 // Query reports/resets remain at their original places in raster replay. Each
@@ -1341,15 +1439,15 @@ static int geo_run_passes(uint32_t op, const void *a) {
     // Feedback offsets and saved counts change at their original replay point.
     if (op == OP_TF_STATE || op == OP_TF_BIND) return 0;
     if (op == OP_REPORT_COUNTER) {
-        uint64_t t, ad; memcpy(&t, a, 8); memcpy(&ad, (const uint8_t *)a + 8, 8);
-        if (t == NVN_COUNTER_TYPE_SAMPLES_PASSED && !geo_query_run()) return 0;
+        uint64_t ad; memcpy(&ad, (const uint8_t *)a + 8, 8);
         sbw_note(ad, 16, SBW_REPORT); return 1;
     }
-    if (op == OP_RESET_COUNTER) { uint64_t t; memcpy(&t, a, 8); return t != NVN_COUNTER_TYPE_SAMPLES_PASSED || geo_query_run(); }
+    if (op == OP_REPORT_VALUE) { const p_report_value *rv = a; sbw_note(rv->addr, 16, SBW_REPORT); return 1; }
+    if (op == OP_RESET_COUNTER) return 1;
     if (op == OP_SIGNAL_EVENT) return 1;
     return state_op(op, a);
 }
-static int geo_run_walk(id<MTL4RenderCommandEncoder> re) {
+static int geo_run_walk(void) {
     int n = 1;
     if (!geo_hoist_on() || S.tf_on || g_geo_split_depth || !g_exec_next || g_ret_n > 8) return n;
     typeof(S) s0 = S; typeof(R) r0 = R; int pd = g_pso_dirty, dd = g_dss_dirty;
@@ -1378,10 +1476,10 @@ static int geo_run_walk(id<MTL4RenderCommandEncoder> re) {
         if (geo_run_conflict(&run, &g_geo_run[n].access)) { g_geo_dependency_splits++; break; }
         geo_run_note(&run, &g_geo_run[n].access);
         g_geo_run[n].op = p;
-        geo_capture_one(re, &g_geo_run[n]);
+        geo_capture_one(&g_geo_run[n]);
         n++;
     }
-    S = s0; R = r0; g_pso_dirty = pd; g_dss_dirty = dd; state_restore_caches();
+    S = s0; R = r0; g_pso_dirty = pd; g_dss_dirty = dd; state_restore_caches(); prog_resolve();
     return n;
 }
 static __attribute__((noinline)) void geo_draw_compute(__unsafe_unretained NvProg *pr, const p_draw *dw0, const p_draw_idx *di0, uint32_t primitive_base);
@@ -1394,14 +1492,268 @@ static void geo_draw_(__unsafe_unretained NvProg *pr, const p_draw *dw0, const p
     if (!g_geo_split_depth && geo_mesh_draw(pr, dw0, di0)) return;
     geo_draw_compute(pr, dw0, di0, primitive_base);
 }
+// GPU-side setup for indirect or GPU-written indexed geometry draws (list topologies, no primitive restart):
+// avoids draining the GPU on the replay thread (mdi_wait) to read indirect counts or GPU-written index buffers on the CPU.
+// Scratch stays inside the single 64 MiB private geo_big block; any draw that exceeds that budget zeroes its GPU draw and
+// trips g_geo_gpu_stat[0], causing subsequent draws to fall back cleanly to CPU geo_prep (with geo_split).
+static int g_geo_gpu_on = -1;
+static int geo_gpu_on(void) {
+    if (g_geo_gpu_on < 0) {
+        const char *e = getenv("DM_NVN_GEOMETRY_GPU"), *w = getenv("DM_NVN_GEOMETRY_WAIT");
+        g_geo_gpu_on = !(e && !strcmp(e, "0")) && !(w && !strcmp(w, "always"));
+    }
+    return g_geo_gpu_on;
+}
+static id<MTLBuffer> g_geo_gpu_stat;   // [0]: overflows, [1]: draws, [2]: max verts overflowed, [3]: max groups overflowed
+static id<MTLComputePipelineState> __strong *geo_setup_psos(void) {
+    static id<MTLComputePipelineState> setup[2]; static int failed;
+    if (failed) return NULL;
+    if (!setup[1]) {
+        NSError *e = nil; id<MTLLibrary> lib = host_lib("geo_pack", &e);
+        const char *fn[2] = {"geo_setup_ind", "geo_setup_idx"};
+        for (int i = 0; i < 2 && lib; i++) if (!(setup[i] = dev_cps([lib newFunctionWithName:@(fn[i])], &e))) break;
+        if (!setup[1]) { setup[0] = setup[1] = nil; failed = 1; MLOG("[RED] geometry GPU setup pipelines: %s", e.localizedDescription.UTF8String); return NULL; }
+    }
+    if (!g_geo_gpu_stat) {
+        g_geo_gpu_stat = [g_dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
+        if (!g_geo_gpu_stat) { failed = 1; return NULL; }
+        memset(g_geo_gpu_stat.contents, 0, 16);
+        res_add(g_geo_gpu_stat);
+    }
+    return setup;
+}
+static int geo_report_pending(uint64_t lo, uint64_t n) {
+    if (!n || lo > UINT64_MAX - n) return 0;
+    if (g_hw_overflow_fence > g_done) return 1;
+    if (!g_nhw_sub && g_done >= g_fence) return 0;
+    if (index_report_pending(lo, n)) return 1;
+    if (g_hw_virtual_fence > g_done) return nvn_sparse_read_alias(lo, lo + n);
+    return nvn_sparse_backing_address_hits(lo, n, index_report_pending);
+}
+static int geo_draw_gpu(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0, uint32_t primitive_base) {
+    if (!geo_gpu_on() || g_geo_split_depth) return 0;
+    NvShader *vs = pr ? pr->sh[0] : nil, *base = pr ? pr->sh[2] : nil;
+    if (!vs || !vs->geo_fn || !base || !base->geo_vertices || pr->sh[3] || pr->sh[4]) return 0;
+    int prim = dw0 ? dw0->prim : di0->prim;
+    if (!(prim == 0 || prim == 1 || prim == 4 || prim == 10 || prim == 12)) return 0;
+    int topology = nvn_geo_topology(prim), width = nvn_geo_width(topology);
+    if (topology < 0 || !width) return 0;
+    uint64_t ind = dw0 ? dw0->ind : di0->ind;
+    if ((di0 && S.restart.on) || (ind && S.tf_on)) return 0;
+    if (ind && geo_report_pending(ind, dw0 ? 16 : 20)) return 0;
+    if (!ind && di0 && di0->count > 0 && di0->itype >= 0 && di0->itype <= 2
+        && geo_report_pending(di0->ibuf, (uint64_t)di0->count << di0->itype)) return 0;
+    int need = (ind && geo_cpu_hazard(ind, dw0 ? 16 : 20))
+            || (!ind && di0 && di0->count > 0 && di0->itype >= 0 && di0->itype <= 2
+                && geo_index_wait(di0->ibuf, (uint64_t)di0->count << di0->itype));
+    if (!need) return 0;
+    for (int v = 0; v < vs->rf.nv; v++) {
+        int a = vs->rf.v[v].nvn;
+        if (a < S.nattr && vconv_wanted(&vs->rf, v, NULL, 0)) return 0;
+    }
+    if (di0 && ((prog_swrites(pr) & 1) || di0->itype < 0 || di0->itype > 2 || (di0->ibuf & ((1u << di0->itype) - 1)))) return 0;
+    uint64_t cap_slots = di0 ? (di0->itype == 0 ? 256ull : di0->itype == 1 ? 65536ull : UINT32_MAX) : 0;
+    for (unsigned m = vs_streams(&vs->rf); m; m &= m - 1) {
+        int st = __builtin_ctz(m);
+        uint64_t va = S.vbuf[st].address, vsz = S.vbuf[st].size;
+        if (!va) continue;
+        if ((va & 3) && vsz) return 0;
+        void *vmb; uint64_t vmo = 0, vgpu = 0;
+        if (!mtl_gpu_addr(va, vsz ? vsz : 1, &vmb, &vmo, &vgpu)) return 0;
+        if (di0 && !ind && !S.stream[st].divisor && S.stream[st].stride && vsz) {
+            uint64_t vcnt = (vsz + S.stream[st].stride - 1) / S.stream[st].stride;
+            if (di0->base_vertex >= 0 && (uint64_t)di0->base_vertex < vcnt) vcnt -= (uint64_t)di0->base_vertex;
+            if (vcnt < cap_slots) cap_slots = vcnt;
+        }
+    }
+    uint64_t ind_gpu = 0, ib_gpu = 0, ib_len = 0;
+    if (ind) {
+        void *amb; uint64_t amo = 0;
+        if ((ind & 3) || !mtl_gpu_addr(ind, dw0 ? 16 : 20, &amb, &amo, &ind_gpu)) return 0;
+    }
+    if (di0) {
+        void *imb; uint64_t imo = 0;
+        uint64_t need_bytes = ind ? MTL_LEN_UNKNOWN : ((uint64_t)di0->count << di0->itype);
+        if (!mtl_gpu_addr_len(di0->ibuf, need_bytes, &imb, &imo, &ib_gpu, &ib_len)) return 0;
+        if ((ib_len >> di0->itype) == 0) return 0;
+    }
+    id<MTLComputePipelineState> __strong *setup = geo_setup_psos();
+    id<MTLComputePipelineState> __strong *pack = geo_pack_psos();
+    if (!setup || !pack) return 0;
+    const volatile uint32_t *st = (const volatile uint32_t *)g_geo_gpu_stat.contents;
+    if (st[0]) {
+        static int logged_over;
+        if (!logged_over++) MLOG("geometry GPU setup: earlier draw exceeded scratch budget (over=%u, need_v=%u, need_g=%u); falling back to CPU wait", st[0], st[2], st[3]);
+        return 0;
+    }
+    if (!(base->geo_bg_tried >> topology & 1)) {
+        base->geo_bg_tried |= 1 << topology;
+        base->geo_bg_v[topology] = shader_get_z([NSString stringWithFormat:@"%.16s_bg%d", base->key, topology], 2, 0);
+    }
+    NvShader *gs = base->geo_bg_v[topology], *reader = geo_reader_get(base);
+    if (!gs || !reader) return 0;
+    id<MTLRenderPipelineState> capture = geo_capture_pso(vs); if (!capture) return 0;
+    if (!geo_pso_for(gs, "geometry compute", 32, 0)) return 0;
+
+    static const uint64_t GEO_GPU_BUDGET = 60ull << 20;   // fits inside geo_big_take's single 64 MiB private block
+    uint64_t inv = MAX(gs->geo_invocations, 1u);
+    uint32_t emits = gs->geo_index_stride ? gs->geo_vertices : 0;
+    uint64_t out_words = gs->geo_output == 7 ? 3 : gs->geo_output == 6 ? 2 : 1;
+    uint64_t per_v = GEO_CAPTURE_WORDS * 4;
+    uint64_t per_group = emits ? ((uint64_t)emits * (gs->geo_stride + out_words) + gs->geo_index_stride) * 4 + 5 : 0;
+    uint64_t max_verts = 0, max_groups = 0, max_words = 0;
+    uint32_t direct_cnt = 0, direct_inst = 1, direct_binst = 0; int32_t direct_bvert = 0;
+    if (!di0) {
+        uint64_t per_pi = (uint64_t)width * per_v + inv * per_group;
+        uint64_t max_pi = (GEO_GPU_BUDGET - 4096) / per_pi;
+        if (max_pi > (1ull << 22) / (uint64_t)width) max_pi = (1ull << 22) / (uint64_t)width;
+        if (max_pi > 0xffffff00ull / inv) max_pi = 0xffffff00ull / inv;
+        if (!max_pi) return 0;
+        max_verts = max_pi * (uint64_t)width; max_words = max_verts; max_groups = max_pi * inv;
+        if (!geo_iota_ensure(max_words)) return 0;
+    } else if (!ind) {
+        int count = di0->count, instances = di0->instances ? di0->instances : 1;
+        if (count <= 0 || instances < 0 || count > (1 << 22)) return 0;
+        uint64_t np = (uint64_t)count / (uint64_t)width, words = np * (uint64_t)width, groups = np * (uint64_t)instances * inv;
+        if (!np || groups > 0xffffff00ull) return 0;
+        uint64_t exact_gs = (emits ? groups * per_group + 512 : 64) + words * 4 + 4096;
+        if (exact_gs >= GEO_GPU_BUDGET - per_v) return 0;
+        uint64_t avail_v = (GEO_GPU_BUDGET - exact_gs) / per_v;
+        uint64_t want_v = cap_slots <= avail_v / (uint64_t)instances ? cap_slots * (uint64_t)instances : avail_v;
+        if (!want_v) return 0;
+        max_verts = MIN(want_v, 1ull << 22); max_words = words; max_groups = groups;
+        direct_cnt = (uint32_t)count; direct_inst = (uint32_t)instances; direct_bvert = di0->base_vertex; direct_binst = (uint32_t)di0->base_instance;
+    } else {
+        uint64_t half = GEO_GPU_BUDGET / 2;
+        uint64_t per_pi = (uint64_t)width * 4 + inv * per_group;
+        uint64_t max_pi = (half - 4096) / per_pi;
+        if (max_pi > (1ull << 22) / (uint64_t)width) max_pi = (1ull << 22) / (uint64_t)width;
+        if (max_pi > 0xffffff00ull / inv) max_pi = 0xffffff00ull / inv;
+        max_verts = MIN((half - 4096) / per_v, 1ull << 22);
+        if (!max_pi || !max_verts) return 0;
+        max_words = max_pi * (uint64_t)width; max_groups = max_pi * inv;
+    }
+
+    uint64_t input_size = MAX(max_verts * per_v, 4ull);
+    uint64_t output_size = emits ? max_groups * emits * gs->geo_stride * 4 : 4;
+    uint64_t raw_size = emits ? max_groups * gs->geo_index_stride * 4 : 4;
+    uint64_t packed_size = emits ? max_groups * emits * out_words * 4 : 4;
+    uint64_t count_size = emits ? (max_groups + (max_groups + 63) / 64) * 4 : 4;
+    uint64_t map_size = di0 ? MAX(max_words * 4, 4ull) : 0;
+    uint64_t big_total = input_size + output_size + raw_size + packed_size + count_size + map_size + 6 * 255;
+    if (big_total > (256ull << 20)) return 0;
+
+    geo_job j = {.pr = pr, .vs = vs, .gs = gs, .reader = reader, .capture = capture,
+                 .first_instance = direct_binst, .groups = (uint32_t)max_groups, .emits = emits,
+                 .packed_size = packed_size, .capture_words = GEO_CAPTURE_WORDS};
+    { uint64_t b0 = 0;
+        #define GEO_BIG(N, G) do { b0 = (b0 + 255) & ~255ull; (G) = b0; b0 += (N); } while (0)
+        GEO_BIG(input_size, j.input); GEO_BIG(output_size, j.output); GEO_BIG(raw_size, j.raw); GEO_BIG(packed_size, j.packed); GEO_BIG(count_size, j.cnt);
+        if (map_size) GEO_BIG(map_size, j.map);
+        #undef GEO_BIG
+        uint64_t big = geo_big_take(b0);
+        j.input += big; j.output += big; j.raw += big; j.packed += big; j.cnt += big;
+        j.map = map_size ? (j.map + big) : g_geo_iota; }
+
+    size_t ctl_cap = 32 + sizeof(nvn_geo_capture) + 16 + 20 + sizeof(nvn_geo_pack_job) + 32 + sizeof(nvn_geo_setup) + 7 * 255;
+    id<MTLBuffer> scratch; size_t off = arena_alloc(ctl_cap, &scratch);
+    uint8_t *cpu = (uint8_t *)scratch.contents + off; uint64_t gpu = scratch.gpuAddress + off;
+    size_t used = 0;
+    #define GEO_ALLOC(N, G, P) do { used = (used + 255) & ~(size_t)255; (G) = gpu + used; (P) = cpu + used; used += (size_t)(N); } while (0)
+    void *pinfo, *pcapture_info, *pcap_args, *pargs, *pjob, *pdisp, *psetup;
+    uint64_t cap_args_gpu, disp_gpu, setup_gpu;
+    GEO_ALLOC(32, j.info, pinfo); GEO_ALLOC(sizeof(nvn_geo_capture), j.capture_info, pcapture_info);
+    GEO_ALLOC(16, cap_args_gpu, pcap_args); GEO_ALLOC(20, j.args, pargs);
+    GEO_ALLOC(sizeof(nvn_geo_pack_job), j.job, pjob); GEO_ALLOC(32, disp_gpu, pdisp);
+    GEO_ALLOC(sizeof(nvn_geo_setup), setup_gpu, psetup);
+    #undef GEO_ALLOC
+    if (used > ctl_cap) MDIE("geometry GPU setup scratch accounting");
+
+    memset(pinfo, 0, 32); ((uint32_t *)pinfo)[5] = primitive_base;
+    nvn_geo_capture ci = {j.input, 0, {0, 0, direct_binst, 0}, GEO_CAPTURE_WORDS, {0}};
+    for (int k = 0; k < GEO_CAPTURE_WORDS; k++) ci.slot[k] = (int16_t)k;
+    memcpy(pcapture_info, &ci, sizeof ci);
+    memset(pcap_args, 0, 16);
+    uint32_t init_args[5] = {0, 1, 0, 0, 0}; memcpy(pargs, init_args, sizeof init_args);
+    nvn_geo_pack_job pj = {j.raw, j.packed, j.args, 0, gs->geo_index_stride, gs->geo_output, (uint32_t)(packed_size / 4), j.cnt};
+    memcpy(pjob, &pj, sizeof pj);
+    memset(pdisp, 0, 32);
+    j.gs_dispatch = disp_gpu; j.pack_dispatch = disp_gpu + 16;
+
+    nvn_geo_setup sr = {
+        .ind = ind_gpu, .ibuf = ib_gpu, .map = di0 ? j.map : 0, .info = j.info,
+        .cap_info = j.capture_info + 16, .cap_args = cap_args_gpu, .pack_job = j.job,
+        .disp = disp_gpu, .stat = g_geo_gpu_stat.gpuAddress, .ib_elems = di0 ? (ib_len >> di0->itype) : 0,
+        .width = (uint32_t)width, .inv = (uint32_t)inv, .prim_base = primitive_base,
+        .max_verts = (uint32_t)max_verts, .max_groups = (uint32_t)max_groups, .max_words = (uint32_t)max_words,
+        .count = direct_cnt, .instances = direct_inst, .base_vertex = direct_bvert, .base_inst = direct_binst,
+        .itype = di0 ? (uint32_t)di0->itype : 0, .pad = 0
+    };
+    memcpy(psetup, &sr, sizeof sr);
+
+    for (int i = 0; i < gs->rf.nb; i++) {
+        const nvn_rbind *b = &gs->rf.b[i];
+        if (b->kind == NVN_RB_SBUFP && b->rw && b->reg < 16 && S.ssbo[2][b->reg].addr) sbw_note(S.ssbo[2][b->reg].addr, S.ssbo[2][b->reg].size, SBW_GPU);
+    }
+    if (g_nlc) {
+        lc_resolve_stage(vs, 0);
+        if (g_nlc) lc_resolve_stage(gs, 2);
+    }
+    vbuf_prepare(NULL, NULL, NULL);
+    enc_close_blit();
+
+    id<MTL4ComputeCommandEncoder> ce0 = enc_c_begin();
+    if (!di0) {
+        enc_c_pso(ce0, setup[0]); enc_c_args(ce0, setup_gpu, 0);
+        enc_c_dispatch(ce0, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
+    } else {
+        NSUInteger tn = 256; while (tn > setup[1].maxTotalThreadsPerThreadgroup) tn >>= 1;
+        enc_c_pso(ce0, setup[1]); enc_c_args(ce0, setup_gpu, 0);
+        enc_c_dispatch(ce0, MTLSizeMake(1, 1, 1), MTLSizeMake(tn, 1, 1));
+    }
+    enc_c_end(ce0);
+    ub_padded_prepare_sh(vs, 0, 1);
+
+    id<MTL4RenderCommandEncoder> re;
+    g_sb_flip = 0;
+  for (int tries = 0;; tries++) {
+    re = side_render();
+    g_draw_binst = j.first_instance;
+    memset(g_vbuf_need, 0, sizeof g_vbuf_need);
+    enc_r_pso(re, capture);
+    {
+        int bad = bind_vbufs(re, &vs->rf, NULL, NULL);
+        if (bad >= 0) RED_ONCE(160, "vertex stream %d's buffer %#llx is in no memory pool; a geometry capture reads the buffer bound before", bad, (unsigned long long)S.vbuf[bad].address);
+    }
+    args_dirty_all(); encode_args(re, vs, 0, 1);
+    if (!side_lost(tries)) break;
+  }
+    if (!g_side_enc) return 1;
+    if (__builtin_expect(g_sb_flip, 0)) { g_sb_flip = 0; id<MTLRenderPipelineState> rps = geo_capture_pso(vs); if (rps) enc_r_pso(re, rps); }
+    enc_r_vbuf(re, 13, j.capture_info);
+    enc_r_draw_indirect(re, MTLPrimitiveTypePoint, cap_args_gpu);
+    side_end();
+
+    side_compute();
+    geo_gs_gpu(&j, pack);
+    side_end();
+
+    args_dirty_all(); g_enc_pso = nil; g_enc_dss = nil; g_ed.ok = 0;
+    geo_raster(&j, 1);
+    if (cp_on()) g_cp_geo_safe++;
+    static int once;
+    if (!once++) MLOG("geometry GPU setup: vertex %s, geometry %s, prim %d, %s (budget %llu verts, %llu groups)", vs->key, gs->key, prim, ind ? (di0 ? "indirect indexed" : "indirect arrays") : "indexed", (unsigned long long)max_verts, (unsigned long long)max_groups);
+    return 1;
+}
 static __attribute__((noinline)) void geo_draw_compute(__unsafe_unretained NvProg *pr, const p_draw *dw0, const p_draw_idx *di0, uint32_t primitive_base) {
     gcp_count(pr, g_geo_split_depth ? GCP_SPLIT : g_geo_why);
-    if (lc_sel_on()) { rp_end(); ubd_land(); lc_push(); }
-    else { lc_land(); rp_flush(); rp_end(); ubd_land(); }
+    if (g_tf_enc) tf_pass_end();
+    rp_end(); ubd_land(); lc_push();
     geo_big_reset();   // enc_r_begin ends transform feedback and opens behind MTLStageAll -> MTLStageAll: earlier geometry draws are done
     // This is already an encoder boundary. Start earlier GPU work before the
     // CPU prepares the next run; retain sub_cut's deferral/fence safety gates.
-    if (geo_cut_on()) sub_cut();
+    sub_cut();
+    if (!g_geo_split_depth && geo_draw_gpu(pr, dw0, di0, primitive_base)) return;
     geo_job *j0 = &g_geo_run[0];
     if (geo_prep(pr, dw0, di0, j0, 1, primitive_base) <= 0) return;
     if (g_nlc) {
@@ -1409,14 +1761,11 @@ static __attribute__((noinline)) void geo_draw_compute(__unsafe_unretained NvPro
         if (g_nlc) lc_resolve_stage(j0->gs, 2);
     }
     id<MTLComputePipelineState> __strong *pack = geo_pack_psos(); if (!pack) return;
-    if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
-    if (g_geo_split_compute < 0) { const char *e = getenv("DM_NVN_GEOMETRY_COMPUTE"); g_geo_split_compute = e && !strcmp(e, "split"); }
-    MTL4RenderPassDescriptor *rd = [MTL4RenderPassDescriptor new]; rd.renderTargetWidth = rd.renderTargetHeight = rd.defaultRasterSampleCount = 1;
-    id<MTL4RenderCommandEncoder> re = enc_r_begin(rd);
-    geo_capture_one(re, j0);
-    int n = g_geo_nrun = geo_run_walk(re);
+    side_render();
+    geo_capture_one(j0);
+    int n = g_geo_nrun = geo_run_walk();
     if (n > 1) { g_geo_hoisted += n - 1; g_geo_hoist_runs++; }
-    enc_r_end(re);
+    side_end();
     typeof(S) s0 = S; typeof(R) r0 = R; int pd = g_pso_dirty, dd = g_dss_dirty;
     op_cursor cur = {.p = g_exec_next, .ret_n = g_ret_n};
     if (n > 1) memcpy(cur.ret, g_ret, sizeof(*g_ret) * (size_t)g_ret_n);
@@ -1427,41 +1776,37 @@ static __attribute__((noinline)) void geo_draw_compute(__unsafe_unretained NvPro
             const uint8_t *p; op_hdr h; const void *a;
             while (op_next(&cur, &p, &h, &a) && p != g_geo_run[i].op) state_op(h.op, a);
         }
-        if (!ce) ce = enc_c_begin();
-        geo_gs_one(ce, &g_geo_run[i]);
-        if (g_geo_split_compute) { enc_c_end(ce); ce = nil; }
+        geo_gs_one(&g_geo_run[i]); ce = g_side_enc;
         packs += g_geo_run[i].emits != 0 && !g_geo_run[i].direct_count;
     }
-    if (n > 1) { S = s0; R = r0; g_pso_dirty = pd; g_dss_dirty = dd; state_restore_caches(); }
-    int legacy = geo_pack_legacy(), small = 0;
-    for (int i = 0; i < n; i++) if (!legacy && g_geo_run[i].emits && !g_geo_run[i].direct_count && g_geo_run[i].groups <= 1024) small++;
+    if (n > 1) { S = s0; R = r0; g_pso_dirty = pd; g_dss_dirty = dd; state_restore_caches(); prog_resolve(); }
+    int small = 0;
+    for (int i = 0; i < n; i++) if (g_geo_run[i].emits && !g_geo_run[i].direct_count && g_geo_run[i].groups <= 1024) small++;
     if (small) {
-        if (!ce) ce = enc_c_begin();
+        if (!ce) ce = side_compute();
         else [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
         enc_c_pso(ce, pack[3]);
         for (int i = 0; i < n; i++) if (g_geo_run[i].emits && !g_geo_run[i].direct_count && g_geo_run[i].groups <= 1024) {
             enc_c_args(ce, g_geo_run[i].job, 0); enc_c_dispatch(ce, MTLSizeMake(1, 1, 1), MTLSizeMake(128, 1, 1)); g_geo_pack_small++;
         }
-        if (g_geo_split_compute) { enc_c_end(ce); ce = nil; }
     }
     if (packs > small) for (int stage = 0; stage < 3; stage++) {
-        if (!ce) ce = enc_c_begin();
+        if (!ce) ce = side_compute();
         else [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
-        enc_c_pso(ce, pack[stage == 1 && legacy ? 4 : stage]);
-        for (int i = 0; i < n; i++) if (g_geo_run[i].emits && !g_geo_run[i].direct_count && (legacy || g_geo_run[i].groups > 1024)) {
+        enc_c_pso(ce, pack[stage]);
+        for (int i = 0; i < n; i++) if (g_geo_run[i].emits && !g_geo_run[i].direct_count && g_geo_run[i].groups > 1024) {
             enc_c_args(ce, g_geo_run[i].job, 0);
-            enc_c_dispatch(ce, stage == 1 ? MTLSizeMake(1, 1, 1) : MTLSizeMake((g_geo_run[i].groups + 63) / 64, 1, 1), MTLSizeMake(stage == 1 ? (legacy ? 1 : 128) : 64, 1, 1));
+            enc_c_dispatch(ce, stage == 1 ? MTLSizeMake(1, 1, 1) : MTLSizeMake((g_geo_run[i].groups + 63) / 64, 1, 1), MTLSizeMake(stage == 1 ? 128 : 64, 1, 1));
             if (!stage) g_geo_pack_large++;
         }
-        if (g_geo_split_compute) { enc_c_end(ce); ce = nil; }
     }
     for (int i = 0; i < n; i++) if (g_geo_run[i].lean && !g_geo_run[i].direct_count) {
-        if (!ce) ce = enc_c_begin();
+        if (!ce) ce = side_compute();
         else [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
         enc_c_pso(ce, g_geo_lean_k[1]); enc_c_args(ce, g_geo_run[i].lean_job, 0);
         enc_c_dispatch(ce, MTLSizeMake((g_geo_run[i].packed_size / 4 + 63) / 64, 1, 1), MTLSizeMake(64, 1, 1));
     }
-    if (ce) enc_c_end(ce);
+    side_end();
     args_dirty_all(); g_enc_pso = nil; g_enc_dss = nil; g_ed.ok = 0;
     geo_raster(j0, n == 1);
 }

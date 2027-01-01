@@ -1,0 +1,36 @@
+# Game profile of Ikaruga (Switch update 1.0.2 = v131072 over base v0).
+# Treasure's engine, NintendoWare Atk, Nintendo SDK 3.5.0, NVN.
+# Verified on Mac through first-run dialog, logos, title, menus, and Chapter 1 gameplay at 60 fps with audio.
+
+# ---- Identity ----
+title_id	01009F20086A0000
+program_id	01009F20086A0000
+
+# ---- App ----
+name	Ikaruga
+ipa	Ikaruga.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v131072	1.0.2	main=360954416f3ae3bff4fe9ec069a4095d	sdk=867b345248124ef3d70e3202e221e978
+package	v131072
+shader_versions	v131072
+
+# ---- Files ----
+# every module main imports from
+modules	main sdk
+romfs_marker	tex.arc
+zip_store	.arc:.bfsar:.bfstm:.ttc:.metallib
+
+# ---- Memory ----
+# main sets a 3.14 GiB heap; fits the 3.25 GiB heap region
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# the NPDM declares 0 MB of system resource: IsVirtualAddressMemoryEnabled is false, as on Horizon
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/sound/=sound /font/=font
+shader_note	Ikaruga shaders

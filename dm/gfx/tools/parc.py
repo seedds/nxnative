@@ -4,7 +4,8 @@ import re
 import struct
 
 SHADER_EXTENSIONS = (b'.cso', b'.fxo', b'.pso', b'.vso')
-SHADER_MAGICS = (b'GSCS4', b'GSFX4', b'GSPS4', b'GSVS4')
+EFFECT_MAGICS = (b'GSFX4', b'GSFX5')
+SHADER_MAGICS = EFFECT_MAGICS + (b'GSCS4', b'GSPS4', b'GSVS4', b'GSCS5', b'GSPS5', b'GSVS5')
 SLLZ_HEADER = re.compile(b'SLLZ[\x00\x01]\x01(?:\x10\x00|\x00\x10)')
 
 

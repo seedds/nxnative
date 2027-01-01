@@ -30,6 +30,13 @@ static id<MTLTexture> tex(MTLPixelFormat f, NSUInteger w, NSUInteger h) {
 }
 static int held(id o) { int r = 0; pthread_mutex_lock(&g_deferred_mu); for (NvDeferredRelease *d in g_deferred) r |= d->object == o; pthread_mutex_unlock(&g_deferred_mu); return r; }
 
+// Advance the simulated commit too, or the next retirement is already eligible for an asynchronous drain.
+static void complete_submission(void) {
+    g_fence++;
+    pthread_mutex_lock(&g_done_mu); g_done = g_fence; pthread_mutex_unlock(&g_done_mu);
+    defer_drain_wait();
+}
+
 int main(void) { @autoreleasepool {
     mtl_init();
     if (![MTLFXTemporalScalerDescriptor supportsMetal4FX:g_dev]) { printf("t_dlss_scaler: no Metal 4 MetalFX on this GPU, skipped\n"); return 0; }
@@ -74,17 +81,31 @@ int main(void) { @autoreleasepool {
     // Once the fences complete, the held scalers are released
     __weak id<MTL4FXTemporalScaler> w2 = sc[2];
     sc[2] = nil;
-    g_done = g_fence + 1; defer_drain();
+    complete_submission();
     check(!held(w2), "a completed fence releases them");
     @autoreleasepool {} check(w2 == nil, "and nothing else keeps them alive");
 
     // A network made again in the same memory, with the same sizes: another serial, so another scaler, which starts a new history
+    void (*b_def)(dlss_builder_t *) = (void (*)(dlss_builder_t *))nvn_entry("nvnDlssNetworkBuilderSetDefaults");
+    void (*b_set_m)(dlss_builder_t *, int) = (void (*)(dlss_builder_t *, int))nvn_entry("nvnDlssNetworkBuilderSetMethod");
+    int (*b_get_m)(const dlss_builder_t *) = (int (*)(const dlss_builder_t *))nvn_entry("nvnDlssNetworkBuilderGetMethod");
+    void (*b_set_f)(dlss_builder_t *, uint32_t) = (void (*)(dlss_builder_t *, uint32_t))nvn_entry("nvnDlssNetworkBuilderSetFlags");
+    uint32_t (*b_get_f)(const dlss_builder_t *) = (uint32_t (*)(const dlss_builder_t *))nvn_entry("nvnDlssNetworkBuilderGetFlags");
     int (*net_init)(dlss_net_t *, const dlss_builder_t *) = (int (*)(dlss_net_t *, const dlss_builder_t *))nvn_entry("nvnDlssNetworkInitialize");
+    int (*net_resize)(dlss_net_t *, int, int) = (int (*)(dlss_net_t *, int, int))nvn_entry("nvnDlssNetworkResize");
     void (*net_fin)(dlss_net_t *) = (void (*)(dlss_net_t *))nvn_entry("nvnDlssNetworkFinalize");
-    if (!net_init || !net_fin) { check(0, "nvnDlssNetworkInitialize / Finalize are entry points"); return 1; }
+    if (!b_def || !b_set_m || !b_get_m || !b_set_f || !b_get_f || !net_init || !net_resize || !net_fin) { check(0, "nvnDlssNetworkBuilder / Network entry points exist"); return 1; }
+    dlss_builder_t qb; b_def(&qb);
+    check(b_get_m(&qb) == 0 && b_get_f(&qb) == 0, "nvnDlssNetworkBuilder defaults method and flags to 0");
+    b_set_m(&qb, 2); b_set_f(&qb, 0x4au);
+    check(b_get_m(&qb) == 2 && b_get_f(&qb) == 0x4au, "nvnDlssNetworkBuilderGetMethod / GetFlags return configured values");
     static uint8_t mem[0x800]; dlss_net_t *n = (dlss_net_t *)mem; const dlss_builder_t b = {.w = 1920, .h = 1080};
     net_init(n, &b); const uint64_t s1 = n->serial; net_init(n, &b); const uint64_t s2 = n->serial;
     check(s1 && s2 && s1 != s2 && n->b.w == 1920, "a network made again in the same memory has a serial of its own");
+    net_resize(n, 1536, 864);
+    check(n->b.w == 1536 && n->b.h == 864, "nvnDlssNetworkResize updates the network output dimensions");
+    net_resize(n, 0, -1);
+    check(n->b.w == 1536 && n->b.h == 864, "nvnDlssNetworkResize ignores non-positive dimensions");
     p_dlss ca = {.net = s1}, cb = {.net = s2};
     dlss_scaler *ea = dlss_scaler_for(&ca, col, dep, mot, out, nil, 960, 540); id<MTL4FXTemporalScaler> sa = ea ? ea->sc : nil; if (ea) ea->fresh = 0;
     dlss_scaler *eb = dlss_scaler_for(&cb, col, dep, mot, out, nil, 960, 540);
@@ -100,8 +121,57 @@ int main(void) { @autoreleasepool {
     check(left == 0 && held(sb1) && held(sb2), "finalizing a network frees its slots and holds its scalers until completion");
     __weak id<MTL4FXTemporalScaler> wb1 = sb1, wb2 = sb2;
     sb1 = sb2 = nil;
-    g_done = g_fence + 1; defer_drain();
+    complete_submission();
     @autoreleasepool {} check(wb1 == nil && wb2 == nil, "completed fence releases the finalized network's scalers");
+
+    // A network can return to a supported input size while keeping the same textures.
+    float max_scale = [MTLFXTemporalScalerDescriptor supportedInputContentMaxScaleForDevice:g_dev];
+    NSUInteger min_width = (NSUInteger)ceil(out.width / (double)max_scale);
+    NSUInteger min_height = (NSUInteger)ceil(out.height / (double)max_scale);
+    p_dlss range = {.net = 0x20000};
+    check(!dlss_scaler_for(&range, col, dep, mot, out, nil, min_width - 1, min_height), "an unsupported scale uses the fallback even on the first frame");
+    dlss_scaler *in_range = dlss_scaler_for(&range, col, dep, mot, out, nil, min_width, min_height);
+    check(in_range && in_range->sc, "a supported scale on the same textures still creates a scaler");
+    if (in_range) {
+        in_range->fresh = 0;
+        check(!dlss_scaler_for(&range, col, dep, mot, out, nil, min_width, min_height - 1), "either axis can exceed the scale limit");
+        dlss_scaler *resumed = dlss_scaler_for(&range, col, dep, mot, out, nil, min_width, min_height);
+        check(resumed == in_range && resumed->fresh, "returning to the supported range reuses the scaler with reset history");
+    }
+
+    // Output subrectangle smaller than the backing output texture (Elden Ring handheld: 1536x864 network in 1920x1080 textures):
+    // MetalFX must size the scaler and scale-limit checks to ow x oh rather than out.width x out.height.
+    id<MTLTexture> big_col = tex(MTLPixelFormatRGBA16Float, 1920, 1080), big_dep = tex(MTLPixelFormatDepth32Float, 1920, 1080),
+                   big_mot = tex(MTLPixelFormatRG16Float, 1920, 1080);
+    p_dlss sub = {.net = 0x30000, .ow = 1536, .oh = 864, .flags = DLSS_F_MV_LOWRES};
+    dlss_scaler *esub = dlss_scaler_for(&sub, big_col, big_dep, big_mot, out, nil, 1024, 576);
+    check(esub && esub->sc && esub->sc.outputWidth == 1536 && esub->sc.outputHeight == 864, "sub-output network sizes the scaler to ow x oh inside a larger output texture");
+    NSUInteger sub_min_w = (NSUInteger)ceil(1536.0 / (double)max_scale), sub_min_h = (NSUInteger)ceil(864.0 / (double)max_scale);
+    dlss_scaler *esub_min = dlss_scaler_for(&sub, big_col, big_dep, big_mot, out, nil, sub_min_w, sub_min_h);
+    check(esub_min == esub, "scale limit is checked against ow x oh rather than out.width x out.height");
+    check(!dlss_scaler_for(&sub, big_col, big_dep, big_mot, out, nil, 1600, 900), "an input larger than ow x oh falls back cleanly without replacing the scaler");
+    dlss_scaler *esub_back = dlss_scaler_for(&sub, big_col, big_dep, big_mot, out, nil, 1024, 576);
+    check(esub_back == esub && esub_back->fresh, "returning from a downscale reuses the sub-output scaler with reset history");
+
+    // Device flags getter (NVN2, queried by Unity's Switch 2 DLSS plugin for bit 10) and DLSS raster state resetters
+    void (*db_def)(NVNdeviceBuilder *) = (void (*)(NVNdeviceBuilder *))nvn_entry("nvnDeviceBuilderSetDefaults");
+    void (*db_set_f)(NVNdeviceBuilder *, int) = (void (*)(NVNdeviceBuilder *, int))nvn_entry("nvnDeviceBuilderSetFlags");
+    int (*dev_init)(NVNdevice *, const NVNdeviceBuilder *) = (int (*)(NVNdevice *, const NVNdeviceBuilder *))nvn_entry("nvnDeviceInitialize");
+    int (*dev_get_f)(const NVNdevice *) = (int (*)(const NVNdevice *))nvn_entry("nvnDeviceGetFlags");
+    void (*dev_fin)(NVNdevice *) = (void (*)(NVNdevice *))nvn_entry("nvnDeviceFinalize");
+    void (*cb_dilate)(NVNcommandBuffer *, float) = (void (*)(NVNcommandBuffer *, float))nvn_entry("nvnCommandBufferSetConservativeRasterDilate");
+    void (*cb_subpix)(NVNcommandBuffer *, int, int) = (void (*)(NVNcommandBuffer *, int, int))nvn_entry("nvnCommandBufferSetSubpixelPrecisionBias");
+    check(db_def && db_set_f && dev_init && dev_get_f && dev_fin && cb_dilate && cb_subpix, "nvnDeviceGetFlags and DLSS raster state resetters exist");
+    if (db_def && db_set_f && dev_init && dev_get_f && dev_fin) {
+        NVNdeviceBuilder db; NVNdevice dev;
+        db_def(&db); db_set_f(&db, 0x400); dev_init(&dev, &db);
+        check(dev_get_f(&dev) == 0x400, "nvnDeviceGetFlags returns the flags set on the device builder");
+        dev_fin(&dev);
+    }
+    if (cb_dilate && cb_subpix) {
+        cb_dilate(NULL, 0.0f);
+        cb_subpix(NULL, 0, 0);
+    }
 
     printf("t_dlss_scaler: %d checks, %s\n", checks, fails ? "FAILED" : "ok");
     return fails != 0;

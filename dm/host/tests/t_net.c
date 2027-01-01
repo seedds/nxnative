@@ -23,10 +23,24 @@ void dm_thread_native_wait(int entering) {
 // Records the spans the transport prepares before the kernel writes guest memory
 static _Atomic(void *) g_prep_addr; static _Atomic size_t g_prep_len; static _Atomic int g_prep_count;
 void dm_guest_write_prepare(void *addr, size_t len) { atomic_store(&g_prep_addr, addr); atomic_store(&g_prep_len, len); atomic_fetch_add(&g_prep_count, 1); }
-// The game's own thread-local errno (its C library's __errno_location), which Horizon's nn::socket shares
+// The game's own thread-local errno (its C library's __errno_location), which Horizon's nn::socket shares, plus mock SDK POSIX libc fds (0..63).
 static __thread int g_game_errno;
 static int *game_errno_location(void) { return &g_game_errno; }
-void *guest_sym(const char *name) { return !strcmp(name, "__errno_location") ? (void *)game_errno_location : NULL; }
+static int g_sdk_close_fd = -1, g_sdk_fcntl_fd = -1, g_sdk_fcntl_cmd = -1;
+static intptr_t g_sdk_fcntl_arg;
+static int g_sdk_read_fd = -1, g_sdk_write_fd = -1;
+static int mock_sdk_close(int fd) { g_sdk_close_fd = fd; return 0; }
+static int mock_sdk_fcntl(int fd, int cmd, intptr_t arg) { g_sdk_fcntl_fd = fd; g_sdk_fcntl_cmd = cmd; g_sdk_fcntl_arg = arg; return 42; }
+static long mock_sdk_read(int fd, void *buf, unsigned long n) { g_sdk_read_fd = fd; if (buf && n) memset(buf, 'R', n); return (long)n; }
+static long mock_sdk_write(int fd, const void *buf, unsigned long n) { (void)buf; g_sdk_write_fd = fd; return (long)n; }
+void *guest_sym(const char *name) {
+    if (!strcmp(name, "__errno_location")) return (void *)game_errno_location;
+    if (!strcmp(name, "close")) return (void *)mock_sdk_close;
+    if (!strcmp(name, "fcntl")) return (void *)mock_sdk_fcntl;
+    if (!strcmp(name, "read")) return (void *)mock_sdk_read;
+    if (!strcmp(name, "write")) return (void *)mock_sdk_write;
+    return NULL;
+}
 
 static int checks, failed;
 #define CHECK(c, what) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL %s:%d %s\n", __FILE__, __LINE__, what); } } while (0)
@@ -82,6 +96,17 @@ static const dm_lan_hooks_t g_mock_hooks = {
     .peer_addresses = mock_lan_peers,
     .wifi_ipconfig = mock_lan_wifi_ipconfig,
 };
+
+// A game that asks only IsNetworkAvailable after its SubmitNetworkRequest: which query first says yes (1 = the first), 0 when none of 1,000 does
+static int polls_until_available(void) {
+    for (int i = 1; i <= 1000; i++) if (h_nifm_Available()) return i;
+    return 0;
+}
+// The same for a game that submits again each time the answer is no
+static int submits_until_available(void) {
+    for (int i = 1; i <= 1000; i++) { h_nifm_Submit(); if (h_nifm_Available()) return i; }
+    return 0;
+}
 
 int main(int argc, char **argv) {
     alarm(20);   // a blocked socket or sandboxed send must not hang the run
@@ -165,6 +190,14 @@ int main(int argc, char **argv) {
     len = sizeof value; atomic_store(&g_prep_count, 0);
     CHECK(h_sk_GetSockOpt(u, 0xffff, 0x800, &value, &len) == 0 && value != 0, "SO_NOSIGPIPE stays on after the guest clears it");
     CHECK(atomic_load(&g_prep_count) == 1 && atomic_load(&g_prep_addr) == &value, "the option output is prepared before getsockopt writes it");
+    { int on = 1, off = 0, got = -1; unsigned gl = sizeof got; uint16_t bad = 1;   // FreeBSD's offload hints: macOS has neither, the transport keeps them
+      CHECK(h_sk_SetSockOpt(u, 0xffff, 0x4000, &on, sizeof on) == 0 && h_sk_GetSockOpt(u, 0xffff, 0x4000, &got, &gl) == 0 && got == 0x4000, "SO_NO_OFFLOAD (0x4000) is accepted and read back");
+      got = -1; CHECK(h_sk_GetSockOpt(u, 0xffff, 0x8000, &got, &gl) == 0 && got == 0, "SO_NO_DDP (0x8000) reads 0 until set");
+      CHECK(h_sk_SetSockOpt(u, 0xffff, 0x8000, &on, sizeof on) == 0 && h_sk_GetSockOpt(u, 0xffff, 0x8000, &got, &gl) == 0 && got == 0x8000, "SO_NO_DDP (0x8000) is accepted and read back");
+      CHECK(h_sk_SetSockOpt(u, 0xffff, 0x4000, &off, sizeof off) == 0 && h_sk_GetSockOpt(u, 0xffff, 0x4000, &got, &gl) == 0 && got == 0, "SO_NO_OFFLOAD (0x4000) clears back to 0");
+      got = -1; CHECK(h_sk_GetSockOpt(u, 0xffff, 0x8000, &got, &gl) == 0 && got == 0x8000, "clearing SO_NO_OFFLOAD leaves SO_NO_DDP set");
+      CHECK(h_sk_SetSockOpt(u, 0xffff, 0x8000, &off, sizeof off) == 0 && h_sk_GetSockOpt(u, 0xffff, 0x8000, &got, &gl) == 0 && got == 0, "SO_NO_DDP (0x8000) clears back to 0");
+      CHECK(h_sk_SetSockOpt(u, 0xffff, 0x4000, &bad, sizeof bad) == -1 && h_sk_GetLastError() == 22, "SO_NO_OFFLOAD rejects an invalid option size with EINVAL"); }
     len = sizeof value; CHECK(h_sk_GetSockOpt(u, 0xffff, 0x1008, &value, &len) == 0 && value == 2, "SO_TYPE is SOCK_DGRAM 2");
     len = sizeof value; CHECK(h_sk_GetSockOpt(u, 0xffff, 0x1007, &value, &len) == 0 && value == 0, "SO_ERROR 0");
     CHECK(h_sk_SetSockOpt(u, 0xffff, 0x9999, &one, sizeof one) == -1 && h_sk_GetLastError() == 92, "an unknown option is ENOPROTOOPT 92");
@@ -343,28 +376,83 @@ int main(int argc, char **argv) {
               "online mode sets real kernel IP_TTL");
     }
 
-    // nifm: the on-hold sequence is the offline one; SubmitNetworkRequestAndWait settles immediately; IP config prefers wifi_ipconfig in lan mode
+    // nifm: the on-hold sequence is the offline one; SubmitNetworkRequestAndWait settles immediately; IP config prefers wifi_ipconfig in lan mode.
+    // DM_NETWORK=lan requires SetLocalNetworkMode(true) for a submitted request to settle as available; DM_NETWORK=online accepts both internet and local-mode requests.
     h_nifm_Submit();
-    CHECK(!h_nifm_Available(), "unavailable while the request is on hold");
+    CHECK(!h_nifm_Available() && !h_nifm_HandleErr(), "unavailable while the request is on hold");
     CHECK(h_nifm_OnHold(), "the request is on hold at the first query");
     CHECK(!h_nifm_OnHold(), "and settled at the next");
     uint32_t ip = 0, mask = 0, gw = 1, dns0 = 2, dns1 = 3, want = 0, want_mask = 0; int have = !dm_net_ipconfig(&want, &want_mask);
     if (!online) CHECK(have && want == htonl(0xc0a8010au) && want_mask == htonl(0xffffff00u) && atomic_load(&g_lan_wifi_calls) > 0,
                        "lan mode nifm prefers the registered wifi_ipconfig hook");
     else CHECK(atomic_load(&g_lan_wifi_calls) == 0, "online mode skips lan discovery wifi_ipconfig hook");
-    CHECK(h_nifm_Available() == have, "available exactly when the host has an interface");
+    int want_internet = online ? have : 0;
+    CHECK(h_nifm_Available() == want_internet && h_nifm_HandleErr() == (unsigned)want_internet,
+          "default internet request settles available only in online mode, not lan");
     CHECK((h_nifm_GetIp(&ip) == RES_OK) == have && ip == want, "GetCurrentPrimaryIpAddress is that interface's address");
     CHECK((dm_nifm_config(&ip, &mask, &gw, &dns0, &dns1) == RES_OK) == have && ip == want && mask == want_mask && !gw && !dns0 && !dns1,
           "dm_nifm_config fills address and mask and clears gateway/DNS");
     h_nifm_Cancel();
     CHECK(!h_nifm_Available(), "a cancelled request is unavailable");
     dm_nifm_set_local_mode(1);
-    CHECK(h_nifm_Available() == have, "SetLocalNetworkMode(true) makes nifm available in network mode");
-    dm_nifm_set_local_mode(0);
-    CHECK(!h_nifm_Available(), "SetLocalNetworkMode(false) clears local network availability");
-    dm_nifm_submit_wait();
-    CHECK(!h_nifm_OnHold() && h_nifm_Available() == have, "SubmitNetworkRequestAndWait settles before returning");
+    CHECK(!h_nifm_Available() && !h_nifm_HandleErr(), "SetLocalNetworkMode(true) alone does not submit a request");
+    h_nifm_Submit();
+    CHECK(!h_nifm_Available(), "local-mode SubmitNetworkRequest stays unavailable while on hold");
+    CHECK(h_nifm_OnHold() && !h_nifm_OnHold(), "local-mode request settles after one on-hold query");
+    CHECK(h_nifm_Available() == have && h_nifm_HandleErr() == (unsigned)have, "settled local-mode request is available when the host has an interface");
     h_nifm_Cancel();
+    CHECK(!h_nifm_Available(), "cancelling clears availability while local mode stays configured");
+    dm_nifm_submit_wait();
+    CHECK(!h_nifm_OnHold() && h_nifm_Available() == have, "local-mode SubmitNetworkRequestAndWait settles before returning");
+    dm_nifm_set_local_mode(0);
+    CHECK(h_nifm_Available() == want_internet, "SetLocalNetworkMode(false) returns to internet-request rules");
+    h_nifm_Cancel();
+    dm_nifm_submit_wait();
+    CHECK(!h_nifm_OnHold() && h_nifm_Available() == want_internet, "internet SubmitNetworkRequestAndWait settles available only in online mode");
+    h_nifm_Cancel();
+
+    // The request settles whichever question the game asks: IsNetworkRequestOnHold and IsNetworkAvailable read the same state on Horizon, and the service moves it on by itself
+    for (int local = 0; local <= 1; local++) {
+        int ready = online || local ? have : 0;
+        dm_nifm_set_local_mode(local);
+        h_nifm_Submit();
+        int polls = polls_until_available();
+        if (polls != (ready ? 2 : 0)) fprintf(stderr, "local mode %d: IsNetworkAvailable first true at query %d of 1,000 (0 = never)\n", local, polls);
+        CHECK(polls == (ready ? 2 : 0), "polling only IsNetworkAvailable: on hold at the first query, settled at the second");
+        CHECK(!h_nifm_OnHold() && h_nifm_Available() == ready, "a request settled that way is no longer on hold, and stays settled");
+        h_nifm_Cancel();
+        int submits = submits_until_available();
+        if (submits != (ready ? 2 : 0)) fprintf(stderr, "local mode %d: IsNetworkAvailable first true after submission %d of 1,000 (0 = never)\n", local, submits);
+        CHECK(submits == (ready ? 2 : 0), "submitting a request that is on hold again does not start its hold over");
+        h_nifm_Cancel();
+        h_nifm_Submit();
+        CHECK(!h_nifm_Available() && h_nifm_OnHold(), "not available yet is still on hold, never a refused request");
+        CHECK(h_nifm_Available() == ready && !h_nifm_OnHold(), "and settled after both questions");
+        h_nifm_Submit();
+        int first = h_nifm_OnHold(), second = h_nifm_OnHold();
+        CHECK(first && !second && h_nifm_Available() == ready, "waiting on IsNetworkRequestOnHold: on hold once, then settled");
+        h_nifm_Submit();
+        for (int i = 0; i < 3; i++) CHECK(!h_nifm_HandleErr(), "nothing to resolve while the request is on hold");
+        CHECK(h_nifm_OnHold(), "HandleNetworkRequestErrorResult does not settle a request on hold");
+        h_nifm_Submit(); h_nifm_Available(); h_nifm_Cancel();
+        CHECK(polls_until_available() == 0 && !h_nifm_OnHold(), "a request cancelled while on hold is gone");
+    }
+    dm_nifm_set_local_mode(0);
+
+    // POSIX libc close / fcntl / read / write / poll route open host sockets (raw or SDK 21 0x03030000-tagged) to dm_sk_* and forward regular nnmusl fds (0..63) to SDK libc.
+    int pf = h_sk_Socket(2, 2, 0);
+    CHECK(pf >= DM_NET_FD_BASE, "POSIX routing test socket allocated in network range");
+    int tpf = pf | SK_NNMUSL_SOCK_TAG;
+    sk_pollfd tpoll = {tpf, SK_POLLOUT, 0};
+    CHECK(h_libc_Poll(&tpoll, 1, 0) == 1 && tpoll.fd == tpf && (tpoll.revents & SK_POLLOUT), "POSIX poll unwraps SDK 21 0x03030000-tagged host socket without mutating fd");
+    CHECK((h_libc_Fcntl(tpf, 3, 0) & 0x800) == 0 && h_libc_Fcntl(tpf, 4, 0x800) == 0 && (h_libc_Fcntl(pf, 3, 0) & 0x800), "POSIX fcntl configures open host socket (raw and SDK 21 tagged)");
+    CHECK(g_sdk_fcntl_fd == -1, "POSIX fcntl on host socket does not fall through to SDK");
+    CHECK(h_libc_Close(tpf) == 0 && g_sdk_close_fd == -1, "POSIX close closes open SDK 21 tagged host socket without calling SDK");
+    char fbuf[4] = {0};
+    CHECK(h_libc_Fcntl(3, 4, 0x800) == 42 && g_sdk_fcntl_fd == 3 && g_sdk_fcntl_cmd == 4 && g_sdk_fcntl_arg == 0x800, "POSIX fcntl forwards non-socket fd to SDK");
+    CHECK(h_libc_Read(3, fbuf, sizeof fbuf) == 4 && g_sdk_read_fd == 3 && !memcmp(fbuf, "RRRR", 4), "POSIX read forwards non-socket fd to SDK");
+    CHECK(h_libc_Write(3, "ok", 2) == 2 && g_sdk_write_fd == 3, "POSIX write forwards non-socket fd to SDK");
+    CHECK(h_libc_Close(3) == 0 && g_sdk_close_fd == 3, "POSIX close forwards non-socket fd to SDK");
 
     h_sk_Close(u); h_sk_Close(v); h_sk_Close(event);
     CHECK(atomic_load(&g_wait_depth) == 0, "no wait left the guest core released");

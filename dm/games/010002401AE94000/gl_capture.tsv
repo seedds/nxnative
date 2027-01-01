@@ -1,0 +1,26 @@
+# GLSL shader stages assembled by Mojo2 when the OpenGL ES 3.2 renderer starts after the intro movie (24 stages: 9 vertex, 15 fragment).
+# Key is sha256(GLSL source)[:16] with .vert / .frag; captured on Mac via DM_GL_CAPTURE and translated offline by gl_shaders.py.
+06274e0f00ac7d5d.frag
+08d50116bd0d84a7.frag
+0e37c590f735b407.frag
+2a3d7e9310ab10e9.vert
+2d63d1cc14f93331.vert
+4677e782eae5b876.frag
+4d9f89e4bf80431d.frag
+55b86b3844171cfc.frag
+594ec14ec84950a3.vert
+5d0bfe86eb08a709.frag
+6464f462a776f201.vert
+64b450cd5162b0eb.vert
+658911cce9d5fd57.frag
+6a54f357a9ef35fc.frag
+7ca00583e2c4ce8f.vert
+85203f72be106132.vert
+879b7b12779d2322.frag
+962b6a05e2163697.frag
+b0d027f7664f8951.frag
+b582cacf579f1afb.frag
+cb38b0e90f95809e.frag
+d52e29d7c0a01594.vert
+e0d4c2ea74579003.frag
+ff40793a262dfe8c.vert

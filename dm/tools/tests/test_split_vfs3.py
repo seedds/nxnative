@@ -38,6 +38,48 @@ class Vfs3(unittest.TestCase):
             path.write_bytes(data)
             return ss.scan_file_in((str(path), path.name))[1]
 
+    def test_aligned_pack_with_legacy_zstd_frame(self):
+        import ctypes
+        import ctypes.util
+        try:
+            _ = ctypes.CDLL(ctypes.util.find_library('zstd') or 'libzstd.dylib').ZSTDv04_decompress
+        except (AttributeError, OSError):
+            self.skipTest('libzstd with v0.4 support unavailable')
+        vs, ctl, code = glslc_record()
+        body = b'PACK' + vs
+        # A v0.4 frame with one uncompressed block and the end marker.
+        frame = bytes.fromhex('24b52ffd08') + (0x400000 | len(body)).to_bytes(3, 'big') + body + bytes.fromhex('c00000')
+        payload = word(len(body)) + frame
+        folders = struct.pack('<IIiii', 0, 0, -1, 1, -1) + struct.pack('<IIiii', 1, 1, 0, -1, 0)
+        index = b'VFS3' + word(16) + word(2) + folders + word(1) + struct.pack('<6I', 0, 0, 3, 1, 0, len(payload))
+        start = (len(index) + 4 + 15) & ~15
+        names = word(1) + word(5) + b'a.pac' + word(2) + word(0) + word(3) + b'gfx'
+        data = (index + word(start + len(payload))).ljust(start, b'\0') + payload + names
+        self.assertEqual(self.scan(data), {ss.skey(ctl, code): ('/archive.vfs/gfx/a.pac#GLSLC@0x4', 'vs', ctl, code)})
+        with self.assertRaisesRegex(SystemExit, 'failed to decode'):
+            ss.vfs_pack(word(len(body) - 1) + frame, 3, 'short')
+
+    def test_wide_entries_with_shader_cache_and_raw_stage(self):
+        vs, vctl, vcode = glslc_record()
+        ps, pctl, pcode = glslc_record('ps')
+        cache = bytes(16) + vs
+        frame = ss.zstd_mod().compress(cache)
+        folders = struct.pack('<IIiii', 0, 0, -1, 1, -1) + struct.pack('<IIiii', 1, 1, 0, -1, 0)
+        names = word(2) + word(7) + b'a.cache' + word(4) + b'b.ps' + word(2) + word(0) + word(3) + b'gfx'
+        for alignment in (16, 32):
+            index = b'VFS3' + word(alignment) + word(2) + folders + word(2)
+            payload = frame + bytes(-len(frame) % alignment)
+            index += struct.pack('<QQQ4I', 0, len(frame), len(cache), 0, 0, 3, 1)
+            index += struct.pack('<QQQ4I', len(payload), len(ps), len(ps), 0, 1, 0, 1)
+            start = len(index) + 8 + (-(len(index) + 8) % alignment)
+            data = (index + struct.pack('<Q', start + len(payload) + len(ps))).ljust(start, b'\0') + payload + ps + names
+            self.assertEqual(self.scan(data), {
+                ss.skey(vctl, vcode): ('/archive.vfs/gfx/a.cache#GLSLC@0x10', 'vs', vctl, vcode),
+                ss.skey(pctl, pcode): ('/archive.vfs/gfx/b.ps#GLSLC@0x0', 'ps', pctl, pcode),
+            })
+            with self.assertRaisesRegex(SystemExit, 'invalid VFS3 zstd frame'):
+                self.scan(data[:start] + b'!' + data[start + 1:])
+
     def test_reads_stored_asset_and_rebuilds_a_dictionary_frame(self):
         vs, vs_ctl, vs_code = glslc_record('vs')
         ps, ps_ctl, ps_code = glslc_record('ps')

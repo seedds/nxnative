@@ -22,9 +22,7 @@ static size_t archive_confstr(int name, char *buffer, size_t length) {
 }
 #define confstr archive_confstr
 static void archive_dispatch_after(dispatch_time_t when, dispatch_queue_t queue, dispatch_block_t block);
-#define dispatch_after archive_dispatch_after
 #include "../nvn/nvn_mtl.m"
-#undef dispatch_after
 static void archive_cache_cleanup(void) {
     [NSFileManager.defaultManager removeItemAtPath:@(archive_cache_root) error:nil];
 }
@@ -68,7 +66,6 @@ static void fire_archive_timer(void) {
 }
 
 static id<MTLLibrary> g_lib, g_lib2;   // g_lib2: the same source again, for functions with no Metal 4 descriptor (a library hands out one function object per name)
-static id<MTLCommandQueue> g_q;
 static NSArray<NSString *> *archive_files(NSString *dir) {   // the archive's files, without their indexes (<file>.keys)
     return [[NSFileManager.defaultManager contentsOfDirectoryAtPath:dir error:nil] filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"self ENDSWITH '.mtl4a'"]];
 }
@@ -119,6 +116,15 @@ static void concurrent_functions(id<MTLLibrary> library) {
     id<MTLFunction> again = fn_spec(lib, @"cvs", [MTLFunctionConstantValues new], NULL);
     EXPECT("concurrent functions: reloading retains the result", 1, fn_dev(again) == first);
     EXPECT("concurrent functions: one library specialization", 1, gate->calls);
+}
+static ns_read_fn g_test_real_ns_read;
+static os_unfair_lock g_test_ns_read_lock = OS_UNFAIR_LOCK_INIT;
+static NSMutableArray<NSArray *> *g_test_ns_reads;
+static id test_record_ns_read(id self, SEL cmd, NSString *path, NSUInteger options, NSUInteger max, NSError **err) {
+    os_unfair_lock_lock(&g_test_ns_read_lock);
+    if (g_test_ns_reads && path) [g_test_ns_reads addObject:@[path, @(options)]];
+    os_unfair_lock_unlock(&g_test_ns_read_lock);
+    return g_test_real_ns_read(self, cmd, path, options, max, err);
 }
 // Hold the first base build while other callers request colour variants and an unrelated base.
 @interface ArchiveGateCompiler : NSObject {
@@ -287,7 +293,8 @@ static void compute_pipelines(void) {
         arch_flush_wait();
         g_pre_tool = saved_tool; arch_pkg_reset();
         NSArray<NSString *> *after = [archive_files(@(kdir)) sortedArrayUsingSelector:@selector(compare:)];
-        id<MTL4Archive> fa = after.count ? [g_dev newArchiveWithURL:[NSURL fileURLWithPath:[@(kdir) stringByAppendingPathComponent:after.lastObject]] error:&err] : nil;
+        NSString *last = after.lastObject, *fp = last ? [@(kdir) stringByAppendingPathComponent:last] : nil;
+        id<MTL4Archive> fa = fp ? [g_dev newArchiveWithURL:[NSURL fileURLWithPath:fp] error:&err] : nil;
         g_arch4 = fa ? @[fa] : @[];
         built = g_cps_built; run = g_cps_run;
         EXPECT("compute tool direct: archived pipeline serves next start", 1, cps_new(ft, &err) != nil && g_cps_run == run + 1 && g_cps_built == built);
@@ -410,7 +417,8 @@ static void mesh_pipelines(void) {
         arch_flush_wait();
         g_pre_tool = saved_tool; arch_pkg_reset();
         NSArray<NSString *> *after = [archive_files(@(mdir)) sortedArrayUsingSelector:@selector(compare:)];
-        id<MTL4Archive> fa = after.count ? [g_dev newArchiveWithURL:[NSURL fileURLWithPath:[@(mdir) stringByAppendingPathComponent:after.lastObject]] error:&err] : nil;
+        NSString *last = after.lastObject, *fp = last ? [@(mdir) stringByAppendingPathComponent:last] : nil;
+        id<MTL4Archive> fa = fp ? [g_dev newArchiveWithURL:[NSURL fileURLWithPath:fp] error:&err] : nil;
         g_arch4 = @[]; g_arch4p = fa ? @[fa] : @[];
         built = g_mtk_built; arch = g_mtk_arch; int hit = 0;
         id<MTLRenderPipelineState> qt = mtk_build(&kt, nil, ms, fs, &err, &hit);
@@ -489,14 +497,16 @@ static void draw_with(id<MTLRenderPipelineState> ps, MTLPixelFormat f0, MTLPixel
         else { __fp16 p[4]; [t[i] getBytes:p bytesPerRow:32 fromRegion:MTLRegionMake2D(1, 1, 1, 1) mipmapLevel:0]; for (int c = 0; c < 4; c++) out[i][c] = p[c]; }
     }
 }
-static void same_pixels(const char *name, MTLPixelFormat f0, int blend, MTLPixelFormat f1, MTLColorWriteMask m1) {
+static void same_pixels_ex(const char *name, MTLPixelFormat f0, int blend, MTLPixelFormat f1, MTLColorWriteMask m1, int pull) {
     NSError *e = nil;
-    id<MTLRenderPipelineState> a = pso_build(desc(f0, blend, f1, m1, 1), 0, &e), b = [g_dev newRenderPipelineStateWithDescriptor:desc(f0, blend, f1, m1, 0) error:&e];
+    MTLRenderPipelineDescriptor *d = desc(f0, blend, f1, m1, 1); if (pull) d.label = PSO_PULL;
+    id<MTLRenderPipelineState> a = pso_build(d, 0, &e), b = [g_dev newRenderPipelineStateWithDescriptor:desc(f0, blend, f1, m1, 0) error:&e];
     checks++; if (!a || !b) { fprintf(stderr, "%s: no pipeline (%s)\n", name, e.localizedDescription.UTF8String); failed++; return; }
     float pa[2][4], pb[2][4]; draw_with(a, f0, f1, pa); draw_with(b, f0, f1, pb);
-    checks++; if (memcmp(pa, pb, sizeof pa)) { fprintf(stderr, "%s: the specialized pipeline drew (%g %g %g %g | %g %g %g %g), the MTLDevice one (%g %g %g %g | %g %g %g %g)\n", name,
+    checks++; if (memcmp(pa, pb, sizeof pa)) { fprintf(stderr, "%s: the Metal 4 pipeline drew (%g %g %g %g | %g %g %g %g), the MTLDevice one (%g %g %g %g | %g %g %g %g)\n", name,
         pa[0][0], pa[0][1], pa[0][2], pa[0][3], pa[1][0], pa[1][1], pa[1][2], pa[1][3], pb[0][0], pb[0][1], pb[0][2], pb[0][3], pb[1][0], pb[1][1], pb[1][2], pb[1][3]); failed++; }
 }
+static void same_pixels(const char *name, MTLPixelFormat f0, int blend, MTLPixelFormat f1, MTLColorWriteMask m1) { same_pixels_ex(name, f0, blend, f1, m1, 1); }
 static void depth_only(void) {
     MTLRenderPipelineDescriptor *d = desc(MTLPixelFormatInvalid, 0, MTLPixelFormatInvalid, MTLColorWriteMaskNone, 1);
     d.fragmentFunction = nil; NSError *err = nil; uint64_t legacy = g_pb_legacy;
@@ -535,6 +545,7 @@ static void concurrent_bases(int fail) {
     NSMutableArray<MTLRenderPipelineDescriptor *> *ds = [NSMutableArray array];
     for (int i = 0; i < 8; i++) {
         MTLRenderPipelineDescriptor *d = desc(MTLPixelFormatRGBA8Unorm, i & 1, MTLPixelFormatRGBA8Unorm, i, 1);
+        d.label = PSO_PULL;
         d.vertexDescriptor.layouts[16].stride = 512; [ds addObject:d];
     }
     dispatch_group_t group = dispatch_group_create(); __block int good = 0; NSObject *lock = [NSObject new];
@@ -659,7 +670,7 @@ static void compiler_death_notifications(void) {
     char cdir[] = "/tmp/t_pso_notify.XXXXXX"; if (!mkdtemp(cdir)) abort();
     arch_flush_wait(); NSString *saved = g_arch_dir; g_arch_dir = @(cdir); nvn_hm_clear(&g_pbase, hm_rel); g_arch4 = @[]; g_arch4p = @[];
     for (int kind = 1; kind <= 2; kind++) {
-        NSError *err = nil; MTLRenderPipelineDescriptor *d = desc(MTLPixelFormatRGBA8Unorm, 0, MTLPixelFormatRGBA8Unorm, MTLColorWriteMaskAll, 1); d.vertexDescriptor.layouts[16].stride = 4704 + kind * 16;
+        NSError *err = nil; MTLRenderPipelineDescriptor *d = desc(MTLPixelFormatRGBA8Unorm, 0, MTLPixelFormatRGBA8Unorm, MTLColorWriteMaskAll, 1); d.label = PSO_PULL; d.vertexDescriptor.layouts[16].stride = 4704 + kind * 16;
         EXPECT("notify: a captured base", 1, pso_build(d, 0, &err) != nil && atomic_load(&g_ep->n) == 1);
         ArchEpoch *ep = g_ep; ArchiveGateCompiler *gate = [ArchiveGateCompiler new]; gate->compiler = g_comp4; gate->fail_spec = kind; g_comp4 = (id<MTL4Compiler>)gate;
         EXPECT("notify: specialization refused with no error output", 1, pso_build(d, 0, NULL) == nil);
@@ -669,7 +680,7 @@ static void compiler_death_notifications(void) {
         arch_flush_wait();
         EXPECT("notify: only the ordinary error's period published", 1, archive_files(@(cdir)).count);
     }
-    NSError *err = nil; MTLRenderPipelineDescriptor *d = desc(MTLPixelFormatRGBA8Unorm, 0, MTLPixelFormatRGBA8Unorm, MTLColorWriteMaskAll, 1); d.vertexDescriptor.layouts[16].stride = 4800;
+    NSError *err = nil; MTLRenderPipelineDescriptor *d = desc(MTLPixelFormatRGBA8Unorm, 0, MTLPixelFormatRGBA8Unorm, MTLColorWriteMaskAll, 1); d.label = PSO_PULL; d.vertexDescriptor.layouts[16].stride = 4800;
     EXPECT("notify function: a captured base", 1, pso_build(d, 0, &err) != nil && atomic_load(&g_ep->n) == 1);
     ArchEpoch *ep = g_ep; FunctionGateLibrary *lib = [FunctionGateLibrary new]; lib->library = g_lib; lib->fail = 2;
     EXPECT("notify function: specialization refused with no error output", 1, fn_lib_spec((id<MTLLibrary>)lib, @"vs", [MTLFunctionConstantValues new], NULL) == nil);
@@ -1067,7 +1078,8 @@ static void bundle_recovery_repeated_failure(void) {
     atomic_store(&fep->transient_left, 1);
     ep0->comp = (id<MTL4Compiler>)fep;
 
-    uint64_t key6 = arch_key(pso_desc4(bundle_desc(6), 1, 0));
+    MTLRenderPipelineDescriptor *bd6 = bundle_desc(6);
+    uint64_t key6 = arch_key(pso_desc4(bd6, !pso_whole_direct(bd6), 0));
     for (int i = 0; i < 12; i++) {
         NSError *err = nil;
         id ps = pso_build(bundle_desc(i), 0, &err);
@@ -1126,7 +1138,8 @@ static void bundle_recovery_rejected_vs_lost(void) {
     fplain->compiler = saved_comp4; fplain->reject_stride = 16 * 112;
     g_comp4 = (id<MTL4Compiler>)fplain;
 
-    uint64_t key12 = arch_key(pso_desc4(bundle_desc(12), 1, 0));
+    MTLRenderPipelineDescriptor *bd12 = bundle_desc(12);
+    uint64_t key12 = arch_key(pso_desc4(bd12, !pso_whole_direct(bd12), 0));
     for (int i = 0; i < 13; i++) {
         NSError *err = nil;
         ArchEpoch *ep = g_ep;
@@ -1327,6 +1340,8 @@ static void batch_wave(void) {
 }
 
 int main(int argc, char **argv) { @autoreleasepool {
+    static const nvn_pso_sys_ops pso_sys = { .dispatch_after_fn = archive_dispatch_after };
+    nvn_pso_set_sys_ops(&pso_sys);
     if (argc == 2 && !strcmp(argv[1], "--cache-only")) {
         NSString *bin = [NSBundle.mainBundle.executablePath.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"t_gpuarchiver"];
         execl(bin.fileSystemRepresentation, "t_gpuarchiver", (char *)NULL);
@@ -1464,6 +1479,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         MTLRenderPipelineDescriptor *nd = desc(MTLPixelFormatRGBA8Unorm, 0, MTLPixelFormatRGBA8Unorm, MTLColorWriteMaskAll, 1);
         nd.vertexFunction = fn4_note([g_lib newFunctionWithName:@"vs0"], g_lib, @"vs0", nil);
         nd.vertexDescriptor = [MTLVertexDescriptor vertexDescriptor];
+        nd.label = PSO_PULL;
         EXPECT("adopt: misses before capture", 1, pso_build_ex(nd, 0, &err, 0) == nil);
         EXPECT("adopt: miss cached in g_pbase_miss", 1, g_pbase_miss.n == 1);
         MTL4RenderPipelineDescriptor *m4 = pso_desc4(nd, 1, 0);
@@ -1541,6 +1557,65 @@ int main(int argc, char **argv) { @autoreleasepool {
             EXPECT("sweep: the file no base was taken from left the archive", 1, (int)files());
             arch_sweep();
             EXPECT("sweep: once", 1, (int)files());
+        }
+        [NSFileManager.defaultManager removeItemAtPath:@(dir) error:nil];
+        printf("t_pso_archive %s: %d checks, %d failed\n", argv[1], checks, failed);
+        return failed != 0;
+    }
+    // Across fresh processes (#4216): two full-period files (5 bases each, tier 8); Start 1 (--lowuse-sweep) takes all 5 from file 1 and only 1 from file 0 (20% < 25%) and
+    // schedules file 0 in compact_low.tsv; Start 2 (--lowuse-compact) picks file 0 despite tier 8, recaptures its 1 live base into a new file, removes file 0 and compact_low.tsv,
+    // and keeps file 1 untouched; Start 3 (--lowuse-after) opens with no compaction and serves all 6 live bases from the archive with 0 compiles.
+    if (argc == 3 && !strncmp(argv[1], "--lowuse-", 9)) {
+        g_arch_period_max = 5;
+        int is_seed = !strcmp(argv[1], "--lowuse-seed"), is_sweep = !strcmp(argv[1], "--lowuse-sweep");
+        int is_compact = !strcmp(argv[1], "--lowuse-compact");
+        pso4_init();
+        MTLRenderPipelineDescriptor *(^mk)(int, int) = ^MTLRenderPipelineDescriptor *(int f, int i) {
+            MTLRenderPipelineDescriptor *cd = desc(MTLPixelFormatRGBA8Unorm, 0, MTLPixelFormatRGBA8Unorm, MTLColorWriteMaskAll, 1);
+            cd.vertexDescriptor.layouts[16].stride = 16 * (i + 300 + 20 * f);
+            return cd;
+        };
+        if (is_seed) {
+            for (int f = 0; f < 2; f++) {
+                for (int i = 0; i < 5; i++) EXPECT("lowuse seed: pipeline", 1, pso_build(mk(f, i), 0, &err) != nil);
+                arch_flush_wait();
+            }
+            EXPECT("lowuse seed: two full-period files", 2, (int)archive_files(@(argv[2])).count);
+        } else if (is_sweep) {
+            EXPECT("lowuse sweep: no compaction on start 1", 0, g_compact_enabled);
+            uint64_t built0 = g_pb_built, arch0 = g_pb_archived;
+            EXPECT("lowuse sweep: 1 live base from file 0", 1, pso_build(mk(0, 0), 0, &err) != nil);
+            for (int i = 0; i < 5; i++) EXPECT("lowuse sweep: 5 live bases from file 1", 1, pso_build(mk(1, i), 0, &err) != nil);
+            EXPECT("lowuse sweep: all 6 from archive", 1, g_pb_archived == arch0 + 6 && g_pb_built == built0);
+            atomic_store(&g_sweep_warm, 1); atomic_store(&g_sweep_pairs, 1); arch_sweep();
+            NSSet<NSString *> *listed = arch_compact_low_load();
+            EXPECT("lowuse sweep: compact_low.tsv lists only 00000-5.mtl4a", 1, listed.count == 1 && [listed containsObject:@"00000-5.mtl4a"]);
+        } else if (is_compact) {
+            EXPECT("lowuse compact: compaction enabled from compact_low.tsv", 1, g_compact_enabled);
+            int picked = 0;
+            for (NSUInteger i = 0; i < g_compact_files.count; i++) picked += g_compact_state && g_compact_state[i];
+            EXPECT("lowuse compact: picked only the 1 full-period low-use file", 1, picked);
+            uint64_t built0 = g_pb_built, arch0 = g_pb_archived;
+            atomic_store(&g_warm_running, 1);
+            EXPECT("lowuse compact: 1 live base from file 0", 1, pso_build(mk(0, 0), 0, &err) != nil);
+            for (int i = 0; i < 5; i++) EXPECT("lowuse compact: 5 live bases from file 1", 1, pso_build(mk(1, i), 0, &err) != nil);
+            atomic_store(&g_warm_running, 0);
+            EXPECT("lowuse compact: all 6 from archive, 0 fresh builds", 1, g_pb_archived == arch0 + 6 && g_pb_built == built0);
+            EXPECT("lowuse compact: only 1 base recaptured", 1, (int)g_compacted);
+            arch_flush_wait(); dispatch_sync(g_arch_q, ^{});
+            EXPECT("lowuse compact: finished cleanly", 0, g_compact_periods + !g_compact_closed + g_compact_bad);
+            EXPECT("lowuse compact: old full-period file removed", 0, [NSFileManager.defaultManager fileExistsAtPath:[@(argv[2]) stringByAppendingPathComponent:@"00000-5.mtl4a"]]);
+            EXPECT("lowuse compact: healthy full-period file kept", 1, [NSFileManager.defaultManager fileExistsAtPath:[@(argv[2]) stringByAppendingPathComponent:@"00001-5.mtl4a"]]);
+            EXPECT("lowuse compact: compact_low.tsv removed", 0, [NSFileManager.defaultManager fileExistsAtPath:arch_compact_low_path()]);
+            atomic_store(&g_sweep_warm, 1); atomic_store(&g_sweep_pairs, 1); arch_sweep();
+            EXPECT("lowuse compact: arch_sweep after compaction leaves compact_low.tsv absent", 0, [NSFileManager.defaultManager fileExistsAtPath:arch_compact_low_path()]);
+        } else {
+            EXPECT("lowuse after: no compaction on start 3", 0, g_compact_enabled);
+            EXPECT("lowuse after: two archive files (healthy full + compacted 1-base)", 2, (int)archive_files(@(argv[2])).count);
+            uint64_t built0 = g_pb_built, arch0 = g_pb_archived;
+            EXPECT("lowuse after: compacted base from archive", 1, pso_build(mk(0, 0), 0, &err) != nil);
+            for (int i = 0; i < 5; i++) EXPECT("lowuse after: healthy bases from archive", 1, pso_build(mk(1, i), 0, &err) != nil);
+            EXPECT("lowuse after: all 6 served with 0 compiles", 1, g_pb_archived == arch0 + 6 && g_pb_built == built0);
         }
         [NSFileManager.defaultManager removeItemAtPath:@(dir) error:nil];
         printf("t_pso_archive %s: %d checks, %d failed\n", argv[1], checks, failed);
@@ -1722,12 +1797,12 @@ int main(int argc, char **argv) { @autoreleasepool {
         NSString *metal = [@(dir) stringByAppendingPathComponent:@"same.metal"], *la = [@(dir) stringByAppendingPathComponent:@"aaaa_b.metallib"],
                  *lb = [@(dir) stringByAppendingPathComponent:@"bbbb_b.metallib"], *lc = [@(dir) stringByAppendingPathComponent:@"cccc_b.metallib"];
         int (^compile)(NSString *, NSString *) = ^int(NSString *code, NSString *out) {
-            if (![code writeToFile:metal atomically:YES encoding:NSUTF8StringEncoding error:nil]) return 0;
+            if (!metal || !out || ![code writeToFile:metal atomically:YES encoding:NSUTF8StringEncoding error:nil]) return 0;
             NSTask *task = [NSTask new]; task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/xcrun"]; task.arguments = @[@"-sdk", @"macosx", @"metal", metal, @"-o", out];
             if (![task launchAndReturnError:nil]) return 0;
             [task waitUntilExit]; return task.terminationStatus == 0;
         };
-        int built = compile(src, la) && [NSFileManager.defaultManager copyItemAtPath:la toPath:lb error:nil] && compile([src stringByAppendingString:@"fragment O fs3() { return { float4(0.3), float4(0) }; }\n"], lc);
+        int built = la && lb && lc && compile(src, la) && [NSFileManager.defaultManager copyItemAtPath:la toPath:lb error:nil] && compile([src stringByAppendingString:@"fragment O fs3() { return { float4(0.3), float4(0) }; }\n"], lc);
         EXPECT("same bytes: the libraries built", 1, built);
         id<MTLLibrary> a = built ? lib_from_file(la, &err) : nil, b = built ? lib_from_file(lb, &err) : nil, c = built ? lib_from_file(lc, &err) : nil;
         EXPECT("same bytes: two library objects", 1, a && b && a != b);
@@ -1746,9 +1821,9 @@ int main(int argc, char **argv) { @autoreleasepool {
     same_pixels("from the archive: RGBA8 blended, RGBA16F", MTLPixelFormatRGBA8Unorm, 1, MTLPixelFormatRGBA16Float, MTLColorWriteMaskAll);
     EXPECT("base from the archive", 1, g_pb_archived);
     EXPECT("no base compiled", built, g_pb_built);
-    // a flush whose bases all read their vertices themselves (no vertex layout) is a p<seq> file; a base with a layout is never looked up in one
+    // a flush whose bases all read their vertices themselves (pulling base, no vertex layout) is a p<seq> file; a base with a layout is never looked up in one
     MTLRenderPipelineDescriptor *nd = desc(MTLPixelFormatRGBA8Unorm, 0, MTLPixelFormatRGBA8Unorm, MTLColorWriteMaskAll, 1);
-    nd.vertexFunction = fn4_note([g_lib newFunctionWithName:@"vs0"], g_lib, @"vs0", nil); nd.vertexDescriptor = [MTLVertexDescriptor vertexDescriptor];
+    nd.vertexFunction = fn4_note([g_lib newFunctionWithName:@"vs0"], g_lib, @"vs0", nil); nd.vertexDescriptor = [MTLVertexDescriptor vertexDescriptor]; nd.label = PSO_PULL;
     EXPECT("no layout: a pipeline", 1, pso_build(nd, 0, &err) != nil);
     EXPECT("no layout: its base compiled", built + 1, g_pb_built);
     arch_flush_wait();
@@ -1924,6 +1999,103 @@ int main(int argc, char **argv) { @autoreleasepool {
         EXPECT("tier: the full period's file the run took nothing from stays too", 1, [NSFileManager.defaultManager fileExistsAtPath:gone]);
         int left = 0; for (NSString *f in compacted) left += [NSFileManager.defaultManager fileExistsAtPath:f];
         EXPECT("tier: the small files removed", 0, left);
+
+        // Low-use compaction list (compact_low.tsv, #4216): arch_compact_pick selects listed full-period and sparse-tier files,
+        // ignores them in g_pre_tool or when arch_compact_allowed() is false, cleans up stale lists, and arch_sweep/arch_compact_finish
+        // handle !pf filtering, exact-1/4 boundary, 0-hit compacting files (g_compacted == 0), async list preservation, and g_compact_bad.
+        {
+            char ldir[] = "/tmp/t_pso_lowuse.XXXXXX"; if (!mkdtemp(ldir)) abort();
+            NSString *saved_l = g_arch_dir; g_arch_dir = @(ldir);
+            int saved_pmax = g_arch_period_max; g_arch_period_max = ARCH_PERIOD_MAX;
+            NSArray<NSString *> *lpaths = @[
+                [@(ldir) stringByAppendingPathComponent:@"00044-2013.mtl4a"],
+                [@(ldir) stringByAppendingPathComponent:@"00075-1215.mtl4a"],
+                [@(ldir) stringByAppendingPathComponent:@"00080-2000.mtl4a"],
+            ];
+            arch_compact_low_save(@[@"00044-2013.mtl4a", @"00075-1215.mtl4a"]);
+            g_compact_enabled = 0; g_compact_files = nil; g_compact_state = NULL;
+            arch_compact_pick(lpaths);
+            EXPECT("lowuse pick: enabled for listed full-period + sparse tier", 1, g_compact_enabled);
+            EXPECT("lowuse pick: exact files marked", 1, g_compact_state && g_compact_state[0] == 1 && g_compact_state[1] == 1 && g_compact_state[2] == 0);
+
+            // g_pre_tool skips compaction and preserves compact_low.tsv for the next interactive start.
+            int saved_tool = g_pre_tool; g_pre_tool = 1;
+            g_compact_enabled = 0; g_compact_files = nil; g_compact_state = NULL;
+            arch_compact_pick(lpaths);
+            EXPECT("lowuse pick: prebuild tool skips compaction", 0, g_compact_enabled);
+            EXPECT("lowuse pick: prebuild tool preserves compact_low.tsv", 1, [NSFileManager.defaultManager fileExistsAtPath:arch_compact_low_path()]);
+            g_pre_tool = saved_tool;
+
+            // Crash marker (arch_compact_allowed == 0) blocks low-use compaction too.
+            [arch_compact_stamp() writeToFile:arch_compact_marker() atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            g_compact_enabled = 0; g_compact_files = nil; g_compact_state = NULL;
+            arch_compact_pick(lpaths);
+            EXPECT("lowuse pick: crash marker blocks compaction", 0, g_compact_enabled);
+            unlink(arch_compact_marker().fileSystemRepresentation);
+
+            // Stale list (no listed file present) does not enable compaction and removes compact_low.tsv.
+            arch_compact_low_save(@[@"00999-2000.mtl4a"]);
+            g_compact_enabled = 0; g_compact_files = nil; g_compact_state = NULL;
+            arch_compact_pick(lpaths);
+            EXPECT("lowuse pick: stale list does not enable compaction", 0, g_compact_enabled);
+            EXPECT("lowuse pick: stale list removed", 0, [NSFileManager.defaultManager fileExistsAtPath:arch_compact_low_path()]);
+
+            // arch_sweep: lists only !pf files with 0 < h * 4 < keys; ignores exact 1/4, p* files, and compacting files;
+            // retires 0-hit files even when arch_compact_takes(a) is true (g_compacted == 0 case).
+            NSString *f_low = [@(ldir) stringByAppendingPathComponent:@"00010-5.mtl4a"];
+            NSString *f_qtr = [@(ldir) stringByAppendingPathComponent:@"00011-4.mtl4a"];
+            NSString *f_pf  = [@(ldir) stringByAppendingPathComponent:@"p00012.mtl4a"];
+            NSString *f_zero_cmp = [@(ldir) stringByAppendingPathComponent:@"00013-5.mtl4a"];
+            NSString *f_live_cmp = [@(ldir) stringByAppendingPathComponent:@"00014-5.mtl4a"];
+            for (NSString *fp in @[f_low, f_qtr, f_pf, f_zero_cmp, f_live_cmp])
+                [@"x" writeToFile:fp atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            id a_low = [NSObject new], a_qtr = [NSObject new], a_pf = [NSObject new], a_zc = [NSObject new], a_lc = [NSObject new];
+            ArchUse *u_low = [ArchUse new]; u_low->path = f_low; u_low->a = a_low; u_low->keys = 5; u_low->hits = 1;
+            ArchUse *u_qtr = [ArchUse new]; u_qtr->path = f_qtr; u_qtr->a = a_qtr; u_qtr->keys = 4; u_qtr->hits = 1;
+            ArchUse *u_pf  = [ArchUse new]; u_pf->path  = f_pf;  u_pf->a  = a_pf;  u_pf->pf = 1; u_pf->keys = 10; u_pf->hits = 1;
+            ArchUse *u_zc  = [ArchUse new]; u_zc->path  = f_zero_cmp; u_zc->a = a_zc; u_zc->keys = 5; u_zc->hits = 0;
+            ArchUse *u_lc  = [ArchUse new]; u_lc->path  = f_live_cmp; u_lc->a = a_lc; u_lc->keys = 5; u_lc->hits = 1;
+            objc_setAssociatedObject(a_zc, &g_arch_use_tag, u_zc, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(a_lc, &g_arch_use_tag, u_lc, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+
+            NSArray<id<MTL4Archive>> *saved_run_l = g_arch_run;
+            NSArray<ArchUse *> *saved_use_l = g_arch_use;
+            int sw_w = atomic_load(&g_sweep_warm), sw_p = atomic_load(&g_sweep_pairs), sw_s = atomic_load(&g_warm_stop);
+            g_arch_run = @[a_low, a_qtr, a_zc, a_lc];
+            g_compact_files = @[f_low, f_qtr, f_zero_cmp, f_live_cmp];
+            g_compact_state = calloc(5, 1); g_compact_state[2] = 1; g_compact_state[3] = 1;
+            g_compact_enabled = 1;
+            g_arch_use = @[u_low, u_qtr, u_pf, u_zc, u_lc];
+            atomic_store(&g_sweep_warm, 1); atomic_store(&g_sweep_pairs, 1); atomic_store(&g_warm_stop, 0);
+            arch_sweep();
+            EXPECT("lowuse sweep: 0-hit compacting file retired even with arch_compact_takes", 1, u_zc->gone == 1 && ![NSFileManager.defaultManager fileExistsAtPath:f_zero_cmp]);
+            NSSet<NSString *> *listed = arch_compact_low_load();
+            EXPECT("lowuse sweep: only non-compacting !pf file under 1/4 listed", 1, listed.count == 1 && [listed containsObject:@"00010-5.mtl4a"]);
+
+            // arch_compact_finish with g_compact_bad leaves f_live_cmp on disk and drops only compacted names, preserving f_low.
+            arch_compact_low_save(@[@"00010-5.mtl4a", @"00014-5.mtl4a"]);
+            g_compacted = 1; g_compact_bad = 1;
+            arch_compact_finish();
+            EXPECT("lowuse bad: old file preserved on g_compact_bad", 1, [NSFileManager.defaultManager fileExistsAtPath:f_live_cmp] && u_lc->gone == 0);
+            listed = arch_compact_low_load();
+            EXPECT("lowuse bad: failed compacting name dropped while unrelated low-use name kept", 1, listed.count == 1 && [listed containsObject:@"00010-5.mtl4a"]);
+
+            // arch_compact_finish on success marks u->gone, skips already-retired u_zc, removes f_live_cmp, preserves f_low in compact_low.tsv.
+            arch_compact_low_save(@[@"00010-5.mtl4a", @"00014-5.mtl4a"]);
+            g_compact_files = @[f_low, f_qtr, f_zero_cmp, f_live_cmp];
+            g_compacted = 1; g_compact_bad = 0;
+            arch_compact_finish();
+            EXPECT("lowuse ok: live compacting file removed and marked gone", 1, u_lc->gone == 1 && ![NSFileManager.defaultManager fileExistsAtPath:f_live_cmp]);
+            listed = arch_compact_low_load();
+            EXPECT("lowuse ok: preserves non-compacting low-use entry written concurrently", 1, listed.count == 1 && [listed containsObject:@"00010-5.mtl4a"]);
+
+            atomic_store(&g_sweep_warm, sw_w); atomic_store(&g_sweep_pairs, sw_p); atomic_store(&g_warm_stop, sw_s);
+            g_arch_run = saved_run_l; g_arch_use = saved_use_l;
+            g_compact_enabled = 0; g_compact_files = nil; free(g_compact_state); g_compact_state = NULL;
+            g_compacted = 0; g_compact_bad = 0;
+            g_arch_period_max = saved_pmax; g_arch_dir = saved_l;
+            [NSFileManager.defaultManager removeItemAtPath:@(ldir) error:nil];
+        }
         names = [archive_files(@(cdir)) sortedArrayUsingSelector:@selector(compare:)];
         EXPECT("tier: the two full files and a file per period", 2 + (small.count + 3) / 4, names.count);
         nvn_hm_clear(&g_pbase, hm_rel); g_compact_enabled = 0; g_compact_files = nil; g_compact_state = NULL; g_compacted = 0;
@@ -2032,6 +2204,549 @@ int main(int argc, char **argv) { @autoreleasepool {
     repeated_archive_miss();
     spec_desc_ownership();
     capture_preserves_foreign_folder();
+    // Indexed archive lookups on OS/GPU-verified files use g_comp4 with lookupArchives (bypassing MTL4Archive's Metal4To3 XPC specialization);
+    // unverified files probe once via direct MTL4Archive without compiling, promoting to verified on hit or -1 on miss (#4007).
+    {
+        char cdir[] = "/tmp/t_pso_comp_lookup.XXXXXX";
+        if (!mkdtemp(cdir)) abort();
+        NSString *saved_dir = g_arch_dir;
+        NSArray<id<MTL4Archive>> *saved_4 = g_arch4, *saved_4p = g_arch4p, *saved_ixf = g_arch_ixf;
+        NSMutableSet<NSString *> *saved_opened = g_arch_opened;
+        id<MTL4Compiler> saved_comp4 = g_comp4;
+        nvn_hmap saved_ix = g_arch_ix;
+        memset(&g_arch_ix, 0, sizeof g_arch_ix); g_arch_ix.klen = sizeof(uint64_t);
+        g_arch_dir = @(cdir); g_arch4 = @[]; g_arch4p = @[]; g_arch_ixf = @[]; g_arch_opened = [NSMutableSet set];
+        arch_flush_wait();
+        arch_compat_load();
+
+        id<MTLLibrary> sl = lib_tag([g_dev newLibraryWithSource:
+            @"#include <metal_stdlib>\nusing namespace metal;\n"
+            @"constant bool dm_border_off [[function_constant(216)]];\n"
+            @"struct V { float4 p [[position]]; };\n"
+            @"vertex V vs0(uint i [[vertex_id]]) { V o; float2 u = float2((i << 1) & 2, i & 2); o.p = float4(u * 2 - 1, is_function_constant_defined(dm_border_off) && dm_border_off ? 0 : 0.5, 1); return o; }\n"
+            @"fragment float4 fs0() { return float4(0.5, 0.25, is_function_constant_defined(dm_border_off) && dm_border_off ? 1.0 : 0.0, 1.0); }\n"
+            @"fragment float4 fs1() { return float4(0.25, 0.75, is_function_constant_defined(dm_border_off) && dm_border_off ? 1.0 : 0.0, 1.0); }\n"
+            options:nil error:&err], @"comp_lookup_test_lib");
+        MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+        BOOL yes = YES; [cv setConstantValue:&yes type:MTLDataTypeBool atIndex:DMSH_BORDER_FC];
+        id<MTLFunction> vf = fn_spec(sl, @"vs0", cv, &err), f0 = fn_spec(sl, @"fs0", cv, &err), f1 = fn_spec(sl, @"fs1", cv, &err);
+        MTLRenderPipelineDescriptor *r0 = [MTLRenderPipelineDescriptor new]; r0.vertexFunction = vf; r0.fragmentFunction = f0; r0.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        MTLRenderPipelineDescriptor *r1 = [MTLRenderPipelineDescriptor new]; r1.vertexFunction = vf; r1.fragmentFunction = f1; r1.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        MTL4RenderPipelineDescriptor *b0 = pso_desc4(r0, 1, 0), *b1 = pso_desc4(r1, 1, 0);
+        int cap0 = 0; id ps_cap = arch_capture(b0, &err, 0, &cap0);
+        EXPECT("comp-lookup: b0 captured", 1, ps_cap != nil && cap0 == 1);
+        arch_flush_wait();
+        arch_adopt_files(0);
+        EXPECT("comp-lookup: arch_compat.tsv written on flush/adopt", 1, [NSFileManager.defaultManager fileExistsAtPath:arch_compat_path()]);
+
+        ArchiveGateCompiler *gate = [ArchiveGateCompiler new]; gate->compiler = saved_comp4; gate->calls = 1;
+        g_comp4 = (id<MTL4Compiler>)gate;
+        uint64_t k0 = arch_key(b0), k1 = arch_key(b1);
+        id<MTL4Archive> a0 = (__bridge id<MTL4Archive>)nvn_hm_get(&g_arch_ix, &k0);
+        EXPECT("comp-lookup: b0 indexed", 1, a0 != nil);
+        // 1. Adopted file starts verified (state == 1, opened == 0): first runtime lookup avoids convertBinaryArchives
+        // inline (even off the submit thread), serves directly via MTL4Archive, and kicks background warmup; once warmed
+        // (opened == 1), lookups go through g_comp4 with lookupArchives (#4007).
+        uint64_t asks0 = atomic_load(&g_arch_asks);
+        uint64_t comp0 = atomic_load(&g_arch_hit_comp_n), unopen0 = atomic_load(&g_arch_hit_unopen_n), dir0 = atomic_load(&g_arch_hit_dir_n);
+        id hit_unopen = arch_lookup(b0, 0, NULL);
+        EXPECT("comp-lookup: unwarmed file off submit thread avoids lookupArchives and serves directly", 1,
+               hit_unopen != nil && atomic_load(&gate->lookup_calls) == 0 && atomic_load(&g_arch_asks) == asks0 + 1 &&
+               atomic_load(&g_arch_hit_unopen_n) == unopen0 + 1 && atomic_load(&g_arch_hit_comp_n) == comp0);
+        arch_warm_drain();
+        id hit0 = arch_lookup(b0, 0, NULL);
+        EXPECT("comp-lookup: warmed file hits via g_comp4+lookupArchives", 1,
+               hit0 != nil && atomic_load(&gate->lookup_calls) == 1 && atomic_load(&g_arch_asks) == asks0 + 2 &&
+               atomic_load(&g_arch_hit_comp_n) == comp0 + 1);
+
+        // 2. Simulate OS update / unverified file (state == 0): first hit probes direct MTL4Archive (no g_comp4 call), promotes to state == 1, second hit uses g_comp4.
+        ArchCompat *ac = objc_getAssociatedObject(a0, &g_arch_compat_tag);
+        EXPECT("comp-lookup: ArchCompat attached", 1, ac != nil);
+        if (ac) {
+            atomic_store(&ac->state, 0);
+            int lc0 = atomic_load(&gate->lookup_calls);
+            id p_probe = arch_lookup(b0, 0, NULL);
+            EXPECT("comp-lookup: unverified file probes direct MTL4Archive once", 1,
+                   p_probe != nil && atomic_load(&gate->lookup_calls) == lc0 && atomic_load(&ac->state) == 1 &&
+                   atomic_load(&g_arch_hit_dir_n) == dir0 + 1);
+            id p_fast = arch_lookup(b0, 0, NULL);
+            EXPECT("comp-lookup: promoted file uses g_comp4+lookupArchives next", 1,
+                   p_fast != nil && atomic_load(&gate->lookup_calls) == lc0 + 1 &&
+                   atomic_load(&g_arch_hit_comp_n) == comp0 + 2);
+            char pso_buf[1024]; mtl_pso_line(pso_buf, sizeof pso_buf);
+            EXPECT("comp-lookup: mtl_pso_line logs per-path archive hit breakdown", 1,
+                   strstr(pso_buf, "; archive hits by path: lookupArchives ") != NULL &&
+                   strstr(pso_buf, ", direct unopened ") != NULL && strstr(pso_buf, ", direct ") != NULL);
+
+            // 3. Simulate incompatible OS archive: index names a0 for k1 (not inside a0), state == 0 -> probes direct MTL4Archive, returns nil without compiling, marks state == -1.
+            nvn_hm_put(&g_arch_ix, &k1, (__bridge void *)a0);
+            atomic_store(&ac->state, 0);
+            int lc1 = atomic_load(&gate->lookup_calls);
+            uint64_t asks1 = atomic_load(&g_arch_asks);
+            id p_miss = arch_lookup(b1, 0, NULL);
+            EXPECT("comp-lookup: incompatible probe returns nil without g_comp4 compile", 1, p_miss == nil && atomic_load(&gate->lookup_calls) == lc1 && atomic_load(&ac->state) == -1 && atomic_load(&g_arch_asks) == asks1 + 1);
+            id p_skip = arch_lookup(b1, 0, NULL);
+            EXPECT("comp-lookup: incompatible file skipped without further probes", 1, p_skip == nil && atomic_load(&g_arch_asks) == asks1 + 1 && atomic_load(&gate->lookup_calls) == lc1);
+        }
+        // 3b. Archives >= 4 GiB set ArchCompat.no_fast: skip arch_warm_kick/lookupArchives (Apple's Metal 3 MTLBinaryArchive
+        // silently misses AIR_METALLIB records at >= 4 GiB, causing XPC recompiles; #4007) and serve directly via MTL4Archive.
+        {
+            NSString *mpath = [g_arch_dir stringByAppendingPathComponent:archive_files(g_arch_dir).firstObject ?: @""];
+            id<MTL4Archive> big = mpath.length ? [g_dev newArchiveWithURL:[NSURL fileURLWithPath:mpath] error:&err] : nil;
+            EXPECT("over-4g: opened archive handle", 1, big != nil);
+            if (big) {
+                arch_compat_attach(big, @"bundle:over4g.mtl4a", 1ULL << 32, 0);
+                ArchCompat *bc = objc_getAssociatedObject(big, &g_arch_compat_tag);
+                EXPECT("over-4g: sets no_fast at 4 GiB", 1, bc != nil && bc->no_fast == 1);
+                nvn_hm_put(&g_arch_ix, &k0, (__bridge void *)big);
+                int lc_b = atomic_load(&gate->lookup_calls);
+                uint64_t dir_b = atomic_load(&g_arch_hit_dir_n), comp_b = atomic_load(&g_arch_hit_comp_n);
+                id p1 = arch_lookup(b0, 0, NULL);   // state 0 -> 1 via direct probe
+                EXPECT("over-4g: first lookup probes direct and promotes state", 1,
+                       p1 != nil && bc && atomic_load(&bc->state) == 1 && atomic_load(&gate->lookup_calls) == lc_b &&
+                       atomic_load(&g_arch_hit_dir_n) == dir_b + 1);
+                arch_warm_kick(big, bc, 1);
+                arch_warm_drain();
+                arch_warm_one(big, bc);
+                EXPECT("over-4g: arch_warm_kick/one skipped", 1,
+                       bc && atomic_load(&bc->opened) == 0 && atomic_load(&bc->warming) == 0 && atomic_load(&gate->lookup_calls) == lc_b);
+                id p2 = arch_lookup(b0, 0, NULL);   // state == 1 still bypasses lookupArchives
+                EXPECT("over-4g: verified archive still serves directly without lookupArchives", 1,
+                       p2 != nil && atomic_load(&gate->lookup_calls) == lc_b &&
+                       atomic_load(&g_arch_hit_dir_n) == dir_b + 2 && atomic_load(&g_arch_hit_comp_n) == comp_b);
+                nvn_hm_put(&g_arch_ix, &k0, (__bridge void *)a0);
+            }
+        }
+        // 5. Persistent .mtl4a MappedAlways guard: lazy lookupArchives re-opens must still receive MappedAlways (not MappedIfSafe),
+        // while plain options=0 reads of .mtl4a and MappedIfSafe reads of non-.mtl4a files stay unchanged (#4007).
+        {
+            NSString *mpath = [g_arch_dir stringByAppendingPathComponent:archive_files(g_arch_dir).firstObject ?: @""];
+            ns_read_fn real_imp = atomic_load(&g_ns_read);
+            EXPECT("map-guard: installed after pso4_init", 1, real_imp != NULL);
+            if (real_imp && mpath.length) {
+                g_test_real_ns_read = real_imp;
+                g_test_ns_reads = [NSMutableArray array];
+                atomic_store(&g_ns_read, test_record_ns_read);
+                id<MTL4Archive> fresh = [g_dev newArchiveWithURL:[NSURL fileURLWithPath:mpath] error:&err];
+                int open_mapped = 0;
+                os_unfair_lock_lock(&g_test_ns_read_lock);
+                for (NSArray *rec in g_test_ns_reads) {
+                    NSUInteger opts = [rec[1] unsignedIntegerValue];
+                    if ([rec[0] isEqualToString:mpath] && (opts & NSDataReadingMappedAlways) && !(opts & NSDataReadingMappedIfSafe)) open_mapped = 1;
+                }
+                [g_test_ns_reads removeAllObjects];
+                os_unfair_lock_unlock(&g_test_ns_read_lock);
+                EXPECT("map-guard: newArchiveWithURL uses MappedAlways", 1, fresh != nil && open_mapped);
+                if (fresh) {
+                    nvn_hm_put(&g_arch_ix, &k0, (__bridge void *)fresh);
+                    arch_compat_attach(fresh, mpath.lastPathComponent, 1, 1);
+                    arch_warm_one(fresh, objc_getAssociatedObject(fresh, &g_arch_compat_tag));
+                    id hit_m = arch_lookup(b0, 0, NULL);
+                    int lazy_mapped = 0;
+                    os_unfair_lock_lock(&g_test_ns_read_lock);
+                    for (NSArray *rec in g_test_ns_reads) {
+                        NSUInteger opts = [rec[1] unsignedIntegerValue];
+                        if ([rec[0] isEqualToString:mpath] && (opts & NSDataReadingMappedAlways) && !(opts & NSDataReadingMappedIfSafe)) lazy_mapped = 1;
+                    }
+                    [g_test_ns_reads removeAllObjects];
+                    os_unfair_lock_unlock(&g_test_ns_read_lock);
+                    EXPECT("map-guard: lazy lookupArchives re-open uses MappedAlways", 1, hit_m != nil && lazy_mapped);
+                }
+                NSData *plain_d = [NSData dataWithContentsOfFile:mpath options:0 error:nil];
+                int plain_ok = 0;
+                os_unfair_lock_lock(&g_test_ns_read_lock);
+                for (NSArray *rec in g_test_ns_reads)
+                    if ([rec[0] isEqualToString:mpath] && [rec[1] unsignedIntegerValue] == 0) plain_ok = 1;
+                [g_test_ns_reads removeAllObjects];
+                os_unfair_lock_unlock(&g_test_ns_read_lock);
+                EXPECT("map-guard: plain options=0 read of .mtl4a stays unmapped", 1, plain_d != nil && plain_ok);
+                NSString *other_p = [g_arch_dir stringByAppendingPathComponent:@"not_archive.bin"];
+                [@"hello" writeToFile:other_p atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                NSData *other_d = [NSData dataWithContentsOfFile:other_p options:NSDataReadingMappedIfSafe error:nil];
+                int other_ok = 0;
+                os_unfair_lock_lock(&g_test_ns_read_lock);
+                for (NSArray *rec in g_test_ns_reads) {
+                    NSUInteger opts = [rec[1] unsignedIntegerValue];
+                    if ([rec[0] isEqualToString:other_p] && (opts & NSDataReadingMappedIfSafe) && !(opts & NSDataReadingMappedAlways)) other_ok = 1;
+                }
+                os_unfair_lock_unlock(&g_test_ns_read_lock);
+                EXPECT("map-guard: non-.mtl4a MappedIfSafe read stays unchanged", 1, other_d != nil && other_ok);
+                atomic_store(&g_ns_read, real_imp);
+                g_test_ns_reads = nil;
+                nvn_hm_put(&g_arch_ix, &k0, (__bridge void *)a0);
+            }
+        }
+        // 6. Parallel pso_bundle_open_prewarm: preserves first-file key precedence, unindexed insertion order, and skips corrupt files.
+        {
+            NSString *src_a = [g_arch_dir stringByAppendingPathComponent:archive_files(g_arch_dir).firstObject ?: @""];
+            NSString *pwdir = [g_arch_dir stringByAppendingPathComponent:@"pw_bundle"];
+            [NSFileManager.defaultManager createDirectoryAtPath:pwdir withIntermediateDirectories:YES attributes:nil error:nil];
+            NSString *f1 = [pwdir stringByAppendingPathComponent:@"g-prewarm-01.mtl4a"];
+            NSString *f2 = [pwdir stringByAppendingPathComponent:@"g-prewarm-02.mtl4a"];
+            NSString *f3 = [pwdir stringByAppendingPathComponent:@"g-prewarm-03.mtl4a"];
+            NSString *f4 = [pwdir stringByAppendingPathComponent:@"g-prewarm-04.mtl4a"];
+            [NSFileManager.defaultManager copyItemAtPath:src_a toPath:f1 error:nil];
+            [NSFileManager.defaultManager copyItemAtPath:src_a toPath:f2 error:nil];
+            [NSFileManager.defaultManager copyItemAtPath:src_a toPath:f3 error:nil];
+            [@"not-an-archive" writeToFile:f4 atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            uint64_t kp1[2] = {0x1111000011110001ull, 0x2222000022220002ull};
+            uint64_t kp2[2] = {0x2222000022220002ull, 0x3333000033330003ull};
+            arch_keys_write(arch_keys_path(f1), [NSData dataWithBytes:kp1 length:sizeof kp1], 1);
+            arch_keys_write(arch_keys_path(f2), [NSData dataWithBytes:kp2 length:sizeof kp2], 1);
+            NSMutableArray<id<MTL4Archive>> *saved_pwo = g_prewarm_open;
+            NSUInteger saved_pwf = g_prewarm_files;
+            NSMutableArray<id<MTL4Archive>> *pw_arch = [NSMutableArray array];
+            ArchPlan *pw_plan = [ArchPlan new];
+            pw_plan->dir = pwdir;
+            pw_plan->prewarm = @[@"g-prewarm-01.mtl4a", @"g-prewarm-02.mtl4a", @"g-prewarm-03.mtl4a", @"g-prewarm-04.mtl4a"];
+            pso_bundle_open_prewarm(pw_arch, pw_plan);
+            EXPECT("prewarm-open: opens 3 of 4 valid files in parallel", 1, g_prewarm_files == 3 && g_prewarm_open.count == 3);
+            EXPECT("prewarm-open: unindexed valid file goes into arch", 1, pw_arch.count == 1 && g_prewarm_open.count == 3 && pw_arch[0] == g_prewarm_open[2]);
+            EXPECT("prewarm-open: first file keeps unique and overlapping keys", 1,
+                   g_prewarm_open.count >= 2 &&
+                   nvn_hm_get(&g_arch_ix, &kp1[0]) == (__bridge void *)g_prewarm_open[0] &&
+                   nvn_hm_get(&g_arch_ix, &kp1[1]) == (__bridge void *)g_prewarm_open[0] &&
+                   nvn_hm_get(&g_arch_ix, &kp2[1]) == (__bridge void *)g_prewarm_open[1]);
+            // 7. Unverified (state == 0) bundled prewarm archives must be probed once by arch_index_has (promoting compatible files to state == 1
+            // and marking incompatible files state == -1) even without g_arch_bundle_tag (#4007).
+            if (g_prewarm_open.count >= 2) {
+                id<MTL4Archive> pwa = g_prewarm_open[0];
+                ArchCompat *pwc = objc_getAssociatedObject(pwa, &g_arch_compat_tag);
+                EXPECT("prewarm-compat: attached at state 0", 1, pwc != nil && atomic_load(&pwc->state) == 0);
+                if (pwc) {
+                    nvn_hm_put(&g_arch_ix, &k0, (__bridge void *)pwa);
+                    uint64_t a_pre = atomic_load(&g_arch_asks);
+                    EXPECT("prewarm-compat: first arch_index_has probes once and promotes to state 1", 1,
+                           arch_index_has(b0, 0, NULL, NULL) == 1 && atomic_load(&pwc->state) == 1 && atomic_load(&g_arch_asks) == a_pre + 1);
+                    EXPECT("prewarm-compat: second arch_index_has hits in O(1) with 0 asks", 1,
+                           arch_index_has(b0, 0, NULL, NULL) == 1 && atomic_load(&g_arch_asks) == a_pre + 1);
+                    // Simulate incompatible prewarm file (index names pwa for b1 which is not inside pwa): probe marks state == -1.
+                    nvn_hm_put(&g_arch_ix, &k1, (__bridge void *)pwa);
+                    atomic_store(&pwc->state, 0);
+                    uint64_t a_bad = atomic_load(&g_arch_asks);
+                    EXPECT("prewarm-compat: incompatible probe misses and marks state -1", 1,
+                           arch_index_has(b1, 0, NULL, NULL) == 0 && atomic_load(&pwc->state) == -1 && atomic_load(&g_arch_asks) == a_bad + 1);
+                    EXPECT("prewarm-compat: state -1 skips without further probes", 1,
+                           arch_index_has(b1, 0, NULL, NULL) == 0 && atomic_load(&g_arch_asks) == a_bad + 1);
+                    nvn_hm_del(&g_arch_ix, &k1);
+                    nvn_hm_put(&g_arch_ix, &k0, (__bridge void *)a0);
+                }
+            }
+            // 8. Submit-thread non-blocking convertBinaryArchives guard (#4007): on the submit thread, an unwarmed archive (state == 1, opened == 0)
+            // serves via direct MTL4Archive while warming on a background queue; once warmed (opened == 1), submit-thread lookups use lookupArchives.
+            {
+                id<MTL4Archive> swa = [g_dev newArchiveWithURL:[NSURL fileURLWithPath:f1] error:&err];
+                EXPECT("sub-warm: opened fresh archive", 1, swa != nil);
+                if (swa) {
+                    arch_compat_attach(swa, @"g-prewarm-01.mtl4a", 1, 1);
+                    ArchCompat *swc = objc_getAssociatedObject(swa, &g_arch_compat_tag);
+                    nvn_hm_put(&g_arch_ix, &k0, (__bridge void *)swa);
+                    pthread_t saved_sub = g_sub_thread; int saved_sub_set = atomic_load(&g_sub_thread_set);
+                    g_sub_thread = pthread_self(); atomic_store(&g_sub_thread_set, 1);
+                    int lc_sub0 = atomic_load(&gate->lookup_calls);
+                    id ps_sub0 = arch_lookup(b0, 0, NULL);
+                    EXPECT("sub-warm: unwarmed archive on submit thread avoids lookupArchives and serves directly", 1,
+                           ps_sub0 != nil && atomic_load(&gate->lookup_calls) == lc_sub0);
+                    arch_warm_drain();
+                    EXPECT("sub-warm: background warmup marks archive opened", 1, atomic_load(&swc->opened) == 1);
+                    id ps_sub1 = arch_lookup(b0, 0, NULL);
+                    EXPECT("sub-warm: warmed archive on submit thread uses lookupArchives", 1,
+                           ps_sub1 != nil && atomic_load(&gate->lookup_calls) == lc_sub0 + 1);
+                    // A file marked gone before arch_warm_one runs must not crash or set opened == 1.
+                    id<MTL4Archive> gwa = [g_dev newArchiveWithURL:[NSURL fileURLWithPath:f2] error:&err];
+                    if (gwa) {
+                        arch_compat_attach(gwa, @"g-prewarm-02.mtl4a", 1, 1);
+                        ArchCompat *gwc = objc_getAssociatedObject(gwa, &g_arch_compat_tag);
+                        arch_path_gone(gwa); unlink(f2.fileSystemRepresentation);
+                        arch_warm_one(gwa, gwc);
+                        EXPECT("sub-warm: gone archive skipped safely by arch_warm_one", 0, atomic_load(&gwc->opened));
+                    }
+                    g_sub_thread = saved_sub; atomic_store(&g_sub_thread_set, saved_sub_set);
+                    nvn_hm_put(&g_arch_ix, &k0, (__bridge void *)a0);
+                }
+            }
+            nvn_hm_del(&g_arch_ix, &kp1[0]); nvn_hm_del(&g_arch_ix, &kp1[1]); nvn_hm_del(&g_arch_ix, &kp2[1]);
+            g_prewarm_open = saved_pwo; g_prewarm_files = saved_pwf;
+        }
+        // 4. A file the run removes while the index still names it: the driver opens the path at the archive's first lookupArchives use and throws when it is gone, so such an archive is
+        // asked directly; one the driver has already opened keeps the fast way. By the compaction and by the sweep, both with the real file and driver.
+        ArchUse *us[4] = {0}; id<MTL4Archive> as[4] = {0}; MTL4RenderPipelineDescriptor *ds[4] = {0}; NSString *ps4[4] = {0};
+        for (int i = 0; i < 4; i++) {
+            MTLRenderPipelineDescriptor *rd = [MTLRenderPipelineDescriptor new]; rd.vertexFunction = vf; rd.fragmentFunction = f0; rd.rasterSampleCount = i & 1 ? 4 : 1;
+            rd.alphaToCoverageEnabled = i >> 1; rd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm; ds[i] = pso_desc4(rd, 1, 0);
+            NSSet<NSString *> *before = [NSSet setWithArray:archive_files(g_arch_dir)]; int cap = 0;
+            if (!i) { ps4[0] = [g_arch_dir stringByAppendingPathComponent:before.anyObject ?: @""]; }
+            else {
+                id made = arch_capture(ds[i], &err, 0, &cap); arch_flush_wait();
+                NSMutableSet<NSString *> *now = [NSMutableSet setWithArray:archive_files(g_arch_dir)]; [now minusSet:before];
+                EXPECT("gone file: a file of its own", 1, made != nil && cap == 1 && now.count == 1);
+                ps4[i] = [g_arch_dir stringByAppendingPathComponent:now.anyObject ?: @""];
+            }
+            as[i] = [g_dev newArchiveWithURL:[NSURL fileURLWithPath:ps4[i]] error:&err];   // a fresh archive object, which the driver has not opened for lookupArchives
+            uint64_t k = arch_key(ds[i]); nvn_hm_put(&g_arch_ix, &k, (__bridge void *)as[i]);
+            if (as[i]) arch_compat_attach(as[i], ps4[i].lastPathComponent, 1, 1);
+            us[i] = [ArchUse new]; us[i]->path = ps4[i]; us[i]->a = as[i]; us[i]->keys = 1;
+        }
+        EXPECT("gone file: four archives", 1, as[0] && as[1] && as[2] && as[3]);
+        if (as[0] && as[1] && as[2] && as[3]) {
+            NSArray<id<MTL4Archive>> *saved_run = g_arch_run; NSArray<ArchUse *> *saved_use = g_arch_use;
+            arch_warm_one(as[0], objc_getAssociatedObject(as[0], &g_arch_compat_tag));
+            EXPECT("gone file: the driver opens file 0 first", 1, arch_lookup(ds[0], 0, NULL) != nil);
+            g_arch_run = @[as[0], as[1]]; g_compact_files = @[ps4[0], ps4[1]]; g_compact_state = NULL; g_compacted = 2; g_compact_bad = 0;
+            arch_compact_finish();
+            EXPECT("gone file: the compaction removed both", 0, (access(ps4[0].fileSystemRepresentation, F_OK) == 0) + (access(ps4[1].fileSystemRepresentation, F_OK) == 0));
+            int lc = atomic_load(&gate->lookup_calls);
+            EXPECT("gone file: opened before, still by lookupArchives", 1, arch_lookup(ds[0], 0, NULL) != nil && atomic_load(&gate->lookup_calls) == lc + 1);
+            id p1 = nil; @try { p1 = arch_lookup(ds[1], 0, NULL); } @catch (NSException *x) { printf("  compacted file: %s\n", x.reason.UTF8String); }
+            EXPECT("gone file: compacted before its first lookup, found directly", 1, p1 != nil && atomic_load(&gate->lookup_calls) == lc + 1);
+            g_compacted = 0; g_arch_run = @[];
+            int warm = atomic_load(&g_sweep_warm), pairs = atomic_load(&g_sweep_pairs), stop = atomic_load(&g_warm_stop);
+            g_arch_use = @[us[2], us[3]]; us[3]->hits = 1; atomic_store(&g_sweep_warm, 1); atomic_store(&g_sweep_pairs, 1); atomic_store(&g_warm_stop, 0);
+            arch_sweep();
+            EXPECT("gone file: the sweep took the unused file alone", 1, access(ps4[2].fileSystemRepresentation, F_OK) != 0 && access(ps4[3].fileSystemRepresentation, F_OK) == 0);
+            id p2 = nil; @try { p2 = arch_lookup(ds[2], 0, NULL); } @catch (NSException *x) { printf("  swept file: %s\n", x.reason.UTF8String); }
+            EXPECT("gone file: swept before its first lookup, found directly", 1, p2 != nil && atomic_load(&gate->lookup_calls) == lc + 1);
+            arch_warm_one(as[3], objc_getAssociatedObject(as[3], &g_arch_compat_tag));
+            EXPECT("gone file: the file kept, by lookupArchives", 1, arch_lookup(ds[3], 0, NULL) != nil && atomic_load(&gate->lookup_calls) == lc + 2);
+            // A failed lookupArchives warmup call (before the driver opens the file) must not mark the archive opened.
+            id<MTL4Archive> af = [g_dev newArchiveWithURL:[NSURL fileURLWithPath:ps4[3]] error:&err];
+            if (af) {
+                uint64_t kf = arch_key(ds[3]); nvn_hm_put(&g_arch_ix, &kf, (__bridge void *)af);
+                arch_compat_attach(af, ps4[3].lastPathComponent, 1, 1);
+                ArchCompat *afc = objc_getAssociatedObject(af, &g_arch_compat_tag);
+                id<MTL4Compiler> saved_warm_comp = g_arch_warm_comp;
+                g_arch_warm_comp = (id<MTL4Compiler>)gate;
+                gate->fail = 1;
+                arch_warm_one(af, afc);
+                EXPECT("gone file: failed lookupArchives warmup does not mark opened", 0, atomic_load(&afc->opened));
+                gate->fail = 0;
+                g_arch_warm_comp = saved_warm_comp;
+                int lcf = atomic_load(&gate->lookup_calls);
+                arch_path_gone(af); unlink(ps4[3].fileSystemRepresentation);
+                id pf = nil; @try { pf = arch_lookup(ds[3], 0, NULL); } @catch (NSException *x) { printf("  failed-open file: %s\n", x.reason.UTF8String); }
+                EXPECT("gone file: removed after failed lookupArchives, found directly", 1, pf != nil && atomic_load(&gate->lookup_calls) == lcf);
+            }
+            atomic_store(&g_sweep_warm, warm); atomic_store(&g_sweep_pairs, pairs); atomic_store(&g_warm_stop, stop); g_arch_run = saved_run; g_arch_use = saved_use;
+        }
+        // 9. Host MSL shaders (e.g. bias_clamp via bc_fs_fn) receive a deterministic content-hashed g_lib_tag (without g_lib_sha256)
+        // so bias-clamp render bases get non-zero arch_key/arch_key3, write complete indexed .keys files, and keep warm_keys.bin valid (#4007).
+        {
+            id<MTLFunction> bc1 = bc_fs_fn(1), bc2 = bc_fs_fn(2), bc3 = bc_fs_fn(3);
+            EXPECT("host-msl tag: bc_fs_fn loads all 3 modes", 1, bc1 != nil && bc2 != nil && bc3 != nil);
+            if (bc1) {
+                MTL4FunctionDescriptor *bfd = fn4_of(bc1);
+                MTL4LibraryFunctionDescriptor *bld = [bfd isKindOfClass:MTL4SpecializedFunctionDescriptor.class]
+                    ? (MTL4LibraryFunctionDescriptor *)((MTL4SpecializedFunctionDescriptor *)bfd).functionDescriptor
+                    : [bfd isKindOfClass:MTL4LibraryFunctionDescriptor.class] ? (MTL4LibraryFunctionDescriptor *)bfd : nil;
+                NSString *btag = bld.library ? objc_getAssociatedObject(bld.library, &g_lib_tag) : nil;
+                NSString *bsha = bld.library ? objc_getAssociatedObject(bld.library, &g_lib_sha256) : nil;
+                EXPECT("host-msl tag: bias_clamp has host_msl g_lib_tag and nil g_lib_sha256", 1,
+                       btag && [btag hasPrefix:@"host_msl:bias_clamp:"] && btag.length == strlen("host_msl:bias_clamp:") + 32 && bsha == nil);
+                id<MTLLibrary> sl_bc = [g_dev newLibraryWithSource:
+                    @"#include <metal_stdlib>\nusing namespace metal;\n"
+                    @"struct V { float4 p [[position]]; float2 bc_zw [[user(locn0)]]; };\n"
+                    @"vertex V vs_bc(uint i [[vertex_id]]) { V o; o.p = float4(0, 0, 0.5, 1); o.bc_zw = float2(0.5, 1.0); return o; }\n"
+                    options:nil error:&err];
+                lib_tag(sl_bc, @"comp_lookup_bc_vs");
+                id<MTLFunction> vbc = fn_load(sl_bc, @"vs_bc", &err);
+                MTLRenderPipelineDescriptor *rbc_real = [MTLRenderPipelineDescriptor new];
+                rbc_real.vertexFunction = vbc; rbc_real.fragmentFunction = bc1;
+                MTL4RenderPipelineDescriptor *b4_real = pso_desc4(rbc_real, 1, 0);
+                uint64_t k_real = arch_key(b4_real), k_real3 = arch_key3(b4_real);
+                EXPECT("host-msl tag: bias_clamp base gets non-zero arch_key and arch_key3", 1, k_real != 0 && k_real3 != 0 && k_real != k0);
+                NSSet<NSString *> *before_bc = [NSSet setWithArray:archive_files(g_arch_dir)];
+                int cap_bc = 0; id ps_bc = b4_real ? arch_capture(b4_real, &err, 0, &cap_bc) : nil;
+                arch_flush_wait();
+                NSMutableSet<NSString *> *new_bc = [NSMutableSet setWithArray:archive_files(g_arch_dir)];
+                [new_bc minusSet:before_bc];
+                NSString *bc_file = new_bc.anyObject;
+                int bc_complete = 0; NSData *bc_keys = bc_file ? arch_keys_read(arch_keys_path([g_arch_dir stringByAppendingPathComponent:bc_file]), &bc_complete) : nil;
+                int bc_has_key = 0;
+                if (bc_keys) {
+                    const uint64_t *kv = bc_keys.bytes;
+                    for (NSUInteger j = 0; j < bc_keys.length / sizeof(uint64_t); j++) if (kv[j] == k_real) bc_has_key = 1;
+                }
+                EXPECT("host-msl tag: bias_clamp base captures into complete indexed .keys file", 1,
+                       ps_bc != nil && cap_bc == 1 && k_real != 0 && new_bc.count == 1 && bc_complete == 1 && bc_has_key == 1);
+            }
+        }
+
+        // 10. Real Metal 4 archive integration for two-generation pipeline rotation (#4223):
+        // archived bases + their specializations mark archived=1, freshly compiled and PSO_WHOLE pipelines stay pinned (archived=0),
+        // two rotations retire archived bases into g_pbase_trimmed while keeping compiled bases, and reloading hits the archive with 0 compiles.
+        {
+            MTLRenderPipelineDescriptor *d_arch = desc(MTLPixelFormatRGBA8Unorm, 0, MTLPixelFormatInvalid, MTLColorWriteMaskAll, 1);
+            d_arch.label = PSO_PULL; d_arch.vertexDescriptor.layouts[16].stride = 16 * 91;
+            MTLRenderPipelineDescriptor *d_arch2 = desc(MTLPixelFormatBGRA8Unorm, 1, MTLPixelFormatInvalid, MTLColorWriteMaskAll, 1);
+            d_arch2.label = PSO_PULL; d_arch2.vertexDescriptor.layouts[16].stride = 16 * 91;
+            MTLRenderPipelineDescriptor *d_fresh = desc(MTLPixelFormatRGBA8Unorm, 0, MTLPixelFormatInvalid, MTLColorWriteMaskAll, 1);
+            d_fresh.vertexDescriptor.layouts[16].stride = 16 * 92;
+            MTLRenderPipelineDescriptor *d_whole = desc(MTLPixelFormatRGBA8Unorm, 0, MTLPixelFormatInvalid, MTLColorWriteMaskAll, 1);
+            d_whole.vertexDescriptor.layouts[16].stride = 16 * 93;
+            d_whole.label = PSO_WHOLE;
+
+            pbase_key bk_arch, bk_fresh;
+            pbase_key_of(d_arch, 0, &bk_arch);
+            pbase_key_of(d_fresh, 0, &bk_fresh);
+
+            // Seed d_arch into the temp archive and adopt it so it is an already-open archive entry.
+            MTL4RenderPipelineDescriptor *b4_arch = pso_desc4(d_arch, 1, 0);
+            int cap_a = 0; id cap_ps = b4_arch ? arch_capture(b4_arch, &err, 1, &cap_a) : nil;
+            arch_flush_wait();
+            if (g_arch_q) dispatch_sync(g_arch_q, ^{});
+            arch_adopt_files(0);
+            os_unfair_lock_lock(&g_pbase_lock);
+            nvn_hm_clear(&g_pbase, hm_rel); nvn_hm_clear(&g_pbase_arch, NULL); nvn_hm_clear(&g_pbase_warm, hm_rel);
+            nvn_hm_clear(&g_pbase_trimmed, NULL); nvn_hm_clear(&g_pbase_miss, hm_rel);
+            atomic_store_explicit(&g_pbase_arch_n, 0, memory_order_relaxed);
+            os_unfair_lock_unlock(&g_pbase_lock);
+
+            int a1 = 0, a2 = 0, af = 0, aw = 0;
+            uint64_t built0 = atomic_load(&g_pb_built);
+            id ps_a1 = pso_build_ex_a(d_arch, 0, &err, 0, &a1);
+            id ps_a2 = pso_build_ex_a(d_arch2, 0, &err, 0, &a2);
+            EXPECT("pso-rot real: archived lookup and reused-base specialization both report archived=1 with 0 compiles", 1,
+                   cap_ps != nil && cap_a == 1 && ps_a1 != nil && ps_a2 != nil && a1 == 1 && a2 == 1 &&
+                   atomic_load(&g_pb_built) == built0 && atomic_load(&g_pbase_arch_n) >= 1);
+
+            id ps_f = pso_build_ex_a(d_fresh, 0, &err, 1, &af);
+            id ps_w = pso_build_ex_a(d_whole, 0, &err, 1, &aw);
+            EXPECT("pso-rot real: freshly compiled and PSO_WHOLE pipelines report archived=0 (pinned)", 1,
+                   ps_f != nil && af == 0 && ps_w != nil && aw == 0);
+
+            (void)pso_cache_rotate_all("t_pso_archive-1", 0);
+            (void)pso_cache_rotate_all("t_pso_archive-2", 0);
+            os_unfair_lock_lock(&g_pbase_lock);
+            int arch_evicted = pso_gen_peek(&g_pbase, &g_pbase_warm, &bk_arch) == NULL;
+            int arch_trimmed = nvn_hm_get(&g_pbase_trimmed, &bk_arch) != NULL;
+            int fresh_kept = nvn_hm_get(&g_pbase, &bk_fresh) != NULL;
+            os_unfair_lock_unlock(&g_pbase_lock);
+            EXPECT("pso-rot real: two rotations evict archived base into g_pbase_trimmed and keep compiled base pinned", 1,
+                   arch_evicted && arch_trimmed && fresh_kept);
+
+            uint64_t built1 = atomic_load(&g_pb_built);
+            int ar = 0;
+            id ps_reload = pso_build_ex_a(d_arch, 0, &err, 0, &ar);
+            os_unfair_lock_lock(&g_pbase_lock);
+            int cleared_trim = nvn_hm_get(&g_pbase_trimmed, &bk_arch) == NULL;
+            nvn_hm_clear(&g_pbase, hm_rel); nvn_hm_clear(&g_pbase_arch, NULL); nvn_hm_clear(&g_pbase_warm, hm_rel);
+            nvn_hm_clear(&g_pbase_trimmed, NULL); nvn_hm_clear(&g_pbase_miss, hm_rel);
+            atomic_store_explicit(&g_pbase_arch_n, 0, memory_order_relaxed);
+            os_unfair_lock_unlock(&g_pbase_lock);
+            EXPECT("pso-rot real: evicted archived pipeline reloads via compile=0 with 0 compiles and clears trimmed flag", 1,
+                   ps_reload != nil && ar == 1 && atomic_load(&g_pb_built) == built1 && cleared_trim);
+        }
+
+        // 11. Host bitcode trimming (nvn_arch_trim.c / arch_trim_file):
+        // verifies on the live macOS Metal runtime that a flushed archive is actually trimmed (bare MH_MAGIC_64 and
+        // strictly smaller than DM_PSO_ARCH_TRIM=0's 0xcbfebabe archive), serves both direct MTL4Archive and
+        // MTL4Compiler+lookupArchives lookups, returns a clean error (no compiler service death) on fixed-state
+        // mismatch through lookupArchives, and honors the trimming crash marker.
+        {
+            MTLRenderPipelineDescriptor *d_trim = desc(MTLPixelFormatRGBA8Unorm, 0, MTLPixelFormatRGBA16Float, MTLColorWriteMaskAll, 1);
+            d_trim.vertexDescriptor.layouts[16].stride = 16 * 97;
+            MTL4RenderPipelineDescriptor *b4_trim = pso_desc4(d_trim, 1, 0);
+            MTLRenderPipelineDescriptor *d_mis = desc(MTLPixelFormatRGBA8Unorm, 0, MTLPixelFormatRGBA16Float, MTLColorWriteMaskAll, 1);
+            d_mis.vertexDescriptor.attributes[0].format = MTLVertexFormatHalf4;
+            d_mis.vertexDescriptor.layouts[16].stride = 8;
+            d_mis.alphaToCoverageEnabled = YES;
+            MTL4RenderPipelineDescriptor *b4_mis = pso_desc4(d_mis, 1, 0);
+            // A vertex function that writes the layer: its record in the library has one tag more (LAYR), and the file it is in is trimmed like any other.
+            id<MTLLibrary> ll = lib_tag([g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\nstruct I { float4 a [[attribute(0)]]; };\n"
+                "struct L { float4 p [[position]]; uint l [[render_target_array_index]]; };\n"
+                "vertex L vl(I in [[stage_in]], uint id [[vertex_id]]) { L o; o.p = float4(id & 1, id >> 1, 0, in.a.w); o.l = id / 3; return o; }\n" options:nil error:&err], @"trim_layer_lib");
+            MTLRenderPipelineDescriptor *d_lay = desc(MTLPixelFormatRGBA8Unorm, 0, MTLPixelFormatRGBA16Float, MTLColorWriteMaskAll, 1);
+            d_lay.vertexFunction = test_fn(ll, @"vl", 1); d_lay.inputPrimitiveTopology = MTLPrimitiveTopologyClassTriangle;
+            MTL4RenderPipelineDescriptor *b4_lay = pso_desc4(d_lay, 1, 0);
+
+            int saved_trim = g_arch_trim;
+            const char *saved_trim_env = getenv("DM_PSO_ARCH_TRIM");
+            NSString *saved_trim_env_s = saved_trim_env ? @(saved_trim_env) : nil;
+
+            // Default (trimmed) flush: bare MH_MAGIC_64 image, smaller than untrimmed.
+            unsetenv("DM_PSO_ARCH_TRIM");
+            unlink(arch_trim_marker().fileSystemRepresentation);
+            g_arch_trim = -1;
+            NSSet<NSString *> *before_t = [NSSet setWithArray:archive_files(g_arch_dir)];
+            int cap_t = 0; id ps_t = b4_trim ? arch_capture(b4_trim, &err, 1, &cap_t) : nil;
+            int cap_lt = 0; id pl_t = b4_lay ? arch_capture(b4_lay, &err, 1, &cap_lt) : nil;
+            arch_flush_wait();
+            NSMutableSet<NSString *> *new_t = [NSMutableSet setWithArray:archive_files(g_arch_dir)];
+            [new_t minusSet:before_t];
+            NSString *trimmed_path = new_t.anyObject ? [g_arch_dir stringByAppendingPathComponent:new_t.anyObject] : nil;
+            NSData *trimmed_data = trimmed_path ? [NSData dataWithContentsOfFile:trimmed_path] : nil;
+            uint32_t trimmed_magic = 0;
+            if (trimmed_data.length >= 4) memcpy(&trimmed_magic, trimmed_data.bytes, 4);
+            EXPECT("arch trim: trimmed flush wrote bare MH_MAGIC_64 archive", 1,
+                   ps_t != nil && cap_t == 1 && pl_t != nil && cap_lt == 1 && new_t.count == 1 && trimmed_data.length > 0 && trimmed_magic == MH_MAGIC_64);
+            EXPECT("arch trim: trimming marker cleaned up after success", 0,
+                   access(arch_trim_marker().fileSystemRepresentation, F_OK) == 0);
+
+            // Untrimmed (DM_PSO_ARCH_TRIM=0) flush of the same pipelines: larger container with bitcode intact.
+            setenv("DM_PSO_ARCH_TRIM", "0", 1);
+            g_arch_trim = -1;
+            NSSet<NSString *> *before_u = [NSSet setWithArray:archive_files(g_arch_dir)];
+            int cap_u = 0; id ps_u = b4_trim ? arch_capture(b4_trim, &err, 1, &cap_u) : nil;
+            int cap_lu = 0; id pl_u = b4_lay ? arch_capture(b4_lay, &err, 1, &cap_lu) : nil;
+            arch_flush_wait();
+            NSMutableSet<NSString *> *new_u = [NSMutableSet setWithArray:archive_files(g_arch_dir)];
+            [new_u minusSet:before_u];
+            NSString *whole_path = new_u.anyObject ? [g_arch_dir stringByAppendingPathComponent:new_u.anyObject] : nil;
+            NSData *whole_data = whole_path ? [NSData dataWithContentsOfFile:whole_path] : nil;
+            EXPECT("arch trim: trimmed file is strictly smaller than untrimmed", 1,
+                   ps_u != nil && cap_u == 1 && pl_u != nil && cap_lu == 1 && whole_data.length > trimmed_data.length);
+
+            // Reopen the trimmed file: direct lookup and lookupArchives hit succeed; fixed-state mismatch through
+            // lookupArchives returns a clean error without crashing MTLCompilerService, and plain compile recovers.
+            id<MTL4Archive> ta = trimmed_path ? arch_open(trimmed_path, &err) : nil;
+            id<MTLFunction> tkeep[3] = {nil, nil, nil};
+            id ps_dir = (ta && arch_prep_desc(b4_trim, tkeep)) ? [ta newRenderPipelineStateWithDescriptor:b4_trim error:nil] : nil;
+            id<MTLFunction> lkeep[3] = {nil, nil, nil};
+            id pl_dir = (ta && arch_prep_desc(b4_lay, lkeep)) ? [ta newRenderPipelineStateWithDescriptor:b4_lay error:nil] : nil;
+            MTL4CompilerTaskOptions *topts = [MTL4CompilerTaskOptions new];
+            topts.lookupArchives = ta ? @[ta] : @[];
+            NSError *hit_err = nil, *mis_err = nil, *rec_err = nil;
+            uint64_t deaths_before = atomic_load(&g_arch_deaths);
+            id ps_lk = ta ? [saved_comp4 newRenderPipelineStateWithDescriptor:b4_trim compilerTaskOptions:topts error:&hit_err] : nil;
+            id pl_lk = ta ? [saved_comp4 newRenderPipelineStateWithDescriptor:b4_lay compilerTaskOptions:topts error:&hit_err] : nil;
+            id ps_mis = ta ? [saved_comp4 newRenderPipelineStateWithDescriptor:b4_mis compilerTaskOptions:topts error:&mis_err] : nil;
+            id ps_rec = ps_mis ?: [saved_comp4 newRenderPipelineStateWithDescriptor:b4_mis compilerTaskOptions:nil error:&rec_err];
+            EXPECT("arch trim: direct and lookupArchives hit on trimmed file", 1, ta != nil && ps_dir != nil && ps_lk != nil);
+            EXPECT("arch trim: the same for a vertex function that writes the layer", 1, pl_dir != nil && pl_lk != nil);
+            EXPECT("arch trim: fixed-state mismatch through lookupArchives does not crash compiler service", 1,
+                   (ps_mis != nil || (mis_err != nil && !err_compiler_died(mis_err))) && atomic_load(&g_arch_deaths) == deaths_before);
+            id<MTLRenderPipelineState> ps_spec = ps_rec ? [saved_comp4 newRenderPipelineStateBySpecializationWithDescriptor:pso_desc4(d_mis, 0, 0) pipeline:ps_rec error:&rec_err] : nil;
+            MTLRenderPipelineDescriptor *d_ref = desc(MTLPixelFormatRGBA8Unorm, 0, MTLPixelFormatRGBA16Float, MTLColorWriteMaskAll, 0);
+            d_ref.vertexDescriptor = d_mis.vertexDescriptor; d_ref.alphaToCoverageEnabled = YES;
+            id<MTLRenderPipelineState> ps_ref = [g_dev newRenderPipelineStateWithDescriptor:d_ref error:nil];
+            float p_got[2][4] = {{0}}, p_ref[2][4] = {{0}};
+            if (ps_spec && ps_ref) { draw_with(ps_spec, MTLPixelFormatRGBA8Unorm, MTLPixelFormatRGBA16Float, p_got); draw_with(ps_ref, MTLPixelFormatRGBA8Unorm, MTLPixelFormatRGBA16Float, p_ref); }
+            int same_px = ps_spec != nil && ps_ref != nil;
+            for (int ti = 0; ti < 2 && same_px; ti++) for (int ci = 0; ci < 4; ci++) if (p_got[ti][ci] != p_ref[ti][ci]) same_px = 0;
+            EXPECT("arch trim: mismatched fixed-state pipeline draws identically to MTLDevice", 1, same_px);
+
+            // Trimming crash marker: matching OS build disables trimming and keeps marker; other OS build clears marker and re-enables.
+            unsetenv("DM_PSO_ARCH_TRIM");
+            [arch_trim_stamp() writeToFile:arch_trim_marker() atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            g_arch_trim = -1;
+            EXPECT("arch trim: current-OS trimming marker disables trimming", 0, arch_trim_on());
+            EXPECT("arch trim: current-OS trimming marker stays on disk", 1, access(arch_trim_marker().fileSystemRepresentation, F_OK) == 0);
+            [@"os\tOTHER_BUILD\ntrim\tzero-bytes-v1\n" writeToFile:arch_trim_marker() atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            g_arch_trim = -1;
+            EXPECT("arch trim: stale-OS trimming marker is cleared and trimming re-enabled", 1,
+                   arch_trim_on() == 1 && access(arch_trim_marker().fileSystemRepresentation, F_OK) != 0);
+
+            if (saved_trim_env_s) setenv("DM_PSO_ARCH_TRIM", saved_trim_env_s.UTF8String, 1);
+            else unsetenv("DM_PSO_ARCH_TRIM");
+            g_arch_trim = saved_trim;
+        }
+
+        g_comp4 = saved_comp4;
+        nvn_hm_clear(&g_arch_ix, NULL);
+        g_arch_ix = saved_ix;
+        g_arch_dir = saved_dir; g_arch4 = saved_4; g_arch4p = saved_4p; g_arch_ixf = saved_ixf; g_arch_opened = saved_opened;
+        [NSFileManager.defaultManager removeItemAtPath:@(cdir) error:nil];
+    }
     [NSFileManager.defaultManager removeItemAtPath:@(dir) error:nil];
     printf("t_pso_archive: %d checks, %d failed\n", checks, failed);
     return failed != 0;

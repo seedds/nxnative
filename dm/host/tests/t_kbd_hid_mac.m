@@ -218,6 +218,8 @@ static void test_usage_table(void) {
         {0x5F, kVK_ANSI_Keypad7}, {0x60, kVK_ANSI_Keypad8}, {0x61, kVK_ANSI_Keypad9},
         {0x62, kVK_ANSI_Keypad0}, {0x63, kVK_ANSI_KeypadDecimal},
         {0x64, kVK_ISO_Section}, {0x67, kVK_ANSI_KeypadEquals},
+        {0xE0, kVK_Control}, {0xE1, kVK_Shift}, {0xE2, kVK_Option},   // Shift, Control and Option are keys a function can go on; ⌘ (0xE3, 0xE7) is not
+        {0xE4, kVK_RightControl}, {0xE5, kVK_RightShift}, {0xE6, kVK_RightOption},
     };
     int seen[256] = {0};
     for (size_t i = 0; i < sizeof expect / sizeof *expect; i++) {
@@ -330,6 +332,26 @@ int main(void) {
         send_key(kb2, 0x4F, 0);
         send_key(kb2, 0xE1, 0);
         assert(g_tax[0][2] == 0);
+
+        // A modifier key with a function: right Option holds ZR, and Shift with a function still turns the arrows into the right stick
+        key_map_parse(&g_tkeys, "ZR=61,ZL=56");
+        send_key(kb2, 0xE6, 1);   // Right Option -> ZR
+        assert(g_tbtn[0] == DM_BTN_ZR);
+        send_key(kb2, 0xE1, 1);   // Left Shift -> ZL, and Shift
+        send_key(kb2, 0x4F, 1);   // Right Arrow -> RRight
+        assert(g_tbtn[0] == (DM_BTN_ZR | DM_BTN_ZL) && g_tax[0][2] == DM_STICK_MAX);
+        send_key(kb2, 0x4F, 0);
+        send_key(kb2, 0xE1, 0);
+        send_key(kb2, 0xE6, 0);
+        assert(g_tbtn[0] == 0 && g_tax[0][2] == 0);
+        // Bound Shift pressed while Command is held does not leak ZL to the game
+        send_key(kb2, 0xE3, 1);   // Left Command down
+        send_key(kb2, 0xE1, 1);   // Left Shift down (⌘⇧...)
+        assert(g_tbtn[0] == 0);
+        send_key(kb2, 0xE1, 0);
+        send_key(kb2, 0xE3, 0);
+        assert(g_tbtn[0] == 0);
+        key_map_default(&g_tkeys);
 
         // Controller prompt: kb2 holds W before prompt opens -> kbd_hid_release clears it
         send_key(kb2, 0x1A, 1);   // W -> LUp

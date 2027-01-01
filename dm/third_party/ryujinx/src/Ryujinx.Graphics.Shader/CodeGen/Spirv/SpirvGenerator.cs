@@ -205,19 +205,6 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
 
             Declarations.DeclareLocals(context, function);
 
-            if (funcIndex == 0 && context.IndexedFragmentInputs != null)
-            {
-                SpvInstruction[] loaded = new SpvInstruction[context.IndexedFragmentInputs.Length];
-
-                for (int i = 0; i < loaded.Length; i++)
-                {
-                    loaded[i] = context.Load(context.IndexedFragmentInputElemType, context.IndexedFragmentInputs[i]);
-                }
-
-                SpvInstruction composite = context.CompositeConstruct(context.IndexedFragmentInputArrayType, loaded);
-                context.Store(context.IndexedFragmentInputArray, composite);
-            }
-
             Generate(context, function.MainBlock);
 
             // Functions must always end with a return.
@@ -450,8 +437,15 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
 
                     if (dest.Type == OperandType.LocalVariable)
                     {
+                        int epochBefore = context.SpvBlockEpoch;
+                        bool isNonNan = dest.VarType == AggregateType.FP32 && Instructions.IsProvablyNonNanAst(context, assignment.Source);
                         SpvInstruction source = context.Get(dest.VarType, assignment.Source);
                         context.Store(context.GetLocalPointer(dest), source);
+                        context.InvalidateLocalTexCoordState(dest);
+                        if (isNonNan && context.SpvBlockEpoch == epochBefore)
+                        {
+                            context.SetNonNanLocal(dest, true);
+                        }
                     }
                     else if (dest.Type == OperandType.Argument)
                     {

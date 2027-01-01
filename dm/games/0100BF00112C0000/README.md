@@ -38,7 +38,7 @@ Brought up on the Mac: the ATLUS logo, the title, the puzzle type choice, the Go
 
 ## Rendering
 
-- **Resolved on Mac: the Night 2 landing was overbright on its first load.** GFD returns the staging block to its free list immediately after the upload helper returns at `main+0x305e68`. The helper records `nvnCommandBufferCopyBufferToTexture` at `main+0x32bd74`. The profile marks that verified CPU upload in 1.0.1a. [CPU staging recycled before a texture upload](../../../docs/reference/nvn-objects.md#cpu-staging-recycled-before-a-texture-upload) explains the host fix.
+- **Resolved on Mac: the Night 2 landing was overbright on its first load.** GFD populates the staging block before queueing `nvnCommandBufferCopyBufferToTexture` (`main+0x32bd74`), submits the frame at `main+0x306080`, and only pops and frees the staging list (`[x22+0x6db0]`) at the start of the next frame (`main+0x305d2c`). The earlier per-build `tex_copy_staging` workaround was retired in favor of general submit-time `OP_COPY_B2T` snapshotting (`mtl_b2tq`): [CPU staging recycled after submission before replay](../../../docs/reference/nvn-objects.md#cpu-staging-recycled-after-submission-before-replay).
 - **Earlier symptom: a dark box with a magenta stroke in the cutscene subtitle band.** The 32×512 BC3 gradient used the same loader. A GPU readback showed the next texture's blocks after the resource thread reused the stage 64 ms after recording. Committing at the next pass boundary addressed that run. The Night 2 trace found the overwrite could happen before the host reached the copy.
 
 ## Movies and audio

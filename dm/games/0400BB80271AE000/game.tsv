@@ -1,0 +1,38 @@
+# Dragon’s Dogma 2: Dark Arisen (Switch 2), Capcom's RE Engine on SDK 22.2.0 and NVN2.
+
+# ---- Identity ----
+title_id	0400BB80271AE000
+program_id	0400BB80271AE000
+
+# ---- App ----
+name	Dragon’s Dogma 2: Dark Arisen
+ipa	DragonsDogma2DarkArisen.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v0	1.4.20	main=25eb03184538ffab4f7a797e24185b56	subsdk2=7d73f8e808341683306a4425a4989ed5	sdk=5b1602f3a2965f44ab13124cadbdf148
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# main uses the Nintendo movie library in subsdk2. The host supplies the imports it needs from subsdk0 (C / libc) and subsdk1 (NintendoSDK_DLSS).
+modules	main subsdk2 sdk
+romfs_marker	re_chunk_000.pak
+zip_store	.pak:.metallib
+
+# ---- Memory ----
+# Startup reservations reach 37.96 GiB into the alias region (32.00 GiB at main+0x3dc2454 and 5.82 GiB at main+0x3dc2984), and active gameplay maps up to 5.00 GiB of physical alias memory.
+# Testing DM_ALIAS_SIZE=0x118000000 with the engine-wide 1.25 GiB VA / 2.75 GiB GPU alias_only cap aborted at main+0x86204c8 once mapped memory reached 2.77 GiB on the title screen.
+# Keep 640 MiB outside the 40 GiB alias region for stack and heap (heap check measured 0.12 GiB).
+mem_reserve	0xA28000000
+mem_alias	0xA00000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x2800000
+
+# ---- Shader split ----
+shader_groups	re_chunk=sdf
+shader_note	Dragon’s Dogma 2: Dark Arisen shaders
+
+# ---- Graphics ----
+depth_mode	zero

@@ -6,11 +6,25 @@
 #include <assert.h>
 #include <stdio.h>
 
-// What the rest of hle_os.c links against, unused here
+// What the rest of hle_os.c links against; also provides a fake SDK module for StandardAllocator::Allocate routing checks
 module_t *g_mod; int g_nmod;
-int dm_sdk_modules(module_t **out, int max) { (void)out; (void)max; return 0; }
+static module_t g_fake_sdk;
+static int g_sa_plain_calls, g_sa_align_calls;
+static void *g_sa_last_self; static size_t g_sa_last_size, g_sa_last_align;
+static void *fake_sa_alloc(void *self, size_t size) {
+    g_sa_plain_calls++; g_sa_last_self = self; g_sa_last_size = size; g_sa_last_align = 0; return (void *)0x1000;
+}
+static void *fake_sa_alloc_al(void *self, size_t size, size_t align) {
+    g_sa_align_calls++; g_sa_last_self = self; g_sa_last_size = size; g_sa_last_align = align; return (void *)0x10000;
+}
+int dm_sdk_modules(module_t **out, int max) { if (max < 1) return 0; out[0] = &g_fake_sdk; return 1; }
 __thread _Atomic int dm_host_work;
-void *module_sym(module_t *m, const char *name) { (void)m; (void)name; return NULL; }
+void *module_sym(module_t *m, const char *name) {
+    (void)m;
+    if (!strcmp(name, "_ZN2nn3mem17StandardAllocator8AllocateEm")) return (void *)fake_sa_alloc;
+    if (!strcmp(name, "_ZN2nn3mem17StandardAllocator8AllocateEmm")) return (void *)fake_sa_alloc_al;
+    return NULL;
+}
 void *guest_sym(const char *name) { (void)name; return NULL; }
 int dm_sdk_ounce(void) { return 1; }
 void crash_watch_frame(void) {}
@@ -77,6 +91,17 @@ int main(void) {
         for (int i = 0; i < N; i++) assert(objmap_get(ks[i]) == (gone[i] ? NULL : &vs[i]));
     }
     assert(empty());
+
+    // StandardAllocator::Allocate(size): blocks >= 64 KB route unconditionally to Allocate(size, 0x10000)
+    int dummy_alloc = 0;
+    assert(h_mem_SAAllocate(&dummy_alloc, 0x100) == (void *)0x1000);
+    assert(g_sa_plain_calls == 1 && g_sa_align_calls == 0 && g_sa_last_self == &dummy_alloc && g_sa_last_size == 0x100);
+    assert(h_mem_SAAllocate(&dummy_alloc, 0xffff) == (void *)0x1000);
+    assert(g_sa_plain_calls == 2 && g_sa_align_calls == 0 && g_sa_last_size == 0xffff);
+    assert(h_mem_SAAllocate(&dummy_alloc, 0x10000) == (void *)0x10000);
+    assert(g_sa_plain_calls == 2 && g_sa_align_calls == 1 && g_sa_last_self == &dummy_alloc && g_sa_last_size == 0x10000 && g_sa_last_align == 0x10000);
+    assert(h_mem_SAAllocate(&dummy_alloc, 0x201000) == (void *)0x10000);
+    assert(g_sa_plain_calls == 2 && g_sa_align_calls == 2 && g_sa_last_size == 0x201000 && g_sa_last_align == 0x10000);
 
     puts("t_objmap: ok");
     return 0;

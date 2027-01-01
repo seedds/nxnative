@@ -9,9 +9,7 @@ static void test_clock_freeze(int reason, int on) {
         else { g_freeze_mask &= ~(1u << reason); g_freeze_off[reason]++; }
     }
 }
-#define guest_clock_freeze_for test_clock_freeze
 #include "../nvn/nvn_mtl.m"
-#undef guest_clock_freeze_for
 #include <stdlib.h>
 #include <unistd.h>
 
@@ -57,6 +55,8 @@ static NSData * _Nonnull gzip_utf8(NSString *text) {
 }
 
 int main(void) { @autoreleasepool {
+    static const nvn_pso_sys_ops pso_sys = { .clock_freeze_fn = test_clock_freeze };
+    nvn_pso_set_sys_ops(&pso_sys);
     char tmpl[] = "/tmp/t_shmap_warm.XXXXXX";
     if (!mkdtemp(tmpl)) { perror("mkdtemp"); return 2; }
     NSString *dir = @(tmpl);
@@ -150,7 +150,7 @@ int main(void) { @autoreleasepool {
     EXPECT_EQ("warm_parse reads gzipped manifest rows", 1, gz_lines == 2 && gz_tasks.count == 2);
     NSString *user_tsv = [dir stringByAppendingPathComponent:@"pso_user.tsv"];
     setenv("DM_PSO_USER", user_tsv.UTF8String, 1);
-    g_pso_user_checked = 0; g_pso_user = NULL; g_pso_user_seen = nil;
+    g_pso_user_checked = 0; g_pso_user = NULL; pso_seen_reset();
     pso_user_record("C\t3333333333333333_b\n");   // already in pso_manifest.tsv.gz
     pso_user_record("C\t4444444444444444_b\n");   // new row
     if (g_pso_user) { fclose(g_pso_user); g_pso_user = NULL; }
@@ -178,7 +178,7 @@ int main(void) { @autoreleasepool {
     wp = warm_paths(NULL);
     EXPECT_EQ("warm_paths uses the downloaded manifest without a shader map path", 1, wp.count == 1 && [wp[0] isEqualToString:dl_gz]);
     NSString *dl_user = [dl_root stringByAppendingPathComponent:@"pso_user.tsv"];
-    g_pso_user_checked = 0; g_pso_user = NULL; g_pso_user_seen = nil;
+    g_pso_user_checked = 0; g_pso_user = NULL; pso_seen_reset();
     pso_user_record("C\t5555555555555555_b\n");   // already in downloaded manifest
     pso_user_record("C\t6666666666666666_b\n");   // new row
     if (g_pso_user) { fclose(g_pso_user); g_pso_user = NULL; }
@@ -232,7 +232,7 @@ int main(void) { @autoreleasepool {
               [cap_tasks[2]->key isEqualToString:@"3333333333333333_b"]);
 
     // When capped, a skipped seed row built on demand is recorded into pso_user.tsv so the next launch warms it first, while existing user rows stay deduplicated.
-    g_pso_user_checked = 0; g_pso_user = NULL; g_pso_user_seen = nil;
+    g_pso_user_checked = 0; g_pso_user = NULL; pso_seen_reset();
     pso_user_record("C\t4444444444444444_b\n");   // already in pso_user.tsv
     pso_user_record("C\t8888888888888888_b\n");   // in seed past cap -> must be promoted into pso_user.tsv
     if (g_pso_user) { fclose(g_pso_user); g_pso_user = NULL; }
@@ -312,16 +312,17 @@ int main(void) { @autoreleasepool {
     pad_ok.k.cfmt[0] = MTLPixelFormatBGRA8Unorm; pad_ok.k.samples = 1; pad_ok.k.blend_en = 1; pad_ok.k.chmask = 0xf;
     pad_ok.k.blend[0] = bs; pad_ok.k.blend[0].pad = 0;
     pad_dirty = pad_ok; pad_dirty.k.blend[0].pad = 0x91a5;
-    pad_bad = pad_ok; pad_bad.k.pso_pad = 1;
-    char h_ok[sizeof(pso_skey) * 2 + 1], h_dirty[sizeof(pso_skey) * 2 + 1], h_bad[sizeof(pso_skey) * 2 + 1], h_mbad[sizeof(pso_skey) * 2 + 1];
-    pso_skey_hex(&pad_ok, h_ok); pso_skey_hex(&pad_dirty, h_dirty); pso_skey_hex(&pad_bad, h_bad);
-    pso_skey msk_bad = msk; msk_bad.k.pso_pad = 1; pso_skey_hex(&msk_bad, h_mbad);
+    pad_bad = pad_ok; pad_bad.k.bias_clamp = 4;
+    pso_skey pad_bad_sb = pad_ok; pad_bad_sb.k.sb_checked = 2;
+    char h_ok[sizeof(pso_skey) * 2 + 1], h_dirty[sizeof(pso_skey) * 2 + 1], h_bad[sizeof(pso_skey) * 2 + 1], h_bad_sb[sizeof(pso_skey) * 2 + 1], h_mbad[sizeof(pso_skey) * 2 + 1];
+    pso_skey_hex(&pad_ok, h_ok); pso_skey_hex(&pad_dirty, h_dirty); pso_skey_hex(&pad_bad, h_bad); pso_skey_hex(&pad_bad_sb, h_bad_sb);
+    pso_skey msk_bad = msk; msk_bad.k.bias_clamp = 1; pso_skey_hex(&msk_bad, h_mbad);
     NSString *pad_tsv = [dir stringByAppendingPathComponent:@"pso_pad.tsv"];
     put(dir, @"pso_pad.tsv",
-        [NSString stringWithFormat:@"R\t%s\nR\t%s\nR\t%s\nM\t-\t%s\n", h_ok, h_dirty, h_bad, h_mbad]);
+        [NSString stringWithFormat:@"R\t%s\nR\t%s\nR\t%s\nR\t%s\nM\t-\t%s\n", h_ok, h_dirty, h_bad, h_bad_sb, h_mbad]);
     cap_lines = cap_skipped = 0;
     cap_tasks = warm_parse_cap(@[pad_tsv], 0, &cap_lines, &cap_skipped);
-    EXPECT_EQ("warm_parse accepts clean row, deduplicates dirty blend_st.pad, and rejects non-zero pso_pad R and M rows", 1, cap_lines);
+    EXPECT_EQ("warm_parse accepts clean row, deduplicates dirty blend_st.pad, and rejects invalid bias_clamp/sb_checked R and M rows", 1, cap_lines);
 
     // Pair-grouping boundaries (#3561): live launches reset same-pair R bucketing at file boundaries and every WARM_PAIR_WINDOW
     // accepted rows so late community-manifest state variants cannot hoist ahead of pso_user.tsv or early-game shaders.
@@ -652,6 +653,258 @@ int main(void) { @autoreleasepool {
         msl_image_reset();
         EXPECT_EQ("msl_image_reset closes sibling image slots", 1, atomic_load(&g_msl_slots[2].img) == NULL);
         g_sib_libs = nil; g_shlib = nil;
+
+        // The same two libraries inside an app whose name has letters outside ASCII (#3644's app has a Korean name). programs.tsv gets the path as dm/mac/launcher.c writes it: the
+        // UTF-8 bytes realpath() reads back from the file system, each letter in the form the folder was made with, in one piece or in parts (e and its accent).
+        NSString *korean = @"\uC0BC\uAD6D\uC9C0" "8 REMAKE.app", *accent = @"Pok\u00E9mon.app";
+        NSArray<NSString *> *apps = @[@"Three Kingdoms 8 REMAKE.app", korean, korean.decomposedStringWithCanonicalMapping, accent, accent.decomposedStringWithCanonicalMapping];
+        for (NSUInteger i = 0; i < apps.count; i++) {
+            // One folder per name: APFS takes both forms of a name for the same file
+            NSString *top = [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"app%lu", (unsigned long)i]];
+            char made[PATH_MAX], app[PATH_MAX];
+            snprintf(made, sizeof made, "%s/%s", top.UTF8String, apps[i].UTF8String);
+            if (mkdir(top.UTF8String, 0755) || mkdir(made, 0755) || !realpath(made, app)) { perror(made); return 2; }
+            NSString *app1 = [@(app) stringByAppendingPathComponent:@"sib1"], *app2 = [@(app) stringByAppendingPathComponent:@"sib2"];
+            if (![NSFileManager.defaultManager copyItemAtPath:sib1 toPath:app1 error:nil] || ![NSFileManager.defaultManager copyItemAtPath:sib2 toPath:app2 error:nil]) { printf("cannot copy the siblings into %s\n", app); return 2; }
+            // Keys of this round's own, as the shader table keeps those of the rounds before
+            NSString *k1 = [NSString stringWithFormat:@"eeee%012lu", (unsigned long)i], *k2 = [NSString stringWithFormat:@"ffff%012lu", (unsigned long)i];
+            put(app1, @"shader_map.tsv", [NSString stringWithFormat:@"v0\trdb\tpixel\t%@\tsibling-only\n", k1]);
+            put(app2, @"shader_map.tsv", [NSString stringWithFormat:@"v0\trdb\tcompute\t%@\tsibling-img\n", k2]);
+            FILE *tsv = fopen(ptsv.UTF8String, "w");
+            if (!tsv) { perror("programs.tsv"); return 2; }
+            fprintf(tsv, "%d\tDM_MSL_DIR=%s/none\tDM_NVN_SHMAP=%s/sib1/shader_map.tsv\n", dup_idx, app, app);   // a library that is not there: skipped with a line in the log
+            fprintf(tsv, "%d\tDM_MSL_DIR=%s/sib1\tDM_NVN_SHMAP=%s/sib1/shader_map.tsv\n", sib1_idx, app, app);
+            fprintf(tsv, "%d\tDM_MSL_DIR=%s/sib2\tDM_NVN_SHMAP=%s/sib2/shader_map.tsv\n", sib2_idx, app, app);
+            fclose(tsv);
+            setenv("DM_PROGRAMS", ptsv.UTF8String, 1);
+            dm_programs_each(shmap_add_sibling_cb, NULL);
+            unsetenv("DM_PROGRAMS");
+
+            char what[256];
+            snprintf(what, sizeof what, "%s (%zu bytes): sibling libraries found", apps[i].UTF8String, strlen(apps[i].UTF8String));
+            EXPECT_EQ(what, 2, (long long)g_sib_libs.count);
+            EXPECT_EQ("  its folder library holds the first sibling's shader", 1, msl_lib_index(k1) == 1 && msl_data([msl_dir_at(1) stringByAppendingPathComponent:@"cccc000000000003_b.json"]) != nil);
+            EXPECT_EQ("  its .img library holds the second sibling's shader", 1, msl_lib_index(k2) == 2 && msl_data([msl_dir_at(2) stringByAppendingPathComponent:@"dddd000000000004_b.json"]) != nil);
+            msl_image_reset();
+            g_sib_libs = nil; g_shlib = nil;
+        }
+    }
+
+    // Two-generation (hot / warm) pipeline cache rotation (#4223): policy parsing, warm promotion,
+    // pinned preservation, weak-ref deallocation, g_pbase_trimmed recording, in-flight GPU deferral,
+    // watermark + cooldown + hard-cap triggers, and critical memory-pressure warm drain.
+    {
+        EXPECT_EQ("pso_cache_cap_for defaults to 2000 on >= 6 GB working set", 2000, pso_cache_cap_for(8ull << 30, NULL));
+        EXPECT_EQ("pso_cache_cap_for defaults to 1000 on < 6 GB working set", 1000, pso_cache_cap_for(4ull << 30, NULL));
+        EXPECT_EQ("pso_cache_cap_for allows 0 to disable rotation", 0, pso_cache_cap_for(8ull << 30, "0"));
+        EXPECT_EQ("pso_cache_cap_for parses positive override", 3500, pso_cache_cap_for(4ull << 30, "3500"));
+        EXPECT_EQ("pso_cache_cap_for falls back on invalid string", 2000, pso_cache_cap_for(8ull << 30, "abc"));
+
+        // 1. Two-generation lifecycle across g_pso, g_pso_hy, g_pso_mtk, g_cps, and g_pbase.
+        uint64_t f0 = g_fence, d0 = atomic_load(&g_done);
+        g_fence = 0; atomic_store(&g_done, 0);
+        pso_key rk_cold = {0}, rk_hot = {0}, rk_pin = {0};
+        rk_cold.samples = 1; rk_hot.samples = 2; rk_pin.samples = 4;
+        pso_key hk_cold = {0}, mk_cold = {0}, mk_pin = {0};
+        hk_cold.samples = 1; mk_cold.samples = 1; mk_pin.samples = 2;
+        cps_key ck_cold = {(const void *)0x1001, 0}, ck_pin = {(const void *)0x1002, 0};
+        pbase_key bk_cold = {0}, bk_hot = {0}, bk_pin = {0};
+        bk_cold.samples = 1; bk_hot.samples = 2; bk_pin.samples = 4;
+
+        NSHashTable *weak_cold = [NSHashTable weakObjectsHashTable];
+        NSHashTable *weak_hot = [NSHashTable weakObjectsHashTable];
+        NSHashTable *weak_pin = [NSHashTable weakObjectsHashTable];
+        @autoreleasepool {
+            NSObject *r_cold = [NSObject new], *r_hot = [NSObject new], *r_pin = [NSObject new];
+            NSObject *h_cold = [NSObject new], *m_cold = [NSObject new], *m_pin = [NSObject new];
+            NSObject *c_cold = [NSObject new], *c_pin = [NSObject new];
+            NSObject *b_cold = [NSObject new], *b_hot = [NSObject new], *b_pin = [NSObject new];
+            [weak_cold addObject:r_cold]; [weak_cold addObject:h_cold]; [weak_cold addObject:m_cold];
+            [weak_cold addObject:c_cold]; [weak_cold addObject:b_cold];
+            [weak_hot addObject:r_hot]; [weak_hot addObject:b_hot];
+            [weak_pin addObject:r_pin]; [weak_pin addObject:m_pin]; [weak_pin addObject:c_pin]; [weak_pin addObject:b_pin];
+
+            pso_gen_put(&g_pso, &g_pso_evict, &g_pso_warm, &rk_cold, r_cold, 1);
+            pso_gen_put(&g_pso, &g_pso_evict, &g_pso_warm, &rk_hot, r_hot, 1);
+            pso_gen_put(&g_pso, &g_pso_evict, &g_pso_warm, &rk_pin, r_pin, 0);
+            pso_gen_put(&g_pso_hy, &g_pso_hy_evict, &g_pso_hy_warm, &hk_cold, h_cold, 1);
+            pso_gen_put(&g_pso_mtk, &g_pso_mtk_evict, &g_pso_mtk_warm, &mk_cold, m_cold, 1);
+            pso_gen_put(&g_pso_mtk, &g_pso_mtk_evict, &g_pso_mtk_warm, &mk_pin, m_pin, 0);
+            pso_gen_put(&g_cps, &g_cps_evict, &g_cps_warm, &ck_cold, c_cold, 1);
+            pso_gen_put(&g_cps, &g_cps_evict, &g_cps_warm, &ck_pin, c_pin, 0);
+            os_unfair_lock_lock(&g_pbase_lock);
+            pso_gen_put(&g_pbase, &g_pbase_arch, &g_pbase_warm, &bk_cold, b_cold, 1);
+            pso_gen_put(&g_pbase, &g_pbase_arch, &g_pbase_warm, &bk_hot, b_hot, 1);
+            pso_gen_put(&g_pbase, &g_pbase_arch, &g_pbase_warm, &bk_pin, b_pin, 0);
+            atomic_store_explicit(&g_pbase_arch_n, g_pbase_arch.n, memory_order_relaxed);
+            os_unfair_lock_unlock(&g_pbase_lock);
+        }
+
+        uint64_t st0 = g_pso_st_sgen, mp0 = g_mpso_sgen;
+        g_pso_dirty = 0;
+        uint32_t ret1 = pso_cache_rotate_all("unit-1", 0);
+        EXPECT_EQ("rotate 1 retires 0 entries when warm was empty", 0, ret1);
+        EXPECT_EQ("rotate 1 bumps PSO_DIRTY() state generations", 1,
+                  g_pso_dirty == 1 && g_pso_st_sgen == st0 + 1 && g_mpso_sgen == mp0 + 1);
+        EXPECT_EQ("rotate 1 keeps pinned entries in hot and moves evictable to warm", 1,
+                  g_pso.n == 1 && g_pso_warm.n == 2 && g_pso_evict.n == 0 &&
+                  g_pso_mtk.n == 1 && g_pso_mtk_warm.n == 1 &&
+                  g_cps.n == 1 && g_cps_warm.n == 1 &&
+                  atomic_load(&g_pbase_arch_n) == 0);
+        mtl_res_count snap;
+        mtl_res_snapshot(&snap);
+        EXPECT_EQ("mtl_res_snapshot counts hot + warm across g_pso and g_cps", 1, snap.pso == 3 && snap.cps == 2);
+
+        // Peek finds warm entries without promoting them.
+        EXPECT_EQ("pso_gen_peek sees warm entry without promoting", 1,
+                  pso_gen_peek(&g_pso, &g_pso_warm, &rk_cold) != NULL && g_pso_warm.n == 2 && g_pso_evict.n == 0);
+
+        // Promote active entries from warm -> hot.
+        int ev_hot = 0;
+        EXPECT_EQ("pso_gen_get promotes active render pipeline from warm to hot", 1,
+                  pso_gen_get_ex(&g_pso, &g_pso_evict, &g_pso_warm, &rk_hot, &ev_hot) != NULL &&
+                  ev_hot == 1 && g_pso.n == 2 && g_pso_warm.n == 1 && g_pso_evict.n == 1);
+        os_unfair_lock_lock(&g_pbase_lock);
+        int ev_bhot = 0;
+        void *pb_hit = pso_gen_get_ex(&g_pbase, &g_pbase_arch, &g_pbase_warm, &bk_hot, &ev_bhot);
+        atomic_store_explicit(&g_pbase_arch_n, g_pbase_arch.n, memory_order_relaxed);
+        os_unfair_lock_unlock(&g_pbase_lock);
+        EXPECT_EQ("pso_gen_get promotes active base from warm to hot", 1,
+                  pb_hit != NULL && ev_bhot == 1 && atomic_load(&g_pbase_arch_n) == 1);
+
+        // Rotate 2: cold warm entries retire & deallocate; promoted entries survive in warm; pinned stay in hot.
+        uint32_t ret2 = pso_cache_rotate_all("unit-2", 0);
+        EXPECT_EQ("rotate 2 retires all 5 untouched warm entries", 5, ret2);
+        @autoreleasepool {
+            EXPECT_EQ("rotate 2 deallocates all 5 retired cold objects when GPU idle", 0, (long long)weak_cold.allObjects.count);
+            EXPECT_EQ("rotate 2 keeps promoted active objects alive in warm", 2, (long long)weak_hot.allObjects.count);
+            EXPECT_EQ("rotate 2 keeps pinned objects alive in hot", 4, (long long)weak_pin.allObjects.count);
+        }
+        os_unfair_lock_lock(&g_pbase_lock);
+        int cold_trimmed = nvn_hm_get(&g_pbase_trimmed, &bk_cold) != NULL;
+        int hot_trimmed = nvn_hm_get(&g_pbase_trimmed, &bk_hot) != NULL;
+        os_unfair_lock_unlock(&g_pbase_lock);
+        EXPECT_EQ("rotate 2 records retired base in g_pbase_trimmed and spares active base", 1, cold_trimmed && !hot_trimmed);
+
+        // 2. In-flight Metal 4 GPU submission defers release until g_done reaches g_fence.
+        g_fence = 42; atomic_store(&g_done, 41);
+        uint32_t ret3 = pso_cache_rotate_all("unit-inflight", 0);
+        EXPECT_EQ("rotate 3 retires the 2 remaining warm entries", 2, ret3);
+        @autoreleasepool {
+            EXPECT_EQ("in-flight GPU fence keeps retired pipelines alive before g_done advances", 2, (long long)weak_hot.allObjects.count);
+        }
+        atomic_store(&g_done, 42);
+        defer_drain();
+        @autoreleasepool {
+            EXPECT_EQ("defer_drain releases retired pipelines once g_done reaches g_fence", 0, (long long)weak_hot.allObjects.count);
+        }
+
+        // 3. Watermark trigger, 5 s cooldown, hard-cap bypass, critical pressure warm drain, and DM_PSO_CACHE_CAP=0.
+        g_fence = 0; atomic_store(&g_done, 0);
+        id saved_comp4 = g_comp4;
+        g_comp4 = (id)[NSObject new];   // non-nil sentinel so pso_cache_tick / pso_cache_pressure_trim run without Metal device
+        setenv("DM_PSO_CACHE_CAP", "4", 1);
+        g_pso_rot_last = 0;
+        uint64_t rot0 = g_pso_rot_count;
+        for (uint32_t i = 0; i < 3; i++) {
+            cps_key ck = {(const void *)(uintptr_t)(0x2000 + i), 0};
+            pso_gen_put(&g_cps, &g_cps_evict, &g_cps_warm, &ck, [NSObject new], 1);
+        }
+        pso_cache_tick();
+        EXPECT_EQ("pso_cache_tick stays idle below cap", (long long)rot0, (long long)g_pso_rot_count);
+
+        { cps_key ck = {(const void *)(uintptr_t)0x2003, 0}; pso_gen_put(&g_cps, &g_cps_evict, &g_cps_warm, &ck, [NSObject new], 1); }
+        pso_cache_tick();
+        EXPECT_EQ("pso_cache_tick rotates when gpu_hot reaches cap", (long long)(rot0 + 1), (long long)g_pso_rot_count);
+        EXPECT_EQ("pso_cache_tick moved 4 compute entries to warm", 4, g_cps_warm.n);
+
+        // Immediately refilling to cap within 5 s cooldown does not thrash.
+        for (uint32_t i = 0; i < 4; i++) {
+            cps_key ck = {(const void *)(uintptr_t)(0x2100 + i), 0};
+            pso_gen_put(&g_cps, &g_cps_evict, &g_cps_warm, &ck, [NSObject new], 1);
+        }
+        pso_cache_tick();
+        EXPECT_EQ("pso_cache_tick honors 5 s anti-thrash cooldown at 1x cap", (long long)(rot0 + 1), (long long)g_pso_rot_count);
+
+        // Critical pressure drains already-cold warm entries without disturbing hot.
+        uint32_t drained = pso_cache_pressure_trim(1);
+        EXPECT_EQ("critical pressure drains warm entries first without rotating hot", 1,
+                  drained == 4 && g_cps_warm.n == 0 && g_cps_evict.n == 4 && g_pso_rot_count == rot0 + 1);
+
+        // Second critical pressure with warm empty and hot >= cap/2 rotates hot -> warm.
+        uint32_t rot_crit = pso_cache_pressure_trim(1);
+        EXPECT_EQ("critical pressure rotates hot -> warm when warm is empty and hot >= cap/2", 1,
+                  rot_crit == 0 && g_cps_warm.n == 4 && g_cps_evict.n == 0 && g_pso_rot_count == rot0 + 2);
+
+        // Reaching 2x cap bypasses the 5 s cooldown.
+        for (uint32_t i = 0; i < 8; i++) {
+            cps_key ck = {(const void *)(uintptr_t)(0x2200 + i), 0};
+            pso_gen_put(&g_cps, &g_cps_evict, &g_cps_warm, &ck, [NSObject new], 1);
+        }
+        pso_cache_tick();
+        EXPECT_EQ("pso_cache_tick bypasses cooldown at 2x hard cap", (long long)(rot0 + 3), (long long)g_pso_rot_count);
+
+        // DM_PSO_CACHE_CAP=0 disables both tick and pressure trim.
+        setenv("DM_PSO_CACHE_CAP", "0", 1);
+        uint32_t dis_drain = pso_cache_pressure_trim(1);
+        pso_cache_tick();
+        EXPECT_EQ("DM_PSO_CACHE_CAP=0 disables rotation and pressure drain", 1,
+                  dis_drain == 0 && g_pso_rot_count == rot0 + 3);
+
+        // Clean up test state.
+        unsetenv("DM_PSO_CACHE_CAP");
+        g_comp4 = saved_comp4;
+        g_pso_rot_last = 0;
+        nvn_hm_clear(&g_pso, hm_rel); nvn_hm_clear(&g_pso_evict, NULL); nvn_hm_clear(&g_pso_warm, hm_rel);
+        nvn_hm_clear(&g_pso_hy, hm_rel); nvn_hm_clear(&g_pso_hy_evict, NULL); nvn_hm_clear(&g_pso_hy_warm, hm_rel);
+        nvn_hm_clear(&g_pso_mtk, hm_rel); nvn_hm_clear(&g_pso_mtk_evict, NULL); nvn_hm_clear(&g_pso_mtk_warm, hm_rel);
+        nvn_hm_clear(&g_cps, hm_rel); nvn_hm_clear(&g_cps_evict, NULL); nvn_hm_clear(&g_cps_warm, hm_rel);
+        os_unfair_lock_lock(&g_pbase_lock);
+        nvn_hm_clear(&g_pbase, hm_rel); nvn_hm_clear(&g_pbase_arch, NULL); nvn_hm_clear(&g_pbase_warm, hm_rel); nvn_hm_clear(&g_pbase_trimmed, NULL);
+        atomic_store_explicit(&g_pbase_arch_n, 0, memory_order_relaxed);
+        os_unfair_lock_unlock(&g_pbase_lock);
+        g_fence = f0; atomic_store(&g_done, d0);
+    }
+
+    // Compact NvShader size, lazy c[1] materialization / zero-bank sharing / content dedup, and ae==nil argument length.
+    {
+        EXPECT_EQ("NvShader compact instance size <= 2048 bytes", 1, class_getInstanceSize([NvShader class]) <= 2048);
+
+        // Compact g_shmap table parses bytes without populating g_shmap dictionary, while explicit overrides in g_shmap win.
+        NSMutableDictionary *saved_shmap = g_shmap;
+        NSMutableDictionary *saved_owner = g_shmap_tbl_owner;
+        g_shmap_tbl_owner = [NSMutableDictionary dictionary];
+        g_shmap = g_shmap_tbl_owner;
+        const char *tsv = "package\tindex\tstage\tdm_ctl_sha16\tsource\n"
+                          "pkg\t0\tvertex\taaaa1111bbbb2222\t-\n"
+                          "pkg\t1\tgeometry\tcccc3333dddd4444\t-\n";
+        EXPECT_EQ("shmap_parse_bytes adds 2 compact entries", 2, (long long)shmap_parse_bytes(tsv, strlen(tsv), 0));
+        EXPECT_EQ("shmap_parse_bytes leaves g_shmap dictionary empty", 0, (long long)g_shmap.count);
+        EXPECT_EQ("shmap_stage_only resolves compact vertex entry", 1, [shmap_stage_only(@"aaaa1111bbbb2222") isEqualToString:@"vertex"]);
+        EXPECT_EQ("shmap_stage_only resolves compact geometry entry", 1, [shmap_stage_only(@"cccc3333dddd4444") isEqualToString:@DMSH_KIND_GEOMETRY]);
+        g_shmap[@"aaaa1111bbbb2222"] = @"compute";
+        EXPECT_EQ("g_shmap override takes precedence over compact table", 1, [shmap_stage_only(@"aaaa1111bbbb2222") isEqualToString:@"compute"]);
+        g_shmap = saved_shmap;
+        g_shmap_tbl_owner = saved_owner;
+
+        // All-zero c[1] marks c1_zero with 0 bank allocations (CPU-only, no Metal device needed).
+        size_t alloc0 = g_c1_alloc_bytes;
+        uint64_t cnt0 = g_c1_count;
+        NvShader *sz = [[NvShader alloc] initCompact];
+        strlcpy(sz->key, "c1zero0000000001_b", sizeof sz->key);
+        sz->rf.has_c1 = 1; sz->rf.c1_len = 64; sz->rf.c1 = calloc(1, 64);
+        c1_ensure(sz);
+        EXPECT_EQ("all-zero c1 marks c1_zero with 0 bank bytes", 1, sz->c1_zero && !sz->c1buf && !sz->rf.c1 && g_c1_alloc_bytes == alloc0 && g_c1_count == cnt0);
+
+        // shader_arg_len computes encoded length cleanly when ae == nil.
+        NvShader *sarg = [[NvShader alloc] initCompact];
+        sarg->rf.b = calloc(2, sizeof(nvn_rbind));
+        sarg->rf.b_cap = 2;
+        sarg->rf.nb = 2;
+        sarg->rf.b[0] = (nvn_rbind){.kind = NVN_RB_CBUF, .reg = 0, .aid = 0};
+        sarg->rf.b[1] = (nvn_rbind){.kind = NVN_RB_TEXU, .reg = 1, .aid = 2, .n = 4};
+        EXPECT_EQ("shader_arg_len with ae == nil computes 8 * (max_aid + 1)", 48, (long long)shader_arg_len(sarg));
+        EXPECT_EQ("shader_arg_len caches into arg_len with ae still nil", 1, sarg->ae == nil && sarg->arg_len == 48);
     }
 
     [NSFileManager.defaultManager removeItemAtPath:dir error:nil];

@@ -23,8 +23,7 @@ struct NxNativeApp: App {
                 .frame(minWidth: 740, minHeight: 560)
                 // a pull, branch switch, or Finder delete happens in another app: refresh on coming back
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-                    state.refreshFreshness()
-                    state.refreshCleanableBuildFolders()
+                    state.refreshLibrary(showProgress: false)
                 }
         }
         .defaultSize(width: 900, height: 740)

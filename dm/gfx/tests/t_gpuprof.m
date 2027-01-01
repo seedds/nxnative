@@ -65,10 +65,12 @@ static uint64_t g_test_gap_ns;
 - (void)writeTimestampWithGranularity:(MTL4TimestampGranularity)g afterStage:(MTLRenderStages)s intoHeap:(id)h atIndex:(NSUInteger)i { (void)g; (void)s; _lastHeap = h; _stamps++; _last = i; }
 @end
 @interface ProfileCompute : NSObject
-@property int stamps;
+@property int stamps, dispatches, indirect_dispatches;
 @end
 @implementation ProfileCompute
 - (void)writeTimestampWithGranularity:(MTL4TimestampGranularity)g intoHeap:(id)h atIndex:(NSUInteger)i { (void)g; (void)h; (void)i; _stamps++; }
+- (void)dispatchThreadgroups:(MTLSize)n threadsPerThreadgroup:(MTLSize)t { (void)n; (void)t; _dispatches++; }
+- (void)dispatchThreadgroupsWithIndirectBuffer:(MTLGPUAddress)b threadsPerThreadgroup:(MTLSize)t { (void)b; (void)t; _indirect_dispatches++; }
 @end
 
 int main(void) { @autoreleasepool {
@@ -113,6 +115,9 @@ int main(void) { @autoreleasepool {
     @try { gp_end(upload); } @catch (NSException *x) { CHECK(0, "another queue's encoder got the open pass's timestamp"); }
     CHECK(upload.stamps == 0 && g_gp_cur == k, "another queue's encoder does not close the open pass");
     gp_end(pass); CHECK(pass.stamps == 2 && pass.last == 2 * (NSUInteger)k + 1 && g_gp_cur < 0, "the pass's own end writes its end stamp");
+    CHECK(g_gp_lab[k].cpu_begin > 0 && g_gp_lab[k].cpu_end >= g_gp_lab[k].cpu_begin, "profiled encoder records monotonic submit-thread CPU begin and end");
+    gp_begin(pass, 'R', nil); int open_k = g_gp_cur;
+    CHECK(g_gp_lab[open_k].cpu_begin >= g_gp_lab[k].cpu_begin && g_gp_lab[open_k].cpu_end == 0, "unclosed encoder leaves cpu_end zero until gp_end");
     g_fence = 150; atomic_store(&g_cur_frame, 16); gp_begin(nil, 'C', nil); [event completeAll];
 
     // >2,048 encoders chain across multiple counter heaps in one slot without dropping encoders.
@@ -154,6 +159,41 @@ int main(void) { @autoreleasepool {
     CHECK(g_gp_n == GP_ENC_MAX && g_gp_dropped == 3, "encoders past GP_ENC_MAX are counted as dropped");
     g_fence = 330; atomic_store(&g_cur_frame, 34); gp_begin(nil, 'C', nil); [event completeAll];
     CHECK(g_gp_reported == 3, "frame that overflowed GP_ENC_MAX is reported under DM_NVN_GPUPROF_MIN");
+
+    // Compute encoders count direct and indirect dispatches via enc_c_dispatch*, report zero when none are encoded,
+    // and count recorded dispatches once on the submit side without double-counting during encode-thread replay.
+    g_gp_min_ms = 0; g_gp_state = 0; g_gp_slot = -1;
+    atomic_store(&g_cur_frame, 40);
+    ProfileCompute *comp = [ProfileCompute new];
+    gp_begin(comp, 'C', nil); int k_disp = g_gp_cur;
+    enc_c_dispatch(comp, MTLSizeMake(2, 1, 1), MTLSizeMake(32, 1, 1));
+    enc_c_dispatch_indirect(comp, 0x1000000ull, MTLSizeMake(64, 1, 1));
+    enc_c_dispatch(comp, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
+    gp_end(comp);
+    CHECK(g_gp_lab[k_disp].w == 3 && comp.dispatches == 2 && comp.indirect_dispatches == 1,
+          "direct and indirect dispatches are counted per dispatch on the compute encoder");
+    gp_begin(comp, 'C', nil); int k_empty = g_gp_cur;
+    gp_end(comp);
+    CHECK(g_gp_lab[k_empty].w == 0, "compute encoder with no dispatches reports zero");
+
+    rec_blk blk = {0}; g_rb_cur = &blk; rec_singletons_init();
+    gp_begin(g_rec_enc_singleton, 'C', nil); int k_rec = g_gp_cur;
+    enc_c_dispatch(g_rec_enc_singleton, MTLSizeMake(4, 1, 1), MTLSizeMake(32, 1, 1));
+    enc_c_dispatch_indirect(g_rec_enc_singleton, 0x2000000ull, MTLSizeMake(64, 1, 1));
+    gp_end(g_rec_enc_singleton);
+    CHECK(g_gp_lab[k_rec].w == 2, "recorded direct and indirect dispatches count once at record time");
+    uint32_t disp_before = g_gp_disp;
+    g_rx_enc = comp;
+    for (const uint64_t *p = blk.w, *end = blk.w + blk.n; p < end; ) {
+        uint64_t hdr = *p++;
+        uint32_t op = (uint32_t)(hdr & 0xffffu), nobj = (uint32_t)((hdr >> 16) & 0xffffu), nargs = (uint32_t)(hdr >> 32);
+        rec_exec(op, nobj, p);
+        p += nargs;
+    }
+    g_rx_enc = nil; g_rb_cur = NULL;
+    CHECK(g_gp_disp == disp_before && comp.dispatches == 3 && comp.indirect_dispatches == 2,
+          "replaying recorded dispatches on the encode thread does not double-count");
+    g_fence = 400; atomic_store(&g_cur_frame, 41); gp_begin(nil, 'C', nil); [event completeAll];
 
     printf("t_gpuprof: %d checks, %d failed\n", checks, failed); return failed != 0;
 } }

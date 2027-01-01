@@ -113,30 +113,46 @@ def find_re_engine(img, text_end, data_off):
     """Find the float MaxFps of via.Application through its timing loop and native accessors."""
     if not all(name in img for name in (b'via.Application\0', b'get_MaxFps\0', b'set_MaxFps\0')):
         return None, None, ''
-    # The reviewed GameThread loop compares elapsed frame units with base / MaxFps.
-    # Its fixed-step branch divides the same fields. The two paths supply the
-    # step without changing the base rate, which the game uses as a time unit.
-    wait = struct.pack('<3I', 0x1e2119af, 0xbd041e60, 0x1e2021e0)  # fdiv s15,s13,s1; str s0,[x19,#0x41c]; fcmp s15,s0
-    fixed = struct.pack('<2I', 0xf9000bf9, 0x1e2019a1)              # str x25,[sp,#0x10]; fdiv s1,s13,s0
+    # The reviewed GameThread loop compares elapsed frame units (stored to [x19, #0x41c]
+    # immediately before or after the compare) with BaseFps / MaxFps. Its fixed-step
+    # branch divides the same pair of fields inside the same FDE without changing BaseFps.
     from nso_code import fde_ranges
     import bisect
     ranges = fde_ranges(img)
     starts = [start for start, _ in ranges]
-    words = struct.Struct('<I')
+    elapsed_store = 0xbd041e60  # str s0,[x19,#0x41c]
+    store_bytes = struct.pack('<I', elapsed_store)
     fields = set()
-    for at in _sites(img, wait, text_end):
-        i = bisect.bisect_right(starts, at) - 1
-        if i < 0: continue
-        start, end = ranges[i]
-        if at - 4 < start or at + len(wait) > end: continue
-        cap = words.unpack_from(img, at - 4)[0]
-        if cap & 0xffc003ff != 0xbd400261: continue   # ldr s1,[x19,#MaxFps]
-        limit = (cap >> 10 & 0xfff) * 4
-        if limit < 4: continue
-        base = struct.pack('<I', (cap & 0x003ffc00) - 0x400 | 0xbd40026d)  # ldr s13,[x19,#BaseFps]
-        same_limit = struct.pack('<I', cap - 1) + fixed                    # ldr s0,[x19,#MaxFps]
-        if img.rfind(base, start, at - 4) != -1 and img.find(same_limit, at + len(wait), end) != -1:
-            fields.add(limit)
+    for at in _sites(img, store_bytes, text_end):
+        for pos, expect_store_first in ((at - 8, True), (at - 12, False)):
+            if pos < 4 or pos + 16 > text_end: continue
+            cap, div_w, w2, w3 = struct.unpack_from('<4I', img, pos)
+            if cap & 0xffc003ff != 0xbd400261: continue                  # ldr s1,[x19,#MaxFps]
+            if (div_w & 0xffe0fc00) != 0x1e201800 or (div_w >> 16 & 31) != 1: continue  # fdiv sD,sB,s1
+            d, b = div_w & 31, (div_w >> 5) & 31
+            fcmp = 0x1e202000 | d << 5                                   # fcmp sD,s0
+            if (w2, w3) != ((elapsed_store, fcmp) if expect_store_first else (fcmp, elapsed_store)): continue
+            limit = (cap >> 10 & 0xfff) * 4
+            if limit < 4: continue
+            i = bisect.bisect_right(starts, pos) - 1
+            if i < 0: continue
+            start, end = ranges[i]
+            if pos < start or pos + 16 > end: continue
+            base_load = ((cap & 0x003ffc00) - 0x400) | 0xbd400260 | b    # ldr sB,[x19,#BaseFps]
+            if not any(struct.unpack_from('<I', img, k)[0] == base_load for k in range(start, pos, 4)): continue
+            fixed_load = cap - 1                                         # ldr s0,[x19,#MaxFps]
+            fdiv_fixed0 = 0x1e201800 | b << 5                            # fdiv s0,sB,s0
+            fdiv_fixed1 = 0x1e201801 | b << 5                            # fdiv s1,sB,s0
+            matched_fixed = False
+            for k in range(pos + 16, end - 8, 4):
+                if struct.unpack_from('<I', img, k)[0] != fixed_load: continue
+                nxt = struct.unpack_from('<3I', img, k + 4) if k + 16 <= end else struct.unpack_from('<2I', img, k + 4)
+                if nxt[:2] == (0xf9000bf9, fdiv_fixed1):
+                    matched_fixed = True; break
+                if nxt[0] == fdiv_fixed0 and elapsed_store in nxt[1:]:
+                    matched_fixed = True; break
+            if matched_fixed:
+                fields.add(limit)
     if not fields: return None, None, ''
 
     # Four neighboring accessors get/set the base and get/set MaxFps through
@@ -211,8 +227,60 @@ def find_hedgehog_engine(img, text_end, data_off, data_end):
     return ptr, field, f'Hedgehog Engine 2 frame clock at [{ptr:#x}]+{field:#x}'
 
 
+def find_mt_framework(img, text_end, data_off, data_end):
+    """MT Framework's sMain::move waits for base rate / cap elapsed ticks.
+    Only the cap is a target. Changing the base rate also changes game time."""
+    import nso_syms
+    instance = '_ZN5sMain10mpInstanceE'
+    move = '_ZN5sMain4moveEv'
+    if instance.encode() + b'\0' not in img or move.encode() + b'\0' not in img:
+        return None, None, ''
+    symbols = nso_syms.defined(img)
+    ptr, width = symbols.get(instance, (0, 0))
+    start, size = symbols.get(move, (0, 0))
+    if (width != 8 or ptr % 8 or not data_off <= ptr <= data_end - 8
+            or start % 4 or size % 4 or not size or start + size > text_end):
+        return None, None, ''
+
+    # Verify the elapsed-time path in the named method. The wait polls until
+    # s8 (elapsed) reaches s10 (base / cap), saving the step back to sMain.
+    code = struct.unpack_from(f'<{size // 4}I', img, start)
+    candidates = []
+    for i in range(2, len(code) - 8):
+        if code[i] != 0x1e21180a: continue                         # fdiv s10,s0,s1
+        load = code[i - 2]
+        if load & 0xffc003ff != 0xbd400261: continue               # ldr s1,[x19,#cap]
+        cap = (load >> 10 & 0xfff) * 4
+        base_load = 0xbd400260 | ((cap - 4) << 8)                 # ldr s0,[x19,#cap-4]
+        if cap < 12 or base_load not in code[:i - 2]: continue     # both fields follow the vtable pointer
+        if code[i + 4] != 0x1e283942: continue                     # fsub s2,s10,s8 (remaining wait)
+        step = code[i + 7]
+        if step & 0xffc003ff != 0xbd000268: continue               # str s8,[x19,#step]
+        if (step >> 10 & 0xfff) * 4 <= cap: continue
+        # The polling loop reloads the base into s1 and compares the same
+        # two values in reverse order before storing the updated step.
+        try:
+            check = code.index(0x1e2a2100, i + 8)                 # fcmp s8,s10
+            reload = code.index(base_load + 1, check + 1)
+            retry = code.index(0x1e282140, reload + 1)            # fcmp s10,s8
+        except ValueError:
+            continue
+        if retry + 3 >= len(code) or code[retry + 2] != step: continue
+        branch = code[retry + 3]
+        if branch & 0xff80001f != 0x5480000c: continue             # b.gt backwards
+        loop = retry + 3 + (branch >> 5 & 0x7ffff) - 0x80000
+        if not check < loop <= reload: continue
+        candidates.append(cap)
+    if not candidates: return None, None, ''
+    if len(candidates) != 1: return None, None, '[RED] multiple MT Framework frame caps'
+    field = candidates[0]
+    return ptr, field, f'MT Framework sMain frame cap at [{ptr:#x}]+{field:#x}'
+
+
 def find_float(img, text_end, data_off, data_end):
     ptr, field, why = find_re_engine(img, text_end, data_off)
+    if why: return ptr, field, why
+    ptr, field, why = find_mt_framework(img, text_end, data_off, data_end)
     return (ptr, field, why) if why else find_hedgehog_engine(img, text_end, data_off, data_end)
 
 
@@ -705,6 +773,1226 @@ def _sites(img, pattern, end):
         at = img.find(pattern, at + 1, end)
 
 
+def _bl_targets(img, text_end):
+    """Map branch target -> sorted list of direct bl sites in [0, text_end)."""
+    out = {}
+    for at in range(0, text_end, 4):
+        w = struct.unpack_from('<I', img, at)[0]
+        if w >> 26 == 0x25:
+            imm = (w & 0x3ffffff) - ((w & 0x2000000) << 1)
+            out.setdefault(at + imm * 4, []).append(at)
+    return out
+
+
+def find_nlg_limiter(img, text_end, ro_off, data_off):
+    """Find Next Level Games' 33.333332f ms frame-limiter target in .rodata.
+
+    Anchored on the unique function calling nn::os::SleepThread, GetSystemTick,
+    and GetTlsValue that bounds a 65-slot table (cmp wN, #0x41) and reads an
+    unpooled 33.333332f constant from .rodata.
+    """
+    need = (
+        b'_ZN2nn2os11SleepThreadENS_8TimeSpanE\0',
+        b'_ZN2nn2os13GetSystemTickEv\0',
+        b'_ZN2nn2os11GetTlsValueENS0_7TlsSlotE\0',
+    )
+    if not all(s in img for s in need):
+        return None, ''
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import nso_match
+
+    try:
+        module = nso_match.Image(img, text_end)
+    except nso_match.MatchError:
+        return None, ''
+    cands = sorted(
+        set(module.callers('_ZN2nn2os11SleepThreadENS_8TimeSpanE'))
+        & set(module.callers('_ZN2nn2os13GetSystemTickEv'))
+        & set(module.callers('_ZN2nn2os11GetTlsValueENS0_7TlsSlotE'))
+    )
+    if not cands:
+        return None, ''
+
+    word = lambda a: struct.unpack_from('<I', img, a)[0]
+    hits = {}
+    for start in cands:
+        end = module.functions[start]
+        if not any((word(pc) & 0xfffffc1f) == 0x7101041f for pc in range(start, end, 4)):  # cmp wN, #0x41
+            continue
+        pages = {}
+        addrs = set()
+        for pc in range(start, end, 4):
+            w = word(pc)
+            if is_adrp(w):
+                pages[w & 31] = adrp_page(w, pc)
+                continue
+            if (w & 0xffc00000) == 0xbd400000:  # ldr sT, [xB, #imm]
+                rn = (w >> 5) & 31
+                if rn in pages:
+                    addr = pages[rn] + ((w >> 10) & 0xfff) * 4
+                    if ro_off <= addr <= data_off - 4 and (addr & 3) == 0:
+                        fval = struct.unpack_from('<f', img, addr)[0]
+                        if abs(fval - 1000.0 / 30.0) < 0.001:
+                            addrs.add(addr)
+            r = writes(w)
+            if r is not None:
+                pages.pop(r, None)
+        if len(addrs) == 1:
+            hits[next(iter(addrs))] = (start, end)
+        elif len(addrs) > 1:
+            return None, f'[RED] NLG frame limiter: {len(addrs)} targets inside {start:#x}'
+
+    if not hits:
+        return None, ''
+    if len(hits) != 1:
+        desc = ', '.join(f'main+{a:#x}' for a in sorted(hits))
+        return None, f'[RED] NLG frame limiter: ambiguous targets {desc}'
+    target, (fn_start, fn_end) = next(iter(hits.items()))
+
+    # Confirm no instruction outside fn_start..fn_end reads the same .rodata float.
+    pages = {}
+    for pc in range(0, text_end, 4):
+        w = word(pc)
+        if is_adrp(w):
+            pages[w & 31] = adrp_page(w, pc)
+            continue
+        if (w & 0xffc00000) == 0xbd400000:
+            rn = (w >> 5) & 31
+            if rn in pages and pages[rn] + ((w >> 10) & 0xfff) * 4 == target and not (fn_start <= pc < fn_end):
+                return None, f'[RED] NLG frame limiter: main+{target:#x} is also read at main+{pc:#x}'
+        r = writes(w)
+        if r is not None:
+            pages.pop(r, None)
+    return target, f'NLG frame limiter target at main+{target:#x} (in main+{fn_start:#x})'
+
+
+def find_criterion_timing(img, text_end, data_off, data_end=None):
+    """Find Criterion's 60 fps mode flag, game step pointer, and frame ticks offset.
+
+    Walks the call chain:
+      spin_wait (calls nn::os::GetSystemTick >= 2x with spin loop & ldpsw [xB,#0x28])
+        <- fn_tick (passes x19 + timer_off, reads mode_getter()->+mode_field == 1, loads [x19,#0x50])
+        <- fn_main (initializes env_base, calls setup_fn which publishes step_ptr and env_base)
+    Returns ((mode_off, step_ptr, ticks_off), reason) where:
+      - main + mode_off holds the uint32 60 fps mode flag
+      - [main + step_ptr] + 0x30 / + 0x50 hold the 2D and 3D game steps
+      - [main + step_ptr] + ticks_off and +(ticks_off + 8) hold ticks/10 and ticks
+    """
+    if b'_ZN2nn2os13GetSystemTickEv\0' not in img:
+        return None, ''
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import bisect
+    import nso_match
+
+    try:
+        module = nso_match.Image(img, text_end)
+    except nso_match.MatchError:
+        return None, ''
+    gt_callers = module.callers('_ZN2nn2os13GetSystemTickEv')
+    if not gt_callers:
+        return None, ''
+
+    word = lambda a: struct.unpack_from('<I', img, a)[0]
+
+    def fn_of(pc):
+        if pc in module.functions:
+            return pc
+        i = bisect.bisect_right(starts, pc) - 1
+        if i >= 0 and starts[i] <= pc < module.functions[starts[i]]:
+            return starts[i]
+        return None
+
+    def mov_imm32(lo, hi, reg):
+        # Decode `movz wR, #imm` or `movz wR, #lo; movk wR, #hi, lsl #16`, or None.
+        if (hi & 0xffe0001f) == (0x72a00000 | reg) and (lo & 0xffe0001f) == (0x52800000 | reg):
+            return ((lo >> 5) & 0xffff) | (((hi >> 5) & 0xffff) << 16)
+        if (hi & 0xffe0001f) == (0x52800000 | reg):
+            return (hi >> 5) & 0xffff
+        return None
+
+    def reg_plus_offset_into_x0(call_pc, base_reg):
+        # Decode x0 = x<base_reg> + const_off immediately before call_pc.
+        for back in range(4, 48, 4):
+            pc = call_pc - back
+            if pc < 0:
+                break
+            w = word(pc)
+            # add x0, x<base_reg>, #imm12{, lsl #12}
+            if (w & 0xff8003ff) == (0x91000000 | (base_reg << 5)):
+                sh = 12 if ((w >> 22) & 1) else 0
+                return ((w >> 10) & 0xfff) << sh
+            # add x0, x<base_reg>, xM (32-bit unsigned offset built in wM/xM just before)
+            if (w & 0xffe0ffff) == (0x8b206000 | (base_reg << 5)) or (w & 0xffe0ffff) == (0x8b000000 | (base_reg << 5)):
+                mreg = (w >> 16) & 31
+                if pc >= 8:
+                    v = mov_imm32(word(pc - 8), word(pc - 4), mreg)
+                    if v is not None:
+                        return v
+        return None
+
+    starts = sorted(module.functions)
+    spin_cands = []
+    for f in sorted(gt_callers):
+        offs = gt_callers[f]
+        if len(offs) < 2:
+            continue
+        end = module.functions[f]
+        # Verify saved x0 -> x19 (or xB), spin backward loop around GetSystemTick,
+        # ldr x*, [xB, #0x20], and ldpsw x*, x*, [xB, #0x28].
+        base_reg = None
+        for pc in range(f, min(f + 64, end), 4):
+            w = word(pc)
+            if (w & 0xffffffe0) == 0xaa0003e0:  # mov xB, x0
+                base_reg = w & 31
+        if base_reg is None:
+            continue
+        has_20 = any((word(pc) & 0xffc003e0) == (0xf9400000 | (base_reg << 5)) and ((word(pc) >> 10) & 0xfff) * 8 == 0x20 for pc in range(f, end, 4))
+        has_28 = any((word(pc) & 0xffc003e0) == (0x69400000 | (base_reg << 5)) and (((word(pc) >> 15) & 0x7f) * 4 == 0x28) for pc in range(f, end, 4))
+        has_back_loop = False
+        for off in offs:
+            bl_pc = f + off
+            for pc in range(bl_pc + 4, min(bl_pc + 48, end), 4):
+                w = word(pc)
+                if (w & 0xff000010) == 0x54000000:  # b.cond
+                    imm = ((w >> 5) & 0x7ffff)
+                    if imm & 0x40000:
+                        imm -= 0x80000
+                    if f <= pc + imm * 4 <= bl_pc:
+                        has_back_loop = True
+                        break
+        if has_20 and has_28 and has_back_loop:
+            spin_cands.append(f)
+
+    if not spin_cands:
+        return None, ''
+    if len(spin_cands) != 1:
+        return None, f'[RED] Criterion timing: expected 1 spin waiter, found {len(spin_cands)}'
+    spin_fn = spin_cands[0]
+
+    bls = _bl_targets(img, text_end)
+    tick_sites = bls.get(spin_fn, [])
+    tick_fns = sorted({f for pc in tick_sites if (f := fn_of(pc)) is not None})
+    if len(tick_fns) != 1 or len(tick_sites) != 1:
+        return None, f'[RED] Criterion timing: expected 1 tick caller of {spin_fn:#x}, found {len(tick_fns)}'
+    tick_fn = tick_fns[0]
+    spin_call = tick_sites[0]
+    tick_end = module.functions[tick_fn]
+
+    # Identify self register saved from x0 at entry of tick_fn (after mov x20, x0 / mov x19, x0)
+    self_regs = [word(pc) & 31 for pc in range(tick_fn, min(tick_fn + 48, tick_end), 4) if (word(pc) & 0xffffffe0) == 0xaa0003e0]
+    if not self_regs:
+        return None, f'[RED] Criterion timing: no self register in {tick_fn:#x}'
+    timer_off = None
+    for sr in reversed(self_regs):
+        timer_off = reg_plus_offset_into_x0(spin_call, sr)
+        if timer_off is not None:
+            self_reg = sr
+            break
+    if timer_off is None:
+        return None, f'[RED] Criterion timing: cannot decode timer offset before {spin_call:#x}'
+
+    # Confirm tick_fn reads [x<self_reg>, #0x50] (ldp s0, s1, [xSelf, #0x50])
+    has_step_read = any((word(pc) & 0xffc003e0) == (0x2d400000 | (self_reg << 5)) and (((word(pc) >> 15) & 0x7f) * 4 == 0x50) for pc in range(spin_call + 4, tick_end, 4))
+    if not has_step_read:
+        return None, f'[RED] Criterion timing: missing step pair load in {tick_fn:#x}'
+
+    # Identify mode_field from ldr wM, [x0, #mode_field]; ...; cmp wM, #1 after calling a 3-insn getter
+    mode_fields = set()
+    for pc in range(tick_fn, spin_call, 4):
+        w = word(pc)
+        if w >> 26 != 0x25:
+            continue
+        imm = (w & 0x3ffffff) - ((w & 0x2000000) << 1)
+        callee = pc + imm * 4
+        if not (0 <= callee <= text_end - 12):
+            continue
+        g0, g1, g2 = struct.unpack_from('<3I', img, callee)
+        if g2 != 0xd65f03c0 or g0 != 0xf9400408 or (g1 & 0xffc003ff) != 0xf9400100:
+            continue  # ldr x8,[x0,#8]; ldr x0,[x8,#imm]; ret
+        for q in range(pc + 4, min(pc + 32, spin_call), 4):
+            u = word(q)
+            if (u & 0xffc003e0) == 0xb9400000:  # ldr wM, [x0, #imm]
+                mreg = u & 31
+                foff = ((u >> 10) & 0xfff) * 4
+                if any(word(r) == (0x7100041f | (mreg << 5)) for r in range(q + 4, min(q + 24, spin_call), 4)):
+                    mode_fields.add(foff)
+                break
+    if len(mode_fields) != 1:
+        return None, f'[RED] Criterion timing: expected 1 mode field in {tick_fn:#x}, found {len(mode_fields)}'
+    mode_field = mode_fields.pop()
+
+    # Follow caller of tick_fn -> fn_main
+    main_calls = bls.get(tick_fn, [])
+    main_fns = sorted({f for pc in main_calls if (f := fn_of(pc)) is not None})
+    if len(main_fns) != 1:
+        return None, f'[RED] Criterion timing: expected 1 caller of {tick_fn:#x}, found {len(main_fns)}'
+    fn_main = main_fns[0]
+    first_tick_call = min(main_calls)
+
+    # Extract env_base from repeated `adrp xR; add xR, xR, #lo; mov x0, xR; bl ...` in fn_main
+    env_bases = set()
+    for pc in range(fn_main, first_tick_call - 12, 4):
+        tgt = nso_match.adrp_add_target(img, pc)
+        if tgt is None or tgt < data_off:
+            continue
+        reg = word(pc) & 31
+        u0, b0, u1, b1 = struct.unpack_from('<4I', img, pc + 8)
+        if u0 == (0xaa0003e0 | (reg << 16)) and (b0 >> 26) == 0x25 and u1 == u0 and (b1 >> 26) == 0x25:
+            env_bases.add(tgt)
+    if len(env_bases) != 1:
+        return None, f'[RED] Criterion timing: expected 1 env base in {fn_main:#x}, found {len(env_bases)}'
+    env_base = env_bases.pop()
+
+    # Right before the first tick_fn loop, setup_fn populates step_ptr and fn_main loads [step_ptr + 8]
+    step_ptrs = set()
+    for pc in range(max(fn_main, first_tick_call - 32), first_tick_call, 4):
+        w = word(pc)
+        if w >> 26 != 0x25:
+            continue
+        imm = (w & 0x3ffffff) - ((w & 0x2000000) << 1)
+        setup_fn = pc + imm * 4
+        if not (0 <= setup_fn < text_end) or setup_fn not in module.functions:
+            continue
+        setup_end = module.functions[setup_fn]
+        # Verify post-call load [step_ptr + 8] in fn_main and matching base inside setup_fn
+        load_targets = set()
+        for q in range(pc + 4, first_tick_call, 4):
+            wq = word(q)
+            if (wq & 0xffc0001f) == 0xf9400000:  # ldr x0, [xB, #imm]
+                breg = (wq >> 5) & 31
+                imm8 = ((wq >> 10) & 0xfff) * 8
+                for k in range(q - 4, max(fn_main - 4, q - 36), -4):
+                    wk = word(k)
+                    if is_adrp(wk) and (wk & 31) == breg:
+                        load_targets.add(adrp_page(wk, k) + imm8)
+                        break
+                    if writes(wk) == breg:
+                        break
+        for q in range(setup_fn, setup_end - 8, 4):
+            cand = nso_match.adrp_add_target(img, q)
+            if cand is None or cand < data_off:
+                continue
+            r_ptr = word(q) & 31
+            # Expect `str x?, [x<r_ptr>]` and `str x?, [x<r_ptr>, #8]` and `cand + 8` in load_targets
+            if cand + 8 not in load_targets:
+                continue
+            has_st0 = any((word(r) & 0xffffffe0) == (0xf9000000 | (r_ptr << 5)) for r in range(q + 8, setup_end, 4))
+            has_st8 = any((word(r) & 0xffffffe0) == (0xf9000400 | (r_ptr << 5)) for r in range(q + 8, setup_end, 4))
+            has_env = any(cand + ((word(r) >> 10) & 0xfff) == env_base for r in range(q + 8, min(q + 24, setup_end), 4) if (word(r) & 0xffc003e0) == (0x91000000 | (r_ptr << 5)))
+            if has_st0 and has_st8 and has_env:
+                step_ptrs.add(cand)
+    if len(step_ptrs) != 1:
+        return None, f'[RED] Criterion timing: expected 1 step pointer via {fn_main:#x}, found {len(step_ptrs)}'
+    step_ptr = step_ptrs.pop()
+
+    end_limit = len(img) if data_end is None else data_end
+    mode_off = env_base + mode_field
+    ticks_off = timer_off + 0x18
+    if not (data_off <= mode_off <= end_limit - 4 and data_off <= step_ptr <= end_limit - 16):
+        return None, f'[RED] Criterion timing: mode {mode_off:#x} or step_ptr {step_ptr:#x} outside writable data'
+    return (mode_off, step_ptr, ticks_off), f'Criterion timing: mode main+{mode_off:#x}, step [main+{step_ptr:#x}], ticks +{ticks_off:#x}'
+
+
+def find_anvil_limiter(img, text_end, ro_off, data_off, data_end=None):
+    """Find Ubisoft Anvil's float FrameRateTarget limiter object and <40 fps mode flag without a build ID.
+
+    Anchored on the engine's reflected FrameRateTarget / UseFrameRateLimiterInCutscene strings and the leaf
+    setter that computes `low_fps = (0.0f < target && target < 40.0f)` (`movz wK, #0x4220, lsl #16`, `fcmp`,
+    `fccmp #4, mi`, `cset gt`, `strb [low_flag]`) and stores `target` to `[main + lim_ptr] + field`. Verified
+    against the matching 4-instruction leaf getter and the cutscene/backup restore site (`+field+4` -> `+field`),
+    setting `copies = 2` when both active and saved backup slots exist. Fails closed on ambiguity.
+    """
+    if b'FrameRateTarget\0' not in img or b'UseFrameRateLimiterInCutscene\0' not in img:
+        return None, ''
+    end_limit = len(img) if data_end is None else data_end
+    word = lambda a: struct.unpack_from('<I', img, a)[0]
+    global_of = globals_of(img)
+
+    def resolve_adrp_off(start, end, reg, lo_off):
+        for k in range(end - 4, start - 4, -4):
+            u = word(k)
+            if is_adrp(u) and (u & 31) == reg:
+                return adrp_page(u, k) + lo_off
+            if writes(u) == reg:
+                return None
+        return None
+
+    def resolve_ptr_load(start, at, reg):
+        # Resolve x<reg> loaded from [main + ptr] via adrp + ldr [xB, #lo], adrp + add + ldr, or GOT.
+        for j in range(at - 4, max(start - 4, at - 40), -4):
+            v = word(j)
+            if (v & 0xffc0001f) == (0xf9400000 | reg):
+                lo8 = ((v >> 10) & 0xfff) * 8
+                if lo8:
+                    return resolve_adrp_off(start, j, (v >> 5) & 31, lo8)
+                return global_of(at, reg)
+            if writes(v) == reg:
+                return None
+        return None
+
+    # Fast C-speed scan for `movz wK, #0x4220, lsl #16` (40.0f): bytes 1..3 are always 0x44, 0xa8, 0x52.
+    sites40 = []
+    pos = 0
+    while True:
+        at = img.find(b'\x44\xa8\x52', pos, text_end)
+        if at < 0:
+            break
+        pos = at + 1
+        pc = at - 1
+        if pc >= 0 and (pc & 3) == 0 and (word(pc) & 0xffffffe0) == 0x52a84400:
+            sites40.append(pc)
+    if not sites40:
+        return None, ''
+
+    cands = {}
+    for pc in sites40:
+        f_end = None
+        for k in range(pc + 4, min(text_end, pc + 64), 4):
+            w = word(k)
+            if w == 0xd65f03c0:   # ret
+                f_end = k
+                break
+            if (w >> 26) == 0x25:   # bl -> not a leaf setter
+                break
+        if f_end is None:
+            continue
+        f_start = max(0, pc - 8)
+        k_reg = word(pc) & 31
+        s_40 = None
+        has_cmp = False
+        has_fccmp = False
+        cset_reg = None
+        low_flag = None
+        lim_ptr = None
+        field = None
+        for k in range(f_start, f_end, 4):
+            w = word(k)
+            if (w & 0xffffffe0) == (0x1e270000 | (k_reg << 5)):
+                s_40 = w & 31
+            elif s_40 is not None and w == (0x1e202000 | (s_40 << 16)):   # fcmp s0, s_40
+                has_cmp = True
+            elif (w & 0xffe0fc1f) == 0x1e204404 and ((w >> 5) & 31) == 0:   # fccmp s0, s?, #4, mi
+                has_fccmp = True
+            elif (w & 0xffffffe0) == 0x1a9fd7e0:   # cset wC, gt
+                cset_reg = w & 31
+            elif cset_reg is not None and (w & 0xffc0001f) == (0x39000000 | cset_reg):   # strb wC, [xP, #imm]
+                addr = resolve_adrp_off(f_start, k, (w >> 5) & 31, (w >> 10) & 0xfff)
+                if addr is not None and data_off <= addr < end_limit:
+                    low_flag = addr
+            elif (w & 0xffc0001f) == 0xbd000000:   # str s0, [xQ, #field]
+                q = (w >> 5) & 31
+                foff = ((w >> 10) & 0xfff) * 4
+                addr = resolve_ptr_load(f_start, k, q)
+                if addr is not None and data_off <= addr <= end_limit - 8 and (addr & 7) == 0:
+                    lim_ptr, field = addr, foff
+        if has_cmp and has_fccmp and low_flag is not None and lim_ptr is not None:
+            cands[(lim_ptr, field, low_flag)] = pc
+
+    if not cands:
+        return None, ''
+
+    ret_bytes = struct.pack('<I', 0xd65f03c0)
+    verified = {}
+    for key, setter_pc in cands.items():
+        lim_ptr, field, low_flag = key
+        imm_w = (field // 4) << 10
+        has_getter = False
+        for at in _sites(img, ret_bytes, text_end):
+            if at < 12:
+                continue
+            w_s0 = word(at - 4)
+            if (w_s0 & 0xfffffc1f) != (0xbd400000 | imm_w):   # ldr s0, [xR, #field]
+                continue
+            r = (w_s0 >> 5) & 31
+            if resolve_ptr_load(max(0, at - 24), at - 4, r) == lim_ptr:
+                has_getter = True
+                break
+        if not has_getter:
+            continue
+        copies = 1
+        for pc in sites40:
+            if abs(pc - setter_pc) < 64:
+                continue
+            win_lo, win_hi = max(0, pc - 32), min(text_end, pc + 96)
+            has_ld_bak = False
+            has_st_cur = False
+            has_flag = False
+            for k in range(win_lo, win_hi, 4):
+                w = word(k)
+                if (w & 0xfffffc1f) == (0xbd400000 | (((field + 4) // 4) << 10)):
+                    has_ld_bak = True
+                elif (w & 0xfffffc1f) == (0xbd000000 | ((field // 4) << 10)):
+                    has_st_cur = True
+                elif (w & 0xffc00000) == 0x39000000 and ((w >> 10) & 0xfff) == (low_flag & 0xfff):
+                    if resolve_adrp_off(win_lo, k, (w >> 5) & 31, low_flag & 0xfff) == low_flag:
+                        has_flag = True
+            if has_ld_bak and has_st_cur and has_flag:
+                copies = 2
+                break
+        verified[key] = (setter_pc, copies)
+
+    if len(verified) > 1:
+        return None, '[RED] multiple Anvil frame-rate limiters qualify'
+    if not verified:
+        return None, ''
+    (lim_ptr, field, low_flag), (setter_pc, copies) = next(iter(verified.items()))
+    return (lim_ptr, field, low_flag, copies), (
+        f'Anvil FrameRateTarget at [{lim_ptr:#x}]+{field:#x} ({copies} copies), '
+        f'low-FPS flag at {low_flag:#x} (setter {setter_pc:#x})'
+    )
+
+
+def find_katana_fps_mode(img, text_end, ro_off, data_off, data_end=None):
+    """Locate Koei Tecmo Katana Engine's uint8 MaxFPSType global (0=30, 1=60, 2=120 fps).
+
+    Matches a leaf SetMaxFPS-like mapper comparing w0 against 30, 60 and 120, mapping them to
+    0/1/2 and storing one byte to a writable global, then cross-checks that at least one reader
+    loads that byte and indexes a (30, 60, 120) table in rodata (u32[3] or 12-byte stride at +8).
+    """
+    word = lambda a: struct.unpack_from('<I', img, a)[0]
+    end_limit = len(img) if data_end is None else data_end
+    pat30 = struct.pack('<I', 0x7100781f)   # cmp w0, #0x1e
+    cands = {}
+
+    def resolve_adrp_off(lo, k, reg, imm):
+        off = imm
+        r = reg
+        for j in range(k - 4, lo - 4, -4):
+            u = word(j)
+            if is_adrp(u) and (u & 31) == r:
+                return adrp_page(u, j) + off
+            if (u & 0xffc00000) == 0x91000000 and (u & 31) == r and off == 0:
+                off = (u >> 10) & 0xfff
+                r = (u >> 5) & 31
+                continue
+            if writes(u) == r:
+                return None
+        return None
+
+    for pc in _sites(img, pat30, text_end):
+        f_start = pc
+        for k in range(pc - 4, max(-4, pc - 36), -4):
+            w = word(k)
+            if w in (0xd65f03c0, 0xd65f0fff) or (w >> 26) == 0x25:
+                break
+            f_start = k
+        f_end = None
+        for k in range(pc + 4, min(text_end, pc + 96), 4):
+            w = word(k)
+            if w in (0xd65f03c0, 0xd65f0fff):
+                f_end = k
+                break
+            if (w >> 26) == 0x25:
+                break
+        if f_end is None:
+            continue
+        has60 = has120 = has_m0 = has_m1 = has_m2 = False
+        strb_addrs = set()
+        for k in range(f_start, f_end, 4):
+            w = word(k)
+            if w == 0x7100f01f:
+                has60 = True
+            elif w == 0x7101e01f:
+                has120 = True
+            elif (w & 0xffffffe0) in (0x2a1f03e0, 0x52800000):
+                has_m0 = True
+            elif (w & 0xffffffe0) == 0x52800020:
+                has_m1 = True
+            elif (w & 0xffffffe0) == 0x52800040:
+                has_m2 = True
+            elif (w & 0xffc00000) == 0x39000000:   # strb wT, [xB, #imm]
+                addr = resolve_adrp_off(f_start, k, (w >> 5) & 31, (w >> 10) & 0xfff)
+                if addr is not None and data_off <= addr < end_limit:
+                    strb_addrs.add(addr)
+        if has60 and has120 and has_m0 and has_m1 and has_m2 and len(strb_addrs) == 1:
+            cands[next(iter(strb_addrs))] = pc
+
+    if not cands:
+        return None, ''
+
+    verified = {}
+    for addr, setter_pc in cands.items():
+        page = addr & ~0xfff
+        off = addr & 0xfff
+        ldrb_hi = 0x39400000 | (off << 10)
+        add_hi = 0x91000000 | (off << 10)
+        ok = False
+        for pc in range(0, text_end - 4, 4):
+            w = word(pc)
+            if (w & 0xfffffc00) not in (ldrb_hi, add_hi):
+                continue
+            b = (w >> 5) & 31
+            matched_adrp = False
+            for j in range(pc - 4, max(-4, pc - 28), -4):
+                u = word(j)
+                if is_adrp(u) and (u & 31) == b:
+                    matched_adrp = (adrp_page(u, j) == page)
+                    break
+                if writes(u) == b:
+                    break
+            if not matched_adrp:
+                continue
+            for k in range(pc + 4, min(text_end - 4, pc + 84), 4):
+                u = word(k)
+                if not is_adrp(u):
+                    continue
+                tp = adrp_page(u, k)
+                tr = u & 31
+                for k2 in range(k + 4, min(text_end, k + 24), 4):
+                    v = word(k2)
+                    if (v & 0xffc00000) == 0x91000000 and ((v >> 5) & 31) == tr:
+                        taddr = tp + ((v >> 10) & 0xfff)
+                        if ro_off <= taddr <= data_off - 36:
+                            if struct.unpack_from('<3I', img, taddr) == (30, 60, 120):
+                                ok = True
+                                break
+                            if (struct.unpack_from('<I', img, taddr + 8)[0],
+                                struct.unpack_from('<I', img, taddr + 20)[0],
+                                struct.unpack_from('<I', img, taddr + 32)[0]) == (30, 60, 120):
+                                ok = True
+                                break
+                        break
+                    if writes(v) == tr:
+                        break
+                if ok:
+                    break
+            if ok:
+                break
+        if ok:
+            verified[addr] = setter_pc
+
+    if len(verified) > 1:
+        return None, '[RED] multiple Katana MaxFPSType globals qualify'
+    if not verified:
+        return None, ''
+    addr, setter_pc = next(iter(verified.items()))
+    return addr, f'Katana MaxFPSType enum at main+{addr:#x} (setter {setter_pc:#x})'
+
+
+def find_katana_fps_table_mode(img, text_end, ro_off, data_off, data_end=None):
+    """Locate Koei Tecmo Katana Engine's int32 FPS mode global indexing its 20-byte rodata table.
+
+    The table rows are {uint32 fps, float dt, uint32 present_interval, uint32 u3, float max_dt}:
+    [0]=60, [1]=30, [2]=60, [3]=120, ... Cross-checks that a single writable int32 global is both
+    read (ldrsw + stride-20 multiply into that table, >=4 sites) and written (str in a table setter).
+    """
+    end_limit = len(img) if data_end is None else data_end
+    pat = struct.pack('<IfIIfIfIIfIfIIfIfIIf',
+                      60, 1.0 / 60.0, 1, 1, 1.0 / 15.0,
+                      30, 1.0 / 30.0, 2, 2, 1.0 / 15.0,
+                      60, 1.0 / 60.0, 1, 1, 1.0 / 15.0,
+                      120, 1.0 / 120.0, 1, 1, 1.0 / 15.0)
+    tpos = img.find(pat, ro_off, data_off)
+    if tpos < 0:
+        return None, ''
+    if img.find(pat, tpos + 1, data_off) >= 0:
+        return None, '[RED] multiple Katana 20-byte FPS tables qualify'
+
+    word = lambda a: struct.unpack_from('<I', img, a)[0]
+    rel = relocated(img)
+
+    def is_cf(u):
+        return ((u & 0x7c000000) == 0x14000000 or (u & 0xfe000000) == 0xd6000000 or
+                (u & 0x7e000000) in (0x34000000, 0x36000000) or (u & 0xff000010) == 0x54000000)
+
+    def clobbers(u, reg):
+        if is_cf(u):
+            return False
+        if (u & 0x3e400000) == 0x28400000 and not ((u >> 26) & 1):  # ldp / ldnp / ldpsw
+            if (u & 31) == reg or ((u >> 10) & 31) == reg:
+                return True
+            return ((u >> 23) & 3) in (1, 3) and ((u >> 5) & 31) == reg
+        if (u & 0xffc00000) == 0xb9800000 or (u & 0xffe00c00) == 0xb8800000:  # ldrsw
+            return (u & 31) == reg
+        return writes(u) == reg
+
+    def mov_src(u, rd):
+        if (u & 0x7fe0ffe0) == 0x2a0003e0 and (u & 31) == rd:  # mov xD/wD, xM/wM
+            rm = (u >> 16) & 31
+            return rm if rm != 31 else None
+        if (u & 0xfffffc00) == 0x93407c00 and (u & 31) == rd:  # sxtw xD, wN
+            rn = (u >> 5) & 31
+            return rn if rn != 31 else None
+        return None
+
+    def resolve_global_addr(lo, k, reg, off=0):
+        r, extra = reg, off
+        for j in range(k - 4, lo - 4, -4):
+            u = word(j)
+            if is_cf(u):
+                return None
+            if is_adrp(u) and (u & 31) == r:
+                return adrp_page(u, j) + extra
+            if (u & 0xffc00000) == 0x91000000 and (u & 31) == r and extra == off:
+                extra += (u >> 10) & 0xfff
+                r = (u >> 5) & 31
+                continue
+            if (u & 0xffc00000) == 0xf9400000 and (u & 31) == r and extra == 0:
+                got_off = ((u >> 10) & 0xfff) * 8
+                b = (u >> 5) & 31
+                for j2 in range(j - 4, lo - 4, -4):
+                    v = word(j2)
+                    if is_cf(v):
+                        return None
+                    if is_adrp(v) and (v & 31) == b:
+                        return rel.get(adrp_page(v, j2) + got_off)
+                    if clobbers(v, b):
+                        return None
+                return None
+            if clobbers(u, r):
+                return None
+        return None
+
+    def holds_20(blk_lo, before_pc, reg):
+        r = reg
+        for k in range(before_pc - 4, blk_lo - 4, -4):
+            u = word(k)
+            if (z := movz_w(u)) and z[0] == r:
+                return z[1] == 20
+            src = mov_src(u, r)
+            if src is not None:
+                r = src
+                continue
+            if clobbers(u, r):
+                return False
+        return False
+
+    tpage, tlo = tpos & ~0xfff, tpos & 0xfff
+    readers, writers = {}, {}
+    for pc in range(0, text_end - 4, 4):
+        w = word(pc)
+        if not is_adrp(w) or adrp_page(w, pc) != tpage:
+            continue
+        tr = w & 31
+        add_pc = None
+        for k in range(pc + 4, min(text_end, pc + 24), 4):
+            u = word(k)
+            if is_cf(u):
+                break
+            if (u & 0xffc00000) == 0x91000000 and ((u >> 5) & 31) == tr and ((u >> 10) & 0xfff) == tlo:
+                add_pc = k
+                break
+            if clobbers(u, tr):
+                break
+        if add_pc is None:
+            continue
+        treg = word(add_pc) & 31
+        blk_lo = pc
+        for k in range(pc - 4, max(-4, pc - 0x44), -4):
+            if is_cf(word(k)):
+                break
+            blk_lo = k
+        blk_hi = add_pc + 4
+        for k in range(add_pc + 4, min(text_end, add_pc + 0x40), 4):
+            if is_cf(word(k)):
+                break
+            blk_hi = k + 4
+
+        for mul_pc in range(blk_lo, blk_hi, 4):
+            m = word(mul_pc)
+            if (m & 0xffe08000) != 0x9b200000:   # smaddl / smull (bit 15 == 0; excludes smsubl)
+                continue
+            rd, rn, ra, rm = m & 31, (m >> 5) & 31, (m >> 10) & 31, (m >> 16) & 31
+            uses_tab = False
+            if ra != 31:
+                if mul_pc > add_pc:
+                    r = ra
+                    for k in range(mul_pc - 4, add_pc, -4):
+                        u = word(k)
+                        src = mov_src(u, r)
+                        if src is not None:
+                            r = src
+                        elif clobbers(u, r):
+                            r = None
+                            break
+                    uses_tab = (r == treg)
+            else:
+                # smull xD, wN, wM combined with treg via add or register-offset ldr [treg, xD]
+                t_ok = all(not clobbers(word(k), treg) for k in range(add_pc + 4, mul_pc + 4, 4)) if mul_pc > add_pc else True
+                d_ok = all(not clobbers(word(k), rd) for k in range(mul_pc + 4, add_pc + 4, 4)) if add_pc > mul_pc else True
+                if t_ok and d_ok:
+                    for k in range(max(add_pc, mul_pc) + 4, blk_hi, 4):
+                        c = word(k)
+                        if (((c & 0xffe0fc00) == 0x8b000000 or
+                             (c & 0xffe0fc00) in (0xb8606800, 0xf8606800, 0xbc606800, 0xfc606800, 0xb8a06800)) and
+                                {(c >> 5) & 31, (c >> 16) & 31} == {treg, rd}):
+                            uses_tab = True
+                            break
+                        if clobbers(c, treg) or clobbers(c, rd):
+                            break
+            if not uses_tab:
+                continue
+
+            rn20 = holds_20(blk_lo, mul_pc, rn)
+            rm20 = holds_20(blk_lo, mul_pc, rm)
+            if rn20 == rm20:
+                continue
+            idx_reg = rm if rn20 else rn
+            if idx_reg == 31:
+                continue
+
+            r = idx_reg
+            for k in range(mul_pc - 4, blk_lo - 4, -4):
+                u = word(k)
+                if (u & 0xffc00000) in (0xb9800000, 0xb9400000) and (u & 31) == r:   # ldrsw / ldr w
+                    imm = ((u >> 10) & 0xfff) * 4
+                    g = resolve_global_addr(max(blk_lo, k - 0x30), k, (u >> 5) & 31, imm)
+                    if g is not None and data_off <= g <= end_limit - 4 and (g & 3) == 0:
+                        readers.setdefault(g, set()).add(pc)
+                    break
+                if (u & 0xffc00000) == 0xb9000000 and (u & 31) == r:                 # str w
+                    imm = ((u >> 10) & 0xfff) * 4
+                    g = resolve_global_addr(max(blk_lo, k - 0x30), k, (u >> 5) & 31, imm)
+                    if g is not None and data_off <= g <= end_limit - 4 and (g & 3) == 0:
+                        writers.setdefault(g, set()).add(pc)
+                    continue
+                src = mov_src(u, r)
+                if src is not None:
+                    r = src
+                    continue
+                if clobbers(u, r):
+                    break
+            if rd != idx_reg:
+                for k in range(mul_pc + 4, blk_hi, 4):
+                    u = word(k)
+                    if (u & 0xffc00000) == 0xb9000000 and (u & 31) == idx_reg:       # str w
+                        imm = ((u >> 10) & 0xfff) * 4
+                        g = resolve_global_addr(max(blk_lo, k - 0x30), k, (u >> 5) & 31, imm)
+                        if g is not None and data_off <= g <= end_limit - 4 and (g & 3) == 0:
+                            writers.setdefault(g, set()).add(pc)
+                        continue
+                    if clobbers(u, idx_reg):
+                        break
+
+    cands = [g for g, rs in readers.items() if len(rs) >= 4 and g in writers]
+    if len(cands) > 1:
+        return None, '[RED] multiple Katana int32 FPS mode globals qualify'
+    if not cands:
+        return None, ''
+    g = cands[0]
+    return g, f'Katana int32 FPS mode at main+{g:#x} ({len(readers[g])} readers, {len(writers[g])} writers of table main+{tpos:#x})'
+
+
+def find_cryengine_fps(img, text_end, ro_off, data_off, data_end=None):
+    """Locate CryEngine's sys_MaxFPS CVar int32 and Saber's render-thread minimum period float.
+
+    sys_MaxFPS is anchored on IConsole::Register("sys_MaxFPS", &var, default, ...) in main.
+    The render-thread period is anchored on the nn::os::SleepThread wait that sleeps
+    (int64)((period - elapsed) * 1e6f) * 1000 ns when period > elapsed.
+    """
+    end_limit = len(img) if data_end is None else data_end
+    if b'sys_MaxFPS\0' not in img[ro_off:data_off]:
+        return None, ''
+    word = lambda a: struct.unpack_from('<I', img, a)[0]
+
+    def resolve_adrp_add(lo, k, reg, extra=0, allow_bl=False):
+        off = extra
+        r = reg
+        for j in range(k - 4, lo - 4, -4):
+            u = word(j)
+            if u in (0xd65f03c0, 0xd65f0fff) or (u & 0xfffffc1f) == 0xd61f0000:
+                return None
+            if not allow_bl and ((u >> 26) == 0x25 or (u & 0xfffffc1f) == 0xd63f0000):
+                return None
+            if is_adrp(u) and (u & 31) == r:
+                return adrp_page(u, j) + off
+            if (u & 0xff800000) == 0x91000000 and (u & 31) == r and off == extra:
+                off += ((u >> 10) & 0xfff) << (12 * ((u >> 22) & 1))
+                r = (u >> 5) & 31
+                continue
+            if writes(u) == r:
+                return None
+        return None
+
+    # Step 1: IConsole::Register("sys_MaxFPS", &g_sys_MaxFPS, default_imm, ...)
+    str_vas = []
+    pos = ro_off
+    while True:
+        idx = img.find(b'sys_MaxFPS\0', pos, data_off)
+        if idx < 0:
+            break
+        if idx == ro_off or img[idx - 1] == 0:
+            str_vas.append(idx)
+        pos = idx + 1
+
+    maxfps_cands = {}
+    for str_va in str_vas:
+        tlo = str_va & 0xfff
+        for rn in range(31):
+            pat = struct.pack('<I', 0x91000001 | (tlo << 10) | (rn << 5))
+            for pc in _sites(img, pat, text_end):
+                page_va = resolve_adrp_add(max(0, pc - 32), pc, rn, tlo)
+                if page_va != str_va:
+                    continue
+                # Find the virtual call blr xV after loading the name into x1.
+                blr_pc = None
+                blr_reg = None
+                for k in range(pc + 4, min(text_end, pc + 64), 4):
+                    u = word(k)
+                    if (u & 0xfffffc1f) == 0xd63f0000:
+                        blr_pc = k
+                        blr_reg = (u >> 5) & 31
+                        break
+                    if u in (0xd65f03c0, 0xd65f0fff) or (u & 0x7c000000) == 0x14000000 or (u & 0xfffffc1f) == 0xd61f0000:
+                        break
+                if blr_pc is None or blr_reg is None:
+                    continue
+                # Walk back to the start of this call setup block.
+                blk_lo = max(0, pc - 40)
+                for k in range(pc - 4, blk_lo - 4, -4):
+                    u = word(k)
+                    if (u in (0xd65f03c0, 0xd65f0fff) or (u & 0x7c000000) == 0x14000000 or
+                            (u & 0xfffffc1f) in (0xd61f0000, 0xd63f0000) or
+                            (u & 0x7e000000) == 0x34000000 or (u & 0x7e000000) == 0x36000000 or
+                            (u & 0xff000010) == 0x54000000):
+                        blk_lo = k + 4
+                        break
+                # Verify vtable dispatch through [x0], w3 immediate default, and x2 static global.
+                vt_base = None
+                has_vtable = False
+                has_w3_imm = False
+                x2_va = None
+                for k in range(blr_pc - 4, blk_lo - 4, -4):
+                    u = word(k)
+                    if vt_base is None and (u & 0xffc0001f) == (0xf9400000 | blr_reg):
+                        vt_base = (u >> 5) & 31
+                    elif vt_base is not None and not has_vtable and u == (0xf9400000 | vt_base):
+                        has_vtable = True
+                    if not has_w3_imm:
+                        if u == 0x2a1f03e3 or (u & 0xff80001f) in (0x52800003, 0x12800003):
+                            has_w3_imm = True
+                    if x2_va is None and (u & 0xff80001f) == 0x91000002:
+                        lo = ((u >> 10) & 0xfff) << (12 * ((u >> 22) & 1))
+                        va = resolve_adrp_add(blk_lo, k, (u >> 5) & 31, lo)
+                        if va is not None and data_off <= va <= end_limit - 4 and (va & 3) == 0:
+                            x2_va = va
+                if has_vtable and has_w3_imm and x2_va is not None:
+                    maxfps_cands[x2_va] = pc
+
+    if len(maxfps_cands) > 1:
+        return None, '[RED] multiple CryEngine sys_MaxFPS globals qualify'
+    if not maxfps_cands:
+        return None, ''
+    maxfps_va, maxfps_site = next(iter(maxfps_cands.items()))
+
+    # Step 2: Saber CryEngine render-thread minimum frame period float (seconds)
+    # anchored on nn::os::SleepThread((int64)((period - elapsed) * 1e6f) * 1000).
+    period_cands = {}
+    if b'_ZN2nn2os11SleepThreadENS_8TimeSpanE\0' in img:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import nso_match
+        try:
+            module = nso_match.Image(img, text_end)
+        except nso_match.MatchError:
+            module = None
+        if module is not None:
+            pos = 0
+            while True:
+                idx = img.find(b'\x38\x9e', pos, text_end)
+                if idx < 0:
+                    break
+                pos = idx + 2
+                if (idx & 3) != 2:
+                    continue
+                pc = idx - 2
+                w = word(pc)
+                if (w & 0xfffffc00) != 0x9e380000:  # fcvtzs xD, sN
+                    continue
+                xd, sn = w & 31, (w >> 5) & 31
+                # Require mul x0, xD, xM (with xM = 1000) and bl SleepThread shortly after.
+                sleep_pc = None
+                mul_reg = None
+                for k in range(pc + 4, min(text_end, pc + 24), 4):
+                    u = word(k)
+                    if (u & 0xffe0fc1f) == 0x9b007c00:  # mul x0, xA, xB
+                        ra, rb = (u >> 5) & 31, (u >> 16) & 31
+                        if ra == xd:
+                            mul_reg = rb
+                        elif rb == xd:
+                            mul_reg = ra
+                    elif (u >> 26) == 0x25:
+                        imm = (u & 0x3ffffff) - ((u & 0x2000000) << 1)
+                        if module._plt_import(k + imm * 4) == '_ZN2nn2os11SleepThreadENS_8TimeSpanE':
+                            sleep_pc = k
+                        break
+                    elif u in (0xd65f03c0, 0xd65f0fff) or (u & 0x7c000000) == 0x14000000 or (u & 0xfffffc1f) == 0xd61f0000:
+                        break
+                if sleep_pc is None or mul_reg is None:
+                    continue
+                has_1000 = any(
+                    (word(k) & 0xffe0001f) == (0x52800000 | mul_reg) and ((word(k) >> 5) & 0xffff) == 1000
+                    for k in range(max(0, pc - 24), sleep_pc, 4)
+                )
+                if not has_1000:
+                    continue
+                # Walk back to verify fmul 1e6f, fsub sPer - sElap, b.le over sleep, fcmp sPer, sElap, ldr sPer, [xB, #imm].
+                win_lo = max(0, pc - 64)
+                fmul_pc = s_diff = s_scale = None
+                for k in range(pc - 4, win_lo - 4, -4):
+                    u = word(k)
+                    if (u & 0xffe0fc1f) == (0x1e200800 | sn):  # fmul sN, sA, sB
+                        fmul_pc = k
+                        sa, sb = (u >> 5) & 31, (u >> 16) & 31
+                        # Check which operand is 1e6f (0x49742400).
+                        for cand_scale, cand_diff in ((sb, sa), (sa, sb)):
+                            for m in range(k - 4, max(0, k - 36) - 4, -4):
+                                um = word(m)
+                                if (um & 0xfffffc1f) == (0x1e270000 | cand_scale):  # fmov sScale, wT
+                                    wt = (um >> 5) & 31
+                                    lo16 = hi16 = None
+                                    for c in range(m - 4, max(0, m - 24) - 4, -4):
+                                        uc = word(c)
+                                        if (uc & 0xffe0001f) == (0x72a00000 | wt):
+                                            hi16 = (uc >> 5) & 0xffff
+                                        elif (uc & 0xffe0001f) == (0x52800000 | wt):
+                                            lo16 = (uc >> 5) & 0xffff
+                                    if hi16 == 0x4974 and lo16 == 0x2400:
+                                        s_scale, s_diff = cand_scale, cand_diff
+                                    break
+                                if (um & 0xffc0001f) == (0xbd400000 | cand_scale):  # ldr sScale, [xR, #imm]
+                                    imm_f = ((um >> 10) & 0xfff) * 4
+                                    va = resolve_adrp_add(max(0, m - 24), m, (um >> 5) & 31, imm_f)
+                                    if va is not None and ro_off <= va <= data_off - 4 and word(va) == 0x49742400:
+                                        s_scale, s_diff = cand_scale, cand_diff
+                                    break
+                            if s_scale is not None:
+                                break
+                        break
+                if fmul_pc is None or s_diff is None:
+                    continue
+                fsub_pc = s_per = s_elap = None
+                for k in range(fmul_pc - 4, max(0, fmul_pc - 24) - 4, -4):
+                    u = word(k)
+                    if (u & 0xffe0fc1f) == (0x1e203800 | s_diff):  # fsub sDiff, sPer, sElap
+                        fsub_pc = k
+                        s_per, s_elap = (u >> 5) & 31, (u >> 16) & 31
+                        break
+                if fsub_pc is None or s_per is None or s_elap is None:
+                    continue
+                ble_pc = None
+                for k in range(fsub_pc - 4, max(0, fsub_pc - 24) - 4, -4):
+                    u = word(k)
+                    if (u & 0xff00001f) == 0x5400000d:  # b.le
+                        imm19 = (u >> 5) & 0x7ffff
+                        if imm19 & 0x40000:
+                            imm19 -= 0x80000
+                        tgt = k + imm19 * 4
+                        if sleep_pc + 4 <= tgt <= sleep_pc + 16:
+                            ble_pc = k
+                        break
+                if ble_pc is None:
+                    continue
+                fcmp_pc = None
+                for k in range(ble_pc - 4, max(0, ble_pc - 16) - 4, -4):
+                    u = word(k)
+                    if u == (0x1e202000 | (s_elap << 16) | (s_per << 5)):  # fcmp sPer, sElap
+                        fcmp_pc = k
+                        break
+                if fcmp_pc is None:
+                    continue
+                for k in range(fcmp_pc - 4, max(0, fcmp_pc - 20) - 4, -4):
+                    u = word(k)
+                    if (u & 0xffc0001f) == (0xbd400000 | s_per):  # ldr sPer, [xB, #imm]
+                        xb = (u >> 5) & 31
+                        imm_f = ((u >> 10) & 0xfff) * 4
+                        va = resolve_adrp_add(max(0, k - 96), k, xb, imm_f, allow_bl=(xb >= 19))
+                        if va is not None and data_off <= va <= end_limit - 4 and (va & 3) == 0:
+                            period_cands[va] = k
+                        break
+
+    if len(period_cands) > 1:
+        return None, '[RED] multiple CryEngine render-period globals qualify'
+    period_va, period_site = next(iter(period_cands.items())) if period_cands else (None, None)
+    desc = f'CryEngine sys_MaxFPS at main+{maxfps_va:#x} (reg {maxfps_site:#x})'
+    if period_va is not None:
+        desc += f', render period at main+{period_va:#x} (sleep {period_site:#x})'
+    return (maxfps_va, period_va), desc
+
+
+def find_dragon_fps_mode(img, text_end, ro_off, data_off, data_end=None):
+    """Locate Ryu Ga Gotoku Studio's Dragon Engine uint32 FPS mode global (1=120, 2=90, 3=60, 4=30 fps).
+
+    Anchors on Dragon Engine's two nanosecond period tables in rodata:
+      T4 = (8333333, 11111111, 16666666, 33333333) indexed by (mode - 1) for min_dt clamping,
+      T5 = (8333333, 8333333, 11111111, 16666666, 33333333) indexed by mode for fixed-dt fallback.
+    Finds the single frame-clock function referencing both tables, verifies the 120/90/60/30 fps
+    immediates and 60 / fps udiv present-interval computation, and traces the mode register backward
+    through scene-cap clamps (csel/csinc) to its writable uint32 global in data (initial 1..4).
+    """
+    end_limit = len(img) if data_end is None else data_end
+    t5_pat = struct.pack('<5I', 8333333, 8333333, 11111111, 16666666, 33333333)
+    t4_pat = struct.pack('<4I', 8333333, 11111111, 16666666, 33333333)
+
+    t5_pos = img.find(t5_pat, ro_off, data_off)
+    if t5_pos < 0:
+        return None, ''
+    if img.find(t5_pat, t5_pos + 1, data_off) >= 0:
+        return None, '[RED] multiple Dragon Engine 5-entry FPS period tables qualify'
+
+    # T4 is also a suffix of T5 at t5_pos + 4; locate the standalone 4-entry table.
+    t4_hits = []
+    pos = ro_off
+    while True:
+        p = img.find(t4_pat, pos, data_off)
+        if p < 0:
+            break
+        if p != t5_pos + 4:
+            t4_hits.append(p)
+        pos = p + 4
+    if not t4_hits:
+        return None, ''
+    if len(t4_hits) > 1:
+        return None, '[RED] multiple Dragon Engine 4-entry FPS period tables qualify'
+    t4_pos = t4_hits[0]
+
+    word = lambda a: struct.unpack_from('<I', img, a)[0]
+    rel = relocated(img)
+
+    def find_table_loads(table_va):
+        """Return [(pc, idx_reg)] for adrp+add referencing table_va followed by ldr wD, [xT, wIdx, ext #2]."""
+        tpage, tlo = table_va & ~0xfff, table_va & 0xfff
+        out = []
+        for pc in range(0, text_end - 8, 4):
+            w = word(pc)
+            if not is_adrp(w) or adrp_page(w, pc) != tpage:
+                continue
+            tr = w & 31
+            add_pc = None
+            treg = None
+            for k in range(pc + 4, min(text_end, pc + 24), 4):
+                u = word(k)
+                if (u & 0xffc00000) == 0x91000000 and ((u >> 5) & 31) == tr and ((u >> 10) & 0xfff) == tlo:
+                    add_pc = k
+                    treg = u & 31
+                    break
+                if writes(u) == tr:
+                    break
+            if add_pc is None:
+                continue
+            for k in range(add_pc + 4, min(text_end, add_pc + 24), 4):
+                u = word(k)
+                # ldr wD, [xT, wIdx, uxtw/sxtw #2] or [xT, xIdx, lsl #2]: size=10, V=0, opc=01, bit12=1(scale)
+                if (u & 0xffe01c00) == 0xb8601800 and ((u >> 5) & 31) == treg:
+                    option = (u >> 13) & 7
+                    if option in (2, 3, 6):  # uxtw, lsl, sxtw
+                        out.append((pc, (u >> 16) & 31))
+                        break
+                if writes(u) == treg:
+                    break
+        return out
+
+    def resolve_global_load(lo, ldr_pc, base_reg, imm_bytes):
+        """Resolve a writable global address from ldr wM, [xBase, #imm_bytes] via adrp / adrp+add / GOT."""
+        r, off = base_reg, imm_bytes
+        for j in range(ldr_pc - 4, lo - 4, -4):
+            u = word(j)
+            if is_adrp(u) and (u & 31) == r:
+                return adrp_page(u, j) + off
+            if (u & 0xffc00000) == 0x91000000 and (u & 31) == r:
+                off += (u >> 10) & 0xfff
+                r = (u >> 5) & 31
+                continue
+            if (u & 0xffc00000) == 0xf9400000 and (u & 31) == r and off == 0:
+                got_off = ((u >> 10) & 0xfff) * 8
+                b = (u >> 5) & 31
+                for j2 in range(j - 4, lo - 4, -4):
+                    v = word(j2)
+                    if is_adrp(v) and (v & 31) == b:
+                        return rel.get(adrp_page(v, j2) + got_off)
+                    if writes(v) == b:
+                        return None
+                return None
+            if writes(u) == r:
+                return None
+        return None
+
+    t4_loads = find_table_loads(t4_pos)
+    t5_loads = find_table_loads(t5_pos)
+    if not t4_loads or not t5_loads:
+        return None, ''
+
+    cands = {}
+    for p4, idx4 in t4_loads:
+        for p5, idx5 in t5_loads:
+            if not (0 < p5 - p4 < 0x600):
+                continue
+            win_lo = max(0, p4 - 0x180)
+            win_hi = min(text_end, p5 + 0x60)
+
+            # Verify target FPS immediates (120, 90, 60, 30) and 60 / fps udiv in the same window.
+            fps_imms = set()
+            has_udiv_60 = False
+            for k in range(max(0, p4 - 0x100), win_hi, 4):
+                u = word(k)
+                z = movz_w(u)
+                if z and z[1] in (30, 60, 90, 120):
+                    fps_imms.add(z[1])
+                if k >= p5 and (u & 0xffe0fc00) == 0x1ac00800:  # udiv wD, wN, wM
+                    wn = (u >> 5) & 31
+                    for j in range(k - 4, max(p5 - 8, k - 24), -4):
+                        z2 = movz_w(word(j))
+                        if z2 and z2 == (wn, 60):
+                            has_udiv_60 = True
+                            break
+                        if writes(word(j)) == wn:
+                            break
+            if fps_imms != {30, 60, 90, 120} or not has_udiv_60:
+                continue
+
+            # Find sub wIdx4, wMode, #1 before p4 (typically right before the jump table switch).
+            sub_pc, mode_reg = None, None
+            for k in range(p4 - 4, max(-4, p4 - 0x100), -4):
+                u = word(k)
+                if (u & 0xffc00000) == 0x51000000 and (u & 31) == idx4 and ((u >> 10) & 0xfff) == 1:
+                    sub_pc = k
+                    mode_reg = (u >> 5) & 31
+                    break
+            if sub_pc is None or mode_reg != idx5:
+                continue
+
+            # Trace mode_reg backward through scene-cap csel/csinc clamps to its ldr wMode, [xBase, #imm].
+            cur_reg = mode_reg
+            for k in range(sub_pc - 4, win_lo - 4, -4):
+                u = word(k)
+                if writes(u) != cur_reg:
+                    continue
+                # csel / csinc / csinv / csneg wD, wN, wM, cond: keep tracing wN if wN == cur_reg
+                if (u & 0x3fe00800) == 0x1a800000:
+                    rn = (u >> 5) & 31
+                    rm = (u >> 16) & 31
+                    if rn == cur_reg or rm == cur_reg:
+                        continue
+                    break
+                # mov wD, wM
+                if (u & 0x7fe0ffe0) == 0x2a0003e0:
+                    rm = (u >> 16) & 31
+                    if rm != 31:
+                        cur_reg = rm
+                        continue
+                    break
+                # ldr wD, [xBase, #imm]
+                if (u & 0xffc00000) == 0xb9400000:
+                    base_reg = (u >> 5) & 31
+                    imm_b = ((u >> 10) & 0xfff) * 4
+                    va = resolve_global_load(max(0, k - 48), k, base_reg, imm_b)
+                    if va is not None and data_off <= va <= end_limit - 4 and (va & 3) == 0:
+                        if va + 4 <= len(img):
+                            init_val = struct.unpack_from('<I', img, va)[0]
+                            if init_val not in (1, 2, 3, 4):
+                                break
+                        else:
+                            init_val = 0
+                        cands[va] = init_val
+                break
+
+    if len(cands) > 1:
+        return None, '[RED] multiple Dragon Engine FPS mode globals qualify'
+    if not cands:
+        return None, ''
+    va, init_val = next(iter(cands.items()))
+    return va, f'Dragon Engine FPS mode at main+{va:#x} (initial {init_val})'
+
+
 if __name__ == '__main__':
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import nso
@@ -713,5 +2001,26 @@ if __name__ == '__main__':
         except nso.Error as e: print(f'{path}\t-\t{e}'); continue
         img = bytes(m.image)
         g, f, why = find_float(img, m.text_end, m.segments[2][0], len(img) + m.bss)
-        if not why: g, f, why = find(img, m.text_end, m.segments[1][0], m.segments[2][0])
+        if g is None and not why.startswith('[RED] '): g, f, why = find(img, m.text_end, m.segments[1][0], m.segments[2][0])
+        if g is None and not why.startswith('[RED] '):
+            av, av_why = find_anvil_limiter(img, m.text_end, m.segments[1][0], m.segments[2][0], len(img) + m.bss)
+            if av_why: why = av_why
+            else:
+                km, km_why = find_katana_fps_mode(img, m.text_end, m.segments[1][0], m.segments[2][0], len(img) + m.bss)
+                if km_why: why = km_why
+                else:
+                    kt, kt_why = find_katana_fps_table_mode(img, m.text_end, m.segments[1][0], m.segments[2][0], len(img) + m.bss)
+                    if kt_why: why = kt_why
+                    else:
+                        dr, dr_why = find_dragon_fps_mode(img, m.text_end, m.segments[1][0], m.segments[2][0], len(img) + m.bss)
+                        if dr_why: why = dr_why
+                        else:
+                            cr, cr_why = find_cryengine_fps(img, m.text_end, m.segments[1][0], m.segments[2][0], len(img) + m.bss)
+                            if cr_why: why = cr_why
+                            else:
+                                t, t_why = find_nlg_limiter(img, m.text_end, m.segments[1][0], m.segments[2][0])
+                                if t_why: why = t_why
+                                else:
+                                    c, c_why = find_criterion_timing(img, m.text_end, m.segments[2][0], len(img) + m.bss)
+                                    if c_why: why = c_why
         print(f'{path}\t{m.build_id[:16].hex()}\t{why}')

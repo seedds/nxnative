@@ -31,9 +31,6 @@ mem_stack	0x10000000
 app_pool	0xCD500000
 # the rewritten modules are larger than the default 64 MB of used memory
 mem_used	0x5c00000
-# The engine cuts ring heaps out of a memory pool at 64 KB GPU alignment, and the pool's storage comes from malloc: allocations of 64 KB or more are 64 KB aligned (hle_os.c);
-# without it a thread's ring heap keeps base 0 and the game writes to 0x268 right after the title screen
-alloc_big_align	on
 
 # ---- Shader split (shader_split.py: GLSLC outputs in main, each a single-stage program; the program bound per draw combines a vertex and a pixel shader) ----
 shader_groups	/=romfs

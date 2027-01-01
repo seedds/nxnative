@@ -10,7 +10,7 @@ Update 12.0.0 (v2818048) over the base game, SDK 20.5.32, Nintendo EPD's sead / 
 ## Profile
 
 - **Memory.** The application layout comes from the executable's declared requirements (`mem_reserve 0x100000000`, `mem_alias 0x10000000`, `mem_stack 0x10000000`, `app_pool 0xCD500000`). The NPDM declares no system resource (`sys_resource 0x0`), and the rewritten modules need `mem_used 0x7600000`.
-- **Shaders.** Build-time shader tables generated from 12.0.0's files describe 31,224 unique shaders: 13,020 vertex, 17,984 pixel, 100 compute and 120 geometry. No prewarm seed list (`pso_manifest.tsv.gz`) or `validated.tsv` is committed yet.
+- **Shaders.** Build-time shader tables generated from 12.0.0's files describe 31,224 unique shaders: 13,020 vertex, 17,984 pixel, 100 compute and 120 geometry. The prewarm list is [`pso_manifest.tsv.gz`](pso_manifest.tsv.gz); no `validated.tsv` is committed yet.
 - **No game-specific cuts or patches.** `romfs_marker Model/Fld_PlayerMake.bfres.zs` identifies the resource root.
 
 ## Rendering

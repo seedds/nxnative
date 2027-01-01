@@ -12,7 +12,19 @@ to --fifo when given, for a caller whose output goes to a file). No timing: each
 import argparse, os, signal, subprocess, sys
 
 
+def wakeup():
+    """A pipe that gets a byte for each signal with a Python handler, as it arrives. Made before the process says it is ready; wait() then reads it. signal.pause() would
+    lose a signal that arrives between the interpreter's last look for one and the system call: pause() waits for the next signal, and the handler never runs."""
+    r, w = os.pipe(); os.set_blocking(w, False); signal.set_wakeup_fd(w)
+    return r
+
+
+def wait(fd):   # for signals, until a handler or a default action ends the process
+    while True: os.read(fd, 1)
+
+
 def child(a, ready):
+    wake = wakeup()
     def mark(sig, frame):
         with open(a.marker, 'a') as f: f.write(f'{signal.Signals(sig).name[3:]}\n')
         os._exit(0)
@@ -24,7 +36,7 @@ def child(a, ready):
     with open(a.marker, 'w') as f: f.write(f'{os.getpid()}\n')
     os.write(ready, b'1'); os.close(ready)
     if a.child == 'exit': return
-    while True: signal.pause()
+    wait(wake)
 
 
 def main():
@@ -34,6 +46,7 @@ def main():
     ap.add_argument('--as-child', type=int, help=argparse.SUPPRESS)
     a = ap.parse_args()
     if a.as_child is not None: return child(a, a.as_child)
+    wake = wakeup()
     r, w = os.pipe()
     argv = [sys.executable, __file__, a.marker, '--child', a.child, '--as-child', str(w)]
     out = subprocess.DEVNULL if a.child_out == 'null' else None
@@ -48,7 +61,7 @@ def main():
     if mode == 'exit': os._exit(int(n))
     if mode == 'join':
         c.wait(); print('done', flush=True); sys.exit(int(n))
-    while True: signal.pause()
+    wait(wake)
 
 
 if __name__ == '__main__':

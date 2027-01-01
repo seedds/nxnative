@@ -50,7 +50,8 @@ static OSStatus vt_test_create(CFAllocatorRef allocator, CMVideoFormatDescriptio
     return vt_create_status;
 }
 
-uint64_t now_ns(void) { return 1; }
+static _Atomic uint64_t test_now = 1;
+uint64_t now_ns(void) { return atomic_load(&test_now); }
 __thread _Atomic int dm_host_work;   // hle_thread.c
 void dm_host_helper_qos(qos_class_t q) { (void)q; }   // hle_thread.c: the decoder's thread keeps the default class in the unit test
 static struct { void *ev; int bound, set; pthread_t by; } g_ev[16];   // by: the thread that signalled it last
@@ -350,11 +351,13 @@ int main(void) {
     settle(dec); assert(ev_set(spt) && !SPT(spt)->armed && h_gs_trywait(&sync));
     assert(!ev_by_me(spt));   // the picture came from the decoder's thread, not from inside the submission
 
-    // End of stream with no data: the next released buffer carries it, with no picture
-    assert(!h_cv_vp9submit(&id, dec, NULL, 0, 0, true));
-    settle(dec); assert(d->eos_pending);
-    h_cv_vp9rel(dec, 2, sync); assert(!h_cv_vp9acq(&idx, &sync, dec) && idx == 2 && h_gs_trywait(&sync));
-    assert(!h_cv_vp9props(&w, &h, &cw, &ch, &ts, &eos, dec, 2) && eos && w == 0 && h == 0);
+    // End of stream with no data: the next released buffer carries it, with no picture and no earlier time than the last picture's (DAVE THE DIVER's packet has -1000), or its own later one
+    for (int k = 0; k < 2; k++) {
+        assert(!h_cv_vp9submit(&id, dec, NULL, 0, k ? 3500 : -1000, true));
+        settle(dec); assert(d->eos_pending);
+        h_cv_vp9rel(dec, 2, sync); assert(!h_cv_vp9acq(&idx, &sync, dec) && idx == 2 && h_gs_trywait(&sync));
+        assert(!h_cv_vp9props(&w, &h, &cw, &ch, &ts, &eos, dec, 2) && eos && w == 0 && h == 0 && ts == (k ? 3500 : 3000));
+    }
 
     // A pool finalized while its buffer is still registered: the buffer keeps working, its picture has nowhere to go (ASan checks no freed pool is written)
     h_cv_poolfin(pool[1]); assert(!pool_of(pool[1]) && d->buf[1].pool == NULL);
@@ -367,13 +370,19 @@ int main(void) {
     for (int round = 0; round < 8; round++) {
         for (int i = 0; i < 6; i++) assert(!h_cv_vp9submit(&id, dec, vp9, sizeof vp9, 5000 + i, false));
         if (round & 1) usleep(100u * (unsigned)round);   // some rounds catch the thread inside a packet, some before or after
-        assert(!h_cv_vp9flush(dec) && d->nheld == 0 && !d->qcount && ev_set(ev));
+        assert(!h_cv_vp9flush(dec) && d->nheld == 0 && !d->qcount && d->last_ts == 0 && ev_set(ev));
         settle(dec); assert(d->nheld == 0 && !d->eos_pending);
         h_cv_vp9rel(dec, 1, sync); assert(!h_cv_vp9acq(&idx, &sync, dec) && idx == 1 && !h_gs_trywait(&sync));
         assert(!h_cv_vp9submit(&id, dec, vp9, sizeof vp9, 6000 + round, false));
         settle(dec); assert(d->vpx_ok && !d->reopen && h_gs_trywait(&sync));
         assert(!h_cv_vp9props(&w, &h, &cw, &ch, &ts, &eos, dec, 1) && ts == 6000 + round && w == 16 && d->nheld == 0);
     }
+    // Flush resets last_ts so a subsequent empty EOS does not carry a prior stream's timestamp
+    assert(!h_cv_vp9flush(dec) && d->last_ts == 0);
+    assert(!h_cv_vp9submit(&id, dec, NULL, 0, -1000, true));
+    settle(dec); assert(d->eos_pending);
+    h_cv_vp9rel(dec, 1, sync); assert(!h_cv_vp9acq(&idx, &sync, dec) && idx == 1 && h_gs_trywait(&sync));
+    assert(!h_cv_vp9props(&w, &h, &cw, &ch, &ts, &eos, dec, 1) && eos && w == 0 && h == 0 && ts == 0);
     // The frame step's movie signal (hle_movie.c dm_movie_hz): times microseconds apart give no rate, and nn::codec does not count a stream without one; two pictures
     // 1/60 s apart after a gap of a second (the rate is taken anew) make a 60-picture movie, a flush (a seek, a loop) keeps it and a stop ends it at once
     assert(dm_movie_hz() == 0);
@@ -385,6 +394,32 @@ int main(void) {
     assert(dm_movie_hz() == 60);
     assert(!h_cv_vp9flush(dec) && dm_movie_hz() == 60);
     assert(!h_cv_vp9stop(dec) && dm_movie_hz() == 0);
+    // Under a 30 fps target (issue #4073): a time-paced 60 fps stream (2 pictures per present) keeps dm_movie_hz() == 0; a starved 1-picture-per-present stream lifts to 60,
+    // keeps its lift across a Flush (loop), and ends on Stop
+    {   uint64_t pres = 1, t = 10000000000ull;
+        atomic_store(&test_now, t); dm_movie_present(pres, 30);
+        for (int f = 0; f < 10; f++) {
+            t += 33333333; atomic_store(&test_now, t); dm_movie_present(++pres, 30);
+            for (int j = 0; j < 2; j++) {
+                h_cv_vp9rel(dec, 1, sync); assert(!h_cv_vp9acq(&idx, &sync, dec) && idx == 1);
+                assert(!h_cv_vp9submit(&id, dec, vp9, sizeof vp9, (int64_t)(f * 2 + j) * 16666667, false));
+                settle(dec); assert(h_gs_trywait(&sync));
+            }
+            assert(dm_movie_hz() == 0);
+        }
+        assert(!h_cv_vp9stop(dec) && dm_movie_hz() == 0);
+        // Starved 1-picture-per-present 60 fps stream: pictures pre-decoded in held[] (decoded == 0 on release) lift after MD_RATE_PICS
+        for (int k = 0; k < MD_RATE_PICS; k++) {
+            assert(!h_cv_vp9submit(&id, dec, vp9, sizeof vp9, 2000000000 + (int64_t)k * 16666667, false));
+            settle(dec);
+            t += 33333333; atomic_store(&test_now, t); dm_movie_present(++pres, 30);
+            h_cv_vp9rel(dec, 1, sync); assert(!h_cv_vp9acq(&idx, &sync, dec) && idx == 1 && h_gs_trywait(&sync));
+        }
+        assert(dm_movie_hz() == 60);
+        assert(!h_cv_vp9flush(dec) && dm_movie_hz() == 60);
+        assert(!h_cv_vp9stop(dec) && dm_movie_hz() == 0);
+        dm_movie_present(0, 0);
+    }
     assert(!h_cv_vp9fin(dec) && !cv_of(dec) && !g_ev[ev_slot(ev)].bound);
     // A decoder initialised again in the same memory, cleared in between (Donkey Kong Bananza's second movie): its event is bound anew.
     // Finalized with packets it has not decoded: its thread ends first, and they go with it
@@ -454,6 +489,9 @@ int main(void) {
         // Direct NV12 plane view (mavc_take_picture): locked planes without an intermediate buffer, unlocked on next call or drop, refused in RGBA mode
         mavc *c = mavc_new(NULL); mavc_picture hp = {0};
         assert(!mavc_decode(c, h264, sizeof h264, 4242));
+        // End-of-sequence (NAL 10) and end-of-stream (NAL 11) packets carry no picture; VideoToolbox returns -12909 if submitted.
+        static const uint8_t eoseq[] = {0, 0, 0, 1, 10}, eostr[] = {0, 0, 0, 1, 11};
+        assert(!mavc_decode(c, eoseq, sizeof eoseq, 4242) && !mavc_decode(c, eostr, sizeof eostr, 4242) && !c->red);
         assert(mavc_take_picture(c, 1, &hp) == 1 && c->locked && hp.w == 64 && hp.h == 64 && hp.pts_us == 4242 && hp.matrix == 1);
         for (int y = 0; y < 64; y++) for (int x = 0; x < 64; x++) assert(abs(hp.y[(size_t)y * hp.ystride + x] - 81) <= 4);
         for (int y = 0; y < 32; y++) for (int x = 0; x < 64; x += 2) { assert(abs(hp.uv[(size_t)y * hp.uvstride + x] - 90) <= 6); assert(abs(hp.uv[(size_t)y * hp.uvstride + x + 1] - 240) <= 6); }

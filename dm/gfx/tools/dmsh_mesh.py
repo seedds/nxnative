@@ -64,8 +64,25 @@ def _params(s):
     return out + ([cur.strip()] if cur.strip() else [])
 
 
-def _strip_head(src):
-    keep = [l for l in src.split('\n') if not re.match(r'\s*#include\b|\s*using namespace metal;', l)]
+_HOST_FC = re.compile(r'^\s*(constant\s+\w+\s+(\w+)\s+\[\[function_constant\((\d+)\)\]\];)(?:\s*//.*)?$')
+
+
+def _strip_head(src, hoisted):
+    """Drop repeated headers and move top-level [[function_constant(N)]] declarations to file
+    scope so Metal exposes plain names (not dm_v:: / dm_g::) and a constant used by both stages
+    is declared once instead of failing with a duplicate function_constant index."""
+    keep = []
+    for l in src.split('\n'):
+        if re.match(r'\s*#include\b|\s*using namespace metal;', l): continue
+        m = _HOST_FC.match(l)
+        if m:
+            decl, idx = m[1], int(m[3])
+            prev = hoisted.get(idx)
+            if prev is not None and prev != decl:
+                raise ValueError(f'mesh: conflicting function_constant({idx}): {prev!r} vs {decl!r}')
+            hoisted[idx] = decl
+            continue
+        keep.append(l)
     return '\n'.join(keep)
 
 
@@ -82,10 +99,12 @@ def guards(src):
 def compose(vs_src, gs_src, reads):
     """vs_src: the vertex shader's library source (<key>_b.metal); gs_src: the lean kernel
     (<geometry key>_bl3.metal) and the capture words it reads, in its record order."""
-    if 2 in reads or not reads: raise ValueError('mesh: the kernel reads clip z or nothing')
+    if not reads: raise ValueError('mesh: the kernel reads nothing')
     pulled, info = dmsh_pull.variant(vs_src)   # keeps main0 / main0_z only
     if pulled is None or not isinstance(info, dict): raise ValueError(f'mesh: no pulling entry: {info}')
     words = dmsh_geometry.output_words(pulled)
+    raw_z = 2 in reads and 2 in words
+    if raw_z and not info.get('entry_z'): raise ValueError('mesh: clip z requires main0_z')
     pulled = pulled.replace(' [[point_size]];', ';')   # a triangle mesh has no point size
     P = prims_for(out_bytes(pulled))
     # The vertex entries as functions; their resource parameters become the mesh entry's
@@ -139,10 +158,14 @@ def compose(vs_src, gs_src, reads):
         return '0x3f800000u' if w in (3, 4) or (w >= 19 and w % 4 == 3) else '0u'
     n = len(reads)
     stores = ' '.join(f'dm_rec[dm_t * {n}u + {i}u] = as_type<float>({word(w)});' for i, w in enumerate(reads))
+    hoisted = {}
+    v_body = _strip_head(pulled, hoisted)
+    g_body = _strip_head(gfn, hoisted)
     out = ['#include <metal_stdlib>', '#include <simd/simd.h>', '#include <metal_atomic>', 'using namespace metal;',
+           *(hoisted[k] for k in sorted(hoisted)),
            # a helper under an include guard (#ifndef X / #define X: dmsh_rewrite.UWORD) is written once per translated shader; in one file the vertex part's copy defines the
            # macro, so the kernel's copy was skipped and its calls named a helper only dm_v holds. Each guard the vertex part defines is undefined, so each namespace has its own
-           'namespace dm_v {', _strip_head(pulled), '}', *(f'#undef {m}' for m in guards(pulled)), 'namespace dm_g {', _strip_head(gfn), '}', 'using namespace dm_v;',
+           'namespace dm_v {', v_body, '}', *(f'#undef {m}' for m in guards(pulled)), 'namespace dm_g {', g_body, '}', 'using namespace dm_v;',
            'struct dm_mesh_draw { device const uchar* ib; uint itype; uint first; uint count; int base_vertex; uint base_instance; };',
            'struct dm_mesh_prim { bool culled [[primitive_culled]]; };',
            f'struct dm_mesh_rec {{ constant uchar* slot[{RUN_SLOTS}]; dm_mesh_draw d; uint group_end; uint n; }};']
@@ -151,8 +174,14 @@ def compose(vs_src, gs_src, reads):
     run_res = [m for m in (re.fullmatch(r'constant (.+?)& (\w+) \[\[buffer\((\d+)\)\]\]', p) for p in res) if m and int(m[3]) < RUN_SLOTS]
     run_ok = len(run_res) == len(res)
     head = f'metal::mesh<main0_out, dm_mesh_prim, {3 * P}, {P}, metal::topology::triangle> dm_m'
+    # When the kernel reads clip z (word 2), the GL entry (main0) runs main0_z first so the kernel sees the raw
+    # guest gl_Position.z (as main0_gs captures it) before the GL [-w, w] -> [0, w] depth remap reaches set_vertex.
+    z_fix = f'\n        dm_o.{words[2][4:]} = fma(dm_o.{words[2][4:]}, 0.5, dm_o.{words[3][4:]} * 0.5);' if raw_z else ''
     for name, args in entries.items():
         sfx = f'{name[5:]}{"" if P == PRIMS else f"_p{P}"}'
+        call_name = info['entry_z'] if raw_z and name == info['entry'] else name
+        call_args = entries[call_name]
+        fix = z_fix if raw_z and name == info['entry'] else ''
         body = f'''
     threadgroup float dm_rec[{3 * P * n}];
     uint dm_p0 = dm_tg * {P}u, dm_np = min({P}u, dm_d.count / 3u - dm_p0);
@@ -160,9 +189,9 @@ def compose(vs_src, gs_src, reads):
         uint dm_i = dm_d.first + dm_p0 * 3u + dm_t;
         uint dm_ix = dm_d.itype == 0u ? dm_i : dm_d.itype == 1u ? uint(dm_d.ib[dm_i]) : dm_d.itype == 2u ? uint(((device const ushort*)dm_d.ib)[dm_i]) : ((device const uint*)dm_d.ib)[dm_i];
         uint dm_vid = dm_ix + uint(dm_d.base_vertex), dm_bv = uint(dm_d.base_vertex), dm_bi = dm_d.base_instance, dm_iid = dm_bi;
-        main0_out dm_o = dm_vs_{name}({', '.join(args)});
+        main0_out dm_o = dm_vs_{call_name}({', '.join(call_args)});
+        {stores}{fix}
         dm_m.set_vertex(dm_t, dm_o);
-        {stores}
     }}
     if (dm_t == 0u) dm_m.set_primitive_count(dm_np);
     threadgroup_barrier(mem_flags::mem_threadgroup);

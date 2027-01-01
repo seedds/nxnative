@@ -15,10 +15,11 @@ modules	main subsdk1 sdk
 romfs_marker	Motor/ReleasePackage/KIDS_PLATFORM_NX/release/0x80a0777c.fdata
 zip_store	.fdata:.file:.kbm:.pak:.rdb:.webm:.metallib
 
-# The game reserves 60 GiB through nn::os::AllocateAddressRegion at startup.
-# Keep the Switch alias layout and the measured 128 MiB heap region.
-mem_reserve	0x1028000000
-mem_alias	0x1000000000
+# The game reserves 60 GiB through nn::os::AllocateAddressRegion at startup, though its pools span <13 GiB.
+# Use a 16 GiB iOS alias region (requires increased-memory-limit, which grants up to 64 GiB VA on iOS 27.2.1)
+# with the alias_only 60 GiB -> 15 GiB rule in patches.py; the Mac keeps its 64 GiB alias region and restores 60 GiB.
+mem_reserve	0x428000000
+mem_alias	0x400000000
 mem_stack	0x10000000
 app_pool	0xCD500000
 sys_resource	0x1000000

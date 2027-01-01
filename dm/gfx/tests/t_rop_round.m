@@ -196,9 +196,9 @@ int main(int argc, char **argv) { @autoreleasepool {
     // pso_off must read k->cfmt (not g_pass.cfmt) and specialize exact (dm_bz_fc, dm_rop_fc): a normalized target gets DMSH_ROUND_8, and RGBA16Float gets 0 when hardware already does RTZ
     {   memset(g_pass.cfmt, 0, sizeof g_pass.cfmt); g_pass.cfmt[0] = MTLPixelFormatRGBA32Float;
         pso_key k = {.cfmt = {MTLPixelFormatRGBA8Unorm}, .blend_en = 0, .chmask = 0xf};
-        CHECK(pso_off(&k, ps, 0) == fn_off_blend(FN_OFF_BORDER | FN_OFF_SPARSE, 0, on ? DMSH_ROUND_8 : 0u));
+        CHECK(pso_off(&k, ps, 0) == fn_off_blend(FN_OFF_BORDER | FN_OFF_SPARSE | FN_OFF_SB, 0, on ? DMSH_ROUND_8 : 0u));
         pso_key kf = {.cfmt = {MTLPixelFormatRGBA16Float}, .blend_en = 0, .chmask = 0xf};
-        CHECK(pso_off(&kf, ps, 0) == fn_off_blend(FN_OFF_BORDER | FN_OFF_SPARSE, 0, on && f16 ? DMSH_ROUND_F16 : 0u));
+        CHECK(pso_off(&kf, ps, 0) == fn_off_blend(FN_OFF_BORDER | FN_OFF_SPARSE | FN_OFF_SB, 0, on && f16 ? DMSH_ROUND_F16 : 0u));
         // Force bz=0, rop=0 with runtime rop_word = DMSH_ROUND_8 bound: dm_rop is compiled out, so Sonic Frontiers' 66.5/255 stores Apple's 67 instead of NVIDIA's 66
         MTLRenderPipelineDescriptor *d = pso_desc(&k, pr->sh[0], ps, nil, 0);
         NSError *be = nil; id<MTLRenderPipelineState> off_ps = pso_build(d, fn_off_blend(FN_OFF_BORDER, 0, 0), &be);

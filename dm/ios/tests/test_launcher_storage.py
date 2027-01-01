@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import plistlib
 import shutil
 import subprocess
 import sys
@@ -53,16 +54,21 @@ class LauncherStorageTests(unittest.TestCase):
             self.assertEqual(compile_result.returncode, 0, compile_result.stdout + compile_result.stderr)
             compile_result = subprocess.run(['xcrun', '-sdk', 'macosx', 'clang', '-I', str(REPO / 'dm/host'), '-c', '-o', str(users), str(REPO / 'dm/host/hle_account_users.c')], capture_output=True, text=True, timeout=300)
             self.assertEqual(compile_result.returncode, 0, compile_result.stdout + compile_result.stderr)
+            (tmp / 'Info.plist').write_bytes(plistlib.dumps({'DMTitleID': '0100000000000001'}))   # the title the cloud-save check compares saves of
             compile_result = subprocess.run(['xcrun', '-sdk', 'macosx', 'swiftc', '-swift-version', '5', '-parse-as-library', '-module-cache-path', str(tmp / 'module-cache'),
                             '-o', str(exe), *map(str, pack_app.swift_sources()),
                             str(Path(__file__).with_name('launcher_layout_check.swift')), str(Path(__file__).with_name('launcher_storage_check.swift')), str(sync), str(sync_apple), str(lan), str(users),
-                            '-framework', 'Foundation', '-framework', 'Network'],
+                            '-framework', 'Foundation', '-framework', 'Network',
+                            *(x for arg in ('-sectcreate', '__TEXT', '__info_plist', str(tmp / 'Info.plist')) for x in ('-Xlinker', arg))],
                             capture_output=True, text=True, timeout=300)
             self.assertEqual(compile_result.returncode, 0, compile_result.stdout + compile_result.stderr)
-            r = subprocess.run([str(exe), str(tmp / 'launcher.json'), str(tmp / 'launcher_mac.json')], capture_output=True, text=True, timeout=60)
+            r = subprocess.run([str(exe), str(tmp / 'launcher.json'), str(tmp / 'launcher_mac.json'), str(tmp)], capture_output=True, text=True, timeout=60)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertIn('launcher storage: 0 failed', r.stdout)
             self.assertNotIn('launcher: save sync:', r.stderr)
+            r = subprocess.run([str(exe), '--cloud-saves', str(tmp / 'launcher_mac.json'), str(tmp)], capture_output=True, text=True, timeout=120)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn('launcher cloud saves: 0 failed', r.stdout)
 
 
 if __name__ == '__main__':

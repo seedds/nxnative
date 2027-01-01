@@ -1,0 +1,39 @@
+# ISLANDERS: New Shores, Switch update 1.0.7 (v458752).
+# Unity 2022.3.51f1 IL2CPP, FMOD, SDK 18.3.7, NVN.
+
+# ---- Identity ----
+title_id	0100522020894000
+program_id	0100522020894000
+
+# ---- App ----
+name	ISLANDERS: New Shores
+ipa	IslandersNewShores.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v458752	1.0.7	main=dc3d0bc46ff698b68ad127df5d0d73fc	subsdk0=70c0cf24c06e016d041fbf25a9aaba96	sdk=f9ed9d26b4ad414362affee1658db28a
+package	v458752
+shader_versions	v458752
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	Data/sharedassets0.assets.resS
+zip_store	.assets:.dat:.png:.resource:.ress:.metallib
+
+# ---- Memory ----
+# Leave Unity 5 GiB of alias space while preserving the 128 MiB heap.
+mem_reserve	0x168000000
+mem_alias	0x140000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+# Limit the SDK reservation so Unity can allocate its own regions.
+stdalloc_cap	0x40000000
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	ISLANDERS: New Shores shaders
+depth_mode	zero
+
+# Unity sets targetFrameRate to 30 and vSyncCount to 2.
+fps_target	60

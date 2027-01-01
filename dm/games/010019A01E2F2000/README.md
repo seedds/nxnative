@@ -24,7 +24,7 @@ No rendering key, no rewriter patch and no host row: beyond that table, the prof
 
 - `vertex attribute format 0x27 (8 / 16-bit integer) feeds a float input` (RGBA8UI): converted on the CPU at replay, as for [Metroid Prime Remastered](../010012101468C000/README.md); no visible effect.
 - `NVN address lookup of an unknown name: nvnInstallGlobalDebugCallback`: the game asks for a debug entry point by name and goes on without it.
-- **Open: runs of 32 ms frames after a long frame.** A long frame in play (a first use of a pipeline, 28 to 111 ms in submit; a screenshot, 80 to 90 ms) is followed by 5 to 20 frames of 32 ms each whose submit and GPU times are normal (1 ms, 3 to 5 ms); the game never sets a present interval other than 1. Whether the game's own frame limiter halves its rate to catch up, as it would on the Switch, or the host's pacing does, was not traced. 21 pipelines were first built in 30 s of play although the prebuild had run; the prewarm list is empty ([Open](#open)).
+- **Open: runs of 32 ms frames after a long frame.** A long frame in play (a first use of a pipeline, 28 to 111 ms in submit; a screenshot, 80 to 90 ms) is followed by 5 to 20 frames of 32 ms each whose submit and GPU times are normal (1 ms, 3 to 5 ms); the game never sets a present interval other than 1. Whether the game's own frame limiter halves its rate to catch up, as it would on the Switch, or the host's pacing does, was not traced. 21 pipelines were first built in 30 s of play although the prebuild had run; that run had no prewarm list.
 
 ## Mac routes
 
@@ -33,6 +33,8 @@ The work folder is `<NSP folder>/010019A01E2F2000-work`: `host.sh` copies the wo
 - From a fresh save, in seconds after the start: the title's `PRESS A` answers from about 60 s (`A~0.4`; a press at 52 s did nothing); then `A~0.3` four seconds apart on Play, save slot 1 (New Game) and Normal. A loading screen, the text of the opening and the real-time opening follow unskipped (skipping was not tried); the game gives control on Tanamaar within 2 minutes 30 s of the last press, about 3 minutes 45 s into the run (energy 99, missiles 30). The left stick walks, the right stick turns and A fires; ZL locks on by the game's hint (not tried). The new file's `save.bin` exists from the difficulty screen on; there is no save past the first area.
 
 ## Found on this game
+
+- **Opening curtains flickered on M1 (macOS 26.6.1).** Depth snapshots showed missing coverage immediately after the alpha-tested depth prepass, before the equal-depth colour draw ([PR #4009](https://github.com/seedds/nxnative/pull/4009), Apple Feedback `FB25954515`). Lowering indexed fragment inputs without a 256-byte local `vec4[16]` array eliminates the Apple AGX >128 B thread-stack discard defect across both depth-only and colour-returning shaders: [shaders.md](../../../docs/reference/shaders.md#indexed-fragment-inputs-before-discard-lose-coverage-on-apple-gpus).
 
 - Stationary Scan Visor targeting could jump between scannable objects when their stencil tags were lost in [packed D24S8 texture-to-buffer copies](../../../docs/reference/rendering.md#packed-d24s8-texture-to-buffer-copies). Gameplay on a patched pinned host confirmed the observed jumping stopped. The upstream port was checked with the standalone Metal regression.
 
@@ -47,7 +49,7 @@ General tool changes first needed here; each applies to every game:
 
 ## Open
 
-- The iPhone: no IPA built or tested. The game needs a 3.16 GB heap in a 4 GB layout, 4.0 GB resident on the Mac, and 68 GB of Mac shader libraries; the pipeline prewarm list `pso_manifest.tsv` is still empty.
+- The iPhone: no IPA built or tested. The game needs a 3.16 GB heap in a 4 GB layout, 4.0 GB resident on the Mac, and 68 GB of Mac shader libraries.
 - Only the opening and the first minute of Tanamaar have been played: combat, scanning, the Morph Ball, the psychic abilities, Sol Valley and Vi-O-La, bosses, saving at a station and loading a save are untested.
 - The base game 1.0.0 alone was not run (the NSP script packs it from a derived profile).
 - The runs of 32 ms frames ([Current](#current)).

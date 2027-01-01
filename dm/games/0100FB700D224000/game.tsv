@@ -1,0 +1,27 @@
+# Layton's Mystery Journey: Katrielle and the Millionaires' Conspiracy – Deluxe Edition
+# Switch update 1.0.1 over v0, Nintendo SDK 7.3.2.
+
+title_id	0100FB700D224000
+program_id	0100FB700D224000
+name	Layton's Mystery Journey: Katrielle and the Millionaires' Conspiracy – Deluxe Edition
+ipa	LaytonsMysteryJourney.ipa
+app_category	public.app-category.games
+
+build	v65536	1.0.1	main=0bfde6ba3be45b87c63b7e5072142153	subsdk1=93ff8252d975adf07230cb86c83301c5	sdk=fcf93a41b08c5193a1410d262602dc62
+package	v65536
+shader_versions	v65536
+
+# The host supplies EGL and GL in place of subsdk0. Keep NintendoSDK_movie.
+modules	main subsdk1 sdk
+romfs_marker	snd/bgm.awb
+zip_store	.awb:.mp4:.metallib
+
+# The NPDM declares no system resource.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+shader_groups	/res/=res
+shader_note	Layton's Mystery Journey shaders

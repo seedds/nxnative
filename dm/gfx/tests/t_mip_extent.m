@@ -105,6 +105,63 @@ static void plane_case(const char *name,int stencil,int clear_only) {
         for(int i=0;i<n;i++)bad+=((float *)b)[i]!=.75f;EXPECT("stencil ops leave the depth plane unchanged",0,bad);
         char label[96];snprintf(label,sizeof label,"%s_preserved_depth",name);save(label,l,b,n*4);free(b);}
 }
+static void mip_batch_case(void) {
+    // Coalesced mipmap chain (copy_t2t_mip_batch): 16x16x2 2D-array RGBA8 with 5 levels (16, 8, 4, 2, 1).
+    // Seed lv0 slice 0 with solid (200, 100, 50, 255), all other mips/slices with (0, 0, 255, 255).
+    // Record a 3-step linear downsample chain on slice 0 (lv0->lv1->lv2->lv3), leaving lv4 and slice 1 untouched.
+    tex_t t = make_tex(16, 16, 5, NVN_FORMAT_RGBA8);
+    t.d.target = NVN_TEXTURE_TARGET_2D_ARRAY;
+    t.d.depth = 2;
+    t.L.layers = 2;
+    id<MTLTexture> mt = tex_mtl(&t);
+    {
+        id<MTLCommandBuffer> cb = q_cb();
+        for (int sl = 0; sl < 2; sl++) for (int l = 0; l < 5; l++) {
+            MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor renderPassDescriptor];
+            p.colorAttachments[0].texture = mt; p.colorAttachments[0].level = (NSUInteger)l; p.colorAttachments[0].slice = (NSUInteger)sl;
+            p.colorAttachments[0].loadAction = MTLLoadActionClear; p.colorAttachments[0].storeAction = MTLStoreActionStore;
+            p.colorAttachments[0].clearColor = (sl == 0 && l == 0) ? MTLClearColorMake(200.0/255.0, 100.0/255.0, 50.0/255.0, 1.0) : MTLClearColorMake(0, 0, 1, 1);
+            [[cb renderCommandEncoderWithDescriptor:p] endEncoding];
+        }
+        [cb commit]; [cb waitUntilCompleted];
+        EXPECT("mip_batch seed done", 4, cb.status);
+    }
+    uint64_t passes0 = g_stat_pass;
+    recording r = begin();
+    for (int l = 0; l < 3; l++) {
+        NVNtextureView sv, dv;
+        h_nvnTextureViewSetDefaults(&sv); h_nvnTextureViewSetLevels(&sv, l, 1); h_nvnTextureViewSetLayers(&sv, 0, 1);
+        h_nvnTextureViewSetDefaults(&dv); h_nvnTextureViewSetLevels(&dv, l + 1, 1); h_nvnTextureViewSetLayers(&dv, 0, 1);
+        NVNcopyRegion sr = {0, 0, 0, 16 >> l, 16 >> l, 1}, dr = {0, 0, 0, 16 >> (l + 1), 16 >> (l + 1), 1};
+        h_nvnCommandBufferCopyTextureToTexture(&r.cb, (const NVNtexture *)&t, &sv, &sr, (const NVNtexture *)&t, &dv, &dr, NVN_COPY_FLAGS_LINEAR_FILTER_BIT);
+    }
+    finish(&r);
+    EXPECT("mip_batch opens 0 render passes", passes0, g_stat_pass);
+    // Verify lv1..lv3 slice 0 received (200, 100, 50, 255), lv4 slice 0 stayed (0, 0, 255, 255), and slice 1 lv1 stayed (0, 0, 255, 255).
+    for (int l = 1; l <= 4; l++) {
+        int w = 16 >> l, bad = 0;
+        uint8_t *out = read_mip(&t, l, w, w, 4);
+        uint8_t want[4] = { (uint8_t)(l <= 3 ? 200 : 0), (uint8_t)(l <= 3 ? 100 : 0), (uint8_t)(l <= 3 ? 50 : 255), 255 };
+        for (int i = 0; i < w * w; i++) {
+            for (int c = 0; c < 4; c++) if (abs((int)out[4*i+c] - (int)want[c]) > 1) { bad++; break; }
+        }
+        char label[64]; snprintf(label, sizeof label, "mip_batch slice0 lv%d pixels", l);
+        EXPECT(label, 0, bad);
+        free(out);
+    }
+    // Check slice 1 lv1 stayed blue (untouched)
+    {
+        NSUInteger row = (8 * 4 + 15) & ~15u;
+        id<MTLBuffer> buf = [g_dev newBufferWithLength:row * 8 options:MTLResourceStorageModeShared];
+        id<MTLCommandBuffer> cb = q_cb(); id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+        [b copyFromTexture:mt sourceSlice:1 sourceLevel:1 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(8, 8, 1)
+                  toBuffer:buf destinationOffset:0 destinationBytesPerRow:row destinationBytesPerImage:row * 8];
+        [b endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        int bad = 0; uint8_t want[4] = {0, 0, 255, 255};
+        for (int y = 0; y < 8; y++) for (int x = 0; x < 8; x++) bad += memcmp((uint8_t *)buf.contents + y * row + x * 4, want, 4) != 0;
+        EXPECT("mip_batch leaves slice 1 untouched", 0, bad);
+    }
+}
 int main(int argc,char **argv){@autoreleasepool{
     setvbuf(stdout,NULL,_IONBF,0);mtl_init();NSError *e=nil;
     id<MTLLibrary> lib=[g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;struct O{float4 p[[position]];float2 uv[[user(locn0)]];};\n"
@@ -118,6 +175,6 @@ int main(int argc,char **argv){@autoreleasepool{
     else {for(int lv=0;lv<4;lv++){char name[64];snprintf(name,sizeof name,"bounded_L%d",lv);colour_case(name,lv,1,0,0,0);
             snprintf(name,sizeof name,"clear_L%d",lv);colour_case(name,lv,1,1,0,0);}
         colour_case("partial_draw",1,3,0,0,0);colour_case("partial_clear",1,3,1,0,0);colour_case("slot1_clear",1,1,1,1,0);
-        if(argc==1){colour_case("default",1,0,0,0,0);colour_case("oversized",1,2,0,0,0);colour_case("MRT_min",0,0,0,0,1);plane_case("depth",0,0);plane_case("stencil",1,0);plane_case("depth_clear",0,1);plane_case("stencil_clear",1,1);}}
+        if(argc==1){colour_case("default",1,0,0,0,0);colour_case("oversized",1,2,0,0,0);colour_case("MRT_min",0,0,0,0,1);plane_case("depth",0,0);plane_case("stencil",1,0);plane_case("depth_clear",0,1);plane_case("stencil_clear",1,1);mip_batch_case();}}
     printf("== %d checks, %d failed ==\n",cases,failed);return failed!=0;
 }}

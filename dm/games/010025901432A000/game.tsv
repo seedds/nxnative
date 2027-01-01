@@ -1,0 +1,38 @@
+# PICROSS S6, Switch update 1.3.1.
+# Unity 2019.4.35f1 IL2CPP, FMOD, Nintendo SDK 13.3.2, NVN.
+
+# ---- Identity ----
+title_id	010025901432A000
+program_id	010025901432A000
+
+# ---- App ----
+name	Picross S6
+ipa	PicrossS6.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v393216	1.3.1	main=5e0294a0884a0e4a8ae64a4535214e90	subsdk0=a8cb97803f7f442a3b6cce1c7cd4ee4a	sdk=357efc198e728cb5d55265aff304f03c
+package	v393216
+shader_versions	v393216
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/sharedassets0.assets
+zip_store	.assets:.dat:.metallib
+
+# ---- Memory ----
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# The NPDM declares 16 MiB of system resource.
+sys_resource	0x1000000
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	Picross S6 shaders
+
+# ---- Graphics ----
+# Match the near-zero depth mode selected at boot for pipeline prebuilds.
+depth_mode	zero

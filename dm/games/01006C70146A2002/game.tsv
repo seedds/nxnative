@@ -1,0 +1,25 @@
+# Valiant Hearts: The Great War
+
+title_id	01006C70146A2002
+program_id	01006C70146A2002
+program_of	01006C70146A2000
+name	Valiant Hearts: The Great War
+ipa	ValiantHeartsTheGreatWar.ipa
+app_category	public.app-category.games
+
+build	v0	1.0	main=e1f89b546895f124e29e0f77bf3800af	subsdk0=41097c438a36afd2e879fa6f5e0f0850	sdk=26ffb122262ca25e4c016c0af2f92a29
+package	v0
+shader_versions	v0
+
+modules	main subsdk0 sdk
+romfs_marker	bundle_nn.ipk
+zip_store	.bnk:.ipk:.loc8:.mp4:.pck:.metallib
+
+mem_reserve	0x140000000
+mem_alias	0x50000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+shader_groups	/Sound/=sound /enginedata/=enginedata /video/=video
+shader_note	Valiant Hearts: The Great War shaders

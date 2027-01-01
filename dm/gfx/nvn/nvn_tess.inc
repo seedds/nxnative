@@ -25,6 +25,22 @@ enum { TESS_CP_SLOTS = 33, TESS_PATCH_SLOTS = 32 };   // dmsh_tess.py CP_SLOTS /
 static uint64_t g_tess_buf, g_tess_info;
 static uint32_t g_tess_count;   // the draw's vertex bound (6 per list entry); the count drawn is the expansion kernel's
 static uint64_t g_tess_draws, g_tess_patches, g_tess_refused;
+static uint64_t g_tess_hoisted, g_tess_hoist_runs;
+static int tess_hoist_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("DM_NVN_TESS_HOIST"); on = !e || strcmp(e, "0"); } return on; }
+enum { TESS_RUN = 128 };
+typedef struct {
+    const uint8_t *op;
+    NvProg *pr;
+    NvShader *vs, *hs, *ds;
+    id<MTLRenderPipelineState> cap;
+    uint32_t ps, np1, ncp, ni, np, K, md, lcap, binst, lo, span, threads;
+    uint64_t g_cap, g_cap_buf, g_idx, g_out, g_par, g_ka;
+    uint64_t patch_off, lev_off, list_off;
+    p_draw range;
+    int indexed;
+} tess_job;
+static tess_job g_tess_run[TESS_RUN];
+static int g_tess_nrun;
 static uint64_t g_tess_ind;   // the draw's MTLDrawPrimitivesIndirectArguments (vertex count written by the expansion kernel)
 // The expansion kernel. The dm_t* functions are dmsh_tess.TESS_MSL verbatim (the domain shaders evaluate the same layout; generated text, keep in sync).
 static const char *k_tess_msl = "#include <metal_stdlib>\n"
@@ -141,24 +157,51 @@ static const char *k_tess_msl = "#include <metal_stdlib>\n"
 "}\n"
 "struct dm_targs { atomic_uint vcount; uint icount, vstart, binst; atomic_uint cells; uint cap, np, lmax, md, fix, ginv; };\n"
 "kernel void dm_tess_expand(device half* lev [[buffer(0)]], device uint* list [[buffer(1)]], device dm_targs& a [[buffer(2)]],\n"
-"    device atomic_uint* st [[buffer(3)]], uint p [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]], uint tn [[threads_per_threadgroup]])\n"
+"    device atomic_uint* st [[buffer(3)]], uint gid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]])\n"
 "{\n"
-"    threadgroup uint base, cnt;\n"
-"    if (t == 0) {\n"
+"    uint p = gid * 32u + lane;\n"
+"    bool active = p < a.np;\n"
+"    uint c = 0u, culled = 0u, hbin = 0u;\n"
+"    if (active) {\n"
 "        device half* L = lev + p * 6u; float lmax = float(a.lmax);\n"
-"        uint c = 0, b = 0;\n"
-"        if (dm_tcull(L, a.md)) atomic_fetch_add_explicit(&st[1], 1u, memory_order_relaxed);\n"
+"        if (dm_tcull(L, a.md)) { culled = 1u; }\n"
 "        else {\n"
 "            if (a.fix != 0u) for (uint i = 0u; i < 6u; i++) L[i] = half(float(a.fix));\n"
-"            c = dm_tcount(L, lmax, a.md); b = atomic_fetch_add_explicit(&a.cells, c, memory_order_relaxed);\n"
-"            if (b + c > a.cap) { atomic_fetch_add_explicit(&st[2], 1u, memory_order_relaxed); c = 0; }\n"
-"            else { atomic_fetch_add_explicit(&a.vcount, c * 6u, memory_order_relaxed); atomic_fetch_add_explicit(&st[3], c, memory_order_relaxed);\n"
-"                atomic_fetch_add_explicit(&st[4 + min(dm_tsize(L, lmax, a.md), 64u) / 2u], 1u, memory_order_relaxed); } }\n"
-"        atomic_fetch_add_explicit(&st[0], 1u, memory_order_relaxed);\n"
-"        base = b; cnt = c;\n"
+"            c = dm_tcount(L, lmax, a.md);\n"
+"            hbin = min(dm_tsize(L, lmax, a.md), 64u) / 2u;\n"
+"        }\n"
 "    }\n"
-"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-"    for (uint x = t; x < cnt; x += tn) list[base + x] = (p << 12) | x;\n"
+"    uint loc_off = simd_prefix_exclusive_sum(c);\n"
+"    uint tg_c = simd_sum(c);\n"
+"    uint tg_base = 0u;\n"
+"    if (lane == 0u && tg_c > 0u) tg_base = atomic_fetch_add_explicit(&a.cells, tg_c, memory_order_relaxed);\n"
+"    tg_base = simd_broadcast_first(tg_base);\n"
+"    uint my_base = tg_base + loc_off;\n"
+"    uint dropped = 0u;\n"
+"    bool drew = active && !culled;\n"
+"    if (drew && my_base + c > a.cap) { dropped = 1u; c = 0u; drew = false; }\n"
+"    uint acc_c = simd_sum(c);\n"
+"    uint n_act = simd_sum(active ? 1u : 0u), n_cul = simd_sum(culled), n_drp = simd_sum(dropped);\n"
+"    if (lane == 0u) {\n"
+"        if (n_act) atomic_fetch_add_explicit(&st[0], n_act, memory_order_relaxed);\n"
+"        if (n_cul) atomic_fetch_add_explicit(&st[1], n_cul, memory_order_relaxed);\n"
+"        if (n_drp) atomic_fetch_add_explicit(&st[2], n_drp, memory_order_relaxed);\n"
+"        if (acc_c) { atomic_fetch_add_explicit(&a.vcount, acc_c * 6u, memory_order_relaxed); atomic_fetch_add_explicit(&st[3], acc_c, memory_order_relaxed); }\n"
+"    }\n"
+"    if (drew) atomic_fetch_add_explicit(&st[4u + hbin], 1u, memory_order_relaxed);\n"
+"    uint max_c = simd_max(c);\n"
+"    if (max_c <= 4u) {\n"
+"        for (uint x = 0u; x < c; x++) list[my_base + x] = (p << 12) | x;\n"
+"    } else {\n"
+"        uint mask = uint(simd_vote::vote_t(simd_ballot(c > 0u)));\n"
+"        while (mask) {\n"
+"            uint j = ctz(mask); mask &= mask - 1u;\n"
+"            uint pj = simd_broadcast(p, ushort(j));\n"
+"            uint bj = simd_broadcast(my_base, ushort(j));\n"
+"            uint cj = simd_broadcast(c, ushort(j));\n"
+"            for (uint x = lane; x < cj; x += 32u) list[bj + x] = (pj << 12) | x;\n"
+"        }\n"
+"    }\n"
 "}\n"
 "// A geometry shader after the domain (nvn_geometry.inc geo_prep_gpu): its primitive count (the info block's GeometryCounts.x), the compaction's group count\n"
 "// (the pack job's groups, word 6) and both dispatches' threadgroup counts, from the list's vertex count: 3 vertices a triangle\n"
@@ -176,9 +219,10 @@ static const char *k_tess_msl = "#include <metal_stdlib>\n"
 "kernel void dm_tess_idx(device const uchar* ibuf [[buffer(0)]], device uint* cpi_out [[buffer(1)]],\n"
 "    device uint* gc_info [[buffer(2)]], device uint* draw_args [[buffer(3)]],\n"
 "    constant dm_tidx_params& p [[buffer(4)]], device atomic_uint* st [[buffer(5)]],\n"
-"    uint t [[thread_index_in_threadgroup]], uint tn [[threads_per_threadgroup]])\n"
+"    uint t [[thread_index_in_threadgroup]], uint tn [[threads_per_threadgroup]],\n"
+"    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint sgn [[simdgroups_per_threadgroup]])\n"
 "{\n"
-"    threadgroup uint tmin[256], tmax[256];\n"
+"    threadgroup uint tmin[32], tmax[32];\n"
 "    uint lo = 0xffffffffu, hi = 0u;\n"
 "    for (uint c = t; c < p.ncp; c += tn) {\n"
 "        uint v = p.itype == 0u ? uint(ibuf[c])\n"
@@ -186,12 +230,15 @@ static const char *k_tess_msl = "#include <metal_stdlib>\n"
 "               : reinterpret_cast<device const uint*>(ibuf)[c];\n"
 "        lo = min(lo, v); hi = max(hi, v);\n"
 "    }\n"
-"    tmin[t] = lo; tmax[t] = hi;\n"
+"    lo = simd_min(lo); hi = simd_max(hi);\n"
+"    if (lane == 0u) { tmin[sg] = lo; tmax[sg] = hi; }\n"
 "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-"    for (uint s = tn >> 1; s > 0u; s >>= 1) {\n"
-"        if (t < s) { tmin[t] = min(tmin[t], tmin[t + s]); tmax[t] = max(tmax[t], tmax[t + s]); }\n"
-"        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"    if (sg == 0u) {\n"
+"        uint slo = simd_min(lane < sgn ? tmin[lane] : 0xffffffffu);\n"
+"        uint shi = simd_max(lane < sgn ? tmax[lane] : 0u);\n"
+"        if (lane == 0u) { tmin[0] = slo; tmax[0] = shi; }\n"
 "    }\n"
+"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
 "    lo = tmin[0]; hi = tmax[0];\n"
 "    uint span = hi >= lo ? (hi - lo + 1u) : 0u;\n"
 "    long blo = long(lo) + long(p.base_vertex), bhi = long(hi) + long(p.base_vertex);\n"
@@ -204,6 +251,7 @@ static const char *k_tess_msl = "#include <metal_stdlib>\n"
 "            gc_info[0] = 0u; gc_info[1] = 0u; gc_info[2] = p.binst; gc_info[3] = 0u;\n"
 "            draw_args[0] = 0u; draw_args[1] = 0u; draw_args[2] = 0u; draw_args[3] = p.binst;\n"
 "            atomic_fetch_add_explicit(&st[37], 1u, memory_order_relaxed);\n"
+"            atomic_fetch_max_explicit(&st[38], span, memory_order_relaxed);\n"
 "        }\n"
 "    }\n"
 "    if (!ok) return;\n"
@@ -226,8 +274,9 @@ static void tess_stats_log(void) {   // the expansion kernel's running totals (r
     if (!g_tess_stats) return;
     const uint32_t *st = (const uint32_t *)g_tess_stats.contents; char h[512]; int o = 0;
     for (int i = 0; i <= 32 && o < 480; i++) if (st[4 + i]) o += snprintf(h + o, sizeof h - o, " %d:%u", 2 * i, st[4 + i]);
-    MLOG("tessellation: %u patches, %u culled, %u dropped over budget, %u entries of two triangles (%.1f per drawn patch); size histogram (largest segment count, rounded down to even: patches)%s",
-        st[0], st[1], st[2], st[3], st[0] > st[1] + st[2] ? (double)st[3] / (st[0] - st[1] - st[2]) : 0.0, h);
+    MLOG("tessellation: %u patches, %u culled, %u dropped over budget, %u entries of two triangles (%.1f per drawn patch); hoisted %llu draws in %llu runs; size histogram (largest segment count, rounded down to even: patches)%s",
+        st[0], st[1], st[2], st[3], st[0] > st[1] + st[2] ? (double)st[3] / (st[0] - st[1] - st[2]) : 0.0,
+        (unsigned long long)g_tess_hoisted, (unsigned long long)g_tess_hoist_runs, h);
 }
 static int tess_stages(void) {   // DM_NVN_TESS_STAGES=1 / 2: diagnostic, stop after the vertex capture / the hull kernel (the draw is then skipped)
     static int n = 0; if (!n) { const char *e = getenv("DM_NVN_TESS_STAGES"); n = e ? atoi(e) : 3; if (n < 1 || n > 3) n = 3; } return n;
@@ -244,32 +293,7 @@ static void tess_refuse(NvProg *pr, const p_draw *dw, const p_draw_idx *di, cons
         S.patch_size, dw ? dw->count : di->count, dw ? dw->instances : di->instances, di != NULL, why);
     PD("Z %llu draw skipped: tessellation not replayed (%s)", g_stat_pass + !g_enc, why);
 }
-static void tess_draw(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0) {
-    NvShader *vs = pr->sh[0], *hs = pr->sh[3], *ds = pr->sh[4];
-    p_draw dwl = dw0 ? *dw0 : (p_draw){0}; p_draw_idx dil = di0 ? *di0 : (p_draw_idx){0};   // an indirect draw's arguments go into these copies
-    const p_draw *dw = dw0 ? &dwl : NULL; const p_draw_idx *di = di0 ? &dil : NULL;
-    if (!vs || !vs->geo_fn) { tess_refuse(pr, dw, di, "no vertex capture entry"); return; }
-    if (!hs || !hs->tess_ok || !ds || !ds->tess_ok) { tess_refuse(pr, dw, di, "hull or domain not rewritten for replay (dmsh_tess.py)"); return; }
-    // Resolve effective tessellation mode with NVN2 precedence (sdk+0x693fb4): domain > hull > OpenGL default (triangles, equal, ccw)
-    uint32_t dmask = ds->tess_mask, hmask = hs->tess_mask;
-    uint32_t md = (ds->tess_md & dmask) | (hs->tess_md & hmask & ~dmask) | (1u & ~(dmask | hmask));
-    if (md & 0x10u) { tess_refuse(pr, dw, di, "isolines domain not implemented"); return; }
-    if (md & 0x20u) { tess_refuse(pr, dw, di, "point mode not implemented"); return; }
-    md &= 0xfu;
-    static const char *only; static int only_read;   // DM_NVN_TESS_ONLY=<hull key>,...: diagnostic, replay only those programs (to tell their effects apart)
-    if (!only_read) { only = getenv("DM_NVN_TESS_ONLY"); only_read = 1; }
-    if (only && !strstr(only, [[NSString stringWithUTF8String:hs->key] substringToIndex:MIN((NSUInteger)16, strlen(hs->key))].UTF8String)) { tess_refuse(pr, dw, di, "not in DM_NVN_TESS_ONLY"); return; }
-    if (di && (di->itype < 0 || di->itype > 2)) { tess_refuse(pr, dw, di, "index type"); return; }
-    int drained = 0;
-    if (dw ? dw->ind : di->ind) {   // the GPU may have written the arguments: read them once that work is done (a multi-draw's live draw was checked by draw_)
-        int r = geo_indirect_args(dw ? &dwl : NULL, di ? &dil : NULL, &drained, "tessellated");
-        if (r < 0) { tess_refuse(pr, dw, di, "indirect arguments"); return; }
-        if (!r) return;
-    }
-    int count = dw ? dw->count : di->count, instances = dw ? dw->instances : di->instances, ps = S.patch_size;
-    if (instances < 1) instances = 1;   // instances 0 counts as 1 (p_draw)
-    if (ps < 1 || ps > 32 || count < ps) { tess_refuse(pr, dw, di, "patch size"); return; }
-    uint32_t np1 = (uint32_t)(count / ps), ncp = np1 * (uint32_t)ps, ni = (uint32_t)instances, np = np1 * ni, K = hs->tess_out_cp;
+static int tess_init_kernels(void) {
     if (!g_tess_kpso && !g_tess_kfail) {
         NSError *e = nil; id<MTLLibrary> lib = dev_lib(@(k_tess_msl), &e);
         id<MTLFunction> fn = lib ? [lib newFunctionWithName:@"dm_tess_expand"] : nil;
@@ -282,7 +306,289 @@ static void tess_draw(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0) {
         if (!g_tess_kpso || !g_tess_gpso || !g_tess_ipso || !g_tess_stats) { g_tess_kfail = 1; MLOG("[RED] tessellation expansion kernel: %s", e.localizedDescription.UTF8String); }
         else { memset(g_tess_stats.contents, 0, 64 * 4); res_add(g_tess_stats); }
     }
-    if (g_tess_kfail) { tess_refuse(pr, dw, di, "expansion kernel"); return; }
+    return !g_tess_kfail;
+}
+static const char *tess_only_filter(void) {
+    static const char *only; static int only_read;
+    if (!only_read) { only = getenv("DM_NVN_TESS_ONLY"); only_read = 1; }
+    return only;
+}
+static void tess_log_draw(const NvProg *pr, const NvShader *vs, const NvShader *hs, const NvShader *ds, uint32_t np, uint32_t np1, uint32_t ni, int ps, uint32_t K, uint32_t md, int indexed) {
+    g_tess_draws++; g_tess_patches += np;
+    static int once; if (once++ < 4) MLOG("tessellation (frame %lu): vertex %s hull %s domain %s fragment %s, %u patches (%u per instance x %u) of %d control points (%u out), %s %s%s, max level %d%s, %s",
+        (unsigned long)atomic_load(&g_cur_frame), vs->key, hs->key, ds->key, pr->sh[1] ? pr->sh[1]->key : "-", np, np1, ni, ps, K, md & 1 ? "triangles" : "quads", (const char *[]){"equal", "fractional_odd", "fractional_even", "?"}[md >> 1 & 3],
+        md & 8 ? " cw" : "", tess_max(), tess_level() ? ", every level fixed" : "", indexed ? "indexed" : "arrays");
+    if (g_tess_draws == 400 || g_tess_draws == 4000 || g_tess_draws % 40000 == 0) tess_stats_log();
+}
+static void tess_raster(const tess_job *j) {
+    NvProg *pr = j->pr, *raster = pr->tess_raster;
+    if (!raster || raster->sh[0] != j->ds || raster->sh[1] != pr->sh[1]) {
+        raster = [NvProg new]; raster->sh[0] = j->ds; raster->sh[1] = pr->sh[1]; pr->tess_raster = raster;
+    }
+    g_geo_program = raster; g_tess_buf = j->g_out; g_tess_info = j->g_par + 16; g_tess_count = j->lcap * 6; g_tess_ind = j->g_ka;
+    args_dirty_all();
+    p_draw synthetic = {.prim = 4, .first = 0, .count = (int32_t)g_tess_count, .instances = 1, .base_instance = (int32_t)j->binst};
+    draw(&synthetic, NULL);
+    g_geo_program = nil; g_tess_buf = g_tess_info = 0; g_tess_count = 0; g_tess_ind = 0; args_dirty_all();
+    tess_log_draw(pr, j->vs, j->hs, j->ds, j->np, j->np1, j->ni, (int)j->ps, j->K, j->md, j->indexed);
+}
+static int tess_run_passes(uint32_t op, const void *a) {
+    if (op == OP_TF_STATE || op == OP_TF_BIND) return 0;
+    if (op == OP_SET_RT) {
+        const p_set_rt *r = a;
+        int empty = !r->depth;
+        for (int k = 0; k < r->n && k < 8; k++) if (r->color[k]) empty = 0;
+        if (!empty && R.has_rt && rtc_on() && rt_same(&R.rt, r)) {
+            int depth_changed = !R.rt.depth != !r->depth;
+            R.rt = *r;
+            if (depth_changed) g_dss_dirty = 1;
+            return 1;
+        }
+        return 0;
+    }
+    return state_op(op, a);
+}
+// Validate and allocate scratch for one direct, storage-write-free tessellation draw inside a hoisted run.
+// Returns 1 on success (job populated), 0 if this draw must stop the run / use the single-draw path.
+static int tess_prep_hoist(NvProg *pr, const p_draw *dw, const p_draw_idx *di, const uint8_t *op, tess_job *j, uint64_t *big_used, int allocate) {
+    static const uint64_t TESS_HOIST_BUDGET = 60ull << 20;   // fits inside one 64 MiB reusable private scratch block
+    if (!pr || pr->sh[2] || prog_swrites(pr)) return 0;
+    if (dw ? (dw->ind || dw->mdi_cnt) : (di->ind || di->mdi_cnt)) return 0;
+    NvShader *vs = pr->sh[0], *hs = pr->sh[3], *ds = pr->sh[4];
+    if (!vs || !vs->geo_fn || !hs || !hs->tess_ok || !ds || !ds->tess_ok) return 0;
+    uint32_t dmask = ds->tess_mask, hmask = hs->tess_mask;
+    uint32_t md = (ds->tess_md & dmask) | (hs->tess_md & hmask & ~dmask) | (1u & ~(dmask | hmask));
+    if (md & 0x30u) return 0;
+    md &= 0xfu;
+    const char *only = tess_only_filter();
+    if (only && !strstr(only, [[NSString stringWithUTF8String:hs->key] substringToIndex:MIN((NSUInteger)16, strlen(hs->key))].UTF8String)) return 0;
+    if (di && (di->itype < 0 || di->itype > 2)) return 0;
+    int count = dw ? dw->count : di->count, instances = dw ? dw->instances : di->instances, ps = S.patch_size;
+    if (instances < 1) instances = 1;
+    if (ps < 1 || ps > 32 || count < ps) return 0;
+    uint32_t np1 = (uint32_t)(count / ps), ncp = np1 * (uint32_t)ps, ni = (uint32_t)instances, np = np1 * ni, K = hs->tess_out_cp;
+    if (np >= (1u << 20) || !K || K > 32) return 0;
+    if (ni > 1 && !vs->rf.drv_read[0] && !hs->rf.drv_read[0] && !ds->rf.drv_read[0]) {
+        uint64_t est_cap = (uint64_t)ncp * ni * GEO_CAPTURE_WORDS * 4;
+        uint64_t est_out = (uint64_t)np * (K * TESS_CP_SLOTS * 16ull + TESS_PATCH_SLOTS * 16ull + 12ull);
+        if (est_cap + est_out > (64ull << 20)) return 0;
+    }
+    if (di && geo_index_wait(di->ibuf, (uint64_t)ncp * (1u << di->itype))) return 0;
+    if (!tess_init_kernels()) return 0;
+    id<MTLRenderPipelineState> cap = geo_capture_pso(vs);
+    if (!cap) return 0;
+    uint32_t threads = (uint32_t)(ps > (int)K ? ps : (int)K);
+    if (!geo_pso_for(hs, "hull compute", threads, 1)) return 0;
+    uint32_t binst = (uint32_t)(dw ? dw->base_instance : di->base_instance);
+    uint32_t lo = UINT32_MAX, hi = 0;
+    uint32_t *cpi = NULL;
+    if (dw) {
+        lo = (uint32_t)dw->first; hi = lo + ncp - 1;
+    } else {
+        int size = 1 << di->itype; uint64_t bytes = (uint64_t)ncp * size;
+        if (!nvn_host_readable(di->ibuf, bytes)) return 0;
+        cpi = malloc((size_t)ncp * 4); if (!cpi) return 0;
+        for (uint32_t i = 0; i < ncp; i++) {
+            uint32_t n = 0; memcpy(&n, (void *)(uintptr_t)(di->ibuf + (uint64_t)i * size), size);
+            cpi[i] = n; if (n < lo) lo = n; if (n > hi) hi = n;
+        }
+        if ((int64_t)lo + di->base_vertex < 0 || (int64_t)hi + di->base_vertex > UINT32_MAX) { free(cpi); return 0; }
+        for (uint32_t i = 0; i < ncp; i++) cpi[i] -= lo;
+        lo += (uint32_t)di->base_vertex; hi += (uint32_t)di->base_vertex;
+    }
+    uint64_t span = (uint64_t)hi - lo + 1;
+    uint64_t mx = (uint64_t)np * 4096u; uint32_t lcap = (uint32_t)(mx < tess_budget() ? mx : tess_budget());
+    uint64_t cap_bytes = span * ni * GEO_CAPTURE_WORDS * 4;
+    uint64_t cp_bytes = (uint64_t)np * K * TESS_CP_SLOTS * 16, patch_off = cp_bytes, lev_off = patch_off + (uint64_t)np * TESS_PATCH_SLOTS * 16;
+    uint64_t list_off = (lev_off + (uint64_t)np * 12 + 15) & ~15ull, out_bytes = list_off + (uint64_t)lcap * 4;
+    uint64_t need = ((cap_bytes + 255) & ~255ull) + ((out_bytes + 255) & ~255ull);
+    if (!span || cap_bytes > (256u << 20) || out_bytes > (256u << 20) || (uint64_t)ncp * ni > (64u << 20) || *big_used + need > TESS_HOIST_BUDGET) {
+        free(cpi); return 0;
+    }
+    p_draw range = {.first = (int32_t)lo, .count = (int32_t)span, .instances = (int32_t)ni, .base_instance = (int32_t)binst};
+    // Avoid hoisting draws that need per-draw g_vbuf_need zero-padding (which shares global g_vbuf_need state across draws)
+    // or would promote a chunked large pool (which drains g_cb and invalidates already-allocated run scratch).
+    if (vbuf_need(&vs->rf, &range, NULL), g_vbuf_need_mask) { free(cpi); return 0; }
+    if (allocate && __builtin_expect(atomic_load_explicit(&g_big_chunked_n, memory_order_relaxed) != 0, 0) && big_prog_needs_promote(pr)) { free(cpi); return 0; }
+    if (!allocate) { free(cpi); return 1; }
+    // Sync lazy uncompressed texture aliases and deferred RT storage mirrors for every draw in the run before Phase 1
+    // captures vertices and Phase 2 dispatches hulls (also covers draw 0 after lc_land/rp_flush/rp_end/ubd_land).
+    ua_prepare_prog(pr, 0x1f);
+    if (__builtin_expect(g_nrtmd != 0, 0) && rtmd_conflict_prog(pr, dw, di)) rt_mirror_drain();
+    vbuf_prepare(&vs->rf, &range, NULL);
+    id<MTLBuffer> b_cap, b_idx, b_par, b_ka;
+    size_t o_cap = arena_alloc(512, &b_cap), o_idx = arena_alloc((size_t)ncp * ni * 4, &b_idx), o_par = arena_alloc(64, &b_par), o_ka = arena_alloc(48, &b_ka);
+    uint64_t g_cap = b_cap.gpuAddress + o_cap, g_cap_buf = geo_big_take(cap_bytes), g_idx = b_idx.gpuAddress + o_idx, g_out = geo_big_take(out_bytes), g_par = b_par.gpuAddress + o_par, g_ka = b_ka.gpuAddress + o_ka;
+    *big_used += need;
+    uint32_t *dst = (uint32_t *)((uint8_t *)b_idx.contents + o_idx);
+    if (dw) {
+        for (uint32_t i = 0; i < ni; i++) for (uint32_t c = 0; c < ncp; c++) dst[(size_t)i * ncp + c] = i * (uint32_t)span + c;
+    } else {
+        for (uint32_t i = 0; i < ni; i++) for (uint32_t c = 0; c < ncp; c++) dst[(size_t)i * ncp + c] = i * (uint32_t)span + cpi[c];
+        free(cpi);
+    }
+    uint32_t par[16] = {(uint32_t)ps, np, 0, 0, 0, K, (uint32_t)patch_off, 0, (uint32_t)lev_off, (uint32_t)list_off, md, (uint32_t)tess_max()};
+    memcpy((uint8_t *)b_par.contents + o_par, par, sizeof par);
+    uint32_t ka[12] = {0, 1, 0, binst, 0, lcap, np, (uint32_t)tess_max(), md, (uint32_t)tess_level(), 0};
+    memcpy((uint8_t *)b_ka.contents + o_ka, ka, sizeof ka);
+    nvn_geo_capture gc = {g_cap_buf, 0, {lo, (uint32_t)span, binst, ni}, GEO_CAPTURE_WORDS, {0}};
+    for (int k = 0; k < GEO_CAPTURE_WORDS; k++) gc.slot[k] = (int16_t)k;
+    memcpy((uint8_t *)b_cap.contents + o_cap, &gc, sizeof gc);
+    *j = (tess_job){
+        .op = op, .pr = pr, .vs = vs, .hs = hs, .ds = ds, .cap = cap,
+        .ps = (uint32_t)ps, .np1 = np1, .ncp = ncp, .ni = ni, .np = np, .K = K, .md = md, .lcap = lcap,
+        .binst = binst, .lo = lo, .span = (uint32_t)span, .threads = threads,
+        .g_cap = g_cap, .g_cap_buf = g_cap_buf, .g_idx = g_idx, .g_out = g_out, .g_par = g_par, .g_ka = g_ka,
+        .patch_off = patch_off, .lev_off = lev_off, .list_off = list_off, .range = range, .indexed = di != NULL
+    };
+    return 1;
+}
+// Hoist a run of consecutive tessellated draws on the same render targets: run all vertex captures in one 1x1 render
+// encoder, all hull dispatches + one dispatch barrier + all dm_tess_expand dispatches in one compute encoder, then
+// rasterize every draw in the run inside one uninterrupted render pass (analogous to geo_run_walk in nvn_geometry.inc).
+static int tess_hoist_draw(NvProg *pr0, const p_draw *dw0, const p_draw_idx *di0) {
+    if (!tess_hoist_on() || tess_stages() < 3 || S.tf_on || !g_exec_next || g_ret_n > 8) return 0;
+    uint64_t check_used = 0;
+    if (!tess_prep_hoist(pr0, dw0, di0, g_exec_cur, &g_tess_run[0], &check_used, 0)) return 0;
+    sub_flush_passes();
+    geo_big_reset();
+    uint64_t big_used = 0;
+    if (!tess_prep_hoist(pr0, dw0, di0, g_exec_cur, &g_tess_run[0], &big_used, 1)) return 0;
+    int n = 1;
+    typeof(S) s0 = S; typeof(R) r0 = R; int pd = g_pso_dirty, dd = g_dss_dirty; uint32_t ed = g_ed_dirty;
+    op_cursor cur = {.p = g_exec_next, .ret_n = g_ret_n};
+    memcpy(cur.ret, g_ret, sizeof(*g_ret) * (size_t)g_ret_n);
+    const uint8_t *p; op_hdr h; const void *a;
+    for (int guard = 0; guard < 10000 && n < TESS_RUN && op_next(&cur, &p, &h, &a); guard++) {
+        if (tess_run_passes(h.op, a)) continue;
+        if (h.op != OP_DRAW && h.op != OP_DRAW_IDX) break;
+        p_draw dt; p_draw_idx it;
+        const p_draw *dw = h.op == OP_DRAW ? draw_rec(a, h.size, &dt) : NULL;
+        const p_draw_idx *di = h.op == OP_DRAW_IDX ? draw_idx_rec(a, h.size, &it) : NULL;
+        if ((dw ? dw->prim : di->prim) != 14) break;
+        NvProg *pr = S.prog ? prog_get(S.prog) : nil;
+        if (!tess_prep_hoist(pr, dw, di, p, &g_tess_run[n], &big_used, 1)) break;
+        n++;
+    }
+    g_tess_nrun = n;
+    if (n > 1) { g_tess_hoisted += (uint64_t)(n - 1); g_tess_hoist_runs++; }
+    // 1. All control-point vertex captures in one 1x1 render encoder
+    id<MTL4RenderCommandEncoder> re = side_render();
+    S = s0; R = r0; g_pso_dirty = pd; g_dss_dirty = dd; g_ed_dirty = ed; state_restore_caches(); prog_resolve();
+    op_cursor c1 = {.p = g_exec_next, .ret_n = g_ret_n};
+    if (n > 1) memcpy(c1.ret, g_ret, sizeof(*g_ret) * (size_t)g_ret_n);
+    for (int i = 0; i < n; i++) {
+        if (i) { while (op_next(&c1, &p, &h, &a) && p != g_tess_run[i].op) tess_run_passes(h.op, a); }
+        const tess_job *j = &g_tess_run[i];
+        g_draw_binst = j->binst;
+        memset(g_vbuf_need, 0, sizeof g_vbuf_need);
+        ub_padded_prepare_sh(j->vs, 0, 1);
+        g_sb_flip = 0;
+        for (int tries = 0;; tries++) {
+            if (!g_side_enc) re = side_render();   // ended by the previous draw's or this one's arguments; the captures already encoded stay in the pass before
+            enc_r_pso(re, j->cap);
+            bind_vbufs(re, &j->vs->rf, &j->range, NULL);
+            vconv_bind(re, j->vs, 1, &j->range, NULL);
+            args_dirty_all(); encode_args(re, j->vs, 0, 1);
+            if (!side_lost(tries)) break;
+        }
+        if (!g_side_enc) continue;
+        if (__builtin_expect(g_sb_flip, 0)) { g_sb_flip = 0; id<MTLRenderPipelineState> rps = geo_capture_pso(j->vs); if (rps) enc_r_pso(re, rps); }
+        enc_r_vbuf(re, 13, j->g_cap);
+        enc_r_draw_instanced(re, MTLPrimitiveTypePoint, j->lo, j->span, j->ni, j->binst);
+    }
+    side_end();
+    // 2. All hull kernels, one dispatch barrier, then all expansion kernels in one compute encoder
+    S = s0; R = r0; g_pso_dirty = pd; g_dss_dirty = dd; g_ed_dirty = ed; state_restore_caches(); prog_resolve();
+    op_cursor c2 = {.p = g_exec_next, .ret_n = g_ret_n};
+    if (n > 1) memcpy(c2.ret, g_ret, sizeof(*g_ret) * (size_t)g_ret_n);
+    for (int i = 0; i < n; i++) {
+        if (i) { while (op_next(&c2, &p, &h, &a) && p != g_tess_run[i].op) tess_run_passes(h.op, a); }
+        const tess_job *j = &g_tess_run[i];
+        ub_padded_prepare_sh(j->hs, 3, 1);
+        id<MTL4ComputeCommandEncoder> ce = (id<MTL4ComputeCommandEncoder>)dispatch_enc();
+        g_draw_binst = j->binst;
+        args_dirty_all(); g_args_hull = 1; encode_args(ce, j->hs, 3, 0); g_args_hull = 0;
+        ce = (id<MTL4ComputeCommandEncoder>)dispatch_enc();
+        id<MTLComputePipelineState> hps = geo_pso_for(j->hs, "hull compute", j->threads, 1); if (!hps) continue;
+        enc_c_pso(ce, hps);
+        enc_c_args(ce, j->g_idx, 24); enc_c_args(ce, j->g_cap_buf, 25); enc_c_args(ce, j->g_out + j->lev_off, 26);
+        enc_c_args(ce, j->g_out + j->patch_off, 27); enc_c_args(ce, j->g_out, 28); enc_c_args(ce, j->g_par, 29);
+        [ce setThreadgroupMemoryLength:((NSUInteger)j->ps * j->hs->tess_in_bytes + 15) & ~(NSUInteger)15 atIndex:0];
+        enc_c_dispatch(ce, MTLSizeMake(j->np, 1, 1), MTLSizeMake(j->threads, 1, 1));
+    }
+    id<MTL4ComputeCommandEncoder> ce = (id<MTL4ComputeCommandEncoder>)dispatch_enc();
+    [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+    enc_c_pso(ce, g_tess_kpso);
+    for (int i = 0; i < n; i++) {
+        const tess_job *j = &g_tess_run[i];
+        enc_c_args(ce, j->g_out + j->lev_off, 0); enc_c_args(ce, j->g_out + j->list_off, 1); enc_c_args(ce, j->g_ka, 2); enc_c_args(ce, g_tess_stats.gpuAddress, 3);
+        enc_c_dispatch(ce, MTLSizeMake((j->np + 31u) / 32u, 1, 1), MTLSizeMake(32, 1, 1));
+    }
+    args_dirty_all();
+    enc_close_blit();
+    g_wr_epoch++; g_mdx_epoch++;
+    // 3. Restore state and rasterize draw 0; draws 1..n-1 rasterize inline in the same pass as mtl_exec reaches them
+    S = s0; R = r0; g_pso_dirty = pd; g_dss_dirty = dd; g_ed_dirty = ed; state_restore_caches(); prog_resolve();
+    g_enc_pso = nil; g_enc_dss = nil; g_ed.ok = 0;
+    tess_raster(&g_tess_run[0]);
+    if (n == 1) g_tess_nrun = 0;
+    return 1;
+}
+static void tess_draw(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0) {
+    for (int i = 1; i < g_tess_nrun; i++) if (g_tess_run[i].op && g_tess_run[i].op == g_exec_cur) {
+        g_tess_run[i].op = NULL;
+        tess_raster(&g_tess_run[i]);
+        if (i == g_tess_nrun - 1) g_tess_nrun = 0;
+        return;
+    }
+    g_tess_nrun = 0;
+    if (tess_hoist_draw(pr, dw0, di0)) return;
+    NvShader *vs = pr->sh[0], *hs = pr->sh[3], *ds = pr->sh[4];
+    p_draw dwl = dw0 ? *dw0 : (p_draw){0}; p_draw_idx dil = di0 ? *di0 : (p_draw_idx){0};   // an indirect draw's arguments go into these copies
+    const p_draw *dw = dw0 ? &dwl : NULL; const p_draw_idx *di = di0 ? &dil : NULL;
+    if (!vs || !vs->geo_fn) { tess_refuse(pr, dw, di, "no vertex capture entry"); return; }
+    if (!hs || !hs->tess_ok || !ds || !ds->tess_ok) { tess_refuse(pr, dw, di, "hull or domain not rewritten for replay (dmsh_tess.py)"); return; }
+    // Resolve effective tessellation mode with NVN2 precedence (sdk+0x693fb4): domain > hull > OpenGL default (triangles, equal, ccw)
+    uint32_t dmask = ds->tess_mask, hmask = hs->tess_mask;
+    uint32_t md = (ds->tess_md & dmask) | (hs->tess_md & hmask & ~dmask) | (1u & ~(dmask | hmask));
+    if (md & 0x10u) { tess_refuse(pr, dw, di, "isolines domain not implemented"); return; }
+    if (md & 0x20u) { tess_refuse(pr, dw, di, "point mode not implemented"); return; }
+    md &= 0xfu;
+    const char *only = tess_only_filter();
+    if (only && !strstr(only, [[NSString stringWithUTF8String:hs->key] substringToIndex:MIN((NSUInteger)16, strlen(hs->key))].UTF8String)) { tess_refuse(pr, dw, di, "not in DM_NVN_TESS_ONLY"); return; }
+    if (di && (di->itype < 0 || di->itype > 2)) { tess_refuse(pr, dw, di, "index type"); return; }
+    int drained = 0;
+    if (dw ? dw->ind : di->ind) {   // the GPU may have written the arguments: read them once that work is done (a multi-draw's live draw was checked by draw_)
+        int r = geo_indirect_args(dw ? &dwl : NULL, di ? &dil : NULL, &drained, "tessellated");
+        if (r < 0) { tess_refuse(pr, dw, di, "indirect arguments"); return; }
+        if (!r) return;
+    }
+    int count = dw ? dw->count : di->count, instances = dw ? dw->instances : di->instances, ps = S.patch_size;
+    if (instances < 1) instances = 1;   // instances 0 counts as 1 (p_draw)
+    if (ps < 1 || ps > 32 || count < ps) { tess_refuse(pr, dw, di, "patch size"); return; }
+    uint32_t np1 = (uint32_t)(count / ps), ncp = np1 * (uint32_t)ps, ni = (uint32_t)instances, np = np1 * ni, K = hs->tess_out_cp;
+    // Large multi-instance tessellation draws (e.g. 16384 patches x 4 instances = 316 MiB scratch) exceed a single 64 MiB
+    // private scratch block; replay one instance at a time so each instance reuses the same private block via geo_big_reset().
+    // Skip splitting if any stage reads c0 (which carries gl_BaseInstance at 0x644).
+    if (ni > 1 && K && K <= 32 && !vs->rf.drv_read[0] && !hs->rf.drv_read[0] && !ds->rf.drv_read[0]) {
+        uint64_t est_cap = (uint64_t)ncp * ni * GEO_CAPTURE_WORDS * 4;
+        uint64_t est_out = (uint64_t)np * (K * TESS_CP_SLOTS * 16ull + TESS_PATCH_SLOTS * 16ull + 12ull);
+        if (est_cap + est_out > (64ull << 20)) {
+            uint32_t bi0 = (uint32_t)(dw ? dw->base_instance : di->base_instance);
+            for (uint32_t inst = 0; inst < ni; inst++) {
+                if (dw) {
+                    p_draw sub = *dw; sub.ind = 0; sub.instances = 1; sub.base_instance = (int32_t)(bi0 + inst);
+                    tess_draw(pr, &sub, NULL);
+                } else {
+                    p_draw_idx sub = *di; sub.ind = 0; sub.instances = 1; sub.base_instance = (int32_t)(bi0 + inst);
+                    tess_draw(pr, NULL, &sub);
+                }
+            }
+            return;
+        }
+    }
+    if (!tess_init_kernels()) { tess_refuse(pr, dw, di, "expansion kernel"); return; }
     if (np >= (1u << 20)) { tess_refuse(pr, dw, di, "too many patches for the cell list"); return; }
     uint64_t mx = (uint64_t)np * 4096u; uint32_t lcap = (uint32_t)(mx < tess_budget() ? mx : tess_budget());   // 4096: the most entries a patch has (TESS_MSL)
     // A geometry shader after the domain (nvn_geometry.inc geo_prep_gpu): its triangles, two an entry, must fit the geometry path's 256 MiB scratch
@@ -296,10 +602,13 @@ static void tess_draw(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0) {
         if (!lcap) { tess_refuse(pr, dw, di, "geometry shader after the domain: scratch"); return; }
     }
     uint32_t binst = (uint32_t)(dw ? dw->base_instance : di->base_instance);
-    lc_land(); rp_flush(); rp_end(); ubd_land();
-    if (ggs) geo_big_reset();   // enc_r_begin opens behind MTLStageAll -> MTLStageAll: earlier geometry draws are done
+    sub_flush_passes();
+    ua_prepare_prog(pr, 0x1f);
+    if (__builtin_expect(g_nrtmd != 0, 0) && rtmd_conflict_prog(pr, dw, di)) rt_mirror_drain();
     // GPU-side indexed control-point setup: when reading the index buffer on the CPU would force a synchronous GPU drain (mdi_wait),
     // compute [lo, hi] and build the control-point index list on the GPU instead whenever the index buffer and vertex streams bind directly.
+    // Unbounded vertex streams (e.g. 32-bit indices with SSBO vertex pulling) clamp to TESS_GPU_BUDGET inside geo_big_take's reusable 64 MiB
+    // private scratch block; dm_tess_idx validates the real GPU span and trips st[37] to fall back to CPU reads if a draw ever exceeds it.
     int gpu_idx = 0; uint64_t igpu = 0, span = 0; uint32_t lo = UINT32_MAX, hi = 0;
     if (di && !drained && geo_index_wait(di->ibuf, (uint64_t)ncp * (1u << di->itype))) {
         int size = 1 << di->itype; uint64_t bytes = (uint64_t)ncp * size;
@@ -324,13 +633,17 @@ static void tess_draw(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0) {
                 if (vcnt < cap_slots) cap_slots = vcnt;
             }
         }
+        static const uint64_t TESS_GPU_BUDGET = 60ull << 20;   // fits inside geo_big_take's single 64 MiB private block
         uint64_t per_slot = (uint64_t)ni * GEO_CAPTURE_WORDS * 4;
-        uint64_t budget_slots = per_slot ? (64ull << 20) / per_slot : 0;
-        if (ok && cap_slots > 0 && cap_slots <= budget_slots && cap_slots <= UINT32_MAX && !((const volatile uint32_t *)g_tess_stats.contents)[37]) {
-            gpu_idx = 1; span = cap_slots;
-            static int logged; if (!logged++) MLOG("tessellation GPU-indexed setup: ncp=%u ni=%u itype=%d cap_slots=%llu (%.1f MB)", ncp, ni, di->itype, (unsigned long long)cap_slots, (cap_slots * per_slot) / 1048576.0);
+        uint64_t budget_slots = per_slot ? TESS_GPU_BUDGET / per_slot : 0;
+        const volatile uint32_t *tst = (const volatile uint32_t *)g_tess_stats.contents;
+        if (ok && cap_slots > 0 && budget_slots > 0 && !tst[37]) {
+            uint64_t clamped = MIN(cap_slots, budget_slots);
+            if (clamped > UINT32_MAX) clamped = UINT32_MAX;
+            gpu_idx = 1; span = clamped;
+            static int logged; if (!logged++) MLOG("tessellation GPU-indexed setup: ncp=%u ni=%u itype=%d cap_slots=%llu%s (%.1f MB)", ncp, ni, di->itype, (unsigned long long)span, cap_slots > span ? " (clamped)" : "", (span * per_slot) / 1048576.0);
         } else if (ok) {
-            static int logged_skip; if (!logged_skip++) MLOG("tessellation GPU-indexed setup skipped: ncp=%u ni=%u itype=%d cap_slots=%llu budget=%llu over=%u", ncp, ni, di->itype, (unsigned long long)cap_slots, (unsigned long long)budget_slots, ((const volatile uint32_t *)g_tess_stats.contents)[37]);
+            static int logged_skip; if (!logged_skip++) MLOG("tessellation GPU-indexed setup skipped: ncp=%u ni=%u itype=%d cap_slots=%llu budget=%llu over=%u max_span=%u", ncp, ni, di->itype, (unsigned long long)cap_slots, (unsigned long long)budget_slots, tst[37], tst[38]);
         }
     }
     uint32_t *cpi = NULL;
@@ -353,9 +666,13 @@ static void tess_draw(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0) {
     uint64_t cp_bytes = (uint64_t)np * K * TESS_CP_SLOTS * 16, patch_off = cp_bytes, lev_off = patch_off + (uint64_t)np * TESS_PATCH_SLOTS * 16;
     uint64_t list_off = (lev_off + (uint64_t)np * 12 + 15) & ~15ull, out_bytes = list_off + (uint64_t)lcap * 4;
     if (!span || cap_bytes > (256u << 20) || out_bytes > (256u << 20) || (uint64_t)ncp * ni > (64u << 20) || !K || K > 32) { free(cpi); tess_refuse(pr, dw, di, "too large"); return; }
-    id<MTLBuffer> b_cap, b_idx, b_out, b_par, b_ka;
-    size_t o_cap = arena_alloc(512 + cap_bytes, &b_cap), o_idx = arena_alloc((size_t)ncp * ni * 4, &b_idx), o_out = arena_alloc(out_bytes, &b_out), o_par = arena_alloc(64, &b_par), o_ka = arena_alloc(48, &b_ka);
-    uint64_t g_cap = b_cap.gpuAddress + o_cap, g_idx = b_idx.gpuAddress + o_idx, g_out = b_out.gpuAddress + o_out, g_par = b_par.gpuAddress + o_par, g_ka = b_ka.gpuAddress + o_ka;
+    // Both cap_bytes (vertex capture) and out_bytes (hull outputs, factors, cell list) are GPU-only; place them in the reusable
+    // private geometry scratch pool so large terrain draws (e.g. 65536 patches: ~317 MiB) do not bloat the shared per-frame arena.
+    // enc_r_begin opens behind MTLStageAll -> MTLStageAll, so earlier geometry / tessellation draws in this submission are done.
+    geo_big_reset();
+    id<MTLBuffer> b_cap, b_idx, b_par, b_ka;
+    size_t o_cap = arena_alloc(512, &b_cap), o_idx = arena_alloc((size_t)ncp * ni * 4, &b_idx), o_par = arena_alloc(64, &b_par), o_ka = arena_alloc(48, &b_ka);
+    uint64_t g_cap = b_cap.gpuAddress + o_cap, g_cap_buf = geo_big_take(cap_bytes), g_idx = b_idx.gpuAddress + o_idx, g_out = geo_big_take(out_bytes), g_par = b_par.gpuAddress + o_par, g_ka = b_ka.gpuAddress + o_ka;
     if (!gpu_idx) {
         uint32_t *dst = (uint32_t *)((uint8_t *)b_idx.contents + o_idx);   // instance i's control point = its own record block (the capture writes (instance - base) * span + vertex - first)
         for (uint32_t i = 0; i < ni; i++) for (uint32_t c = 0; c < ncp; c++) dst[(size_t)i * ncp + c] = i * (uint32_t)span + cpi[c];
@@ -366,7 +683,7 @@ static void tess_draw(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0) {
     uint32_t ka[12] = {0, 1, 0, binst, 0, lcap, np, (uint32_t)tess_max(), md, (uint32_t)tess_level(), ggs ? MAX(ggs->geo_invocations, 1u) : 0};   // dm_targs: the draw's indirect arguments (vertex count 0, 1 instance), then the expansion's
     memcpy((uint8_t *)b_ka.contents + o_ka, ka, sizeof ka);
     geo_job gj; if (ggs && !geo_prep_gpu(pr, ds, ggs, greader, lcap * 2, binst, &gj)) { tess_refuse(pr, dw, di, "geometry shader after the domain: its job"); return; }
-    nvn_geo_capture gc = {g_cap + 512, 0, {gpu_idx ? 0u : lo, gpu_idx ? 0u : (uint32_t)span, binst, ni}, GEO_CAPTURE_WORDS, {0}};
+    nvn_geo_capture gc = {g_cap_buf, 0, {gpu_idx ? 0u : lo, gpu_idx ? 0u : (uint32_t)span, binst, ni}, GEO_CAPTURE_WORDS, {0}};
     for (int k = 0; k < GEO_CAPTURE_WORDS; k++) gc.slot[k] = (int16_t)k;
     memcpy((uint8_t *)b_cap.contents + o_cap, &gc, sizeof gc);
     uint64_t g_cap_args = 0;
@@ -380,56 +697,72 @@ static void tess_draw(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0) {
         enc_c_pso(ie, g_tess_ipso);
         enc_c_args(ie, igpu, 0); enc_c_args(ie, g_idx, 1); enc_c_args(ie, g_cap + 16, 2);
         enc_c_args(ie, g_cap_args, 3); enc_c_args(ie, b_ip.gpuAddress + o_ip, 4); enc_c_args(ie, g_tess_stats.gpuAddress, 5);
-        NSUInteger tn = MIN((NSUInteger)256, g_tess_ipso.maxTotalThreadsPerThreadgroup);
+        NSUInteger tn = 256; while (tn > g_tess_ipso.maxTotalThreadsPerThreadgroup) tn >>= 1;
         enc_c_dispatch(ie, MTLSizeMake(1, 1, 1), MTLSizeMake(tn, 1, 1));
     }
     // 1. control points through the vertex shader's capture entry
     id<MTLRenderPipelineState> cap = geo_capture_pso(vs); if (!cap) { tess_refuse(pr, dw, di, "vertex capture pipeline"); return; }
     p_draw range = {.first = (int32_t)lo, .count = (int32_t)span, .instances = (int32_t)ni, .base_instance = (int32_t)binst};
     vbuf_prepare(&vs->rf, gpu_idx ? NULL : &range, gpu_idx ? di : NULL);
-    if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
+    ub_padded_prepare_sh(vs, 0, 1);
+    enc_close_blit();
     g_draw_binst = binst;
-    MTL4RenderPassDescriptor *rd = [MTL4RenderPassDescriptor new]; rd.renderTargetWidth = rd.renderTargetHeight = rd.defaultRasterSampleCount = 1;
-    id<MTL4RenderCommandEncoder> re = enc_r_begin(rd); enc_r_pso(re, cap); bind_vbufs(re, &vs->rf, gpu_idx ? NULL : &range, gpu_idx ? di : NULL);
-    vconv_bind(re, vs, 1, gpu_idx ? NULL : &range, gpu_idx ? di : NULL); args_dirty_all(); encode_args(re, vs, 0, 1); enc_r_vbuf(re, 13, g_cap);
+    id<MTL4RenderCommandEncoder> re;
+    g_sb_flip = 0;
+    for (int tries = 0;; tries++) {
+        re = side_render(); enc_r_pso(re, cap); bind_vbufs(re, &vs->rf, gpu_idx ? NULL : &range, gpu_idx ? di : NULL);
+        vconv_bind(re, vs, 1, gpu_idx ? NULL : &range, gpu_idx ? di : NULL); args_dirty_all(); encode_args(re, vs, 0, 1);
+        if (!side_lost(tries)) break;
+    }
+    if (!g_side_enc) { tess_refuse(pr, dw, di, "vertex capture pass"); return; }
+    if (__builtin_expect(g_sb_flip, 0)) { g_sb_flip = 0; id<MTLRenderPipelineState> rps = geo_capture_pso(vs); if (rps) enc_r_pso(re, rps); }
+    enc_r_vbuf(re, 13, g_cap);
     if (gpu_idx) enc_r_draw_indirect(re, MTLPrimitiveTypePoint, g_cap_args);
     else enc_r_draw_instanced(re, MTLPrimitiveTypePoint, lo, span, ni, binst);
-    enc_r_end(re);
+    side_end();
     if (tess_stages() < 2) { g_tess_draws++; return; }
     // 2. the hull shader, one threadgroup per patch
-    if (!hs->geo_pso && !hs->geo_pso_failed) {
-        NSError *e = nil; hs->geo_pso = dev_cps(fn_dev(hs->fn), &e);   // fn_dev: a hull that samples has the border corrections' constant (as geometry kernels, nvn_geometry.inc)
-        if (!hs->geo_pso) { hs->geo_pso_failed = 1; MLOG("[RED] hull compute %s: %s", hs->key, e.localizedDescription.UTF8String); }
-    }
     uint32_t threads = (uint32_t)(ps > (int)K ? ps : (int)K);
-    if (!hs->geo_pso || hs->geo_pso.maxTotalThreadsPerThreadgroup < threads) { tess_refuse(pr, dw, di, "hull pipeline"); return; }
+    if (!geo_pso_for(hs, "hull compute", threads, 1)) { tess_refuse(pr, dw, di, "hull pipeline"); return; }
     // the shared compute / copy encoder, as dispatch(): a texture upload or upgrade encode_args needs lands in this same open encoder
+    ub_padded_prepare_sh(hs, 3, 1);
     id<MTL4ComputeCommandEncoder> ce = (id<MTL4ComputeCommandEncoder>)dispatch_enc();
-    enc_c_pso(ce, hs->geo_pso); args_dirty_all(); g_args_hull = 1; encode_args(ce, hs, 3, 0); g_args_hull = 0;
-    enc_c_args(ce, g_idx, 24); enc_c_args(ce, g_cap + 512, 25); enc_c_args(ce, g_out + lev_off, 26); enc_c_args(ce, g_out + patch_off, 27); enc_c_args(ce, g_out, 28); enc_c_args(ce, g_par, 29);
+    args_dirty_all(); g_args_hull = 1; encode_args(ce, hs, 3, 0); g_args_hull = 0;
+    ce = (id<MTL4ComputeCommandEncoder>)dispatch_enc();
+    id<MTLComputePipelineState> hps = geo_pso_for(hs, "hull compute", threads, 1);
+    if (!hps) { tess_refuse(pr, dw, di, "hull pipeline"); return; }
+    enc_c_pso(ce, hps);
+    enc_c_args(ce, g_idx, 24); enc_c_args(ce, g_cap_buf, 25); enc_c_args(ce, g_out + lev_off, 26); enc_c_args(ce, g_out + patch_off, 27); enc_c_args(ce, g_out, 28); enc_c_args(ce, g_par, 29);
     [ce setThreadgroupMemoryLength:((NSUInteger)ps * hs->tess_in_bytes + 15) & ~(NSUInteger)15 atIndex:0];
     enc_c_dispatch(ce, MTLSizeMake(np, 1, 1), MTLSizeMake(threads, 1, 1));
     // 3. the expansion kernel: per patch its factors -> entries in the list, the count into the draw's indirect arguments
     [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
     enc_c_pso(ce, g_tess_kpso);
     enc_c_args(ce, g_out + lev_off, 0); enc_c_args(ce, g_out + list_off, 1); enc_c_args(ce, g_ka, 2); enc_c_args(ce, g_tess_stats.gpuAddress, 3);
-    enc_c_dispatch(ce, MTLSizeMake(np, 1, 1), MTLSizeMake(64, 1, 1));
+    enc_c_dispatch(ce, MTLSizeMake((np + 31u) / 32u, 1, 1), MTLSizeMake(32, 1, 1));
     if (ggs) {   // the geometry job's counts and threadgroup counts from the list's vertex count
         [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
         enc_c_pso(ce, g_tess_gpso); enc_c_args(ce, g_ka, 0); enc_c_args(ce, gj.info, 1); enc_c_args(ce, gj.job, 2); enc_c_args(ce, gj.gs_dispatch, 3);
         enc_c_dispatch(ce, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
     }
     args_dirty_all();
-    if (g_blit) { enc_b_end(g_blit); g_blit = nil; }   // the draw's render pass follows; its full barrier orders it after the kernels
+    enc_close_blit();   // the draw's render pass follows; its full barrier orders it after the kernels
     swrite_note(pr); g_wr_epoch++; g_mdx_epoch++;
     if (tess_stages() < 3) { g_tess_draws++; return; }
     if (ggs) {   // 4. a geometry shader after the domain: the domain's capture of every listed vertex, the geometry kernel and compaction, the geometry path's draw
-        MTL4RenderPassDescriptor *gd = [MTL4RenderPassDescriptor new]; gd.renderTargetWidth = gd.renderTargetHeight = gd.defaultRasterSampleCount = 1;
-        id<MTL4RenderCommandEncoder> ge = enc_r_begin(gd); enc_r_pso(ge, gj.capture);
-        g_draw_binst = binst; args_dirty_all(); encode_args(ge, ds, 4, 1);
+        ub_padded_prepare_sh(ds, 4, 1);
+        id<MTL4RenderCommandEncoder> ge;
+        g_sb_flip = 0;
+        for (int tries = 0;; tries++) {
+            ge = side_render(); enc_r_pso(ge, gj.capture);
+            g_draw_binst = binst; args_dirty_all(); encode_args(ge, ds, 4, 1);
+            if (!side_lost(tries)) break;
+        }
+        if (!g_side_enc) { tess_refuse(pr, dw, di, "domain capture pass"); return; }
+        if (__builtin_expect(g_sb_flip, 0)) { g_sb_flip = 0; id<MTLRenderPipelineState> rps = geo_capture_pso(ds); if (rps) enc_r_pso(ge, rps); }
         enc_r_vbuf(ge, 13, gj.capture_info); enc_r_vbuf(ge, 14, g_out); enc_r_vbuf(ge, 15, g_par + 16);
-        enc_r_draw_indirect(ge, MTLPrimitiveTypePoint, g_ka); enc_r_end(ge);
-        id<MTL4ComputeCommandEncoder> gc2 = enc_c_begin(); geo_gs_gpu(gc2, &gj, gpack); enc_c_end(gc2);
+        enc_r_draw_indirect(ge, MTLPrimitiveTypePoint, g_ka); side_end();
+        side_compute(); geo_gs_gpu(&gj, gpack); side_end();
         args_dirty_all(); g_enc_pso = nil; g_enc_dss = nil; g_ed.ok = 0;
         geo_raster(&gj, 1);
         g_tess_draws++; g_tess_patches += np;
@@ -447,9 +780,5 @@ static void tess_draw(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0) {
     p_draw synthetic = {.prim = 4, .first = 0, .count = (int32_t)g_tess_count, .instances = 1, .base_instance = (int32_t)binst};
     draw(&synthetic, NULL);
     g_geo_program = nil; g_tess_buf = g_tess_info = 0; g_tess_count = 0; g_tess_ind = 0; args_dirty_all();
-    g_tess_draws++; g_tess_patches += np;
-    static int once; if (once++ < 4) MLOG("tessellation (frame %lu): vertex %s hull %s domain %s fragment %s, %u patches (%u per instance x %u) of %d control points (%u out), %s %s%s, max level %d%s, %s",
-        (unsigned long)atomic_load(&g_cur_frame), vs->key, hs->key, ds->key, pr->sh[1] ? pr->sh[1]->key : "-", np, np1, ni, ps, K, md & 1 ? "triangles" : "quads", (const char *[]){"equal", "fractional_odd", "fractional_even", "?"}[md >> 1 & 3],
-        md & 8 ? " cw" : "", tess_max(), tess_level() ? ", every level fixed" : "", di ? "indexed" : "arrays");
-    if (g_tess_draws == 400 || g_tess_draws == 4000 || g_tess_draws % 40000 == 0) tess_stats_log();
+    tess_log_draw(pr, vs, hs, ds, np, np1, ni, ps, K, md, di != NULL);
 }

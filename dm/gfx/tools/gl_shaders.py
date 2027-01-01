@@ -7,6 +7,8 @@
 #   · capture folders (the Mac host's DM_GL_CAPTURE): <key>.vert / <key>.frag, what the game really compiled, for sources it puts together at run time.
 #   · loose source files: *.vert / *.frag, and *.glsl, whose name says nothing of its stage (Mega Man Legacy Collection's shaders/nx/*.glsl, read and compiled as they are).
 #     libGDX's *.vs / *.fs are read where the directory has a complete source of each stage (Slay the Spire).
+#   · GameMaker's Switch data files (game.win): the GLSL ES source pair stored in each SHDR record.
+#   · Pixelbite CRAB v1 archives (*.bar): uncompressed .vsh / .fsh / .vert / .frag / .glsl members indexed by a trailing CAOE directory.
 # Per shader:
 #   · key = sha256(the source text up to its first NUL)[:16] (hex), as the host hashes the strings glShaderSource gets; the Metal function is gl_<key>_v or gl_<key>_f;
 #   · the stage: a capture's extension, an archive file's _vp / _fp; a string in main or a .glsl file says nothing of its stage, so it is translated as each stage that compiles (one of
@@ -31,8 +33,9 @@
 #        gl_shaders.py --capture-shader <vert|frag> <source file> <out dir>   (one Mac shader for the capture host)
 import concurrent.futures as cf, hashlib, json, os, re, struct, subprocess, sys, tempfile
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../../tools'))
-from romfs import os, open
+from romfs import mmap, os, open
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import crab
 import mvgl
 from dmsh_chain import SPIRV_CROSS, MAC_MIN_FLAG   # the in-repo spirv-cross build the NVN chain uses too (spirv_cross_bin)
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../../ios/tools')); from ios_metal import IOS_FLAGS   # the iPhone's deployment target and math mode
@@ -84,6 +87,58 @@ def paired_sources(folder, names):
     return found if len({stage for _, stage in found.values()}) == 2 else {}
 
 
+def gamemaker_sources(path):
+    """Yield the GLSL ES pair GameMaker's Switch runner compiles for each custom shader."""
+    try:
+        with open(os.path.join(os.path.dirname(path), 'options.ini'), 'rb') as options:
+            if b'[LLVM-Switch]' not in options.read(4096): return
+    except FileNotFoundError:
+        return
+    with open(path, 'rb') as f:
+        head = f.read(16)
+        if len(head) < 16 or head[:4] != b'FORM' or head[8:12] != b'GEN8': return
+        end = struct.unpack_from('<I', head, 4)[0] + 8
+        if end < 16 or end > f.seek(0, 2): return
+        with mmap.mmap(f.fileno(), end, access=mmap.ACCESS_READ) as data:
+            pos = 8
+            while pos + 8 <= end:
+                tag, size = struct.unpack_from('<4sI', data, pos)
+                start, stop = pos + 8, pos + 8 + size
+                if stop > end: return
+                if tag == b'SHDR': break
+                pos = stop
+            else:
+                return
+            if size < 4: return
+            count = struct.unpack_from('<I', data, start)[0]
+            table_end = start + 4 + 4 * count
+            if table_end > stop: return
+            for i in range(count):
+                record = struct.unpack_from('<I', data, start + 4 + 4 * i)[0]
+                if not table_end <= record <= stop - 16: continue
+                vert, frag = struct.unpack_from('<II', data, record + 8)
+                for offset, stage in ((vert, 'vert'), (frag, 'frag')):
+                    if not 12 <= offset < end: continue
+                    length = struct.unpack_from('<I', data, offset - 4)[0]
+                    stop_text = offset + length
+                    if stop_text >= end or data.find(b'\0', offset, stop_text + 1) != stop_text: continue
+                    source = data[offset:stop_text]
+                    if is_standalone_glsl(source): yield source, stage, i
+
+
+CRAB_STAGES = {'.vsh': 'vert', '.fsh': 'frag', '.vert': 'vert', '.frag': 'frag', '.glsl': None}
+
+
+def crab_sources(path):
+    """Yield standalone GLSL sources stored in a Pixelbite CRAB v1 (.bar) archive."""
+    with open(path, 'rb') as f:
+        if f.read(8) != crab.HEADER: return
+        for name, data in crab.entries(f, tuple(CRAB_STAGES)):
+            source = text_of(data)
+            if not is_standalone_glsl(source): continue
+            yield source, CRAB_STAGES[os.path.splitext(name)[1].lower()], name
+
+
 def sources(roots):
     """(source bytes, stage or None, where) for every shader in the input paths"""
     for r in roots:
@@ -96,6 +151,7 @@ def sources(roots):
             paired = paired_sources(d, fs)
             for fn in sorted(fs):
                 p = os.path.join(d, fn)
+                rel = os.path.relpath(p, r).replace(os.sep, '/')
                 low = fn.lower()
                 if low.endswith('.mvgl'):
                     try: a = mvgl.Archive(p)
@@ -103,15 +159,19 @@ def sources(roots):
                     for nm in sorted(a.files):
                         if not nm.endswith('.shad'): continue
                         st = 'vert' if nm.endswith('_vp.shad') else 'frag' if nm.endswith('_fp.shad') else None
-                        yield text_of(a.read(nm)), st, f'/{os.path.relpath(p, r)}:{nm}'
+                        yield text_of(a.read(nm)), st, f'/{rel}:{nm}'
+                elif low == 'game.win':
+                    for source, stage, i in gamemaker_sources(p): yield source, stage, f'/{rel}:SHDR#{i}'
+                elif low.endswith('.bar'):
+                    for source, stage, nm in crab_sources(p): yield source, stage, f'/{rel}:{nm}'
                 elif low.endswith(('.vert', '.frag', '.glsl')):
                     with open(p, 'rb') as f: source = text_of(f.read())
                     ext = low.rsplit('.', 1)[1]
                     if ext == 'glsl' and not is_standalone_glsl(source): continue
-                    yield source, None if ext == 'glsl' else ext, '/' + os.path.relpath(p, r)
+                    yield source, None if ext == 'glsl' else ext, '/' + rel
                 elif fn in paired:
                     source, stage = paired[fn]
-                    yield source, stage, '/' + os.path.relpath(p, r)
+                    yield source, stage, '/' + rel
 
 # NVIDIA's GLSL compiler accepts more than the GLSL ES 3.20 specification, and glslang does not; these fix-ups run on the preprocessed text (glslang -E, so macros are expanded):
 #   · the GLSL ES 1.0 texture functions (89 of Digimon's fragment shaders call textureCube; with -V glslang reads textureCube as Vulkan's texture type, so a macro cannot rename it);
@@ -127,9 +187,18 @@ def sources(roots):
 #   · empty declarations (`;`) at file scope (Mega Man Legacy Collection's `};` after main; Mark of the Ninja: Remastered's semicolon-terminated macros called with `;`, producing `;;`):
 #     glslang allows empty file-scope declarations only from desktop GLSL 4.60 on (never in ES), while NVIDIA accepts them in any version. A struct's, interface block's, or initializer's
 #     `};` ends its declaration and stays (only a `{` opened right after `)` at file scope is a function body); `;;` inside a function body is an empty statement and stays
-OLD_TEX = [(r'\btexture2DLod\s*\(', 'textureLod('), (r'\btextureCubeLod\s*\(', 'textureLod('), (r'\btexture3DLod\s*\(', 'textureLod('),
+OLD_TEX = [(r'\btexture(?:2D|Cube)Lod(?:EXT)?\s*\(', 'textureLod('), (r'\btexture3DLod\s*\(', 'textureLod('),
            (r'\btexture2DProj\s*\(', 'textureProj('), (r'\btexture3DProj\s*\(', 'textureProj('),
            (r'\btexture2D\s*\(', 'texture('), (r'\btexture3D\s*\(', 'texture('), (r'\btextureCube\s*\(', 'texture(')]
+OLD_SHADOW = {'shadow2D': 'texture', 'shadow2DProj': 'textureProj', 'shadow2DLod': 'textureLod', 'shadow2DProjLod': 'textureProjLod'}
+OLD_SHADOW_RE = re.compile(r'\b(' + '|'.join(OLD_SHADOW) + r')\s*\(')
+
+def lower_shadow_tex(t):
+    """Rewrite GLSL 1.10/1.20 shadow2D* calls (returning vec4(r, r, r, 1.0)) to texture* calls wrapped in vec4."""
+    while m := OLD_SHADOW_RE.search(t):
+        args, end = call_args(t, m.end() - 1)
+        t = t[:m.start()] + f'vec4(vec3({OLD_SHADOW[m.group(1)]}({", ".join(args)})), 1.0)' + t[end:]
+    return t
 
 def call_args(t, i):
     """the arguments of the call whose '(' is at t[i], and the index after its ')'"""
@@ -218,8 +287,8 @@ def rename_identifier(t, name, base, renamed, keep_calls=False):
     renamed[new] = name
     return re.sub(pattern, new, t)
 
-# Names of Metal sampling option types (metal::bias, metal::level, ...): SPIRV-Cross keeps a shader's own function name, making calls ambiguous in MSL.
-METAL_CLASH = ('bias', 'level', 'gradient2d', 'gradient3d', 'gradientcube', 'min_lod_clamp')
+# SPIRV-Cross keeps a shader's own function name, making calls ambiguous with Metal functions and sampling option types.
+METAL_CLASH = ('select', 'bias', 'level', 'gradient2d', 'gradient3d', 'gradientcube', 'min_lod_clamp')
 # Built-ins added in GLSL 1.30–1.40: desktop GLSL 1.10–1.30 shaders may define helpers with these names (30XX defines trunc), which clash after promotion to 4.50 core.
 NEWER_BUILTINS = ('trunc', 'round', 'roundEven', 'isnan', 'isinf', 'sinh', 'cosh', 'tanh', 'asinh', 'acosh', 'atanh', 'determinant', 'inverse', 'floatBitsToInt', 'intBitsToFloat')
 
@@ -239,6 +308,7 @@ def rename_user_functions(t, names):
 def fixups(t, stage, renamed=None, desktop_legacy=False):
     if renamed is None: renamed = {}
     t = empty_declarations(t)
+    t = lower_shadow_tex(t)
     for a, b in OLD_TEX: t = re.sub(a, b, t)
     t = rename_user_functions(t, METAL_CLASH + (NEWER_BUILTINS if desktop_legacy else ()))
     t = re.sub(BUILTIN_DECL, '', t, flags=re.M)
@@ -248,6 +318,11 @@ def fixups(t, stage, renamed=None, desktop_legacy=False):
         t = own_name(t, r'^[ \t]*in\s+vec4\s+gl_Color\s*;', 'gl_Color', 'dm_Color', 'in vec4 dm_Color;')
         t = own_name(t, r'^[ \t]*out\s+vec4\s+gl_FragColor\s*;', 'gl_FragColor', 'dm_FragColor', 'out vec4 dm_FragColor;')
     if re.match(r'#version[ \t]+\d+[ \t]+es\b', t):
+        # NVIDIA accepts a default precision for the desktop rectangle sampler in ES.
+        # glslang reserves the type. Drop the default only when nothing can use it.
+        if 'sampler2DRect' in t:
+            stripped = re.sub(r'\bprecision\s+(?:lowp|mediump|highp)\s+sampler2DRect\s*;', '', t)
+            if not re.search(r'\bsampler2DRect\b', stripped): t = stripped
         # Nintendo's GL driver also accepts the legacy output in ES 3 shaders that never declare it.
         if stage == 'frag' and re.search(r'\bgl_FragColor\b', t):
             t = rename_identifier(t, 'gl_FragColor', 'dm_FragColor', renamed)
@@ -434,13 +509,18 @@ def uni_members(refl, ms, prefix, base, f, bools, active):
         name = prefix + mb['name']
         if len(arr) > 1: return f'uniform {name}: arrays of arrays'
         if 'members' in refl['types'].get(mb['type'], {}):
-            if arr: return f'uniform {name}: an array of structs is not implemented'
-            e = uni_members(refl, refl['types'][mb['type']]['members'], name + '.', base + mb['offset'], f, bools, active)
-            if e: return e
+            # GL exposes a separate location for each leaf, e.g. lights[1].color.
+            for i in range(arr[0] if arr else 1):
+                part = f'{name}[{i}]' if arr else name
+                offset = base + mb['offset'] + (i * mb['array_stride'] if arr else 0)
+                e = uni_members(refl, refl['types'][mb['type']]['members'], part + '.', offset, f, bools, active)
+                if e: return e
             continue
-        if name not in active: continue
+        # glslang reports lights.color once with topLevelArrayStride, without the index.
+        reflected = re.sub(r'\[\d+\]', '', name)
+        if name not in active and reflected not in active: continue
         ty = glsl_type(mb['type'], refl)
-        if ty == 'uint' and (mb['name'] in bools or name in bools): ty = 'bool'
+        if ty == 'uint' and (mb['name'] in bools or name in bools or reflected in bools): ty = 'bool'
         if ty not in VEC_TYPES: return f'uniform {name}: type {ty} (structs are not implemented)'
         f.append(f'u:{name}={base + mb["offset"]}:{ty}:{arr[0] if arr else 0}:{mb.get("array_stride", 0)}')
 
@@ -474,12 +554,22 @@ def promote_legacy(t, stage, renamed=None, desktop=False):
     if renamed is None: renamed = {}
     t = re.sub(r'\battribute\b', 'in', t)
     t = re.sub(r'\bvarying\b', 'out' if stage == 'vert' else 'in', t)
-    if stage == 'frag' and 'gl_FragColor' in t:
-        t = 'out vec4 gm_FragColor;\n' + t.replace('gl_FragColor', 'gm_FragColor')
     t = rename_identifier(t, 'sample', 'gm_sample', renamed)   # `sample` became a reserved word after ES 1.00 (GameMaker's sprite shaders use it as a variable)
     # `texture` became a built-in function after ES 1.00, and a name declared `texture` redefines it (Fate/hollow ataraxia REMASTERED: `uniform sampler2D texture;`); a call stays
     t = rename_identifier(t, 'texture', 'dm_texture', renamed, keep_calls=True)
+    # ES 1.00 can supply its own transpose overloads. ES 3.10 reserves the name for the built-in.
+    if not desktop: t = rename_user_functions(t, ('transpose',))
     return ('#version 450 core\n' if desktop else '#version 310 es\n') + t
+
+def lower_legacy_frag_color(t):
+    """Lower legacy gl_FragColor after preprocessing so macros like `#define gl_FragColor (o_av4OutColor[0])` expand first."""
+    t, n = re.subn(r'\bgl_FragColor\b', 'gm_FragColor', t)
+    if not n: return t
+    lines = t.splitlines()
+    at = 1
+    while at < len(lines) and (not lines[at].strip() or lines[at].lstrip().startswith(('#extension', '#line'))):
+        at += 1
+    return '\n'.join((*lines[:at], 'out vec4 gm_FragColor;', *lines[at:])) + ('\n' if t.endswith('\n') else '')
 
 def strip_legacy_precision(t, desktop=False):
     """Strip legacy precision statements and qualifiers after preprocessing (comments gone, macros expanded), then set ES 3.10 defaults."""
@@ -611,14 +701,29 @@ def argument_names(spv):
     instanced = {f'_{pointers[variables[v][0]]}' for v in renamed if variables[v][1] == 2 and names.get(v)}
     return textures, buffers, instanced
 
+def scalar_bool_mix(t):
+    """NVIDIA accepts a scalar bool selecting two vectors. ES reserves mix, so overload
+    a fresh name and forward standard floating-point calls to the built-in."""
+    fn = 'dm_mix'
+    while fn in t: fn += '_'
+    helpers = []
+    for ty in ('float', 'vec2', 'vec3', 'vec4'):
+        args = f'highp {ty} a, highp {ty} b'
+        helpers.append(f'highp {ty} {fn}({args}, bool c) {{ return c ? b : a; }}')
+        selectors = ['highp float']
+        if ty != 'float': selectors.extend((f'highp {ty}', f'b{ty}'))
+        for selector in selectors:
+            helpers.append(f'highp {ty} {fn}({args}, {selector} c) {{ return mix(a, b, c); }}')
+    return add_glsl_declaration(re.sub(r'\bmix(?=\s*\()', fn, t), '\n'.join(helpers))
+
 def translate(src, stage, key, tmp):
     """GLSL → MSL; returns (msl path, table fields) or an error string"""
     t = src.decode('latin1'); renamed = {}
     v = re.search(r'^[ \t]*#[ \t]*version[ \t]+(\d+)([^\r\n]*)\r?\n?', t, re.M)
     desktop_legacy = bool(v and v.group(1) in ('110', '120', '130'))
     legacy = not v or v.group(1) == '100' or desktop_legacy
-    if legacy:
-        src = promote_legacy(t.replace(v.group(0), '', 1) if v else t, stage, renamed, desktop=desktop_legacy).encode('latin1')
+    if not v:
+        src = ('#version 100\n' + t).encode('latin1')
     elif v and v.group(1) in ('310', '320') and re.match(r'^[ \t]*(?:$|//|/\*)', v.group(2)):
         # GLSL 310/320 exist only in OpenGL ES; NVIDIA accepts them without `es`, while glslang -E requires it.
         src = (t[:v.end(1)] + ' es' + t[v.end(1):]).encode('latin1')
@@ -627,14 +732,26 @@ def translate(src, stage, key, tmp):
     r = subprocess.run(['glslangValidator', '-E', '-S', stage, g + '.in'], capture_output=True, text=True)
     if r.returncode: return 'glslang -E: ' + ' | '.join(l for l in (r.stdout + r.stderr).splitlines() if 'ERROR' in l and 'compilation' not in l)[:400]
     pre = r.stdout[r.stdout.find('#version'):]   # warnings come first
-    # Vulkan SPIR-V requires GLSL ES 3.10. Expand macros under the game's
-    # original version before raising the version used by the compiler.
-    pre = re.sub(r'^#version[ \t]+300[ \t]+es\b', '#version 310 es', pre, count=1)
-    if legacy: pre = strip_legacy_precision(pre, desktop=desktop_legacy)
-    if desktop_legacy: pre = legacy_desktop_io(pre, stage)
+    # Expand macros under the game's original version before raising the version used by the compiler
+    # (e.g. `#if (__VERSION__ >= 130)` in desktop GLSL 1.10 must stay on the 1.10 branch the game runs).
+    if legacy:
+        pre = promote_legacy(re.sub(r'^#version[^\r\n]*\r?\n?', '', pre, count=1), stage, renamed, desktop=desktop_legacy)
+        if stage == 'frag': pre = lower_legacy_frag_color(pre)
+        pre = strip_legacy_precision(pre, desktop=desktop_legacy)
+        if desktop_legacy: pre = legacy_desktop_io(pre, stage)
+    else:
+        pre = re.sub(r'^#version[ \t]+300[ \t]+es\b', '#version 310 es', pre, count=1)
     fixed = fixups(pre, stage, renamed, desktop_legacy=desktop_legacy)
     open(g, 'w').write(fixed)
     r = subprocess.run(['glslangValidator', '-V', '-R', '--aml', '--amb', '-q', '-S', stage, g, '-o', spv], capture_output=True, text=True)
+    # NVIDIA's desktop GL compiler accepts C-style `{ ... }` aggregate initializers before GLSL 4.20 without an explicit extension directive (River City Girls Zero's modelview.fs).
+    if r.returncode and "'{ } style initializers' : not supported" in (r.stdout + r.stderr) and not re.match(r'#version[ \t]+\d+[ \t]+es\b', fixed):
+        fixed = re.sub(r'^(#version[^\r\n]*\r?\n)', r'\1#extension GL_ARB_shading_language_420pack : enable\n', fixed, count=1)
+        with open(g, 'w') as out: out.write(fixed)
+        r = subprocess.run(r.args, capture_output=True, text=True)
+    if r.returncode and "'mix' : no matching overloaded function" in (r.stdout + r.stderr):
+        with open(g, 'w') as out: out.write(scalar_bool_mix(fixed))
+        r = subprocess.run(r.args, capture_output=True, text=True)
     if r.returncode: return 'glslang: ' + ' | '.join(l for l in (r.stdout + r.stderr).splitlines() if 'ERROR' in l and 'compilation' not in l)[:400]
     active = active_default_uniforms(r.stdout)
     if active is None: return 'glslang: could not read active uniform reflection'
@@ -656,7 +773,7 @@ def translate(src, stage, key, tmp):
     m = open(msl).read()
     # Varyings by name: the out struct of a vertex shader and the in struct of a fragment shader (stage_in members of a vertex shader are [[attribute(n)]])
     m = re.sub(r'(\b(\w+)\s+\[\[)user\(locn\d+\)', lambda x: f'{x.group(1)}user({renamed.get(x.group(2), x.group(2))})', m)
-    m = re.sub(r'\bfast::(min|max|clamp)\(', r'precise::\1(', m)   # a NaN operand gives the other one, as on the Switch's GPU (vk_shaders.py PRECISE)
+    m = re.sub(r'\bfast::(min|max|clamp|normalize)\(', r'precise::\1(', m)   # NaN and subnormal/underflow semantics matching the Switch GPU (vk_shaders.py PRECISE)
     # GL accepts a depth-writing fragment shader with no depth attachment. In Metal the
     # output has to be absent from the pipeline interface, even when the shader computes it.
     depth = stage == 'frag' and DEPTH_OUTPUT.search(m)
@@ -744,7 +861,7 @@ def capture_shader(stage, path, out):
         if isinstance(result, str):
             red(f'{key}.{stage}: {result}')
         msl, fields = result
-        metallib([msl], out, 'macosx', [MAC_MIN_FLAG])
+        metallib([msl], out, 'macosx', [MAC_MIN_FLAG, '-fmetal-math-mode=relaxed'])
         with open(os.path.join(out, 'gl_shaders.tsv'), 'w') as f:
             f.write(TABLE_ABI + '\n' + '\t'.join((key, stage, ' '.join(fields))) + '\n')
 
@@ -806,8 +923,8 @@ def main():
             tsv.append('# ' + ' '.join(subprocess.run(['glslangValidator', '--version'], capture_output=True, text=True).stdout.split()[:3]) + '; spirv-cross '
                        + ' '.join((spirv.stdout + spirv.stderr).split()))
         tsv += [f'{k[0]}\t{v[0]}\t{" ".join(v[1])}\t{v[3]}' for k, v in sorted(seen.items())]
-        dirs = [(os.path.join(out, 'gl'), 'macosx', [MAC_MIN_FLAG])]   # the Mac host's minimum macOS, as the NVN chain's libraries (dmsh_chain.py MAC_MIN)
-        if ios: dirs.append((os.path.join(ios, 'gl'), 'iphoneos', list(IOS_FLAGS)))   # relaxed as in vk_shaders.py and ios_metal.py: no NaN / Inf assumption on the iPhone's GPU compiler
+        dirs = [(os.path.join(out, 'gl'), 'macosx', [MAC_MIN_FLAG, '-fmetal-math-mode=relaxed'])]   # relaxed as in vk_shaders.py, dmsh_chain.py, and ios_metal.py: no NaN / Inf assumption
+        if ios: dirs.append((os.path.join(ios, 'gl'), 'iphoneos', list(IOS_FLAGS)))
         msls = [v[2] for v in seen.values()]
         if fixed:
             placeholder = os.path.join(tmp, 'empty.metal')

@@ -1,0 +1,39 @@
+# Game profile of Metroid Prime 4: Beyond – Nintendo Switch 2 Edition (Switch 2 program 040019A01E2F2001, 1.1.0 = v0).
+# Format: see dm/games/README.md
+# Retro Studios' engine (little-endian RFRM forms: MaterialArchive.arc in program 0 and Patch/Ounce*.pak.patch in program 1) on SDK 19.3.15 (Ounce), NVN2; subsdk0 is NintendoSDK_movie.
+# Its shaders are NVN2 program records in MaterialArchive.arc (program 0) and Patch/OunceMaterialOverrides.pak.patch + Patch/A_198_OuncePatch.pak.patch (program 1), plus NDSR and ROUL upscaler packs.
+
+# ---- Identity ----
+title_id	040019A01E2F2001
+program_id	040019A01E2F2001
+
+# ---- App ----
+name	Metroid Prime 4: Beyond – Nintendo Switch 2 Edition
+ipa	MetroidPrime4BeyondNintendoSwitch2Edition.ipa
+app_category	public.app-category.games
+pad_layout	full
+
+# ---- Versions ----
+build	v0	1.1.0	main=b4d29f87732cae04b9613d4f863975ae	subsdk0=a586963a561337718f0a90db7739ff1e	sdk=e47cc88bd502d0d9e6bcab0b1ae3ec14
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# every module main imports from
+modules	main subsdk0 sdk
+romfs_marker	Patch/OunceMaterialOverrides.pak.patch
+zip_store	.arc:.dat:.ndsr:.pak:.patch:.metallib
+
+# ---- Memory ----
+# no system resource: nninitStartup sets an 8.94 GB heap in the Switch 2's 9 GB heap region
+mem_reserve	0x270000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+# the sdk is built for the Switch 2 (spec: Ounce): its 9 GB pool
+app_pool	0x240000000
+# the NPDM declares 0 MB of system resource: IsVirtualAddressMemoryEnabled is false, as on Horizon
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/Worlds/=worlds /Patch/=patch /Preload/=preload /UI/=ui
+shader_note	Metroid Prime 4: Beyond – Nintendo Switch 2 Edition shaders

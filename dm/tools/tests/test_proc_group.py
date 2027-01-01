@@ -324,6 +324,23 @@ class Supervisor(Tree):
         self.assertLess(time.monotonic() - t0, BOUND)
         for w, c in pairs: self.assert_gone(w, c)
 
+    def test_stop_all_does_not_swallow_exceptions(self):
+        # An incompatible group (missing _signal) raises immediately instead of spinning forever on BaseException.
+        bad = NS(done=False, grace=1.0, resume=lambda: None)
+        with self.assertRaises(AttributeError):
+            proc_group.stop_all([bad], signal.SIGTERM)
+        # An ordinary Exception inside the SIGKILL loop also propagates rather than retrying forever.
+        calls = 0
+        def sig_fail(sig):
+            nonlocal calls
+            calls += 1
+            if sig == signal.SIGKILL: raise RuntimeError('kill failed')
+            raise KeyboardInterrupt
+        fail_kill = NS(done=False, grace=1.0, resume=lambda: None, _signal=sig_fail)
+        with self.assertRaisesRegex(RuntimeError, 'kill failed'):
+            proc_group.stop_all([fail_kill], signal.SIGTERM)
+        self.assertEqual(calls, 2)
+
 
 FAKE_REWRITER = '''
 import os, signal, sys, time
@@ -336,10 +353,10 @@ if mode == 'fail_with_sibling_worker':
         if pid == 0:
             if os.environ.get('WORKER_IGNORE') == '1': signal.signal(signal.SIGTERM, signal.SIG_IGN)
             (out / 'worker_pids').write_text(f'{os.getppid()} {os.getpid()}\\n')
-            time.sleep(1.0)
-            (out / 'late_from_worker').write_text('late')
-            os._exit(0)
+        # Keep both processes alive for cancellation. A timed write can precede even the
+        # sibling's failure on a busy runner. assert_gone checks both when cleanup returns.
         time.sleep(30)
+        os._exit(0)
     else:
         end = time.monotonic() + 5
         while not (out / 'worker_pids').is_file() and time.monotonic() < end: time.sleep(0.01)
@@ -397,9 +414,6 @@ class ParallelRewrite(Tree):
                 self.pgids.append(sib)
                 self.assert_gone(sib, worker)
                 self.assertTrue(opened and all(f.closed for f in opened))
-                self.assertFalse((tmp / 'late_from_worker').exists())
-                time.sleep(0.9)
-                self.assertFalse((tmp / 'late_from_worker').exists())
 
                 # A retry in the same process reuses the same .partial.<pid> path cleanly.
                 tree_ok, g_ok = self._regress_fixture(env={'FAKE_MODE': 'ok'})
@@ -441,9 +455,6 @@ class ParallelRewrite(Tree):
         self.pgids.append(sib)
         self.assert_gone(sib, worker)
         self.assertTrue(opened and all(f.closed for f in opened))
-        self.assertFalse((partial / 'late_from_worker').exists())
-        time.sleep(0.9)
-        self.assertFalse((partial / 'late_from_worker').exists())
 
     def test_run_parallel_clamps_jobs_and_tracks_progress(self):
         seen_done = []

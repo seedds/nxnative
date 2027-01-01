@@ -12,7 +12,7 @@ A Switch 2 game: update v262144, SDK 20.5.3 built for the Switch 2 (`Ounce`), NV
 | `romfs_marker archive/emporium/ep1/ep1_3_nightcity_gi.archive`, `zip_store .archive:.bin:.cache:.nro:.redscripts:.metallib` | `game.tsv` | RomFS is 59.83 GB of REDengine archives and caches |
 | `shader_groups /archive/=archive /engine/=engine /r6/=r6 /nro/=nro /.nrr/=nrr` | `game.tsv` | shaders live in [REDengine 4 shader caches](../../../docs/reference/shaders.md#redengine-4-shader-caches) |
 | `depth_mode zero` | `game.tsv` | the game calls `nvnDeviceSetDepthMode` with near = 0 |
-| `publish_shader_after_initialization` | [`patches.py`](patches.py) | build-gated (`afd670b6ba27b9e68d268e601bf91acd`, v262144): REDengine reserves a shader-cache slot and sets its reference count to 1 at `main+0x84dd30` before filling the record, so another worker can read a null control pointer (`mtl_prog_prefetch` abort); the patch keeps the count nonpositive until the three load paths finish and publishes it with `stlr` |
+| `publish_shader_after_initialization` | [`patches.py`](patches.py) | structural `MATCH_STUBS` (verified on `v0` and `v262144`): REDengine reserves a shader-cache slot and sets its reference count to 1 before filling the record, so another worker can read a null control pointer (`mtl_prog_prefetch` abort); the patch keeps the count nonpositive until the three load paths finish and publishes it with `stlr` |
 
 [`pso_manifest.tsv`](pso_manifest.tsv.gz) seeds pipeline prewarm from Mac captures covering the opening, Dogtown, and Nomad gameplay.
 
@@ -28,8 +28,10 @@ A Switch 2 game: update v262144, SDK 20.5.3 built for the Switch 2 (`Ounce`), NV
 - [Wrapped 1D fetches through a bindless pool lose buffer textures](../../../docs/reference/shaders.md#wrapped-1d-fetches-through-a-bindless-pool-lose-buffer-textures) — fixed the 16×16 top-left black tile before temporal upscaling (`c0ae77649d1fdff0`).
 - [A dynamic size query reads the wrong texture pool](../../../docs/reference/shaders.md#a-dynamic-size-query-reads-the-wrong-texture-pool) — 3D volume size queries in `2f537e583274ea15`.
 - [Active render targets in the bindless uncompressed-alias list collapsed passes to one draw](../../../docs/reference/rendering.md#active-render-targets-in-the-bindless-uncompressed-alias-list-collapsed-passes-to-one-draw) — eliminated 1,200-pass collapses and bindless alias copy storms.
+- [Dual-source blending with multiple render targets](../../../docs/reference/rendering.md#dual-source-blending-with-multiple-render-targets) — 322 `RG11B10Float` + slot-2 `R8Unorm` dual-source pipelines (issue #4148, iOS / `MTLDevice` validation abort).
 - Pool depth snapshots, bindless image pool admission and rebuilds, consecutive clear batching, buffer-copy upload dependencies, and dedicated MetalFX temporal queue in [rendering](../../../docs/reference/rendering.md).
-- Sparse virtual pool deferred buffer materialization, page-granularity writeback comparison, ordered shadow-range lookups, and shadow-backing reuse in [NVN objects](../../../docs/reference/nvn-objects.md).
+- [More than 256 wide GPU writes counted as a write anywhere](../../../docs/reference/frame-rate.md#more-than-256-wide-gpu-writes-counted-as-a-write-anywhere) — in the log of issue #4382 the learned raw global memory ranges pass 256 at about frame 48,000, where texture re-uploads and the submit thread's waits rise. Not run on the game since the fix.
+- Sparse virtual pool deferred buffer materialization, page-granularity writeback comparison, ordered shadow-range lookups, shadow-backing reuse, [watched shadow sync plus cell-indexed sampled packaged-texture invalidation](../../../docs/reference/nvn-objects.md#shadow-sync-and-sampled-packaged-texture-checks-scan-every-entry-on-every-dirty-clock-bump), [bindless sparse-pool write, intra-submission buffer-copy, and edge-page coherence](../../../docs/reference/nvn-objects.md#bindless-sparse-pool-writes-intra-submission-buffer-copies-and-edge-page-checks), and [single-level sparse bindless eager upload for one-shot atlas bakes](../../../docs/reference/nvn-objects.md#single-level-sparse-bindless-textures-read-as-dummy-on-one-shot-atlas-bakes) in [NVN objects](../../../docs/reference/nvn-objects.md).
 
 ## Driving it on the Mac
 
@@ -43,4 +45,4 @@ A Switch 2 game: update v262144, SDK 20.5.3 built for the Switch 2 (`Ounce`), NV
 - **Sustained 60 fps (`~16.7 ms`):** standing Nomad currently sits at `~28.9 ms` GPU p50 (`34.6 fps`). Active targets include G-buffer `fb_pool_depth` snapshots / pass splits (`6–7` full 1920×1080 D32S8 copies per frame), remaining compute/deferred shader hotspots, and CPU submit time.
 - **First 3D frame after loading:** streaming still hits ~21,000 dirty-page faults and ~50–60 ms of GPU work on the first scene frame.
 - **iPhone/iPad:** not tested; guest virtual alias regions reach +38.66 GB (past the 4.375 GB iPhone alias layout in `game.tsv`).
-- **Base build (`v0`):** untested; `patches.py` is gated to `v262144` (`afd670b6ba27b9e68d268e601bf91acd`).
+- **Base build (`v0`):** runtime-untested on Mac; `patches.py` matches `v0` (`36c60f7604f6ed61a4d84b4521bb0b44`, `main+0x84ae20`) structurally offline.

@@ -28,15 +28,25 @@ int dm_sdk_ounce(void) { return ounce; }
 int dm_vi_docked_res(int *w, int *h) { if (!tv_w || dm_opmode() != 1) return 0; if (w) *w = tv_w; if (h) *h = tv_h; return 1; }
 static unsigned pushed_users;
 unsigned dm_account_pushed_users(void) { return pushed_users; }
+static int fs_handoff = -1;
+int front_fullscreen_handoff(void) { return fs_handoff; }
+static int choice_used;
+int save_sync_choice_used(void) { return choice_used; }
 static int checks, fails;
 #define CHECK(c, s) do { checks++; int ok = !!(c); fails += !ok; printf("%s %s\n", ok ? "✓" : "✗", s); } while (0)
-static void reset(void) { g_mqh = g_mqn = 0; g_focus = 1; g_seen = 1; g_applets = 0; g_opmode = 1; g_ntf_opmode = g_ntf_perfmode = 0; g_focus_mode = -1; }
+static void reset(void) {
+    g_mqh = g_mqn = 0; g_focus = 1; g_seen = 1; g_applets = 0; g_opmode = 1; g_ntf_opmode = g_ntf_perfmode = 0; g_focus_mode = -1;
+    pthread_mutex_lock(&g_exit_lock);
+    g_exit_depth = g_exit_asked = g_exit_logs = 0; g_exit_done = NULL; g_exit_t0 = 0;
+    pthread_mutex_unlock(&g_exit_lock);
+}
 static int pop_is(uint32_t want) { uint32_t m = 999; return h_oe_TryPopMsg(&m) && m == want; }
 static int empty(void) { uint32_t m = 999; return !h_oe_TryPopMsg(&m) && m == 999; }
 static int child_kind;
 static void abort_exit(int sig) { (void)sig; dprintf(2, "[RED] t_oe child kind=%d: 10 s watchdog timeout\n", child_kind); _exit(97); } // the old-version die in the child process can be checked, avoiding a crash report or core
 static void *focus_burst(void *p) { (void)p; for (int i = 0; i < 17; i++) { dm_focus_set(2); dm_focus_set(1); } return NULL; }
 static void *mode_burst(void *p) { (void)p; for (int i = 0; i < 17; i++) dm_set_opmode(i % 2); return NULL; }
+static void *mode_change(void *p) { (void)p; dm_set_opmode(0); return NULL; }
 static pthread_mutex_t stage_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t stage_cond = PTHREAD_COND_INITIALIZER;
 static int stage, interleaved_ok;
@@ -52,6 +62,13 @@ static int child_burst(int kind) {
     if (!p) {
         child_kind = kind; signal(SIGABRT, abort_exit); signal(SIGALRM, abort_exit); alarm(10); reset();
         g_ntf_opmode = g_ntf_perfmode = 1;
+        if (kind == 4) {
+            pthread_t producer;
+            pthread_create(&producer, NULL, mode_change, NULL);
+            uint32_t first = arm32_pop_notification();
+            pthread_join(producer, NULL);
+            _exit(first == 30 && pop_is(31) && empty() ? 0 : 1);
+        }
         if (kind == 0) { focus_burst(NULL); _exit(h_oe_GetFocus() == 1 && pop_is(15) && empty() ? 0 : 1); }
         if (kind == 1) { mode_burst(NULL); _exit(h_oe_GetOpMode() == 0 && h_oe_GetPerfMode() == 0 && pop_is(30) && pop_is(31) && empty() ? 0 : 1); }
         if (kind == 3) {
@@ -116,6 +133,36 @@ static void plan_checks(void) {
     pushed_users = 0x3;
     CHECK(oe_plan(7, "xyz", 3, 0, &P, "exec 7") && !strcmp(P.exe, "/h/p0") && !env_count(P.env, "DM_OPEN_USERS=", 1) && (lp = env_get(P.env, "DM_LAUNCH_PARAM")) && file_is(lp, "", 0),
           "ExecuteProgram(7), no such row: program 0, no open users, no parameters");
+    // Fullscreen handoff (front_fullscreen_handoff): -1 (no window) leaves DM_FULLSCREEN untouched; 1 / 0 replaces it with the live window state
+    fs_handoff = -1; setenv("DM_FULLSCREEN", "1", 1);
+    CHECK(oe_plan(1, "fs", 2, 0, &P, "exec fs windowless") && env_count(P.env, "DM_FULLSCREEN=1", 0) == 1 && env_count(P.env, "DM_FULLSCREEN=", 1) == 1,
+          "fullscreen handoff (-1, no window): keeps inherited DM_FULLSCREEN=1");
+    fs_handoff = 1; setenv("DM_FULLSCREEN", "0", 1);
+    CHECK(oe_plan(1, "fs", 2, 0, &P, "exec fs on") && env_count(P.env, "DM_FULLSCREEN=1", 0) == 1 && env_count(P.env, "DM_FULLSCREEN=", 1) == 1,
+          "fullscreen handoff (1, fullscreen): replaces DM_FULLSCREEN=0 with DM_FULLSCREEN=1 once");
+    CHECK(oe_plan(0, NULL, 0, 1, &P, "relaunch fs on") && env_count(P.env, "DM_FULLSCREEN=1", 0) == 1 && env_count(P.env, "DM_FULLSCREEN=", 1) == 1,
+          "fullscreen handoff (1, relaunch): carries DM_FULLSCREEN=1 across relaunch");
+    fs_handoff = 0; setenv("DM_FULLSCREEN", "1", 1);
+    CHECK(oe_plan(1, "fs", 2, 0, &P, "exec fs off") && env_count(P.env, "DM_FULLSCREEN=0", 0) == 1 && env_count(P.env, "DM_FULLSCREEN=", 1) == 1,
+          "fullscreen handoff (0, windowed): replaces DM_FULLSCREEN=1 with DM_FULLSCREEN=0 once");
+    fs_handoff = -1; unsetenv("DM_FULLSCREEN");
+    // Save-sync choice handoff (save_sync_choice_used): unused choice passes through (menu program mounted no save);
+    // once consumed by a save mount, one-shot cloud:/local: choices retire to DM_SAVE_SYNC_CHOICE=ask across execve
+    choice_used = 0; setenv("DM_SAVE_SYNC_CHOICE", "cloud:0123456789abcdef0123456789abcdef", 1);
+    CHECK(oe_plan(1, "sc", 2, 0, &P, "exec choice unused") && env_count(P.env, "DM_SAVE_SYNC_CHOICE=cloud:0123456789abcdef0123456789abcdef", 0) == 1 && env_count(P.env, "DM_SAVE_SYNC_CHOICE=", 1) == 1,
+          "save-sync choice handoff (unused): keeps DM_SAVE_SYNC_CHOICE=cloud:... for the next program");
+    choice_used = 1;
+    CHECK(oe_plan(1, "sc", 2, 0, &P, "exec choice used") && env_count(P.env, "DM_SAVE_SYNC_CHOICE=ask", 0) == 1 && env_count(P.env, "DM_SAVE_SYNC_CHOICE=", 1) == 1,
+          "save-sync choice handoff (used, ExecuteProgram): retires cloud:... to DM_SAVE_SYNC_CHOICE=ask once");
+    CHECK(oe_plan(0, NULL, 0, 1, &P, "relaunch choice used") && env_count(P.env, "DM_SAVE_SYNC_CHOICE=ask", 0) == 1 && env_count(P.env, "DM_SAVE_SYNC_CHOICE=", 1) == 1,
+          "save-sync choice handoff (used, relaunch): retires cloud:... to DM_SAVE_SYNC_CHOICE=ask once");
+    setenv("DM_SAVE_SYNC_CHOICE", "local:none", 1);
+    CHECK(oe_plan(1, "sc", 2, 0, &P, "exec local:none used") && env_count(P.env, "DM_SAVE_SYNC_CHOICE=ask", 0) == 1 && env_count(P.env, "DM_SAVE_SYNC_CHOICE=", 1) == 1,
+          "save-sync choice handoff (used, local:none): retires local:none to DM_SAVE_SYNC_CHOICE=ask once");
+    choice_used = 0; setenv("DM_SAVE_SYNC_CHOICE", "offline", 1);
+    CHECK(oe_plan(1, "sc", 2, 0, &P, "exec offline") && env_count(P.env, "DM_SAVE_SYNC_CHOICE=offline", 0) == 1 && env_count(P.env, "DM_SAVE_SYNC_CHOICE=", 1) == 1,
+          "save-sync choice handoff (offline): preserves DM_SAVE_SYNC_CHOICE=offline across restart");
+    choice_used = 0; unsetenv("DM_SAVE_SYNC_CHOICE");
     pushed_users = 0;
     unsetenv("DM_PROGRAMS"); unsetenv("DM_OPEN_USERS"); unsetenv("DM_LAUNCH_PARAM"); unsetenv("DM_PREV_PROGRAM"); unsetenv("DM_RELAUNCH"); unsetenv("T_OE_KEEP"); unsetenv("T_OE_ONLY1"); unsetenv("T_OE_ROW");
     CHECK(!oe_plan(cur + 1, NULL, 0, 0, &P, "exec other") && !P.env && !P.tsv && !P.own[0] && !P.own[1] && !P.own[2], "a plan that cannot be made frees the one before and holds nothing");
@@ -171,6 +218,112 @@ static void lang_checks(void) {
     unsetenv("DM_LANG"); unsetenv("DM_CONTROL_NACP"); unsetenv("DM_ROMFS");
     unlink(nacp); unlink(other); rmdir(dir);
 }
+static _Atomic int exit_done_calls, exit_alt_calls;
+static void exit_done_cb(void) { atomic_fetch_add(&exit_done_calls, 1); }
+static void exit_alt_cb(void) { atomic_fetch_add(&exit_alt_calls, 1); }
+static void *exit_race_leaver(void *p) { (void)p; h_oe_LeaveExit(); return NULL; }
+static void exit_request_checks(void) {
+    reset(); atomic_store(&exit_done_calls, 0); atomic_store(&exit_alt_calls, 0);
+    CHECK(dm_oe_request_exit(exit_done_cb) == 0 && empty() && atomic_load(&exit_done_calls) == 0,
+          "exit request outside section: returns 0, queues nothing, does not invoke continuation");
+    h_oe_LeaveExit(); h_oe_LeaveExit();   // unbalanced Leave at depth 0 must stay clamped at 0
+    h_oe_EnterExit();
+    h_oe_GetMsgEv();
+    CHECK(dm_oe_request_exit(exit_done_cb) == 1 && ev_sig,
+          "exit request inside section after unbalanced leave: returns 1 and signals notification event");
+    CHECK(dm_oe_request_exit(exit_alt_cb) == 1,
+          "repeated exit request while waiting: returns 1");
+    CHECK(pop_is(MSG_EXIT) && !ev_sig && empty(),
+          "exit request queues message 4 (Exit) exactly once and clears event on pop");
+    h_oe_LeaveExit();
+    CHECK(atomic_load(&exit_done_calls) == 1 && atomic_load(&exit_alt_calls) == 0,
+          "leaving section invokes first continuation once");
+    h_oe_LeaveExit();
+    CHECK(atomic_load(&exit_done_calls) == 1, "extra leave after exit does not re-invoke continuation");
+
+    // Nested Enter/Leave: continuation fires only when depth drops to 0; MSG_EXIT is not merged with state notifications
+    reset(); atomic_store(&exit_done_calls, 0);
+    dm_focus_set(2);
+    h_oe_EnterExit(); h_oe_EnterExit();
+    CHECK(dm_oe_request_exit(exit_done_cb) == 1, "nested exit lock defers quit");
+    CHECK(pop_is(15) && pop_is(MSG_EXIT) && empty(), "message 4 stays separate in FIFO order behind focus 15");
+    h_oe_LeaveExit();
+    CHECK(atomic_load(&exit_done_calls) == 0, "inner leave (depth 2 -> 1) does not trigger quit");
+    h_oe_LeaveExit();
+    CHECK(atomic_load(&exit_done_calls) == 1, "outer leave (depth 1 -> 0) triggers quit once");
+
+    // Concurrent Leave vs dm_oe_request_exit: either request sees unlocked (0) with no callback,
+    // or request sees locked (1) and callback runs exactly once.
+    int race_ok = 1;
+    for (int i = 0; i < 64; i++) {
+        reset(); atomic_store(&exit_done_calls, 0);
+        h_oe_EnterExit();
+        pthread_t th;
+        pthread_create(&th, NULL, exit_race_leaver, NULL);
+        int deferred = dm_oe_request_exit(exit_done_cb);
+        pthread_join(th, NULL);
+        int calls = atomic_load(&exit_done_calls);
+        if (deferred ? calls != 1 : calls != 0) race_ok = 0;
+    }
+    CHECK(race_ok, "concurrent LeaveExitRequestHandlingSection vs dm_oe_request_exit is race-free");
+}
+// Touches across a mode change, with the real hle_touch.c: the front end pushes them (dm_touch_set), dm_set_opmode changes the mode, and the game reads as hle_hid.c lets it: the touch
+// screen without points in console mode (r = 1) or not at all then (r = 0), gestures in handheld mode only. Expected values are hand-written, positions exact binary fractions of the 1280x720 panel
+int touch_fill_n(void *out, int max, uint64_t now_ns, int points);
+int gesture_fill(void *out, int n, uint64_t now_ns);
+enum { T_START = 1, T_END = 2, G_IDLE = 0, G_CANCEL = 2, G_TOUCH = 3, G_TAP = 5, G_IS_NEW = 1 << 4 };
+static uint64_t touch_now = 1000000000ull; static int64_t touch_samp; static int touch_samp_ok = 1;
+static struct { int n; int32_t attr, id, x, y; } tp;   // the last read of the touch screen: how many points, and the first
+static struct { int n; int64_t samp; int32_t type, x, y; uint32_t attr; } ge;   // the last read of the gestures: how many entries, and the newest
+static void touch_reads(void) {   // one frame of a game that reads both
+    uint8_t t[0x290], g[0x60 * 16]; int hand = dm_opmode() == 0; int64_t samp; touch_now += 16666667;
+    memset(&tp, 0, sizeof tp); tp.n = touch_fill_n(t, 16, touch_now, hand); if (tp.n) memcpy(&tp.attr, t + 0x18, 16);
+    memcpy(&samp, t, 8); touch_samp_ok &= samp == touch_samp + 1; touch_samp = samp;
+    memset(&ge, 0, sizeof ge); if (hand && (ge.n = gesture_fill(g, 16, touch_now))) { memcpy(&ge.samp, g, 8); memcpy(&ge.type, g + 0x10, 4); memcpy(&ge.x, g + 0x18, 8); memcpy(&ge.attr, g + 0x30, 4); }
+}
+static int point_is(int32_t attr, int32_t id, int32_t x, int32_t y) { return tp.n == 1 && tp.attr == attr && tp.id == id && tp.x == x && tp.y == y; }
+static void finger(float x, float y) { dm_touch_set(&(dm_touch){0, x, y}, 1); }
+static void touch_mode_checks(void) {
+    const char *seen[] = {"touch, not read docked", "touch, read docked too"};
+    static char what[256];
+#define TCHECK(c, ...) do { snprintf(what, sizeof what, __VA_ARGS__); CHECK(c, what); if (!(c)) printf("  touch screen: %d points, #%d (%d,%d) attribute %d; gestures: %d entries, newest type %d (%d,%d) attributes %#x\n", \
+    tp.n, tp.id, tp.x, tp.y, tp.attr, ge.n, ge.type, ge.x, ge.y, ge.attr); } while (0)
+    for (int r = 0; r < 2; r++) {
+        // 1 A tap made and lifted in console mode was never the game's: a minute later, back in handheld mode, neither the touch screen nor the gestures report it
+        dm_set_opmode(0); touch_reads(); int entries = ge.n; int64_t last = ge.samp;
+        dm_set_opmode(1); if (r) touch_reads();
+        void (*touch)(const dm_touch *, int) = r ? dm_touch_set : dm_touch_script;   // the front end's, or a scripted one (DM_KEYS, DM_CTL)
+        touch(&(dm_touch){0, 0.25f, 0.25f}, 1); if (r) touch_reads(); touch(NULL, 0); if (r) touch_reads();
+        touch_now += 60000000000ull; dm_set_opmode(0); touch_reads();
+        TCHECK(tp.n == 0, "%s: a tap made docked is not on the touch screen at the first handheld read", seen[r]);
+        TCHECK(ge.n == entries && ge.samp == last, "%s: a tap made docked is not among the gestures there", seen[r]);
+        touch_reads(); TCHECK(tp.n == 0 && ge.n == entries && ge.samp == last, "%s: a tap made docked does not come at the next read", seen[r]);
+        for (int i = 0; i < 3; i++) touch_reads();
+        // 2 The next tap, in handheld mode, arrives whole
+        finger(0.5f, 0.5f); touch_reads(); TCHECK(point_is(T_START, 0, 640, 360) && ge.type == G_TOUCH && ge.attr == G_IS_NEW, "%s: the next tap, handheld, starts", seen[r]);
+        dm_touch_set(NULL, 0); touch_reads(); TCHECK(point_is(T_END, 0, 640, 360) && ge.type == G_TAP && ge.x == 640 && ge.y == 360, "%s: the next tap, handheld, ends as a tap", seen[r]);
+        for (int i = 0; i < 3; i++) touch_reads();
+        // 3 A finger put down in console mode and still down in handheld mode is the game's from its first handheld read (docs/reference/services.md, "Touch sampling numbers across docked and handheld")
+        dm_set_opmode(1); finger(0.25f, 0.5f); if (r) touch_reads();
+        dm_set_opmode(0); touch_reads(); TCHECK(point_is(T_START, 0, 320, 360) && ge.type == G_TOUCH && ge.attr == G_IS_NEW, "%s: a finger put down docked and still down starts at the first handheld read", seen[r]);
+        // 4 A finger the game knows and that is lifted in console mode still ends, for the touch screen where it was; for the gestures it is no tap
+        dm_set_opmode(1); if (r) touch_reads(); dm_touch_set(NULL, 0); if (r) touch_reads(); touch_now += 60000000000ull;
+        dm_set_opmode(0); touch_reads(); TCHECK(point_is(T_END, 0, 320, 360), "%s: a finger the game knows, lifted docked, ends at the first handheld read", seen[r]);
+        TCHECK(ge.type == G_CANCEL, "%s: a finger the game knows, lifted docked: its gesture is cancelled, not a tap a minute late", seen[r]);
+        touch_reads(); TCHECK(tp.n == 0 && ge.type == G_IDLE, "%s: a finger the game knows, lifted docked: then nothing", seen[r]);
+        // 5 The same finger lifted, tapped again and lifted in console mode: only the End of the touch the game knows
+        finger(0.25f, 0.5f); touch_reads(); dm_set_opmode(1); if (r) touch_reads(); dm_touch_set(NULL, 0); if (r) touch_reads();
+        finger(0.75f, 0.5f); if (r) touch_reads(); dm_touch_set(NULL, 0); if (r) touch_reads();
+        dm_set_opmode(0); touch_reads(); TCHECK(point_is(T_END, 0, 320, 360) && ge.type == G_CANCEL, "%s: lifted and tapped again docked: only the touch the game knows ends", seen[r]);
+        touch_reads(); TCHECK(tp.n == 0 && ge.type == G_IDLE, "%s: lifted and tapped again docked: then nothing", seen[r]);
+        // 6 Lifted and down again in console mode, and still down: that End first, then the new Start
+        touch_reads(); finger(0.25f, 0.5f); touch_reads(); dm_set_opmode(1); if (r) touch_reads(); dm_touch_set(NULL, 0); if (r) touch_reads(); finger(0.75f, 0.5f); if (r) touch_reads();
+        dm_set_opmode(0); touch_reads(); int end = point_is(T_END, 0, 320, 360); touch_reads();
+        TCHECK(end && point_is(T_START, 0, 960, 360), "%s: lifted and down again docked: the End first, then the new Start", seen[r]);
+        dm_touch_set(NULL, 0); for (int i = 0; i < 4; i++) touch_reads();
+    }
+    CHECK(touch_samp_ok, "touch: the sample numbers rise by one from read to read in both modes");
+}
 int main(void) {
     unsetenv("DM_OE_SCRIPT"); reset();
     CHECK(h_oe_InactivityMode() == 0 && !h_oe_InactivityExtQ(), "inactivity extension starts disabled");
@@ -180,6 +333,7 @@ int main(void) {
     CHECK(h_oe_InactivityMode() == 2 && h_oe_InactivityExtQ(), "unsafe inactivity extension is mode 2");
     h_oe_InactivityExtSafe(0x100);
     CHECK(h_oe_InactivityMode() == 0 && !h_oe_InactivityExtQ(), "clearing the extension restores mode 0");
+    CHECK(!h_oe_TensorRt() && !h_oe_TensorRt(), "TensorRT: not supported, answered without the am session");
     CHECK(empty(), "empty queue at start: returns false and leaves the output alone");
     h_oe_FinishLogo();
     CHECK(empty(), "finishing absent startup logo does not notify without registration");
@@ -219,6 +373,7 @@ int main(void) {
     CHECK(pop_is(30), "of the mode pair 30 popped first, 31 not yet");
     dm_set_opmode(1);
     CHECK(pop_is(31) && pop_is(30) && empty() && h_oe_GetOpMode() == 1, "popping across a new change: old 31 keeps its place, popped 30 queued again, final mode 1");
+    CHECK(child_burst(4), "ARM32 blocking pop shares the operation and performance notification queue");
     CHECK(child_burst(0), "34 focus changes across the old 32 slots, no abort, final resume 1 / one 15");
     CHECK(child_burst(1), "17 mode changes across the old 32 slots, no abort, final 0 / 30,31");
     CHECK(child_burst(2), "two concurrent producers, exactly one of each kind, 30 before 31, final focus 1 / mode 0");
@@ -302,5 +457,7 @@ int main(void) {
     CHECK(empty() && h_oe_GetFocus() == 1, "crash-report service switches require no SDK proxy or notifications");
     plan_checks();
     lang_checks();
+    exit_request_checks();
+    reset(); touch_mode_checks();
     printf("== oe %d checks, %d failed ==\n", checks, fails); return fails != 0;
 }

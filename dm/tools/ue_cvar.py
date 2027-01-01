@@ -95,7 +95,7 @@ def _is_cvar_ctor(word, text_end, fn):
 def registered_at(word, text_end, j):
     """The object registered under the name whose reference ends at byte offset j (add x1 or x2, the name, of the registration's call), or None. The first call after it, with the name still in
     its register, decides: a bl with x0 an address made by adrp + add is the variable's constructor (UE 4.18: name in x1; UE 5.5/5.6: flags in w1, name in x2, verified by _is_cvar_ctor),
-    and x0 is the object; a blr with name in x1 is IConsoleManager's register call (UE 4.2x and 5), and the object is the address made by adrp + add that the value pointer it returns is then
+    and x0 is the object; a blr with name in x1 can be IConsoleManager's register call (UE 4.2x and 5), and the object is the address made by adrp + add that a later call's value pointer is
     stored into, str x0, [xN, #0x10] (UE 5 calls a base constructor between the two). UE 4.18 also inlines that constructor into a long static initializer, addressing every object from one page
     base made far before the name (OCTOPATH TRAVELER: str xV, [x22, #k] the vtable, then, after the call that returns the value pointer, str x0, [x22, #k + 0x10]); the object is then base_of(x22) + k.
     Anything else (a lookup by name, a log line) is no registration. Registers are followed from the last call or branch before the name (UE 4.18 loads the object first); those a call
@@ -123,7 +123,8 @@ def registered_at(word, text_end, j):
         if (u & 0xFC000000) == 0x14000000 or u == RET: break                                          # b, ret: the constructor ended
         if registered and (u & 0xFFC00000) == 0xF9000000:                                              # str xT, [xN, #k]
             n, k = (u >> 5) & 31, ((u >> 10) & 0xFFF) * 8
-            if u & 31 == 0 and k == 0x10 and n in val: return val[n]                                   # str x0, [xN, #0x10]
+            # Only a later call (AsVariable) supplies the value pointer. A lookup can cache its own result at +0x10.
+            if u & 31 == 0 and after and k == 0x10 and n in val: return val[n]                         # str x0, [xN, #0x10]
             if u & 31 == 0 and after and n not in val and (n, k - 0x10) in stored:                     # the inlined constructor
                 return None if (b := base_of(word, text_end, n, t)) is None else b + k - 0x10
             stored.add((n, k)); continue

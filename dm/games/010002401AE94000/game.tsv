@@ -1,0 +1,36 @@
+# Tiny Thor 1.0.2 (Switch, v131072), Monkey X (buildv86e) / Mojo2, NintendoSDK_movie, Nintendo SDK 16.2.0, NVN (intro movie) + OpenGL ES 3.2 (gameplay).
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	010002401AE94000
+program_id	010002401AE94000
+
+# ---- App ----
+name	Tiny Thor
+ipa	TinyThor.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v131072	1.0.2	main=89ca3a7e7e01a90888e17b69270bf1d7	subsdk0=e0d8adcc446cf14d6af1a51193f72e30	subsdk1=ff0149d0b5e882b87c2f06a981302b13	sdk=3053b22935e32ddf15ef81997603e5c2
+package	v131072
+shader_versions	v131072
+
+# ---- Files ----
+# subsdk0 is GLSLC (compiles the 2 NVN movie shaders at run time), subsdk1 is NintendoSDK_movie.
+# subsdk2 (NintendoSDK_OpenGL) stays unloaded; the host supplies EGL / OpenGL ES 3.2 on Metal.
+modules	main subsdk0 subsdk1 sdk
+romfs_marker	gfx/assets_1.png
+zip_store	.mkv:.ogg:.opus:.png:.metallib
+
+# ---- Memory ----
+# main.npdm declares 0 MiB of system resource (IsVirtualAddressMemoryEnabled is false).
+# nninitStartup sets a 3.14 GiB heap inside the 3.25 GiB heap region.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/glslc_capture/=runtime
+shader_note	Tiny Thor movie shaders

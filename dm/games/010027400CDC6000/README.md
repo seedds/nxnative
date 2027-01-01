@@ -81,3 +81,7 @@ The expanded alpha replay passes 1,216 checks (168 failed before the fix), inclu
 - Later areas, combat, manual saving, multiplayer and online features are untested.
 - No iPhone run or IPA yet. Later memory use in the alias region is unmeasured.
 - Only update 1.0.12 is registered; the base game alone is untested.
+
+## iPad community report
+
+[Discussion #4230](https://github.com/seedds/nxnative/discussions/4230) reports **60 fps** on an 11-inch M4 iPad Pro (`iPad16,3`, 8 GB, iPadOS 27.2.1) from Dec 12–18 `main` (title, menu or intro only; gameplay remains untested).

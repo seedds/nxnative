@@ -1,0 +1,34 @@
+# FEZ 1.0.2 (Switch update v131072), Nintendo SDK 10.4.1, NVN 53.313.
+
+# ---- Identity ----
+title_id	01008D900B984000
+program_id	01008D900B984000
+
+# ---- App ----
+name	FEZ
+ipa	Fez.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v131072	1.0.2	main=a6c1048b45634152767583ed96b3336e	sdk=d9add76fc264863d85fbbd1d70076c76
+package	v131072
+shader_versions	v131072
+
+# ---- Files ----
+modules	main sdk
+romfs_marker	Content/Levels/GOMEZ_HOUSE_2D.xnb
+zip_store	.metallib
+
+# ---- Memory ----
+# main has 526 MiB of BSS. The game requests a 2.63 GiB heap.
+mem_reserve	0xe0000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Graphics ----
+shader_groups	/Content/=content
+shader_note	FEZ shaders
+# Match the game's near-zero NVN depth mode when prebuilding pipelines.
+depth_mode	zero

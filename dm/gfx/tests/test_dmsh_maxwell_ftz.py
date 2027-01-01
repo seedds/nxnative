@@ -28,8 +28,10 @@ def mov_r(rd, a): return op(0x5c98, 48, rd=rd, b=a) | 0xf << 39                 
 def fsetp(a, b, ftz=True, cmp_op=NEU): return op(0x5bb, 52, a=a, b=b) | cmp_op << 48 | int(ftz) << 47 | PT << 39 | 0 << 3 | PT   # FSETP.<cmp>.AND P0, PT, a, b, PT
 def fset(rd, a, b, ftz=True, cmp_op=NEU): return op(0x58, 56, rd=rd, a=a, b=b) | int(ftz) << 55 | 1 << 52 | cmp_op << 48 | PT << 39   # FSET.BF.<cmp>.AND rd, a, b, PT
 def fcmp(rd, a, b, c, ftz=True): return op(0x5ba, 52, rd=rd, a=a, b=b) | NEU << 48 | int(ftz) << 47 | c << 39           # FCMP.NEU rd, a, b, c
-def sel(rd, a, b): return op(0x5ca, 52, rd=rd, a=a, b=b)                                                                 # SEL rd, a, b, P0: keeps the predicate
+def sel(rd, a, b, pred=0): return op(0x5ca, 52, rd=rd, a=a, b=b) | pred << 39                                           # SEL rd, a, b, P<pred>: keeps the predicate
 def sts(rd, offset): return op(0xef58, 48, rd=rd, a=RZ) | 4 << 48 | offset << 20                                         # STS.B32 [RZ + offset], rd: keeps the result
+def maddr(index): return 8 * (index + index // 3 + 1)
+def bra(index, target_index, pred=PT): return 0xe24 << 52 | ((maddr(target_index) - (maddr(index) + 8)) & 0xffffff) << 20 | pred << 16 | 0xf
 
 
 def code(*insts):
@@ -150,6 +152,94 @@ class MaxwellCompareFtz(unittest.TestCase):
             stage, got = run_op(spec, work, work / 'run', steps, xc, env)
             self.assertEqual(stage, 'ok', got)
             self.assertEqual([r[0] for r in got], [int(n) for n in is_nan], 'MOV R3, R1; FSETP.NEU.FTZ R1, R3 failed on GPU')
+
+    def test_ftz_cse_and_i2f_elision(self):
+        # Two dominated FSETP.NEU.FTZ compares against RZ on R1 share one FLT_MIN flush
+        fsetp_p1 = op(0x5bb, 52, a=1, b=RZ) | NEU << 48 | 1 << 47 | PT << 39 | 1 << 3 | PT
+        sel_p1 = op(0x5ca, 52, rd=2, a=1, b=2) | 1 << 39
+        iadd_3 = op(0x5c10, 48, rd=3, a=3, b=2)
+        msl = self.msl(fsetp(1, RZ), fsetp_p1, sel(3, 1, 2), sel_p1, iadd_3)
+        self.assertEqual(msl.count(FLUSH), 1, msl)
+        # I2F.F32.S32 cannot produce a subnormal f32 -> no FLT_MIN flush
+        i2f_s32 = 0x5cb8000000070000 | (1 << 13) | (2 << 8) | (2 << 10) | (1 << 20) | 2
+        self.assertNotIn(FLUSH, self.msl(i2f_s32, fsetp(2, RZ), sel(3, 1, 2)))
+
+    def test_ftz_cse_dominator_scoping_and_deep_chain(self):
+        # Sibling branches must not share activeFlushes entries across exit: both branches keep their own flush of R1.
+        fsetp_p1 = op(0x5bb, 52, a=1, b=RZ) | NEU << 48 | 1 << 47 | PT << 39 | 1 << 3 | PT
+        sibling = [
+            fsetp(2, RZ, ftz=False),     # idx 3 (after 3 S2Rs)
+            bra(4, 8, pred=0),           # idx 4 -> else at idx 8
+            fsetp_p1,                    # idx 5 (then)
+            sel(3, 1, 3, pred=1),        # idx 6
+            bra(7, 10, pred=PT),         # idx 7 -> merge at idx 10
+            fsetp_p1,                    # idx 8 (else)
+            sel(3, 2, 3, pred=1),        # idx 9
+        ]
+        self.assertEqual(self.msl(*sibling).count(FLUSH), 2)
+
+        # Deep dominator chain (PR #4676): iterative DFS must not overflow a 512 KB stack and still CSEs root -> leaf.
+        iadd_r2 = op(0x5c10, 48, rd=2, a=2, b=1)
+        def deep_chain(n):
+            insts = [s2r_tid(1), s2r_tid(2), s2r_tid(3), fsetp_p1, sel(3, 1, 3, pred=1)]
+            for _ in range(n):
+                idx = len(insts)
+                insts.extend([iadd_r2, fsetp(2, RZ, ftz=False), bra(idx + 2, idx + 4, pred=0), sts(3, 16)])
+            insts.extend([fsetp_p1, sel(3, 1, 3, pred=1), sts(3, 8), EXIT])
+            return code(*insts)
+
+        # Dominator CSE across 64 nested merge blocks folds the bottom flush into the entry block's flush.
+        with tempfile.TemporaryDirectory(prefix='maxwell_ftz_chain_') as d:
+            work = Path(d)
+            (work / 'k.bin').write_bytes(deep_chain(64))
+            (work / 'jobs.json').write_text(json.dumps([dict(key='k', stage='cs', code=str(work / 'k.bin'), tex={}, img={}, attr={}, fout={}, local=[32, 1, 1], debug=True, shared=0x1000)]))
+            r = subprocess.run([os.environ['DMSH_TEST_XLATE'], str(work / 'jobs.json'), d], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            sys.path.insert(0, str(TOOLS)); import dmsh_geometry
+            dmsh_geometry.flatten_sets(work / 'k.spv')
+            r = subprocess.run([str(TOOLS / 'spirv_cross_bin/spirv-cross'), '--msl', '--msl-version', dmsh_chain.MSL_VERSION, '--msl-argument-buffers', str(work / 'k.spv')], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stdout.count(FLUSH), 1)
+
+        # 6,000-block dominator chain under a 512 KB stack (overflows recursive VisitBlock with SIGSEGV).
+        with tempfile.TemporaryDirectory(prefix='maxwell_ftz_deep_') as d:
+            work = Path(d)
+            (work / 'k.bin').write_bytes(deep_chain(6000))
+            (work / 'jobs.json').write_text(json.dumps([dict(key='k', stage='cs', code=str(work / 'k.bin'), tex={}, img={}, attr={}, fout={}, local=[32, 1, 1], debug=True, shared=0x1000)]))
+            preexec = None
+            if sys.platform != 'win32':
+                import resource
+                _, hard = resource.getrlimit(resource.RLIMIT_STACK)
+                limit = min(512 * 1024, hard) if hard > 0 else 512 * 1024
+                preexec = lambda: resource.setrlimit(resource.RLIMIT_STACK, (limit, hard))
+            r = subprocess.run([os.environ['DMSH_TEST_XLATE'], str(work / 'jobs.json'), d], capture_output=True, text=True, preexec_fn=preexec)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertTrue((work / 'k.spv').exists(), r.stdout + r.stderr)
+
+    def test_maxwell_native_half2_and_stg128_vector_store(self):
+        # Maxwell HADD2_R (0x5d10) / HMUL2_R (0x5d08) / HFMA2_R (0x5d00) emit packed half2 arithmetic (HFMA2 uses single-rounded fma(half2)).
+        hadd2_r = 0x5d10000000070000 | (1 << 8) | (2 << 20) | 3             # HADD2 R3, R1, R2
+        hmul2_r = 0x5d08000000070000 | (1 << 8) | (2 << 20) | 3             # HMUL2 R3, R1, R2
+        hfma2_r = 0x5d00000000070000 | (1 << 8) | (2 << 20) | (3 << 39) | 3 # HFMA2 R3, R1, R2, R3
+        self.assertIn('as_type<half2>(', self.msl(hadd2_r))
+        self.assertIn('as_type<half2>(', self.msl(hmul2_r))
+        msl_fma = self.msl(hfma2_r)
+        self.assertIn('fma(as_type<half2>(', msl_fma)
+        # Maxwell STG.E.128 [R2], R4 (size=6 at bits 48..50, E=1 at bit 45) coalesces into one vector store helper.
+        stg128 = 0xeed8000000070000 | (6 << 48) | (1 << 45) | (2 << 8) | 4
+        with tempfile.TemporaryDirectory(prefix='maxwell_stg128_') as d:
+            work = Path(d)
+            (work / 'k.bin').write_bytes(code(s2r_tid(2), s2r_tid(3), s2r_tid(4), s2r_tid(5), s2r_tid(6), s2r_tid(7), stg128, EXIT))
+            (work / 'jobs.json').write_text(json.dumps([dict(key='k', stage='cs', code=str(work / 'k.bin'), tex={}, img={}, attr={}, fout={}, local=[32, 1, 1], debug=True)]))
+            r = subprocess.run([os.environ['DMSH_TEST_XLATE'], str(work / 'jobs.json'), d], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            sys.path.insert(0, str(TOOLS)); import dmsh_geometry
+            dmsh_geometry.flatten_sets(work / 'k.spv')
+            r = subprocess.run([str(TOOLS / 'spirv_cross_bin/spirv-cross'), '--msl', '--msl-version', dmsh_chain.MSL_VERSION, '--msl-argument-buffers', str(work / 'k.spv')], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            msl = r.stdout
+            self.assertEqual(msl.count('atomic_fetch_or_explicit('), 1, msl)
+            self.assertEqual(msl.count('*(reinterpret_cast<device uint*>'), 4, msl)
 
 
 if __name__ == '__main__':

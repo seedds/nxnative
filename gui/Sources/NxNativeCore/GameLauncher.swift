@@ -1,3 +1,5 @@
+import AppKit
+import Darwin
 import Foundation
 
 /// Session lifecycle events written to `DM_EVENTS` per `docs/frontends.md` ("Session events").
@@ -76,13 +78,61 @@ public struct GameSessionResult: Sendable, Equatable {
     }
 }
 
+public enum StopDisposition: Sendable, Equatable {
+    /// No running process was tracked for this game ID.
+    case notRunning
+    /// Sent a macOS AppKit quit request (`kAEQuitApplication`) so `DmAppDelegate` can deliver
+    /// `AppletMessage 4` (`ExitRequest`) and let the game flush pending saves before exiting.
+    case requestedGracefulQuit
+    /// Sent immediate `SIGTERM` (`Process.terminate()`) as a fallback or second-click force stop.
+    case sentTerminate
+}
+
 /// Launches built Mac `.app` games directly via `Contents/MacOS/<executable>` so the GUI can pass
 /// `DM_LAUNCHER=0`, `DM_EVENTS`, temporary launch overrides, and track running processes + stop them cleanly.
 public final class GameLauncher: @unchecked Sendable {
+    public typealias GracefulQuitHandler = @Sendable (_ launcherPID: pid_t) -> Bool
+
     private let lock = NSLock()
     private var runningProcesses: [String: Process] = [:]
+    private var gracefulStopRequested: Set<String> = []
+    private let requestGracefulQuit: GracefulQuitHandler
 
-    public init() {}
+    public init(requestGracefulQuit: @escaping GracefulQuitHandler = GameLauncher.requestAppKitQuit) {
+        self.requestGracefulQuit = requestGracefulQuit
+    }
+
+    /// Direct child PIDs of `parentPID` via `proc_listchildpids`.
+    public static func childPIDs(of parentPID: pid_t) -> [pid_t] {
+        guard parentPID > 0 else { return [] }
+        let estimate = Int(proc_listchildpids(parentPID, nil, 0))
+        let capacity = max(estimate, 16)
+        var pids = [pid_t](repeating: 0, count: capacity)
+        let count = pids.withUnsafeMutableBytes { raw in
+            Int(proc_listchildpids(parentPID, raw.baseAddress, Int32(raw.count)))
+        }
+        guard count > 0 else { return [] }
+        return Array(pids.prefix(min(count, pids.count))).filter { $0 > 0 }
+    }
+
+    /// Requests a normal macOS AppKit quit (`kAEQuitApplication`) on the spawned `dmhost` child first
+    /// (preserving PID across `oe::ExecuteProgram`'s `execve`), or on `launcher` itself while it is
+    /// still presenting its regular settings window (`Launcher.swift` switches to `.prohibited` before
+    /// spawning `dmhost`, so a blocked `waitpid` launcher is never targeted).
+    public static func requestAppKitQuit(launcherPID: pid_t) -> Bool {
+        let candidatePIDs = childPIDs(of: launcherPID) + [launcherPID]
+        for pid in candidatePIDs {
+            guard let app = NSRunningApplication(processIdentifier: pid),
+                  !app.isTerminated,
+                  app.activationPolicy == .regular else {
+                continue
+            }
+            if app.terminate() {
+                return true
+            }
+        }
+        return false
+    }
 
     public func isRunning(gameID: String) -> Bool {
         lock.withLock { runningProcesses[gameID]?.isRunning == true }
@@ -127,7 +177,10 @@ public final class GameLauncher: @unchecked Sendable {
 
         proc.terminationHandler = { [weak self] finished in
             self?.lock.withLock {
-                _ = self?.runningProcesses.removeValue(forKey: gameID)
+                if self?.runningProcesses[gameID] === finished {
+                    _ = self?.runningProcesses.removeValue(forKey: gameID)
+                    self?.gracefulStopRequested.remove(gameID)
+                }
             }
             let events = SessionEvent.parseFile(at: eventsFile)
             try? FileManager.default.removeItem(at: eventsFile)
@@ -160,12 +213,26 @@ public final class GameLauncher: @unchecked Sendable {
         try proc.run()
         lock.withLock {
             runningProcesses[gameID] = proc
+            gracefulStopRequested.remove(gameID)
         }
     }
 
-    public func stop(gameID: String) {
-        let proc = lock.withLock { runningProcesses[gameID] }
-        guard let proc, proc.isRunning else { return }
-        proc.terminate()
+    @discardableResult
+    public func stop(gameID: String) -> StopDisposition {
+        let snapshot: (proc: Process, alreadyRequestedGraceful: Bool)? = lock.withLock {
+            guard let proc = runningProcesses[gameID], proc.isRunning else { return nil }
+            return (proc, gracefulStopRequested.contains(gameID))
+        }
+        guard let snapshot else { return .notRunning }
+        if !snapshot.alreadyRequestedGraceful, requestGracefulQuit(snapshot.proc.processIdentifier) {
+            lock.withLock {
+                if runningProcesses[gameID] === snapshot.proc {
+                    gracefulStopRequested.insert(gameID)
+                }
+            }
+            return .requestedGracefulQuit
+        }
+        snapshot.proc.terminate()
+        return .sentTerminate
     }
 }

@@ -2,7 +2,8 @@
 // Pro Controller with a second, silent entry stays with GameController (GitHub issue #2237), while two that both stream are read as twins (GitHub issue #1218). A pad with
 // Nintendo's report descriptor that GameController does not list (a PowerA NANO, PR #989) is asked for its device info, gets the handshake once it answers, is read from its
 // report 0x30, and falls back to its report 0x3F when it does not answer or leaves full mode. Virtual devices must actually appear as usable GameController controllers,
-// regardless of their vendor, or be read as HID after the wait (Steam Link, issue #2465).
+// regardless of their vendor, or be read as HID after the wait (Steam Link, issue #2465). A physical Switch Pro Controller whose GameController profile stays silent
+// (third-party Switch Pro-compatible pads on macOS 27.3, issue #4203) switches to report 0x30 on its first raw gameplay button press.
 #import <Foundation/Foundation.h>
 #import <IOKit/hid/IOHIDManager.h>
 #import <IOKit/hidsystem/IOHIDLib.h>
@@ -21,7 +22,8 @@
 @property NSNumber *virtualDevice; @property BOOL synthetic;
 @property IOHIDValueCallback valueCallback; @property void *valueContext;
 @property NSString *name; @property NSArray *elements;
-@property IOReturn refuse; @property int opened, scheduled;   // refuse: IOHIDDeviceOpen return (0: opens); opened/scheduled: balanced open/close and schedule/unschedule counts
+@property IOReturn refuse, refuseGetReport; @property int opened, scheduled;   // refuse: IOHIDDeviceOpen return (0: opens); opened/scheduled: balanced open/close and schedule/unschedule counts
+@property int slot;   // >= 0 overrides global `player` in hidpad_player (0 = use global `player`, slot 1..8 -> player 0..7)
 @end
 @implementation TestDev
 @end
@@ -78,9 +80,18 @@ static IOHIDElementRef test_el_parent(IOHIDElementRef e) { return (__bridge IOHI
 static IOHIDElementType test_el_type(IOHIDElementRef e) { return ((__bridge TestElem *)e).output ? kIOHIDElementTypeOutput : kIOHIDElementTypeInput_Button; }
 static io_service_t test_service(IOHIDDeviceRef device) { return (io_service_t)((__bridge TestDev *)device).entry; }
 static kern_return_t test_entry_id(io_registry_entry_t e, uint64_t *id) { *id = e; return KERN_SUCCESS; }
-static uint8_t outs[64][3]; static int nouts;   // each output report: its id, subcommand and first argument byte
+static uint8_t outs[128][3], out_bytes[128][64]; static CFIndex out_len[128]; static IOHIDDeviceRef out_dev[128]; static int nouts;   // each output report: id/sub/arg0, full bytes, length, device
 static int set_report_delay_us;
 static uint8_t feats[64][PAD_STEAM_LEN]; static int nfeats;   // each feature report (a Steam Controller's commands)
+static CFIndex feat_gets[64]; static int ngets;               // each feature report ID read via IOHIDDeviceGetReport
+static IOReturn test_get_report(IOHIDDeviceRef device, IOHIDReportType t, CFIndex rid, uint8_t *r, CFIndex *n) {
+    TestDev *d = (__bridge TestDev *)device;
+    assert(d.opened == 1 && t == kIOHIDReportTypeFeature && r && n && *n > 0 && ngets < 64);
+    feat_gets[ngets++] = rid;
+    if (d.refuseGetReport) return d.refuseGetReport;
+    memset(r, 0, (size_t)*n); r[0] = (uint8_t)rid;
+    return kIOReturnSuccess;
+}
 static IOReturn test_set_report(IOHIDDeviceRef device, IOHIDReportType t, CFIndex rid, const uint8_t *r, CFIndex n) {
     TestDev *d = (__bridge TestDev *)device;
     if (set_report_delay_us) usleep((useconds_t)set_report_delay_us);
@@ -90,8 +101,11 @@ static IOReturn test_set_report(IOHIDDeviceRef device, IOHIDReportType t, CFInde
         memset(feats[nfeats], 0, PAD_STEAM_LEN); memcpy(feats[nfeats++], r + 2, PAD_STEAM_BLE_SEG); return kIOReturnSuccess;
     }
     if (t == kIOHIDReportTypeFeature) { assert(rid == 0 && n == PAD_STEAM_LEN && nfeats < 64); memcpy(feats[nfeats++], r, PAD_STEAM_LEN); return kIOReturnSuccess; }
-    assert(t == kIOHIDReportTypeOutput && rid == r[0] && n >= 12 && nouts < 64);
-    outs[nouts][0] = r[0]; outs[nouts][1] = r[10]; outs[nouts][2] = r[11]; nouts++; return kIOReturnSuccess;
+    assert(t == kIOHIDReportTypeOutput && rid == r[0] && n >= 12 && n <= 64 && nouts < 128);
+    outs[nouts][0] = r[0]; outs[nouts][1] = r[10]; outs[nouts][2] = r[11];
+    out_len[nouts] = n; out_dev[nouts] = device;
+    memset(out_bytes[nouts], 0, 64); memcpy(out_bytes[nouts], r, (size_t)n);
+    nouts++; return kIOReturnSuccess;
 }
 static int opens;   // every IOHIDDeviceOpen call, refused or not
 static IOHIDAccessType g_test_access = kIOHIDAccessTypeDenied;
@@ -154,6 +168,7 @@ static void advance_timers(uint64_t ns) {
 #define IOHIDDeviceGetService test_service
 #define IORegistryEntryGetRegistryEntryID test_entry_id
 #define IOHIDDeviceSetReport test_set_report
+#define IOHIDDeviceGetReport test_get_report
 #define IOHIDDeviceOpen test_open
 #define IOHIDDeviceClose test_close
 #define IOHIDDeviceScheduleWithRunLoop test_schedule
@@ -178,7 +193,8 @@ static int test_steam_held(IOHIDDeviceRef d) { (void)d; return steam_running; }
 #undef dispatch_time
 #undef dispatch_after
 
-static int attached, changes;
+static int attached, changes, can_compare = 1;
+static int hidpad_can_compare(TestGC *c) { return c && can_compare; }
 static void hidpad_attach(hid_pad *d) { (void)d; attached++; }
 static void hidpad_detach(hid_pad *d) { assert(!hidpad_read_by(d->hid)); attached--; }
 static int reads;
@@ -186,7 +202,7 @@ static uint64_t buttons;
 static int32_t sticks[4];
 static void hidpad_read(hid_pad *d) {
     reads++;
-    if (!d->steam) { buttons = pad_hid_buttons(&d->st); return; }
+    if (!hidpad_full(d)) { buttons = pad_hid_buttons(&d->st); return; }
     buttons = d->pro_m; memcpy(sticks, d->pro_s, sizeof sticks);   // hidpad_full: from its reports
 }
 static int motion_samples;
@@ -197,7 +213,7 @@ static void hidpad_motion(hid_pad *d, const float acc[3], const float rot[3], ui
     memcpy(motion_acc, acc, sizeof motion_acc); memcpy(motion_rot, rot, sizeof motion_rot);
 }
 static int player = -1;
-static int hidpad_player(const hid_pad *d) { (void)d; return player; }
+static int hidpad_player(const hid_pad *d) { int s = ((__bridge TestDev *)d->hid).slot; return s > 0 ? s - 1 : player; }
 static void hidpad_models_changed(void) { changes++; hidpad_twins_eval(nil); hidpad_twins_release(); hidpad_twins_take(nil); }   // front_mac.m's pads_changed, without its slots
 
 static IOHIDDeviceRef ref(TestDev *d) { return (__bridge IOHIDDeviceRef)d; }
@@ -265,27 +281,268 @@ static void gc_fallback(void) {
     for (TestDev *d in physical) { assert(!d.valueCallback); hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(d)); assert(!d.opened && !d.scheduled); }
     assert(attached == 0 && !g_hidpads && !g_hidpads_gc);
 
-    // An already usable controller and one published during the wait stay with GameController. An unusable matching controller or an unrelated usable one cannot vouch.
+    // An already usable controller and one published during the wait stay with GameController (observing until GC delivers an event). An unusable matching controller or an unrelated usable one cannot vouch.
     TestDev *listed = virtual_pad(@"Listed pad", 0x045e, 109), *before = virtual_pad(@"Before timeout", 0x045e, 110);
     TestDev *unusable = virtual_pad(@"Unusable pad", 0x045e, 111), *after = virtual_pad(@"After timeout", 0x045e, 112);
-    controller(@"Listed pad", 1); TestGC *no_profile = controller(@"Unusable pad", 0);
-    hidpad_found(NULL, kIOReturnSuccess, NULL, ref(listed)); assert(find(listed) && !g_hidpads_waiting);
+    TestGC *listed_gc = controller(@"Listed pad", 1); TestGC *no_profile = controller(@"Unusable pad", 0);
+    hidpad_found(NULL, kIOReturnSuccess, NULL, ref(listed)); assert(find(listed) && find(listed)->observing && !g_hidpads_waiting);
     hidpad_found(NULL, kIOReturnSuccess, NULL, ref(before));
     hidpad_found(NULL, kIOReturnSuccess, NULL, ref(unusable)); hidpad_found(NULL, kIOReturnSuccess, NULL, ref(after));
     TestGC *early = controller(@"Before timeout", 1); hidpad_gc_connected(early);
     wait_ms(2200);
-    assert(attached == 2 && !g_hidpads_waiting && !listed.valueCallback && !before.valueCallback);
+    assert(attached == 2 && !g_hidpads_waiting && find(listed)->observing && find(before)->observing && !hidpad_read_by(ref(listed)) && !hidpad_read_by(ref(before)));
+    // Once a working GameController delivers an event, HID observation stops and closes the device.
+    hidpad_gc_event(listed_gc); assert(!find(listed)->observing && !listed.valueCallback && !listed.opened && !listed.scheduled);
+    hidpad_gc_event(early); assert(!find(before)->observing && !before.valueCallback && !before.opened && !before.scheduled);
     button(unusable, 1); button(after, 1);
     // A late notification without the profile front_mac.m reads must not remove the working HID reader.
-    hidpad_gc_connected(no_profile); assert(attached == 2 && unusable.valueCallback); button(unusable, 0);
+    hidpad_gc_connected(no_profile); assert(attached == 2 && unusable.valueCallback && !find(unusable)->observing); button(unusable, 0);
     no_profile.extendedGamepad = @1; hidpad_gc_connected(no_profile);
-    assert(attached == 1 && !unusable.valueCallback && find(unusable));
+    assert(attached == 1 && !hidpad_read_by(ref(unusable)) && find(unusable) && find(unusable)->observing);
     TestGC *late = controller(@"After timeout", 1); hidpad_gc_connected(late);
-    assert(attached == 0 && !after.valueCallback && find(after));
-    for (TestDev *d in @[listed, before, unusable, after]) hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(d));
+    assert(attached == 0 && !hidpad_read_by(ref(after)) && find(after) && find(after)->observing);
+    for (TestDev *d in @[listed, before, unusable, after]) { hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(d)); assert(!d.opened && !d.scheduled); }
+    for (TestGC *c in @[listed_gc, early, no_profile, late]) hidpad_gc_disconnected(c);
     [g_gc removeAllObjects];
     assert(!g_hidpads && !g_hidpads_gc && !g_hidpads_waiting && !g_hidpads_steam_idle);
     puts("t_pad_hid_mac: virtual fallback and GameController handoff passed");
+}
+
+static TestDev *virtual_xbox(void) {
+    TestDev *d = virtual_pad(@"Remote controller", 0x045e, 171);
+    NSMutableArray *elements = [d.elements mutableCopy];
+    for (int axis = 0x30; axis <= 0x35; axis++) [elements addObject:elem(0, 1, 1, axis)];
+    d.elements = elements;
+    return d;
+}
+static void observe_button(TestDev *d, int down) {
+    TestValue *v = [TestValue new]; v.element = d.elements[0]; v.value = down;
+    int before = reads;
+    d.valueCallback(d.valueContext, kIOReturnSuccess, ref(d), (__bridge IOHIDValueRef)v);
+    assert(reads == before);   // no HID input published while GC owns the device
+}
+static void virtual_auto_fallback(void) {
+    enum { Silent, SilentQuickTap, GCFirst, GCInFlight, LostFocus, Unplugged, Ambiguous };
+    for (int scenario = Silent; scenario <= Ambiguous; scenario++) {
+        TestDev *d = virtual_xbox();
+        TestGC *c = controller(d.name, 1);
+        if (scenario == GCFirst) hidpad_gc_event(c);   // a working profile can predate HID discovery
+        if (scenario == Ambiguous) controller(d.name, 1);
+        hidpad_found(NULL, kIOReturnSuccess, NULL, ref(d));
+        if (scenario == GCFirst) {
+            assert(!d.opened && !d.valueCallback && !find(d)->observing && !attached);
+        } else {
+            assert(d.opened == 1 && d.valueCallback && find(d)->observing && !attached);
+            observe_button(d, 0); wait_ms(250); assert(!attached);
+            observe_button(d, 1);
+            if (scenario == SilentQuickTap) observe_button(d, 0);   // released before the 200 ms comparison completes
+            if (scenario == GCInFlight) {
+                hidpad_gc_event(c);
+                assert(!find(d)->observing && !d.valueCallback && !d.opened && !d.scheduled);
+            }
+            if (scenario == LostFocus) can_compare = 0;
+            if (scenario == Unplugged) hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(d));
+            wait_ms(250);
+        }
+        int want_hid = scenario == Silent || scenario == SilentQuickTap;
+        assert(attached == want_hid && hidpad_gc_unread(c) == want_hid);
+        if (want_hid) {
+            assert(find(d)->virtual_hid && !find(d)->observing);
+            assert(pad_hid_buttons(&find(d)->st) == (scenario == Silent ? DM_BTN_B : 0));
+            if (scenario == Silent) button(d, 0);   // the release goes to the new reader
+            else { button(d, 1); button(d, 0); }    // subsequent input works after a quick-tap handoff
+            TestGC *other = controller(d.name, 1);
+            hidpad_gc_connected(other);
+            assert(hidpad_gc_unread(c) && !hidpad_gc_unread(other) && attached == 1);
+            hidpad_gc_disconnected(c); [g_gc removeObject:c];
+            hidpad_gc_connected(other);   // a replacement profile gets a chance to deliver input
+            assert(!hidpad_gc_unread(other) && !attached && find(d)->observing);
+        }
+        if (scenario != Unplugged) hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(d));
+        assert(!attached && !d.valueCallback && !d.opened && !d.scheduled);
+        for (TestGC *gc in [g_gc copy]) hidpad_gc_disconnected(gc);
+        [g_gc removeAllObjects]; can_compare = 1;
+    }
+
+    // Any non-composite virtual HID gamepad (not only Xbox 360) gets automatic silent-profile fallback, and a twin-able
+    // virtual pad keeps its report listener intact when a live GCController stops value observation.
+    TestDev *other_virt = virtual_pad(@"Virtual Generic Pad", 0x1234, 172);
+    TestGC *other_gc = controller(other_virt.name, 1);
+    hidpad_found(NULL, kIOReturnSuccess, NULL, ref(other_virt));
+    assert(find(other_virt)->observing && other_virt.valueCallback && other_virt.callback && other_virt.opened == 1);
+    observe_button(other_virt, 1); wait_ms(250);
+    assert(attached == 1 && find(other_virt)->virtual_hid && hidpad_gc_unread(other_gc));
+    hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(other_virt));
+    hidpad_gc_disconnected(other_gc); [g_gc removeAllObjects];
+
+    TestDev *live_twin_virt = virtual_pad(@"Virtual Twin Pad", 0x1234, 173);
+    TestGC *live_twin_gc = controller(live_twin_virt.name, 1);
+    hidpad_found(NULL, kIOReturnSuccess, NULL, ref(live_twin_virt));
+    assert(find(live_twin_virt)->observing && live_twin_virt.valueCallback && live_twin_virt.callback && live_twin_virt.opened == 1);
+    hidpad_gc_event(live_twin_gc);
+    assert(!find(live_twin_virt)->observing && !live_twin_virt.valueCallback && live_twin_virt.callback && live_twin_virt.opened == 1);
+    hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(live_twin_virt));
+    assert(!live_twin_virt.opened && !live_twin_virt.scheduled);
+    hidpad_gc_disconnected(live_twin_gc); [g_gc removeAllObjects];
+
+    // A composite virtual device that also declares a mouse/keyboard collection is not opened for observation while GC owns it,
+    // avoiding Input Monitoring prompts, and a physical device with a virtual-looking name/transport is not observed either.
+    TestDev *comp_virt = virtual_xbox(); comp_virt.entry = 174;
+    TestElem *col_mouse = elem(0, 0, kHIDPage_GenericDesktop, kHIDUsage_GD_Mouse);
+    TestElem *mbtn = elem(0, 2, kHIDPage_Button, 1); mbtn.parent = col_mouse;
+    comp_virt.elements = [comp_virt.elements arrayByAddingObject:mbtn];
+    TestGC *comp_gc = controller(comp_virt.name, 1);
+    hidpad_found(NULL, kIOReturnSuccess, NULL, ref(comp_virt));
+    assert(find(comp_virt) && !find(comp_virt)->observing && !comp_virt.opened && !comp_virt.valueCallback && !attached);
+    hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(comp_virt));
+    hidpad_gc_disconnected(comp_gc); [g_gc removeAllObjects];
+
+    TestDev *phys = virtual_xbox(); phys.entry = 175; phys.name = @"GamePad-1"; phys.transport = @"Virtual"; phys.virtualDevice = @NO;
+    TestGC *phys_gc = controller(phys.name, 1);
+    hidpad_found(NULL, kIOReturnSuccess, NULL, ref(phys));
+    assert(find(phys) && !find(phys)->observing && !phys.opened && !phys.valueCallback && !attached);
+    hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(phys));
+    hidpad_gc_disconnected(phys_gc); [g_gc removeAllObjects];
+
+    assert(!g_hidpads && !g_hidpads_gc && !g_hidpads_waiting && !g_hidpads_steam_idle && !attached);
+    puts("t_pad_hid_mac: silent virtual GameController fallback passed");
+}
+
+static void silent_pro_controller(void) {
+    int a0 = attached, out0 = nouts;
+    // Mismatched HID product string vs GameController vendorName: Switch Pro matching uses productCategory.
+    TestDev *p = pro(0x01100000, 401, @"USB"); p.name = @"IINE Pro Controller";
+    TestGC *c = controller(@"Pro Controller", 1); c.productCategory = @"Switch Pro Controller";
+    hidpad_found(NULL, kIOReturnSuccess, NULL, ref(p));
+    hid_pad *hp = find(p);
+    assert(hp && hp->observing && p.opened == 1 && p.scheduled == 1 && p.callback && !p.valueCallback);
+    assert(attached == a0 && !hp->twin && !hp->virtual_hid && !hidpad_gc_unread(c));
+    // Non-gameplay bits (USB charging-grip 0x80, Home 0x10, Capture 0x20) and stick motion alone must never trigger takeover.
+    uint8_t r[49] = {0}; r[0] = 0x30; r[4] = 0x80;
+    push_report(p, r, 49); wait_ms(250);
+    assert(attached == a0 && hp->observing && !hp->check_pending && !hp->virtual_hid);
+    r[4] = 0x80 | 0x10 | 0x20;
+    push_report(p, r, 49); wait_ms(250);
+    assert(attached == a0 && hp->observing && !hp->check_pending && !hp->virtual_hid);
+    r[4] = 0x80; r[6] = 0xff; r[7] = 0x0f; r[8] = 0xff;   // deflected left stick only
+    push_report(p, r, 49); wait_ms(250);
+    assert(attached == a0 && hp->observing && !hp->check_pending && !hp->virtual_hid);
+    // A gameplay button (A: byte 3 0x08) while GameController stays silent switches to report 0x30 without setting d->twin.
+    r[3] = 0x08; push_report(p, r, 49);
+    wait_ms(250);
+    assert(attached == a0 + 1 && !hp->twin && hp->virtual_hid && hidpad_pro_active(hp) && hidpad_full(hp) && hidpad_rumbles(hp));
+    assert(hp->silent_profile == (__bridge CFTypeRef)c && hidpad_gc_unread(c) && !hp->observing && p.callback && !p.valueCallback);
+    // Vibration enable (0x48 0x01, 64 bytes over USB) goes first, followed after HIDPAD_NIN_STEP_NS by factory + user SPI stick calibration reads.
+    assert(nouts == out0 + 3 && outs[out0][0] == 0x01 && outs[out0][1] == JC1_SUB_VIBRATION && outs[out0][2] == 1 && out_len[out0] == 64 && out_dev[out0] == ref(p));
+    assert(outs[out0 + 1][0] == 0x01 && outs[out0 + 1][1] == JC1_SUB_SPI_READ && outs[out0 + 2][0] == 0x01 && outs[out0 + 2][1] == JC1_SUB_SPI_READ);
+    // HD rumble reaches the active silent Pro Controller over USB (64-byte report 0x10) and stops cleanly with canonical neutral bytes.
+    player = 0; dm_haptic_state sp_vib = {0, 1, {{0.7f, 160, 0.4f, 320}, {0}}}; dm_hidpad_rumble(&sp_vib);
+    int ro0 = nouts; hidpad_rumble_tick();
+    assert(nouts == ro0 + 1 && outs[ro0][0] == 0x10 && out_len[ro0] == 64 && out_dev[ro0] == ref(p));
+    assert(memcmp(out_bytes[ro0] + 2, jc1_neutral_rumble, 4) != 0 && !memcmp(out_bytes[ro0] + 6, jc1_neutral_rumble, 4));
+    sp_vib.motor[0] = (dm_vibration){0}; dm_hidpad_rumble(&sp_vib);
+    for (int i = 0; i < 5; i++) hidpad_rumble_tick();
+    assert(nouts == ro0 + 5 && !memcmp(out_bytes[ro0 + 4] + 2, jc1_neutral_rumble, 8));
+    player = -1; hidpad_rumble_clear_all();
+    int out1 = nouts; hp->nin = PAD_NIN_PROTOCOL; hidpad_lights(hp, 0); assert(nouts == out1);   // silent Pro does not send LED subcommands
+    push_report(p, r, 49);
+    assert(hp->pro_m == DM_BTN_A);
+    // SPI stick calibration reply (0x21) and IMU samples from report 0x30 reach the active silent Pro Controller.
+    uint8_t cal_rep[49] = {0x21}; cal_rep[13] = 0x90; cal_rep[14] = 0x10; cal_rep[15] = 0x3d; cal_rep[16] = 0x60; cal_rep[19] = 18;
+    // Left stick factory cal (above=1600, center=2048, below=1600 for both axes): 3x 3 bytes.
+    uint8_t stick_cal[9] = {0x40, 0x06, 0x64, 0x00, 0x08, 0x80, 0x40, 0x06, 0x64};
+    memcpy(cal_rep + 20, stick_cal, 9);
+    push_report(p, cal_rep, 49);
+    assert(hp->pro.cal[0] == 1 && hp->pro.rest[0] == 2048 && hp->pro.reach[0][0] == 1600);
+    motion_samples = 0; motion_ns = 0;
+    r[1] = 1; put16(r + 17, 4096); put16(r + 29, 4096); put16(r + 41, 4096);
+    push_report(p, r, 49);
+    assert(motion_samples == 3);
+    // While the silent profile is still listed, a second Pro Controller profile stays readable and does not steal the silent pad.
+    TestGC *c2 = controller(@"Pro Controller", 1); c2.productCategory = @"Switch Pro Controller";
+    hidpad_gc_connected(c2);
+    assert(attached == a0 + 1 && hp->virtual_hid && hidpad_gc_unread(c) && !hidpad_gc_unread(c2));
+    // Once the silent profile disconnects, the replacement profile gets a chance to deliver input; if silent too, it falls back again.
+    hidpad_gc_disconnected(c); [g_gc removeObject:c];
+    hidpad_gc_connected(c2);
+    assert(attached == a0 && !hp->twin && !hp->virtual_hid && hp->observing && !p.valueCallback && p.callback && p.opened == 1);
+    assert(!hidpad_gc_unread(c2));
+    r[3] = 0x00; push_report(p, r, 49); r[3] = 0x08; push_report(p, r, 49); wait_ms(250);
+    assert(attached == a0 + 1 && !hp->twin && hp->virtual_hid && hp->silent_profile == (__bridge CFTypeRef)c2 && hidpad_gc_unread(c2));
+    // A second USB Pro Controller while the first is on virtual_hid (GameController still listing 1 of 2) counts both and takes over as a twin.
+    TestDev *p2 = pro(0x01200000, 405, @"USB");
+    hidpad_found(NULL, kIOReturnSuccess, NULL, ref(p2));
+    report(p2);
+    g_twins_due = 1; hidpad_models_changed(); g_twins_due = 0;
+    assert(attached == a0 + 2 && twins() == 1 && find(p2)->twin && !hp->twin && hp->virtual_hid);
+    hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(p2));
+    assert(attached == a0 + 1 && twins() == 0 && hp->virtual_hid);
+    hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(p));
+    assert(attached == a0 && !find(p) && !p.opened && !p.scheduled && !p.callback && !p.valueCallback);
+    hidpad_gc_disconnected(c2); [g_gc removeAllObjects];
+
+    // A stale/silent second Bluetooth 057e:2009 entry (#2237) does not block silent-profile fallback for the live pad, which uses 49-byte Bluetooth reports.
+    TestDev *live = pro(0x69aabbcc, 406, @"Bluetooth"), *ghost = pro(0, 407, @"Bluetooth");
+    TestGC *gc_bt = controller(@"Pro Controller", 1); gc_bt.productCategory = @"Switch Pro Controller";
+    hidpad_found(NULL, kIOReturnSuccess, NULL, ref(live));
+    hidpad_found(NULL, kIOReturnSuccess, NULL, ref(ghost));
+    int bt_out0 = nouts;
+    r[3] = 0x08; push_report(live, r, 49); wait_ms(250);
+    assert(attached == a0 + 1 && find(live)->virtual_hid && hidpad_rumbles(find(live)) && hidpad_gc_unread(gc_bt) && !find(ghost)->virtual_hid);
+    assert(outs[bt_out0][0] == 0x01 && outs[bt_out0][1] == JC1_SUB_VIBRATION && outs[bt_out0][2] == 1 && out_len[bt_out0] == JC1_REPORT_LEN && out_dev[bt_out0] == ref(live));
+    player = 0; dm_haptic_state bt_vib = {0, 1, {{0.6f, 160, 0, 320}, {0}}}; dm_hidpad_rumble(&bt_vib);
+    int bt_r0 = nouts; hidpad_rumble_tick();
+    assert(nouts == bt_r0 + 1 && outs[bt_r0][0] == 0x10 && out_len[bt_r0] == JC1_REPORT_LEN && out_dev[bt_r0] == ref(live));
+    // Exit handler silences any actively buzzing pad immediately.
+    hidpad_rumble_exit();
+    assert(nouts == bt_r0 + 2 && outs[bt_r0 + 1][0] == 0x10 && out_len[bt_r0 + 1] == JC1_REPORT_LEN && !memcmp(out_bytes[bt_r0 + 1] + 2, jc1_neutral_rumble, 8));
+    assert(find(live)->rumble_off == 0);
+    hidpad_rumble_exit(); assert(nouts == bt_r0 + 2);   // already silent: no extra report
+    player = -1; hidpad_rumble_clear_all();
+    hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(live));
+    hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(ghost));
+    hidpad_gc_disconnected(gc_bt); [g_gc removeAllObjects];
+
+    // Two live Pro Controllers with two GameController profiles stay ambiguous and do not switch via silent-profile fallback.
+    TestDev *d1 = pro(0x01300000, 408, @"Bluetooth"), *d2 = pro(0x01400000, 409, @"Bluetooth");
+    TestGC *g1 = controller(@"Pro Controller", 1); g1.productCategory = @"Switch Pro Controller";
+    TestGC *g2 = controller(@"Pro Controller", 1); g2.productCategory = @"Switch Pro Controller";
+    hidpad_found(NULL, kIOReturnSuccess, NULL, ref(d1));
+    hidpad_found(NULL, kIOReturnSuccess, NULL, ref(d2));
+    report(d1); report(d2);
+    r[3] = 0x08; push_report(d1, r, 49); wait_ms(250);
+    assert(attached == a0 && !find(d1)->virtual_hid && !hidpad_gc_unread(g1) && !hidpad_gc_unread(g2));
+    hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(d1));
+    hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(d2));
+    hidpad_gc_disconnected(g1); hidpad_gc_disconnected(g2); [g_gc removeAllObjects];
+
+    // A working GameController Pro Controller stops observation on its first GC event; report listening stays with twins on and closes with DM_PAD_IDENTICAL=0.
+    for (int twins_off = 0; twins_off < 2; twins_off++) {
+        g_twins_off = twins_off;
+        TestDev *w = pro(0x01500000, 410ull + (uint64_t)twins_off, @"USB");
+        TestGC *wc = controller(@"Pro Controller", 1); wc.productCategory = @"Switch Pro Controller";
+        hidpad_found(NULL, kIOReturnSuccess, NULL, ref(w));
+        hid_pad *wp = find(w);
+        assert(wp && wp->observing && !w.valueCallback && w.callback && w.opened == 1 && attached == a0);
+        // Focus loss cancels an in-flight comparison; a GC event mid-comparison cancels and stops observation.
+        r[3] = 0x08; push_report(w, r, 49); assert(wp->check_pending);
+        can_compare = 0; wait_ms(250); can_compare = 1;
+        assert(attached == a0 && wp->observing && !wp->virtual_hid && !hidpad_gc_unread(wc));
+        r[3] = 0x00; push_report(w, r, 49); r[3] = 0x08; push_report(w, r, 49); assert(wp->check_pending);
+        hidpad_gc_event(wc);
+        assert(!wp->observing && !wp->check_pending && !w.valueCallback && attached == a0);
+        wait_ms(250);
+        if (twins_off) assert(!w.callback && !w.opened && !w.scheduled);
+        else assert(w.callback && w.opened == 1 && w.scheduled == 1);
+        if (w.callback) { r[3] = 0x00; push_report(w, r, 49); r[3] = 0x08; push_report(w, r, 49); wait_ms(250); }
+        assert(attached == a0 && !wp->twin && !wp->virtual_hid && !hidpad_gc_unread(wc));
+        hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(w));
+        assert(!w.opened && !w.scheduled && !w.callback);
+        hidpad_gc_disconnected(wc); [g_gc removeAllObjects];
+    }
+    g_twins_off = 0;
+    assert(!g_hidpads && !g_hidpads_gc && !g_hidpads_waiting && !g_hidpads_steam_idle && attached == a0);
+    puts("t_pad_hid_mac: silent physical Switch Pro Controller fallback passed");
 }
 
 static void hid_layouts(void) {
@@ -346,7 +603,43 @@ static void hid_layouts(void) {
     push_value(stick, ps4_buttons[0], 0); assert(buttons == 0);
     for (TestDev *d in @[drum, stick]) hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(d));
     assert(!attached && !g_hidpads && !g_hidpads_gc && !g_hidpads_waiting);
-    puts("t_pad_hid_mac: Xbox axis matching, Nintendo report precedence and Taiko Drum layout passed");
+
+    // Hekate / Nyx USB gamepad mode (11ec:a7e1, PR #4793): report-0x3F button order (1 B, 2 A, 3 Y, 4 X) with calibrated 8-bit 0..255 axes (no report 0x3F raw-axis rescaling).
+    NSMutableArray *hekate_buttons = [NSMutableArray array];
+    for (uint32_t u = 1; u <= 12; u++) [hekate_buttons addObject:elem(0, 0, kHIDPage_Button, u)];
+    TestElem *hx = elem(0, 0, 1, 0x30), *hy = elem(0, 0, 1, 0x31), *hz = elem(0, 0, 1, 0x32), *hrz = elem(0, 0, 1, 0x35), *hhat = elem(0, 0, 1, 0x39);
+    for (TestElem *a in @[hx, hy, hz, hrz]) { a.min = 0; a.max = 255; a.reportSize = 8; }
+    hhat.min = 0; hhat.max = 7; hhat.reportSize = 4;
+    TestDev *hekate = virtual_pad(@"Nyx Joy-Con", 0x11ec, 118);
+    hekate.pid = 0xa7e1; hekate.virtualDevice = nil;
+    hekate.elements = [@[hx, hy, hz, hrz, hhat] arrayByAddingObjectsFromArray:hekate_buttons];
+    // Report 0x3F simple pad keeps raw-axis rescaling (rest + 0.7 initial reach).
+    TestElem *rx3f = elem(0, 0x3F, 1, 0x30); rx3f.min = 0; rx3f.max = 255; rx3f.reportSize = 8;
+    TestDev *raw3f = virtual_pad(@"Report 3F Pad", 0x0000, 119);
+    raw3f.pid = 0x0000; raw3f.virtualDevice = nil;
+    raw3f.elements = @[rx3f, elem(0, 0x3F, 9, 1)];
+    for (TestDev *d in @[hekate, raw3f]) hidpad_found(NULL, kIOReturnSuccess, NULL, ref(d));
+    wait_ms(2200);
+    hid_pad *hp = find(hekate), *rp = find(raw3f);
+    assert(hp && hp->st.layout == PAD_HID_NINTENDO && !(hp->nin & PAD_NIN_SIMPLE) && !hp->proto);
+    assert(rp && rp->st.layout == PAD_HID_NINTENDO && (rp->nin & PAD_NIN_SIMPLE) && !rp->proto);
+    { static const uint64_t want[12] = {DM_BTN_B, DM_BTN_A, DM_BTN_Y, DM_BTN_X, DM_BTN_L, DM_BTN_R, DM_BTN_ZL, DM_BTN_ZR, DM_BTN_MINUS, DM_BTN_PLUS, DM_BTN_LS, DM_BTN_RS};
+      for (unsigned i = 0; i < 12; i++) {
+          push_value(hekate, hekate_buttons[i], 1); assert(buttons == want[i]);
+          push_value(hekate, hekate_buttons[i], 0); assert(buttons == 0);
+      } }
+    push_value(hekate, hhat, 2); assert(buttons == DM_BTN_RIGHT);
+    push_value(hekate, hhat, 15); assert(buttons == 0);
+    // Calibrated 8-bit axis: an initial offset of ~+0.20 (153/255) is NOT latched as rest, and +0.50 (191/255) is NOT inflated by 1/0.7.
+    push_value(hekate, hx, 153); assert(fabsf(hp->st.axis[PH_X] - pad_hid_norm(153, 0, 255)) < 1e-5f);
+    push_value(hekate, hx, 191); assert(fabsf(hp->st.axis[PH_X] - pad_hid_norm(191, 0, 255)) < 1e-5f);
+    push_value(hekate, hx, 127); assert(fabsf(hp->st.axis[PH_X] - pad_hid_norm(127, 0, 255)) < 1e-5f);
+    // Report 0x3F still rescales via pad_hid_raw_axis (rest latched at 153 -> 0; 191 scaled over initial 0.7 reach).
+    push_value(raw3f, rx3f, 153); assert(fabsf(rp->st.axis[PH_X]) < 1e-5f);
+    push_value(raw3f, rx3f, 191); assert(fabsf(rp->st.axis[PH_X] - (pad_hid_norm(191, 0, 255) - pad_hid_norm(153, 0, 255)) / PAD_HID_RAW_REACH) < 1e-5f);
+    for (TestDev *d in @[hekate, raw3f]) hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(d));
+    assert(!attached && !g_hidpads && !g_hidpads_gc && !g_hidpads_waiting);
+    puts("t_pad_hid_mac: Xbox axis matching, Nintendo report precedence, Taiko Drum and Hekate layouts passed");
 }
 
 static void push_ignored_value(TestDev *d, TestElem *element, CFIndex value) {
@@ -563,13 +856,87 @@ static void steam_controller(void) {
     puts("t_pad_hid_mac: Steam Controller passed");
 }
 
+static TestDev *ds3_dev(uint64_t entry, NSString *transport) {
+    TestDev *d = [TestDev new];
+    d.vid = PAD_DS3_VID; d.pid = PAD_DS3_PID; d.name = @"PLAYSTATION(R)3 Controller";
+    d.entry = entry; d.transport = transport;
+    return d;
+}
+static void dualshock3(void) {
+    // DM_DS3=0 leaves a DualShock 3 alone even when GameController does not claim it (must not fall through to hidpad_use).
+    BOOL saved_supports = g_supports;
+    g_supports = NO; g_ds3_pad = 0;
+    int a0 = attached, o0 = opens, g0 = ngets, out0 = nouts;
+    TestDev *off = ds3_dev(301, @"USB");
+    hidpad_found(NULL, kIOReturnSuccess, NULL, ref(off));
+    assert(!find(off) && !off.opened && !off.callback && !off.valueCallback && opens == o0 && ngets == g0 && nouts == out0 && attached == a0);
+    g_ds3_pad = 1; g_supports = saved_supports;
+
+    // Bluetooth is not supported: dropped before opening.
+    TestDev *bt = ds3_dev(302, @"Bluetooth");
+    hidpad_found(NULL, kIOReturnSuccess, NULL, ref(bt));
+    assert(!find(bt) && !bt.opened && !bt.callback && opens == o0 && ngets == g0 && attached == a0);
+
+    // Refused open or failed operational-mode feature read drops the device cleanly instead of attaching it.
+    TestDev *denied = ds3_dev(303, @"USB"); denied.refuse = kIOReturnNotPermitted;
+    hidpad_found(NULL, kIOReturnSuccess, NULL, ref(denied));
+    assert(!find(denied) && !denied.opened && !denied.scheduled && !denied.callback && attached == a0);
+
+    TestDev *bad = ds3_dev(304, @"USB"); bad.refuseGetReport = kIOReturnError; g0 = ngets; out0 = nouts;
+    hidpad_found(NULL, kIOReturnSuccess, NULL, ref(bad));
+    assert(!find(bad) && !bad.opened && !bad.scheduled && !bad.callback && ngets == g0 + 1 && feat_gets[g0] == 0xF2 && nouts == out0 && attached == a0);
+
+    // Normal USB attach: opens, reads feature 0xF2 then 0xF5, attaches, turns lights off before joining, deduplicates by registry entry.
+    TestDev *usb = ds3_dev(305, @"USB"); g0 = ngets; out0 = nouts; player = -1;
+    hidpad_found(NULL, kIOReturnSuccess, NULL, ref(usb));
+    hid_pad *d = find(usb);
+    assert(d && d->ds3 && hidpad_full(d) && usb.opened == 1 && usb.scheduled == 1 && usb.callback && attached == a0 + 1);
+    assert(ngets == g0 + 2 && feat_gets[g0] == 0xF2 && feat_gets[g0 + 1] == 0xF5);
+    assert(nouts == out0 + 1 && outs[out0][0] == 0x01 && outs[out0][1] == 0x00);
+    hidpad_found(NULL, kIOReturnSuccess, NULL, ref(usb));   // duplicate matching dictionary ignored
+    assert(attached == a0 + 1 && ngets == g0 + 2);
+
+    // Zeroed pre-operational report ignored; operational report sets heard, delivers buttons/sticks, and keeps post-heard (0,0,0,0) sticks.
+    uint8_t r[PAD_DS3_REPORT_LEN] = {PAD_DS3_REPORT};
+    int r0 = reads;
+    push_report(usb, r, sizeof r);
+    assert(reads == r0 && !d->heard);
+    r[6] = r[7] = r[8] = r[9] = 0x80;
+    push_report(usb, r, sizeof r);
+    assert(reads == r0 + 1 && d->heard && buttons == 0 && !sticks[0] && !sticks[1]);
+    r[3] = 1 << 5; r[6] = 0; r[7] = 0;   // Circle -> A, left stick full top-left
+    push_report(usb, r, sizeof r);
+    assert(buttons == DM_BTN_A && sticks[0] < -32000 && sticks[1] > 32000);
+    r[3] = 0; r[8] = 0; r[9] = 0;        // both sticks full top-left, no buttons: delivered after heard
+    push_report(usb, r, sizeof r);
+    assert(buttons == 0 && sticks[0] < -32000 && sticks[1] > 32000 && sticks[2] < -32000 && sticks[3] > 32000);
+
+    // Player lights: player 1, deduplicated, player 8, cleared on reassign (-1).
+    out0 = nouts;
+    hidpad_lights(d, 0); hidpad_lights(d, 0);
+    assert(nouts == out0 + 1 && outs[out0][0] == 0x01 && outs[out0][1] == 0x02);
+    hidpad_lights(d, 7);
+    assert(nouts == out0 + 2 && outs[out0 + 1][1] == 0x1e);
+    hidpad_lights(d, -1);
+    assert(nouts == out0 + 3 && outs[out0 + 2][1] == 0x00);
+
+    // Unplug detaches, unschedules, closes, and frees cleanly.
+    hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(usb));
+    assert(!find(usb) && !usb.opened && !usb.scheduled && !usb.callback && attached == a0);
+    assert(!g_hidpads && !g_hidpads_gc && !g_hidpads_waiting && !g_hidpads_steam_idle);
+    puts("t_pad_hid_mac: DualShock 3 passed");
+}
+
 int main(void) { @autoreleasepool {
     g_gc = [NSMutableArray new];
     gc_fallback();
+    virtual_auto_fallback();
+    silent_pro_controller();
     hid_layouts();
     hid_composite_and_wrapped();
     refused_open();
     steam_controller();
+    dualshock3();
     TestGC *gc = [TestGC new]; gc.productCategory = @"Switch Pro Controller"; gc.vendorName = @"Pro Controller"; gc.extendedGamepad = @1;
     // issue #2237: one Pro Controller over Bluetooth, which GameController lists, and a second entry of its model at location 0 that sends nothing
     [g_gc addObject:gc];
@@ -588,8 +955,10 @@ int main(void) { @autoreleasepool {
     assert(twins() == 0 && !hidpad_gc_unread(gc));
     hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(bt)); hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(ghost)); hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(bt2));
     assert(!g_hidpads && !g_hidpads_gc);
-    // issue #1218: two Pro Controllers over USB that GameController lists as one; both stream, so both are read here, and the second only once it sends
+    // issue #1218 / #4681: two Pro Controllers over USB that GameController lists as one; both stream, so both are read here with independent HD rumble
+    nouts = 0;
     TestDev *u1 = pro(0x01100000, 21, @"USB"), *u2 = pro(0x01200000, 22, @"USB");
+    u1.slot = 1; u2.slot = 2;   // player 0 and player 1
     hidpad_found(NULL, kIOReturnSuccess, NULL, ref(u1)); hidpad_found(NULL, kIOReturnSuccess, NULL, ref(u2));
     report(u1);
     g_twins_due = 1; hidpad_models_changed(); g_twins_due = 0;
@@ -597,15 +966,39 @@ int main(void) { @autoreleasepool {
     report(u2);
     g_twins_due = 1; hidpad_models_changed(); g_twins_due = 0;
     assert(twins() == 2 && attached == 2 && hidpad_gc_unread(gc) && g_hidpads->hid == ref(u2));   // by USB location: u1 taken first, so u2 is at the head
+    assert(hidpad_rumbles(find(u1)) && hidpad_rumbles(find(u2)));
+    // Each twin receives 64-byte 0x48 0x01 vibration enable immediately, then SPI calibration reads after HIDPAD_NIN_STEP_NS.
+    assert(nouts == 2 && outs[0][0] == 0x01 && outs[0][1] == JC1_SUB_VIBRATION && outs[0][2] == 1 && out_len[0] == 64 && out_dev[0] == ref(u1));
+    assert(outs[1][0] == 0x01 && outs[1][1] == JC1_SUB_VIBRATION && outs[1][2] == 1 && out_len[1] == 64 && out_dev[1] == ref(u2));
+    wait_ms(10);   // fires the 2 ms (HIDPAD_NIN_STEP_NS) calibration timers: 2 SPI reads per twin
+    assert(nouts == 6 && outs[2][1] == JC1_SUB_SPI_READ && outs[3][1] == JC1_SUB_SPI_READ && outs[4][1] == JC1_SUB_SPI_READ && outs[5][1] == JC1_SUB_SPI_READ);
+    // Per-pad HD rumble: player 0 drives only u1, player 1 drives only u2, both on 64-byte USB report 0x10.
+    dm_haptic_state p0_vib = {0, 1, {{0.8f, 160, 0, 320}, {0}}}; dm_hidpad_rumble(&p0_vib);
+    int r0 = nouts; hidpad_rumble_tick();
+    assert(nouts == r0 + 1 && outs[r0][0] == 0x10 && out_len[r0] == 64 && out_dev[r0] == ref(u1) && memcmp(out_bytes[r0] + 2, jc1_neutral_rumble, 4) != 0 && !memcmp(out_bytes[r0] + 6, jc1_neutral_rumble, 4));
+    dm_haptic_state p1_vib = {1, 1, {{0}, {0.5f, 160, 0.9f, 320}}}; dm_hidpad_rumble(&p1_vib);
+    p0_vib.motor[0] = (dm_vibration){0}; dm_hidpad_rumble(&p0_vib);
+    int r1 = nouts; hidpad_rumble_tick();
+    // u2 is at head of g_hidpads (player 1, right motor active), u1 is second (player 0, peak held one tick then silent).
+    assert(nouts == r1 + 2 && out_dev[r1] == ref(u2) && out_dev[r1 + 1] == ref(u1));
+    assert(outs[r1][0] == 0x10 && out_len[r1] == 64 && !memcmp(out_bytes[r1] + 2, jc1_neutral_rumble, 4) && memcmp(out_bytes[r1] + 6, jc1_neutral_rumble, 4) != 0);
+    // Release back to GameController while buzzing: hidpad_keep_gc sends a canonical neutral stop report before clearing twin state.
     report(u1); report(u2);
-    // one falls silent (no removal): at the next change it is not counted, so both go back to GameController
+    // one falls silent (no removal): at the next change it is not counted, so both go back to GameController and receive neutral silence
+    int rel0 = nouts;
     tick += PRO_SILENT_NS; report(u2);
     hidpad_models_changed();
-    assert(twins() == 0 && attached == 0 && !hidpad_gc_unread(gc));
+    assert(twins() == 0 && attached == 0 && !hidpad_gc_unread(gc) && !hidpad_rumbles(find(u1)) && !hidpad_rumbles(find(u2)));
+    assert(nouts == rel0 + 2 && outs[rel0][0] == 0x10 && out_len[rel0] == 64 && !memcmp(out_bytes[rel0] + 2, jc1_neutral_rumble, 8));
+    assert(outs[rel0 + 1][0] == 0x10 && out_len[rel0 + 1] == 64 && !memcmp(out_bytes[rel0 + 1] + 2, jc1_neutral_rumble, 8));
+    hidpad_rumble_clear_all();
+    // Re-taking and removing before HIDPAD_NIN_STEP_NS cancels the delayed calibration ask cleanly.
     report(u1); g_twins_due = 1; hidpad_models_changed(); g_twins_due = 0;   // it streams again: read here again
     assert(twins() == 2 && attached == 2);
     hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(u1));
     assert(twins() == 0 && attached == 0);                              // one left: back to GameController
+    int after_rem = nouts;
+    wait_ms(10); assert(nouts == after_rem);                            // delayed calibration ask skipped after release/removal
     hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(u2));
     assert(!g_hidpads && !g_hidpads_gc);
     // PR #989: a Pro Controller clone of another vendor (a PowerA NANO: HID vendor and product 0), which GameController does not list

@@ -1,0 +1,36 @@
+# Nintendo World Championships: NES Edition (Switch, SDK 15.3.4)
+
+# ---- Identity ----
+title_id	0100AD10185F8000
+program_id	0100AD10185F8000
+
+# ---- App ----
+name	Nintendo World Championships: NES Edition
+ipa	NintendoWorldChampionshipsNesEdition.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v131072	1.1.1	main=e3ea039b0c2c013ea9556db99623fc3f	subsdk0=1e3f59ac437a9dd4725b5107916ada7e	subsdk1=b6fb121761ec6448f8dd795d18364336	sdk=8fa6724e755d8c7b2b3799f984ab30a9
+package	v131072
+shader_versions	v131072
+
+# ---- Files ----
+# subsdk0 provides GLSLC and subsdk1 provides NintendoSDK_movie.
+modules	main subsdk0 subsdk1 sdk
+romfs_marker	Archive/Permanent~01Boot.nx.bea
+zip_store	.bea:.bfstm:.metallib
+
+# ---- Memory ----
+# StandardAllocator uses the alias region. The NPDM declares 16 MiB of system resource.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Shader split ----
+shader_groups	/Archive/=archive /stream/=stream
+shader_note	Nintendo World Championships: NES Edition shaders
+
+# nvnDeviceSetDepthMode sets near = 0 during startup.
+depth_mode	zero

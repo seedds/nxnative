@@ -299,6 +299,25 @@ static void blocked_start(void *out) {
         au_render(a, NULL, NULL, 0, callback_frames, &bl);
     assert(h_au_Released(out) == &next);
 
+    // Flushing a live AudioUnit drops staged and pending PCM without stopping the unit or handing back to the silent sink.
+    static int16_t flush_pcm[2][callback_frames * 2 * 2], after_pcm[callback_frames * 2];
+    for (unsigned i = 0; i < callback_frames * 4; i++) { flush_pcm[0][i] = 2222; flush_pcm[1][i] = 3333; }
+    for (unsigned i = 0; i < callback_frames * 2; i++) after_pcm[i] = 4444;
+    aout_buf fb0 = {.ptr = flush_pcm[0], .cap = sizeof flush_pcm[0], .size = sizeof flush_pcm[0]};
+    aout_buf fb1 = {.ptr = flush_pcm[1], .cap = sizeof flush_pcm[1], .size = sizeof flush_pcm[1]};
+    aout_buf after = {.ptr = after_pcm, .cap = sizeof after_pcm, .size = sizeof after_pcm};
+    assert(h_au_Append(out, &fb0) && h_au_Append(out, &fb1));
+    au_render(a, NULL, NULL, 0, callback_frames, &bl);   // plays first half of fb0 and stages its tail
+    assert(samples[0] == 2222 && h_au_Flush(out));
+    assert(a->backend == BK_AU && a->start_phase == AU_IDLE && !signaled(device_stopped, 0));
+    assert(h_au_Released(out) == &fb0 && h_au_Released(out) == &fb1 && !h_au_Released(out));
+    memset(samples, 0x5a, sizeof samples);
+    au_render(a, NULL, NULL, 0, callback_frames, &bl);
+    assert(!samples[0] && !samples[1]);   // staged tail was dropped
+    assert(h_au_Append(out, &after));
+    au_render(a, NULL, NULL, 0, callback_frames, &bl);
+    assert(samples[0] == 4444 && samples[1] == 4444 && h_au_Released(out) == &after);
+
     dm_audio_suspend(1);
     assert(signaled(device_stopped, 1));
     dm_audio_suspend(0);
@@ -786,11 +805,17 @@ int main(void) {
     assert(h_au_OpenDef0(outr, prm6) == RES_OK);
     aout *rt = ao(outr);
     assert(rt->dev_ch == 6 && unit.format_ch == 6 && unit.layout_tag == kAudioChannelLayoutTag_MPEG_5_1_A && unit.disposals == 4);
+    // Open queues a route check. Keep each mock route change and its notification together so a pending check
+    // cannot replace the unit and remove its listeners between them. The notification queues work, so wait outside the lock.
+    pthread_mutex_lock(&g_aos_lock);
     unit.route_ch = 2; unit.layout_tag = 0;
     changed(kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 0);
+    pthread_mutex_unlock(&g_aos_lock);
     assert(wait_dev_ch(rt, 2) && unit.format_ch == 2 && unit.layout_tag == 0 && unit.disposals == 5);
+    pthread_mutex_lock(&g_aos_lock);
     unit.route_ch = 6; unit.device = 7;   // disposal cleared the unit's device; the new unit is on the default output again
     changed(kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0);
+    pthread_mutex_unlock(&g_aos_lock);
     assert(wait_dev_ch(rt, 6) && unit.format_ch == 6 && unit.layout_tag == kAudioChannelLayoutTag_MPEG_5_1_A && unit.disposals == 6);
     // A notification that leaves the route's count alone keeps the unit (the queued check, then the same check run here)
     changed(kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 0);

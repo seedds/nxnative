@@ -55,6 +55,15 @@ int main(void) { @autoreleasepool {
     CHECK("one word counted as older, one as behind", older - older0 == 1 && behind - behind0 == 3);
     gmem_commit_patch();                             // nothing noted since
     CHECK("a commit with no words changes nothing", g_gmem_buf.gpuAddress == t3);
+    // Adding an unaddressed pool bumps g_pool_gen without changing gmem_map entries: gmem_map_ex must reuse g_gmem_buf without reallocating or committing residency.
+    {
+        id<MTLBuffer> prev_buf = g_gmem_buf;
+        uint8_t *unaddr = mmap(NULL, 4 * MB, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0); if (unaddr == MAP_FAILED) abort();
+        mtl_pool_add(unaddr, 4 * MB);
+        id<MTLBuffer> after_buf = gmem_map();
+        CHECK("unaddressed pool add reuses g_gmem_buf without rebuild", after_buf == prev_buf && g_gmem_buf == prev_buf);
+        mtl_pool_del(unaddr); munmap(unaddr, 4 * MB);
+    }
     // a write log is read against the table the shader searched: when its block's word is repointed at a newer table, the log follows it
     id<MTLBuffer> t3buf = g_gmem_buf;
     uint64_t w4 = t3; (void)gml_take(t3buf); NvGmlLog *lg = g_gml_last;
@@ -100,6 +109,15 @@ int main(void) { @autoreleasepool {
         CHECK("an all-ones word cannot admit an unrelated cached pool", !table_has(gmem_map_gpu(), queued));
         mtl_sub_update(&queued, (uint64_t)(uintptr_t)src + 8, 8); gmem_discover(sh, 0);
         CHECK("a queued inline pointer update is discovered", table_has(gmem_map_gpu(), queued));
+        // Encoding reuses the existing table without rebuilding mid-submission; gmem_commit_patch rebuilds once at commit and updates both slot and write log.
+        id<MTLBuffer> before_enc = g_gmem_buf;
+        uint8_t *dst4 = mem + 52 * MB; mtl_pool_add(dst4, 4 * MB); mtl_pool_addressed(dst4, 4 * MB);
+        id<MTLBuffer> enc_map = gmem_map_for_encode();
+        CHECK("gmem_map_for_encode reuses existing table without mid-encoding rebuild", enc_map == before_enc && g_gmem_buf == before_enc);
+        uint64_t w_enc = enc_map.gpuAddress; (void)gml_take(enc_map); NvGmlLog *lg_enc = g_gml_last;
+        gmem_slot_note(&w_enc, (__bridge void *)lg_enc);
+        gmem_commit_patch();
+        CHECK("gmem_commit_patch rebuilds once and patches slot + log for deferred pool", w_enc == g_gmem_buf.gpuAddress && w_enc != before_enc.gpuAddress && lg_enc->map == g_gmem_buf && table_has(w_enc, (uint64_t)(uintptr_t)dst4));
         // Source lies outside registered memory, or crosses its end: no CPU dereference.
         S.ssbo[0][0].addr = 1; gmem_discover(sh, 0);
         S.ssbo[0][0].addr = (uint64_t)(uintptr_t)src + 4 * MB - 12; gmem_discover(sh, 0);

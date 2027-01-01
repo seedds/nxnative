@@ -100,6 +100,15 @@ class LooseNarc(unittest.TestCase):
         (_, keys, pairs, extra), log = self.scan(archive([member(0x10, b'BNTX' + bytes(64)), b'']))
         self.assertEqual((keys, pairs, extra, log), ({}, set(), {}, ''))
 
+    def test_non_nitro_narc_archive_is_quiet(self):
+        # Treasure's .arc files (Ikaruga: bin.arc, obj.arc, tex.arc) start with 'NARC' followed by <III counts/offsets, not Nitro's 0xFFFE BOM.
+        treasure_arc = struct.pack('<4sIII', b'NARC', 0x104, 0x7c0, 0x1c20) + bytes(64)
+        (_, keys, pairs, extra), log = self.scan(treasure_arc, 'bin.arc')
+        self.assertEqual((keys, pairs, extra, log), ({}, set(), {}, ''))
+        found = []
+        ss.scan_blob(treasure_arc, '/bin.arc', found)
+        self.assertEqual(found, [])
+
     def test_malformed_archive_and_member_keep_the_reader_diagnosis(self):
         missing_sections = struct.pack('<4sHHIHH', b'NARC', 0xfffe, 0, 16, 16, 0)
         cases = (

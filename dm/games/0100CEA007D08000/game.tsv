@@ -1,0 +1,35 @@
+# Crypt of the NecroDancer 4.2.1-b5668 (Switch, v720896), Brace Yourself Games / Vortex Buffer engine with bgfx on Vulkan 1.1, Nintendo SDK 21.4.0.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	0100CEA007D08000
+program_id	0100CEA007D08000
+
+# ---- App ----
+name	Crypt of the NecroDancer
+ipa	CryptOfTheNecroDancer.ipa
+app_category	public.app-category.action-games
+
+# ---- Versions ----
+build	v720896	4.2.1-b5668	main=92c31d164da408747cf225f94caee42e	subsdk0=d1770b1cd0a7973d003e8db801800d79	sdk=cff2680fe74cb7d8d13b525730d1a7fd
+package	v720896
+shader_versions	v720896
+
+# ---- Files ----
+# Load order as on Horizon: main, subsdk*, sdk. subsdk0 is NintendoSDK_movie (H.264 intro/cutscenes);
+# subsdk1 (NintendoSDK_OpenGL) and subsdk2 (NintendoSDK_Vulkan) stay unloaded because the host supplies Vulkan.
+modules	main subsdk0 sdk
+romfs_marker	sounds.zip
+zip_store	.mp4:.necromod:.ogg:.wsp:.zip:.metallib
+
+# ---- Memory ----
+# The NPDM declares no system resource (IsVirtualAddressMemoryEnabled is false). The Mac boot requested a 3.14 GiB heap.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Shader split ----
+# No NVN shaders: the 6 game shaders in NecroDancer.wsp (array/default/ycbcr vertex + fragment) plus 11 bgfx built-ins are captured at boot (vk_capture.tsv) and translated by vk_shaders.py.
+shader_note	Crypt of the NecroDancer has no NVN shaders (its SPIR-V shaders go through the Vulkan layer)

@@ -75,28 +75,38 @@ static void check_server_environment(void) {
 }
 
 static void check_friend_ids(void) {
+    Result (*list_uid)(int *, void *, const void *, int, int, const void *) = hook("_ZN2nn7friends13GetFriendListEPiPNS0_6FriendERKNS_7account3UidEiiRKNS0_12FriendFilterE");
     Result (*ids)(int *, void *, int, int, const void *) = hook("_ZN2nn7friends13GetFriendListEPiPNS_7account23NetworkServiceAccountIdEiiRKNS0_12FriendFilterE");
     Result (*ids_uid)(int *, void *, const void *, int, int, const void *) = hook("_ZN2nn7friends13GetFriendListEPiPNS_7account23NetworkServiceAccountIdERKNS2_3UidEiiRKNS0_12FriendFilterE");
     const uint64_t before[] = {0x123456789abcdef0, 0xfedcba9876543210};
     uint64_t output[2];
     uint8_t uid[16] = {1}, filter[32] = {0};
+    if (list_uid) {
+        int count = 7;
+        memcpy(output, before, sizeof output);
+        CHECK(list_uid(&count, output, uid, 0, 2, filter) == RES_OK, "friend list with Uid succeeds offline with an empty list");
+        CHECK(count == 0, "empty friend list reports zero entries");
+        CHECK(!memcmp(output, before, sizeof output), "empty friend list leaves client storage untouched");
+        count = 7;
+        CHECK(list_uid(&count, NULL, uid, 0, 0, filter) == RES_OK && count == 0, "zero-capacity friend query succeeds empty");
+    }
     if (ids) {
         int count = 7;
         memcpy(output, before, sizeof output);
-        CHECK(ids(&count, output, 2, 2, filter) == RES_FAIL, "friend IDs without Uid remain unavailable offline");
-        CHECK(count == 0, "unavailable ID list reports zero entries");
-        CHECK(!memcmp(output, before, sizeof output), "unavailable ID list leaves client storage untouched");
+        CHECK(ids(&count, output, 2, 2, filter) == RES_OK, "friend IDs without Uid succeed offline with an empty list");
+        CHECK(count == 0, "empty ID list reports zero entries");
+        CHECK(!memcmp(output, before, sizeof output), "empty ID list leaves client storage untouched");
         count = 7;
-        CHECK(ids(&count, NULL, 0, 0, filter) == RES_FAIL && count == 0, "zero-capacity ID query remains empty");
+        CHECK(ids(&count, NULL, 0, 0, filter) == RES_OK && count == 0, "zero-capacity ID query succeeds empty");
     }
     if (ids_uid) {
         int count = 7;
         memcpy(output, before, sizeof output);
-        CHECK(ids_uid(&count, output, uid, 2, 2, filter) == RES_FAIL, "friend IDs with Uid remain unavailable offline");
-        CHECK(count == 0, "unavailable per-user ID list reports zero entries");
-        CHECK(!memcmp(output, before, sizeof output), "unavailable per-user ID list leaves client storage untouched");
+        CHECK(ids_uid(&count, output, uid, 2, 2, filter) == RES_OK, "friend IDs with Uid succeed offline with an empty list");
+        CHECK(count == 0, "empty per-user ID list reports zero entries");
+        CHECK(!memcmp(output, before, sizeof output), "empty per-user ID list leaves client storage untouched");
         count = 7;
-        CHECK(ids_uid(&count, NULL, uid, 0, 0, filter) == RES_FAIL && count == 0, "zero-capacity per-user query remains empty");
+        CHECK(ids_uid(&count, NULL, uid, 0, 0, filter) == RES_OK && count == 0, "zero-capacity per-user query succeeds empty");
     }
 }
 

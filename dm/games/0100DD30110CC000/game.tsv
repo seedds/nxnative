@@ -1,0 +1,26 @@
+# Exit the Gungeon, Switch update 2.1.3 (v262144), Nintendo SDK 9.4.1.
+title_id	0100DD30110CC000
+program_id	0100DD30110CC000
+name	Exit the Gungeon
+ipa	ExitTheGungeon.ipa
+app_category	public.app-category.games
+
+build	v262144	2.1.3	main=ffb26fde1774784a848423a13ad03862	subsdk0=fbb0b46fb4fdbf4be47b76f2285f53ed	sdk=290c9a04234847a176aa1c375c16af99
+package	v262144
+shader_versions	v262144
+
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/Audio/GeneratedSoundBanks/Switch/SFX.bnk
+zip_store	.assets:.bnk:.dat:.ress:.metallib
+
+# Unity's 3.14 GiB address region ends at +3.21 GiB, within the 4.375 GiB alias budget.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# Match Unity's NVN near plane when building pipelines offline.
+depth_mode	zero
+shader_groups	/Data/=data
+shader_note	Exit the Gungeon shaders

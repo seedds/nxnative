@@ -36,5 +36,6 @@ On the Apple M6 host above at 1280×720, the train platform went from 30.4 to 59
 
 ## Found on this game
 
+- [The 60 fps Mac launcher prepares its run folder](../../../docs/reference/packing.md#a-mac-variant-launcher-cannot-enter-the-run-folder).
 - [GLSL ES 3.10/3.20 without the `es` profile](../../../docs/reference/rendering.md#glsl-es-310320-without-the-es-profile) and [GL queries of the blend, depth and stencil state](../../../docs/reference/rendering.md#gl-queries-of-the-blend-depth-and-stencil-state).
 - [OpenGL fragment depth in a framebuffer without depth](../../../docs/reference/rendering.md#opengl-fragment-depth-in-a-framebuffer-without-depth), in the hq4x filter.

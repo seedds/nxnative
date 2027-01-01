@@ -1,0 +1,40 @@
+# Everybody 1-2-Switch! 1.0.1 (SDK 11.4.2, NintendoWare Bezel Engine 1.55.0, NVN).
+# See README.md for the bring-up and test results.
+
+# ---- Identity ----
+title_id	01006F900BF8E000
+program_id	01006F900BF8E000
+
+# ---- App ----
+name	Everybody 1-2-Switch!
+ipa	Everybody12Switch.ipa
+app_category	public.app-category.family-games
+
+# ---- Versions ----
+build	v65536	1.0.1	main=5d82f99cde3c706d0c2fa8f081d78d1b	subsdk0=4dd097b435891c5e0e15a65dbe47124f	subsdk1=5b188544a704bde768ea0ac75e42e0c6	sdk=c23494bc892236e9528367d1dff616dc
+package	v65536
+shader_versions	v65536
+
+# ---- Files ----
+# load order as on Horizon: main, subsdk*, sdk (subsdk0 = GLSLC, subsdk1 = NintendoSDK_movie)
+modules	main subsdk0 subsdk1 sdk
+romfs_marker	movie/movie/op_MIX_ALL.mp4
+zip_store	.bea:.bfstm:.mp4:.webm:.metallib
+
+# ---- Memory ----
+# The NPDM declares 0 MB of system resource, so virtual address memory is disabled;
+# startup requests a 3.14 GB heap (pool − 64 MB) in the 3.25 GB heap region.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Shader split ----
+# the engine's own resources (System.nx.bea) go to system, the game's archives to archive
+shader_groups	/System.nx.bea/=system /Archive/=archive
+shader_note	Everybody 1-2-Switch! shaders
+
+# ---- Mode ----
+# the NVN depth mode the game sets (nvnDeviceSetDepthMode near = 0): offline/prebuild pipeline archives take main0_z vertex entries
+depth_mode	zero

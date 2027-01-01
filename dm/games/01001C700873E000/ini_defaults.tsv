@@ -1,0 +1,3 @@
+# Shift's loose boot config: raise the top-level Switch FPS default from 30 to 60 (matching [WINDOWS]).
+resource/common/boot_config.ini
+[] FPS	30	60

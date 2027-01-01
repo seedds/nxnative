@@ -1,19 +1,71 @@
-# DARK SOULS: REMASTERED (01004AB00A260000): the rewriter's patches of this game's own builds. dm/tools/patch_nso.py loads every profile's patches.py and applies those of a module's NSO build ID;
-# CUTS, OBS, FRAME_STEP and MATCH_STUBS as described there ("Registered patches"). Patches of Nintendo SDK module builds are in dm/tools/sdk_patches.py
+# DARK SOULS: REMASTERED (01004AB00A260000): the rewriter's patches of this game's own builds.
+import struct
 from nso_asm import B
+from nso_match import MatchError, _signed
 
-CUTS = {
-  # Dark Souls Remastered 1.0.3 (v196608) main: 60 fps (30 on the Switch). The game presents at interval 1; its render thread (HGCommandDispatcher, main+0x8a4b28) ends each frame in a CPU limiter,
-  # main+0x707090(this, fps): 1000 / fps ms less the time since its last call (nn::os::GetSystemTick), slept out when more than 2 ms are left; the main thread waits for the render thread.
-  # The 30 is a constant at the only call (main+0x706fa4). The game does not step by the time that passed: the main thread's frame update (main+0x6a337c, on the manager at GOT 0x2287be0)
-  # takes a fixed step, the float 1/30 at main+0x167a6ec loaded at main+0x667904, so at 60 fps everything ran twice as fast (on the iPhone). The step loads the 1/60 that rodata holds at
-  # main+0x167a834 instead (as the community's 60 fps cheat for this build does). Climbing ladders still misplays at 60 (known with that cheat too). The limiter's frame-skip mode only starts
-  # above 36.4 ms a frame, so 60 does not reach it
-  'df3766a2bb651a3e822828abf10b6f7b': [
-    (0x706fa4, 'e10f1f32', '81078052', 'frame limiter target: mov w1,#30 → mov w1,#60 (main+0x707090 sleeps out 1000 / fps ms since the last frame)'),
-    (0x667904, '08ed46bd', '083548bd', 'frame update step: ldr s8,[x8,#0x6ec] (1/30) → ldr s8,[x8,#0x834] (1/60), passed to main+0x6a337c'),
-  ],
-}
+_step_fn_size = 0x3c
+_step_fn_fp = '6fd7b8a95d7eeb80652e4b64e84e8f57dd43b4dcbeae6e26ec37af1c83ea5c7e'
+
+
+def _locate_frame_limiter_target(module):
+    img = module.image
+    tick_callers = module.callers('_ZN2nn2os13GetSystemTickEv')
+    hits = []
+    for start, end in module.functions.items():
+        for p in range(start, end - 16, 4):
+            w0, w1, w2 = struct.unpack_from('<3I', img, p)
+            if w0 == 0x321f0fe1 and w1 == 0xaa1303e0 and (w2 & 0xfc000000) == 0x94000000:
+                tgt = p + 8 + _signed(w2 & 0x3ffffff, 26) * 4
+                if tgt in tick_callers and any(struct.unpack_from('<I', img, q)[0] == 0xf9401660 for q in range(p + 12, min(p + 28, end), 4)):
+                    hits.append((start, p - start))
+    if len(hits) != 1:
+        raise MatchError(f'expected 1 Dark Souls frame limiter target site, found {len(hits)}')
+    start, delta = hits[0]
+    return start, [(
+        delta, 'e10f1f32', '81078052',
+        'frame limiter target: mov w1,#30 → mov w1,#60 (sleeps out 1000 / fps ms since the last frame)',
+    )]
+
+
+def _locate_frame_update_step(module):
+    img = module.image
+    step_fn = module.locate(_step_fn_size, [_step_fn_fp])
+    callers = []
+    for start, end in module.functions.items():
+        for p in range(start, end, 4):
+            w = struct.unpack_from('<I', img, p)[0]
+            if (w & 0xfc000000) == 0x94000000 and p + _signed(w & 0x3ffffff, 26) * 4 == step_fn:
+                callers.append((start, p))
+    if len(callers) != 1:
+        raise MatchError(f'expected 1 caller of fixed-step function {step_fn:#x}, found {len(callers)}')
+    start, bl_at = callers[0]
+    if bl_at - start < 12:
+        raise MatchError(f'caller at {start:#x} too short before bl')
+    adrp_w, ldr_w, fmov_w = struct.unpack_from('<3I', img, bl_at - 12)
+    if (adrp_w & 0x9f00001f) != 0x90000008 or (ldr_w & 0xffc003ff) != 0xbd400108 or fmov_w != 0x4ea81d00:
+        raise MatchError(f'unexpected fixed-step load sequence at {bl_at - 12:#x}')
+    imm = ((adrp_w >> 5) & 0x7ffff) << 2 | ((adrp_w >> 29) & 3)
+    page = ((bl_at - 12) & ~0xfff) + (_signed(imm, 21) << 12)
+    off30 = ((ldr_w >> 10) & 0xfff) * 4
+    if struct.unpack_from('<I', img, page + off30)[0] != 0x3d088889:  # 1/30f
+        raise MatchError(f'constant at {page + off30:#x} is not 1/30f')
+    c60 = [p for p in range(page, min(page + 0x1000, len(img) - 4), 4)
+           if struct.unpack_from('<I', img, p)[0] == 0x3c888889]  # 1/60f
+    if len(c60) != 1:
+        raise MatchError(f'expected 1 1/60f constant on page {page:#x}, found {len(c60)}')
+    new_ldr = 0xbd400108 | ((((c60[0] - page) // 4) & 0xfff) << 10)
+    return start, [(
+        bl_at - 8 - start,
+        ldr_w.to_bytes(4, 'little').hex(),
+        new_ldr.to_bytes(4, 'little').hex(),
+        'frame update step: ldr s8 (1/30) → ldr s8 (1/60)',
+    )]
+
+
+MATCH_CUTS = {'main': [
+    {'name': 'frame limiter target 30 → 60 fps', 'locate': _locate_frame_limiter_target},
+    {'name': 'frame update step 1/30 → 1/60', 'locate': _locate_frame_update_step},
+]}
 
 # FXR emitter 60 fps rate fix (#2355):
 #
@@ -76,8 +128,9 @@ MATCH_STUBS = {'main': [
 # How general each patch is and could be (dm/tools/docs_patches.py "Binding", listed in docs/agents/game-patches.md): what, its binding now, the loosest it could have (goal),
 # purpose, why; blocked or kept: why the gap stays open (cannot close yet, or left open on purpose); checked: what was checked on game files (else a judgement)
 BINDING = [
-    {'what': 'frame limiter 30 → 60 fps and the 1/60 update step', 'now': 'build', 'goal': 'game', 'purpose': 'frame rate',
-     'why': "the game's own limiter constant and fixed step"},
+    {'what': 'frame limiter 30 → 60 fps and the 1/60 update step', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
+     'why': "the game's own limiter constant and fixed step",
+     'checked': '1.0.0 (main+0x70bcb0, main+0x66c9cc) and 1.0.3 (main+0x706fa4, main+0x667904) structural match and rewrite parity offline'},
     {'what': 'FXR 60 fps repeating-emitter interval floor (1/32 s / 32 ms)', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
      'checked': '1.0.0 (v0) and 1.0.3 (v196608) mains plus all 3,134 FXR files in dvdbnd0.bdt: emitter state machine, capacity calculator, cluster updater and all 1,278 model-cluster emitters verified by disassembly, archive scan, full rewrite and instruction replay (2026-11-25)',
      'why': "the game's own FXR repeating-emitter state machine assumes 30 fps (2,765 emitters author interval = 1/60 s as half a 30 fps frame, so our 60 fps patch doubles their emission rate); function-matched (MATCH_STUBS) across 1.0.0 and 1.0.3"},

@@ -1,0 +1,35 @@
+# Minecraft: Nintendo Switch 2 Edition (Switch 2, update v262144 / v26.60). Plays on the Mac: see README.md
+# RenderDragon on Vulkan 1.3 with FMOD, Nintendo SDK 20.5.14 built for Switch 2 (Ounce).
+
+# ---- Identity ----
+title_id	04008A90274EC000
+program_id	04008A90274EC000
+
+# ---- App ----
+name	Minecraft: Nintendo Switch 2 Edition
+ipa	MinecraftSwitch2Edition.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v262144	26.60	main=71e679a4d77a93032dbecf11823656c0	sdk=dfb937c3d3e764f8393c5ce38dd276bf
+package	v262144
+shader_versions	v262144
+
+# ---- Files ----
+# RenderDragon looks up Vulkan functions by name through nn::ro::LookupSymbol. The host supplies them in place of subsdk0.
+modules	main sdk
+romfs_marker	resource_packs/vanilla/__brarchive/font/smooth.brarchive
+zip_store	.bin:.dat:.fsb:.hdr:.ldb:.nro:.ogg:.otf:.png:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource on the Switch 2's 9 GiB pool; RenderDragon maps its own
+# alias regions and never sets a heap. Live 3D Vibrant Visuals world gameplay reached alias +5.04 GiB
+# (0.75 GiB mapped at once), so size the alias region to 6.375 GiB for headroom.
+mem_reserve	0x1C0000000
+mem_alias	0x198000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x1000000
+
+# ---- Shaders ----
+shader_note	RenderDragon SPIR-V goes through the Vulkan layer (vk_shaders.py)

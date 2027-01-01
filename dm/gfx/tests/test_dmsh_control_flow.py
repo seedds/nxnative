@@ -158,6 +158,38 @@ class ControlFlow(unittest.TestCase):
         self.assert_no_loop(msl)
         self.assertEqual(len(re.findall(r'== (?:\w+\()?\d+', msl)), 2, msl)
 
+    def test_switch_in_a_loop_has_no_goto_flags(self):
+        # 0: LDC R1, c1[R2 + 0]; 1: BRX R1 to 2, 4 or 6; 2: work; 3: jump to 7; 4: work; 5: jump to 7; 6: work; 7: IADD3 R12 += 1; 8: ISETP.GE P0, R12, 0x100;
+        # 9: if (P0) jump back to 0; 10: exit. Each target but the last has the BRX as its only predecessor, so the targets chain into if/else, as Maxwell's BRX does.
+        # The branches in ascending order gave every target a goto flag, set and reset in each iteration (OoT's light loops: the flags took registers and spilled).
+        # The jumps to the join at 7 still leave a flag's assignments once the structurizer has made them an else (as for any if/else): never read, they cost nothing
+        anchor = 2 * SIZE
+        iadd = (0x000fc80007ffe0ff, 0x000000010c0c7810)    # IADD3 R12, R12, 0x1, RZ
+        isetp = (0x000fda0003f06270, 0x000001000c00780c)   # ISETP.GE P0, R12, 0x100: the loop's condition is not a constant
+        program = [ldc(1, 2, 0), branch(0x949, 0, ra=1), WORK, bra(3, 7), WORK, bra(5, 7), WORK, iadd, isetp, bra(9, 0, pred=0), EXIT]
+        words = [t * SIZE - anchor for t in (2, 4, 6)]
+        msl = self.translate(program, struct.pack('<3i', *words))
+        main = msl[msl.index('kernel void main0'):]
+        self.assertEqual(msl.count('atomic_fetch_add'), 3, msl)
+        self.assertEqual(len(re.findall(r'== (?:\w+\()?\d+', main)), 2, main)
+        self.assertRegex(main, r'\bdo\b(?:.|\n)*while \((?!false\))', main)
+        for flag in re.findall(r'^\s*bool (_\d+) = false;', main, re.M):   # a goto flag is only ever assigned
+            self.assertEqual(len(re.findall(rf'\b{flag}\b', main)), len(re.findall(rf'\b{flag} = ', main)), main)
+
+    def test_switch_fallthrough_target_is_not_chained(self):
+        # 0: LDC R1, c1[R2 + 0]; 1: BRX R1 to 3, 2 or 5 (out of address order so 3 is decoded before 2); 2: work (falls through to 3); 3: work; 4: jump to 6; 5: work; 6: exit.
+        # Because 2 stops at limitAddress = 3 * SIZE on a non-branch op, DecoderAmpere must still record 2 -> 3 in 3.Predecessors; otherwise ABrx sees Predecessors.Count == 1,
+        # chains SetBrxTarget on 3, and falling through from 2 into 3 fails the `address == 3 * SIZE` check and jumps to 5 instead of executing 3.
+        anchor = 2 * SIZE
+        program = [ldc(1, 2, 0), branch(0x949, 0, ra=1), WORK, WORK, bra(4, 6), WORK, EXIT]
+        words = [t * SIZE - anchor for t in (3, 2, 5)]
+        msl = self.translate(program, struct.pack('<3i', *words))
+        main = msl[msl.index('kernel void main0'):]
+        self.assertEqual(msl.count('atomic_fetch_add'), 3, msl)
+        # Non-chained descending branches compare against 5*SIZE (80) and 3*SIZE (48), not 2*SIZE (32); 2 must fall straight into 3 without an address == 48 guard.
+        compared = {int(n) for n in re.findall(r'== (?:\w+\()?(\d+)', main)}
+        self.assertEqual(compared, {3 * SIZE, 5 * SIZE}, main)
+
 
     def loop_exit(self, target):
         # A warp-aggregated atomic, as PRAGMATA's 607ceeefb9478700 does it with SURED.MIN in BSSY B3: in a loop, the lanes whose key matches the leader's branch out

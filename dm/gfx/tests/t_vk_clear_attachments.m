@@ -326,12 +326,57 @@ static void partial_render_area_discard_and_resolve(void) {
         free_target(&msaa); free_target(&res); cases++;
     }
 }
+// A timestamp may be written inside a render pass, and it ends the pass's Metal encoder. After the last draw no other encoder follows, so the resolves of the pass
+// have to come from the ones that were ended.
+static void resolve_after_interruption(void) {
+    enum { WHOLE, STAMP_LAST, STAMP_THEN_WRITE, STAMP_LAST_RESUMED, MODES };
+    static const char *const names[MODES] = {"no timestamp", "timestamp after the last write", "timestamp between two writes", "suspended, resumed, timestamp after the last write"};
+    VkQueryPoolCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 1};
+    VkQueryPool q; assert(h_vkCreateQueryPool(&g_device, &qi, NULL, &q) == VK_SUCCESS);
+    int wrong = 0;
+    for (int mode = 0; mode < MODES; mode++) for (int discard = 0; discard < 2; discard++) {
+        target color = make_target(VK_FORMAT_R32_SFLOAT, 4, 1, 1, 0, 0, 1, VK_SAMPLE_COUNT_4_BIT), color1 = make_target(VK_FORMAT_R32_SFLOAT, 4, 1, 1, 0, 0, 1, VK_SAMPLE_COUNT_1_BIT);
+        target depth = make_target(VK_FORMAT_D32_SFLOAT, 4, 1, 1, 0, 0, 1, VK_SAMPLE_COUNT_4_BIT), depth1 = make_target(VK_FORMAT_D32_SFLOAT, 4, 1, 1, 0, 0, 1, VK_SAMPLE_COUNT_1_BIT);
+        VkCommandBuffer cb = begin(&color1, (VkClearValue){.color.float32 = {1}}); h_vkCmdEndRenderPass(cb); submit(cb);   // what an earlier frame left in the resolve images
+        cb = begin(&depth1, (VkClearValue){.depthStencil = {1, 0}}); h_vkCmdEndRenderPass(cb); submit(cb);
+
+        cb = commands(VK_COMMAND_BUFFER_LEVEL_PRIMARY, NULL, NULL);
+        h_vkCmdResetQueryPool(cb, q, 0, 1);
+        VkAttachmentStoreOp store = discard ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE;
+        VkRenderingAttachmentInfo ca = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = color.view, .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT, .resolveImageView = color1.view, .resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = store, .clearValue.color.float32 = {0.5f}};
+        VkRenderingAttachmentInfo da = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = depth.view, .imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+            .resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT, .resolveImageView = depth1.view, .resolveImageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = store, .clearValue.depthStencil = {0.5f, 0}};
+        VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .flags = mode == STAMP_LAST_RESUMED ? VK_RENDERING_SUSPENDING_BIT : 0,
+            .renderArea = {{0, 0}, {4, 4}}, .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &ca, .pDepthAttachment = &da};
+        h_vkCmdBeginRendering(cb, &ri);
+        if (mode == STAMP_LAST_RESUMED) { h_vkCmdEndRendering(cb); ri.flags = VK_RENDERING_RESUMING_BIT; h_vkCmdBeginRendering(cb, &ri); }
+        VkClearRect all = {{{0, 0}, {4, 4}}, 0, 1};
+        VkClearAttachment first[] = {{.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .clearValue.color.float32 = {0.25f}}, {.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT, .clearValue.depthStencil = {0.25f, 0}}};
+        VkClearAttachment second[] = {{.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .clearValue.color.float32 = {0.75f}}, {.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT, .clearValue.depthStencil = {0.75f, 0}}};
+        h_vkCmdClearAttachments(cb, 2, first, 1, &all);
+        if (mode != WHOLE) h_vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, q, 0);
+        if (mode == STAMP_THEN_WRITE) h_vkCmdClearAttachments(cb, 2, second, 1, &all);
+        h_vkCmdEndRendering(cb); submit(cb);
+
+        id<MTLBuffer> co = pixels(color1.im, 0, 0, 4, MTLBlitOptionNone), dp = pixels(depth1.im, 0, 0, 4, MTLBlitOptionNone);
+        const float *c = co.contents, *d = dp.contents, want = mode == STAMP_THEN_WRITE ? 0.75f : 0.25f;
+        int bad = 0; for (int i = 0; i < 16; i++) bad |= c[i] != want || d[i] != want;
+        fprintf(stderr, "%s, %s: resolved color %.2f, depth %.2f, expected %.2f%s\n", names[mode], discard ? "DONT_CARE" : "STORE", c[0], d[0], want, bad ? "  WRONG" : "");
+        wrong += bad;
+        free_target(&color); free_target(&color1); free_target(&depth); free_target(&depth1); cases++;
+    }
+    h_vkDestroyQueryPool(&g_device, q, NULL);
+    assert(!wrong);
+}
 int main(void) {
     @autoreleasepool {
         dev_init(); VkCommandPoolCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
         assert(h_vkCreateCommandPool(&g_device, &ci, NULL, &pool) == VK_SUCCESS);
         typed_colors(); attachments_and_rectangles(); view_layers(); multisample(); depth_stencil(); secondary_clear(); draw_clear_draw();
-        partial_render_area_depth_stencil(); partial_render_area_discard_and_resolve();
+        partial_render_area_depth_stencil(); partial_render_area_discard_and_resolve(); resolve_after_interruption();
         h_vkDestroyCommandPool(&g_device, pool, NULL);
     }
     printf("Vulkan attachment clears: %d GPU cases passed\n", cases); return 0;

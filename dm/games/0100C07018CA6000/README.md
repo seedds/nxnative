@@ -12,7 +12,7 @@ The launcher's `programs` row makes the NSP script pack all three in one app, wi
 
 ## What it needs
 
-The NPDM declares 16 MiB of system resource. Each program gets a 5 GiB reservation and a 4.38 GiB alias region. The games use a 1 GiB application pool so their own allocator has room in the alias region. All three set NVN's depth mode to zero at startup, which the profile records for offline pipeline builds. The three programs use the same SDK and movie modules and have separate main build IDs.
+The NPDM declares 16 MiB of system resource. Each program gets a 5 GiB reservation and a 4.38 GiB alias region; programs 1 and 2 use the Switch hardware pool (`0xCD500000`) with a 1 GiB StandardAllocator cap (`stdalloc_cap 0x40000000`) so Unity's own pools have room in the alias region under `DM_ALIAS_SIZE=0x118000000`. All three set NVN's depth mode to zero at startup, which the profile records for offline pipeline builds. The three programs use the same SDK and movie modules and have separate main build IDs.
 
 ## Mac build
 

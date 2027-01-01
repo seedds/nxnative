@@ -1,0 +1,33 @@
+# CrossCode 1.0.19, Haxe / Kha / Kinc (CrossCrossCode), Nintendo SDK 16.2.4.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	01003D90058FC000
+program_id	01003D90058FC000
+
+# ---- App ----
+name	CrossCode
+ipa	CrossCode.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v983040	1.0.19	main=21b127e9667f3ccb343c87e31a55dd3b	sdk=12f161039300861f1054371f0e36b8c9
+package	v983040
+shader_versions	v983040
+
+# ---- Files ----
+modules	main sdk
+romfs_marker	media/concept/map/rhombus-square/arena-top.psd
+zip_store	.ogg:.png:.psd:.ttf:.metallib
+
+# ---- Memory ----
+# No system resource in main.npdm. The guest uses the standard Switch application pool.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/media/=media /data/=data
+shader_note	CrossCode shaders

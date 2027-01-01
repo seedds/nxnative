@@ -32,3 +32,7 @@ Frame-counted animations in some 2D-only scenes can advance faster at 60 fps. Th
 - Brotherhood gameplay requires add-on `0100670014483001`.
 - Extended gameplay remains untested.
 - Full shader compilation, final macOS and iOS builds, and on-device testing were skipped.
+
+## iPad community report
+
+[Discussion #4230](https://github.com/seedds/nxnative/discussions/4230) reports a short check of Assassin's Creed II (build 1.3) on an 11-inch M4 iPad Pro (`iPad16,3`, 8 GB, iPadOS 27.2.1) from Dec 12–18 `main`: **60 fps** in the controllable opening. Longer play remains untested.

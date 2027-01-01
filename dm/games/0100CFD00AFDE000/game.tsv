@@ -1,0 +1,26 @@
+# ACA NEOGEO THE KING OF FIGHTERS 2002 1.0.0, Nintendo SDK 6.4.0, NVN.
+
+title_id	0100CFD00AFDE000
+program_id	0100CFD00AFDE000
+name	ACA NEOGEO THE KING OF FIGHTERS 2002
+ipa	AcaNeogeoTheKingOfFighters2002.ipa
+app_category	public.app-category.games
+
+build	v0	1.0.0	main=2fda10318a75886a119f3dfcf163a6d5	subsdk0=dc3c4f945b334a9c6d9c39cffe7ff852	sdk=e29be8ad6778527aa248310d0c71a8a5
+package	v0
+shader_versions	v0
+
+# The game imports its runtime shader compiler from subsdk0.
+modules	main subsdk0 sdk
+romfs_marker	c1.bin.gz
+zip_store	.gz:.metallib
+
+# The NPDM declares zero system resource.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+shader_groups	/data/=data /sound/=sound
+shader_note	ACA NEOGEO THE KING OF FIGHTERS 2002 shaders

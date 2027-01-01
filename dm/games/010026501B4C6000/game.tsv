@@ -1,0 +1,37 @@
+# Cricket 24 1.2.0 (v131072), Big Ant Studios engine, Wwise, Nintendo SDK 16.2.3, NVN.
+
+title_id	010026501B4C6000
+program_id	010026501B4C6000
+
+name	Cricket 24
+ipa	Cricket24.ipa
+app_category	public.app-category.games
+
+build	v131072	1.2.0	main=9a603b805467b0d1f1a3d5f4788cb0c9	sdk=835c229763ce5c1816a70f875bd70ccd
+package	v131072
+shader_versions	v131072
+
+# subsdk0 is NintendoSDK_movie (not loaded; main takes nothing from it the host does not supply).
+# RomFS also contains nro/party.nro (registered by .nrr/meta.nrr and loaded via nn::ro).
+modules	main sdk
+romfs_marker	data/data-0.blobset.nx
+zip_store	.log:.nro:.nx:.metallib
+
+# The NPDM declares 0 MB of system resource (IsVirtualAddressMemoryEnabled is false).
+# main requests a 3.14 GiB conventional heap inside the 3.25 GiB heap region.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# Match the game's nvnDeviceSetDepthMode(near = 0) call during offline pipeline preparation.
+depth_mode	zero
+
+# 60 fps (30 on the Switch): the game sets present interval 2 and advances simulation by real elapsed time
+# (Main Menu 3D ball/shard rotation matches over 2.0 s and 4.0 s at 30 vs 60 fps, with every consecutive 60 fps frame distinct).
+fps_target	60
+present_interval	display
+
+shader_groups	/data/=data
+shader_note	Cricket 24 shaders

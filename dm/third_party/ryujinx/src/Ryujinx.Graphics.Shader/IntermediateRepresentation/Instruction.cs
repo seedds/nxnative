@@ -74,6 +74,10 @@ namespace Ryujinx.Graphics.Shader.IntermediateRepresentation
         Floor,
         FusedMultiplyAdd,
         HalfFusedMultiplyAdd,
+        Half2Add,
+        Half2Mul,
+        Half2Fma,
+        Half2MinMax,
         GroupMemoryBarrier,
         ImageLoad,
         ImageStore,
@@ -140,6 +144,18 @@ namespace Ryujinx.Graphics.Shader.IntermediateRepresentation
         Ram,
         // nxnative: Ampere MUFU.TANH (InstEmitAmpereAlu.AMufu)
         HyperbolicTangent,
+        // nxnative: SHFL with a constant lane inside a quad segment (ShufflePass), as SPIR-V quad ops. QuadBroadcast(value, lane 0-3);
+        // QuadSwap(value, direction 0 horizontal = xor 1, 1 vertical = xor 2, 2 diagonal = xor 3). Appended so earlier values keep their numbers.
+        QuadBroadcast,
+        QuadSwap,
+        // nxnative: Ampere TTU inline RayQuery step (InstEmitAmpereTtu): reads/writes private ttu_state memory and advances SPIR-V RayQueryKHR.
+        TtuStep,
+        // nxnative: fine-grained RayQuery ops for RT pipelines with any-hit and multi-SBT traversal.
+        RayQueryInit,
+        RayQueryProceed,
+        RayQueryReadHit,
+        RayQueryConfirm,
+        RayQueryTerminate,
 
         Count,
 

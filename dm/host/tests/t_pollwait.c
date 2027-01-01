@@ -22,17 +22,11 @@ static int test_nanosleep(const struct timespec *request, struct timespec *remai
     if (sleep_hook) sleep_hook();
     return 0;
 }
-static _Thread_local struct timespec wait_start;
-static int test_clock_gettime(clockid_t clock, struct timespec *ts) {
-    int r = clock_gettime(clock, ts);
-    if (!r && clock == CLOCK_REALTIME) wait_start = *ts;
-    return r;
-}
 static int signal_wait, waiter_ready;   // signal_wait is set before starting the signaller; waiter_ready is protected by G
 static pthread_cond_t ready_cv = PTHREAD_COND_INITIALIZER;
-static int test_timedwait(pthread_cond_t *cv, pthread_mutex_t *mutex, const struct timespec *deadline) {
-    if (!signal_wait) return pthread_cond_timedwait(cv, mutex, deadline);
-    int64_t ns = (deadline->tv_sec - wait_start.tv_sec) * 1000000000ll + deadline->tv_nsec - wait_start.tv_nsec;
+static int test_timedwait_rel(pthread_cond_t *cv, pthread_mutex_t *mutex, const struct timespec *rel) {
+    if (!signal_wait) return pthread_cond_timedwait_relative_np(cv, mutex, rel);
+    int64_t ns = (int64_t)rel->tv_sec * 1000000000ll + rel->tv_nsec;
     assert(ns == 250000);   // the production wait must have been lengthened, not merely counted as a backoff
     waiter_ready = 1; pthread_cond_signal(&ready_cv);
     // Only the signal case has no OS timeout: the signaller must run after this
@@ -41,13 +35,11 @@ static int test_timedwait(pthread_cond_t *cv, pthread_mutex_t *mutex, const stru
     return pthread_cond_wait(cv, mutex);
 }
 #define now_ns test_now_ns
-#define clock_gettime test_clock_gettime
-#define pthread_cond_timedwait test_timedwait
+#define pthread_cond_timedwait_relative_np test_timedwait_rel
 #define nanosleep test_nanosleep
 #include "../hle_thread.c"
 #undef now_ns
-#undef clock_gettime
-#undef pthread_cond_timedwait
+#undef pthread_cond_timedwait_relative_np
 #undef nanosleep
 
 static _Atomic uint32_t mutex_word, condition_key;
@@ -140,6 +132,7 @@ static void hook_cancel_during_sleep(void) {
     assert(!pthread_create(&s, NULL, cancel_helper, NULL));
     assert(!pthread_join(s, NULL));
 }
+static void hook_advance_20us(void) { atomic_fetch_add(&poll_clock, 20000); }
 // A run of SleepThread(ns) with 10 us of guest work between the sleeps, as Unity 6's idle job workers poll their queue: the guest's own sleeps for steps * 10 us, then one more
 static void sleep_run(int64_t ns, int steps, int expect_backoff) {
     atomic_fetch_add(&poll_clock, 30000);   // guest work ends the previous run
@@ -189,6 +182,8 @@ int main(void) {
     poll_step(500, 0, 0); assert(backoffs() == b0);
     puts("PASS: an intervening non-poll SVC resets the run");
 
+    sleep_run(20000, 200, 1);
+    puts("PASS: 20 us sleeps (exact Switch 2 EPD freq/50000 boundary) actually sleep and back off at 2 ms, not before");
     sleep_run(25000, 200, 1);
     puts("PASS: 25 us sleeps back off at 2 ms, not before");
     sleep_run(300000, 200, 0);
@@ -369,6 +364,87 @@ int main(void) {
         assert(backoffs() > z0);
     }
     puts("PASS: zero-timeout tries across distinct targets or call sites never back off, while alternating wait+yield with identical registers still does");
+
+    // Multi-yield barrier loops + SleepThread(20000): DKB (S1, S1, S2 + Sleep(20 us)) and Ocarina (S1, S2, S3 + Sleep(20 us))
+    // must keep yrun_t0 unbroken across iterations, genuinely sleep 20 us before 2 ms, and enter back-off after 2 ms.
+    {
+        sleep_hook = hook_advance_20us;
+        // DKB pattern: duplicate S1 followed by S2 must not evict S2 from the signature history
+        atomic_fetch_add(&poll_clock, 30000);
+        uint64_t b_dkb = backoffs();
+        unsigned s_dkb = sleep_requests;
+        for (int i = 0; i < 120; i++) {
+            uint64_t r1[32] = {0}; r1[0] = (uint64_t)-1; r1[19] = 0x1111; r1[22] = 0xaaaa; svc_thread(0x0B, r1);
+            uint64_t r2[32] = {0}; r2[0] = (uint64_t)-1; r2[19] = 0x1111; r2[22] = 0xaaaa; svc_thread(0x0B, r2);
+            uint64_t r3[32] = {0}; r3[0] = (uint64_t)-1; r3[19] = 0x1111; r3[22] = 0xbbbb; svc_thread(0x0B, r3);
+            uint64_t rs[32] = {20000}; svc_thread(0x0B, rs);
+            if (i < 5) assert(sleep_requests > s_dkb + (unsigned)i);   // SleepThread(20000) actually sleeps even before back-off
+            if (i < 95) assert(backoffs() == b_dkb);                   // no back-off before 2 ms
+        }
+        assert(backoffs() > b_dkb);
+        // Ocarina pattern: 3 distinct yield signatures S1, S2, S3 + SleepThread(20000)
+        atomic_fetch_add(&poll_clock, 30000);
+        uint64_t b_oot = backoffs();
+        unsigned s_oot = sleep_requests;
+        for (int i = 0; i < 120; i++) {
+            uint64_t r1[32] = {0}; r1[0] = (uint64_t)-1; r1[19] = 0x2222; r1[20] = 1; svc_thread(0x0B, r1);
+            uint64_t r2[32] = {0}; r2[0] = (uint64_t)-1; r2[19] = 0x2222; r2[20] = 2; svc_thread(0x0B, r2);
+            uint64_t r3[32] = {0}; r3[0] = (uint64_t)-1; r3[19] = 0x2222; r3[20] = 3; svc_thread(0x0B, r3);
+            uint64_t rs[32] = {20000}; svc_thread(0x0B, rs);
+            if (i < 5) assert(sleep_requests > s_oot + (unsigned)i);
+            if (i < 95) assert(backoffs() == b_oot);
+        }
+        assert(backoffs() > b_oot);
+        sleep_hook = NULL;
+        // Moving work-progress yield loop (monotonically advancing x19 counter, as ACNH SaveProc / BotW PlacementMgr / EPD ldadd): must never back off
+        atomic_fetch_add(&poll_clock, 30000);
+        uint64_t b_work = backoffs();
+        for (int i = 0; i < 500; i++) {
+            uint64_t rw[32] = {0}; rw[0] = (uint64_t)-1; rw[19] = 0x5000 + (uint64_t)i; svc_thread(0x0B, rw);
+            atomic_fetch_add(&poll_clock, 10000);
+        }
+        assert(backoffs() == b_work);
+    }
+    puts("PASS: 3-yield barriers (DKB S1,S1,S2 and Ocarina S1,S2,S3 + SleepThread(20000)) back off while moving work loops do not");
+
+    // Tight empty TryReceive[Light]MessageQueue poll back-off (dm_mq_poll):
+    // - first MQ_POLL_MIN empty polls or gaps > SPIN_GAP_NS or received messages do not back off
+    // - sustained tight empty polls on one queue from one caller back off after 2 ms
+    // - changing queue or caller or receiving a message resets the run
+    {
+        uint64_t q1 = 0, q2 = 0;
+        atomic_fetch_add(&poll_clock, 30000);
+        uint64_t b0 = backoffs();
+        unsigned s0 = sleep_requests;
+        for (int i = 0; i < MQ_POLL_MIN; i++) dm_mq_poll(&q1, 0x523a5c, 0);
+        assert(backoffs() == b0 && sleep_requests == s0);
+        for (int i = 0; i < 199; i++) {   // 0..1.99 ms after MQ_POLL_MIN: no back-off yet
+            atomic_fetch_add(&poll_clock, 10000);
+            dm_mq_poll(&q1, 0x523a5c, 0);
+            assert(backoffs() == b0 && sleep_requests == s0);
+        }
+        atomic_fetch_add(&poll_clock, 10000);   // 2.00 ms: backs off
+        dm_mq_poll(&q1, 0x523a5c, 0);
+        assert(backoffs() == b0 + 1 && sleep_requests == s0 + 1);
+        // Receiving a message resets the run
+        dm_mq_poll(&q1, 0x523a5c, 1);
+        atomic_fetch_add(&poll_clock, 10000);
+        dm_mq_poll(&q1, 0x523a5c, 0);
+        assert(backoffs() == b0 + 1 && sleep_requests == s0 + 1);
+        // Gap > SPIN_GAP_NS resets the run
+        for (int i = 0; i < MQ_POLL_MIN; i++) dm_mq_poll(&q1, 0x523a5c, 0);
+        atomic_fetch_add(&poll_clock, 30000);
+        dm_mq_poll(&q1, 0x523a5c, 0);
+        assert(backoffs() == b0 + 1 && sleep_requests == s0 + 1);
+        // Switching between two queues never backs off
+        for (int i = 0; i < 300; i++) {
+            dm_mq_poll(&q1, 0x523a5c, 0);
+            dm_mq_poll(&q2, 0x523a5c, 0);
+            atomic_fetch_add(&poll_clock, 10000);
+        }
+        assert(backoffs() == b0 + 1 && sleep_requests == s0 + 1);
+    }
+    puts("PASS: dm_mq_poll backs off tight empty message-queue spin loops without throttling messages, gaps, or distinct queues");
 
     r[0] = ev_w; svc_thread(0x16, r); r[0] = ev_r; svc_thread(0x16, r);
     return 0;

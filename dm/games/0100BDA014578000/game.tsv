@@ -1,0 +1,24 @@
+# Space Marshals 2 1.0.0 (Switch), Pixelbite BITE engine on OpenGL ES 3.0 (EGL), SDK 12.3.3.
+# Format: see dm/games/README.md
+
+title_id	0100BDA014578000
+program_id	0100BDA014578000
+name	Space Marshals 2
+ipa	SpaceMarshals2.ipa
+app_category	public.app-category.games
+
+build	v0	1.0.0	main=498ef2a16f5e84d18caa695742b07bee	sdk=dfa12b7019fffbe725fa4b4f1335988c
+package	v0
+shader_versions	v0
+
+# The host supplies EGL and OpenGL. The Switch OpenGL driver (subsdk0) stays unloaded.
+modules	main sdk
+romfs_marker	missions.bar
+zip_store	.bar:.bmp:.png:.zip:.metallib
+
+# The NPDM declares no system resource. The Mac boot requested a 3.14 GiB heap.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0

@@ -42,9 +42,26 @@ def _bundle_header(d):
     if fmt >= 7: p = (p + 15) & ~15
     return fmt, size, csz, usz, flags, p
 
+def _xor4(d, key):
+    buf = bytearray(d)
+    for off, kb in enumerate(key):
+        if kb:
+            buf[off::4] = buf[off::4].translate(bytes(i ^ kb for i in range(256)))
+    return bytes(buf)
+
 def bundle_payload(d):
-    """Recognize a loose UnityFS bundle, including one with a short prefix and up to three zero padding bytes."""
+    """Recognize a loose UnityFS bundle, including one with a short prefix and up to three zero padding bytes or a 4-byte repeating XOR mask."""
     if d[:8] == UNITYFS: return d
+    # RichMan 10 XORs every fourth byte of its StreamingAssets UnityFS bundles with 0x01 ('TnitxFS\0').
+    # A repeating 4-byte XOR mask (which also covers 1- and 2-byte keys) maps d[:8] to UNITYFS and validates the bundle header and exact length.
+    if len(d) >= 48:
+        key = bytes(a ^ b for a, b in zip(d[:4], UNITYFS[:4]))
+        if any(key) and bytes(a ^ b for a, b in zip(d[4:8], key)) == UNITYFS[4:8]:
+            try: fmt, size, csz, usz, flags, p = _bundle_header(_xor4(d[:128], key))
+            except (ValueError, struct.error): pass
+            else:
+                if 6 <= fmt <= 8 and size == len(d) and 0 < csz <= size - p and usz >= 24 and (flags & 0x3f) <= 3:
+                    return _xor4(d, key)
     # PARANORMASIGHT: The Mermaid's Curse ships whole UnityFS bundles with 64–190 prefix bytes.
     # Bound the search and require the declared bundle to account for the file through its padding.
     start = d.find(UNITYFS, 1, 256)
@@ -135,11 +152,12 @@ class NoTree(ValueError):
 # {(class ID, type hash): (root type, layout)}. The layout is one struct per line, "Name: type field; type field; …", in serialization order. A type is a primitive, a struct of the layout,
 # string, vector<element name:type>, map<data:pair(key type,value type)>; a trailing ~ = the container's Array is not aligned after it, ! = the field itself is aligned after it (the 0x4000 flags).
 # The structs up to SerializedProgramParameters are the same in both layouts below
+_HASH128 = 'Hash128: ' + '; '.join(f'UInt8 bytes[{i}]' for i in range(16))
 _SHADER_COMMON = '''
 SerializedTextureProperty: string m_DefaultName; int m_TexDim
 SerializedProperty: string m_Name; string m_Description; vector<data:string> m_Attributes; int m_Type; unsigned int m_Flags; float m_DefValue[0]; float m_DefValue[1]; float m_DefValue[2]; float m_DefValue[3]; SerializedTextureProperty m_DefTexture
 SerializedProperties: vector<data:SerializedProperty> m_Props
-Hash128: ''' + '; '.join(f'UInt8 bytes[{i}]' for i in range(16)) + '''
+''' + _HASH128 + '''
 SerializedShaderFloatValue: float val; string name
 SerializedShaderRTBlendState: SerializedShaderFloatValue srcBlend; SerializedShaderFloatValue destBlend; SerializedShaderFloatValue srcBlendAlpha; SerializedShaderFloatValue destBlendAlpha; SerializedShaderFloatValue blendOp; SerializedShaderFloatValue blendOpAlpha; SerializedShaderFloatValue colMask
 SerializedStencilOp: SerializedShaderFloatValue pass; SerializedShaderFloatValue fail; SerializedShaderFloatValue zFail; SerializedShaderFloatValue comp
@@ -248,11 +266,19 @@ SHADER_2017_4 = SHADER_2018_3.replace('bool m_HasInstancingVariant; bool! m_HasP
 # StructsDump/release/2017.2.1p3.dump. All 53 Shader objects read to their exact ends and yield 456 programs.
 SHADER_2017_2 = SHADER_2017_4.replace('; bool m_MultiSampled', '').replace(
     '; vector<data:StructParameter> m_StructParams', '')
+# Unity 2017.1.2p4 (Fe): the 2017.2 layout without zClip in SerializedShaderState or m_ShaderRequirements in
+# SerializedSubProgram. All 1,167 nodes and alignment flags match AssetRipper's TypeTreeDumps
+# StructsDump/release/2017.1.2p4.dump. All 123 Shader objects read to their exact ends and yield 14,492 programs.
+SHADER_2017_1 = SHADER_2017_2.replace('; SerializedShaderFloatValue zClip', '').replace(
+    '; int m_ShaderRequirements', '')
+# Unity 2019.2.21f1 (Boomerang Fu 1.0, v0; PR #4239): the 2018.3 layout with 2019.1's global and local keyword indices per subprogram, before 2019.3's ray tracing program and per-platform
+# segments. All 1,345 nodes, alignment flags and MD4 hash match AssetRipper's StructsDump/release/2019.1.14f1.dump, 2019.2.0f1.dump and 2019.2.21f1.dump.
+SHADER_2019_2 = SHADER_2018_3.replace('vector<data:UInt16> m_KeywordIndices', 'vector<data:UInt16> m_GlobalKeywordIndices; vector<data:UInt16> m_LocalKeywordIndices')
 # The Unity 2019.4 Shader (Dodgeball Academia, Unity 2019.4.21f1: every serialized file is stripped and no bundle carries a tree), from Unity 2019.4.21f1's type tree as AssetRipper's
-# TypeTreeDumps records it (StructsDump/release/2019.4.21f1.dump): the 2018.3 layout with global and local keyword indices per subprogram, a ray tracing program in each pass, and 2019.3's
-# segments (offsets, compressedLengths and decompressedLengths hold one list per platform). Checked node for node with the flags (1,481 nodes), and equal to the tree Subnautica's 2019.4.36f1
+# TypeTreeDumps records it (StructsDump/release/2019.4.21f1.dump): the 2019.2 layout with a ray tracing program in each pass and 2019.3's segments (offsets, compressedLengths and
+# decompressedLengths hold one list per platform). Checked node for node with the flags (1,481 nodes), and equal to the tree Subnautica's 2019.4.36f1
 # bundles carry under the same hash; all 62 of Dodgeball Academia's Shader objects read to their exact ends.
-SHADER_2019_4 = SHADER_2018_3.replace('vector<data:UInt16> m_KeywordIndices', 'vector<data:UInt16> m_GlobalKeywordIndices; vector<data:UInt16> m_LocalKeywordIndices').replace(
+SHADER_2019_4 = SHADER_2019_2.replace(
     'SerializedProgram progDomain; bool', 'SerializedProgram progDomain; SerializedProgram progRayTracing; bool').replace(
     'vector<data:unsigned int> offsets; vector<data:unsigned int> compressedLengths; vector<data:unsigned int> decompressedLengths',
     'vector<data:vector<data:unsigned int>> offsets; vector<data:vector<data:unsigned int>> compressedLengths; vector<data:vector<data:unsigned int>> decompressedLengths')
@@ -261,6 +287,10 @@ SHADER_2019_4 = SHADER_2018_3.replace('vector<data:UInt16> m_KeywordIndices', 'v
 SHADER_2020_1 = SHADER_2019_4.replace(
     'SerializedShaderFloatValue culling; ', 'SerializedShaderFloatValue culling; SerializedShaderFloatValue conservative; ').replace(
     'BufferBinding: int m_NameIndex; int m_Index\n', 'BufferBinding: int m_NameIndex; int m_Index; int m_ArraySize\n')
+# Unity 2020.2.0f1 adds four arrays to each pass, still with the 2020.1 subprogram parameters.
+# All 1,531 nodes and alignment flags match AssetRipper's StructsDump/release/2020.2.0f1.dump.
+SHADER_2020_2 = _HASH128 + '\n' + SHADER_2020_1.replace('SerializedPass: ',
+    'SerializedPass: vector<data:Hash128> m_EditorDataHash; vector<data:UInt8> m_Platforms; vector<data:UInt16> m_LocalKeywordMask; vector<data:UInt16> m_GlobalKeywordMask; ')
 # The Unity 2022.3 ComputeShader (Monster Train 2, Unity 2022.3.54f1: 12 in Data/sharedassets2.assets, which carries no type trees, and no bundle has one), from Unity 2022.3.54f1's type tree
 # as AssetRipper's TypeTreeDumps records it (StructsDump/release/2022.3.54f1.dump). Each kernel variant's code is a program code of one stage, compute (the layout of a Shader's subprogram code)
 COMPUTE_2022_3 = '''ComputeShaderResource: string name; string generatedName; int bindPoint; int samplerBindPoint; int texDimension
@@ -345,27 +375,33 @@ SerializedShader: SerializedProperties m_PropInfo; vector<data:SerializedSubShad
 PPtr<Shader>: int m_FileID; SInt64 m_PathID
 Shader: string m_Name; SerializedShader m_ParsedForm; vector<data:unsigned int>~ platforms; vector<data:unsigned int>~ offsets; vector<data:unsigned int>~ compressedLengths; vector<data:unsigned int>~ decompressedLengths; vector<data:UInt8> compressedBlob; vector<data:PPtr<Shader>>~ m_Dependencies; bool! m_ShaderIsBaked'''
 
-# Unity 2021.3 (Dynablaster, 2021.3.25f1: no bundles, every serialized file stripped): the 2021.2 layout with the player subprograms of 2022.3 in each program and the shader's stageCounts;
-# the keyword state mask stays in the pass. Matches AssetRipper's 2021.3.25f1 release tree node for node (2,304 nodes, alignment flags included)
-SHADER_2021_3 = SHADER_2021_2.replace('SerializedProgram: vector<data:SerializedSubProgram> m_SubPrograms; SerializedProgramParameters m_CommonParameters',
+# Unity 2021.3 v2 (Richman 4 Fun, 2021.3.11f1 / 2021.3.9f1: no bundles, every serialized file stripped): the 2021.2 layout with the player subprograms and parameter blob indices of 2022.3 in each program,
+# before stageCounts was added in Shader version 3; the keyword state mask stays in the pass. Matches AssetRipper's 2021.3.11f1 release tree node for node (2,300 nodes, alignment flags included).
+SHADER_2021_3_V2 = SHADER_2021_2.replace('SerializedProgram: vector<data:SerializedSubProgram> m_SubPrograms; SerializedProgramParameters m_CommonParameters',
     'SerializedPlayerSubProgram: unsigned int m_BlobIndex; vector<data:UInt16> m_KeywordIndices; SInt64 m_ShaderRequirements; SInt8! m_GpuProgramType\n'
-    'SerializedProgram: vector<data:SerializedSubProgram> m_SubPrograms; vector<data:vector<data:SerializedPlayerSubProgram>> m_PlayerSubPrograms; vector<data:vector<data:unsigned int>> m_ParameterBlobIndices; SerializedProgramParameters m_CommonParameters'
-    ).replace('vector<data:UInt8> compressedBlob;', 'vector<data:UInt8> compressedBlob; vector<data:unsigned int> stageCounts;')
+    'SerializedProgram: vector<data:SerializedSubProgram> m_SubPrograms; vector<data:vector<data:SerializedPlayerSubProgram>> m_PlayerSubPrograms; vector<data:vector<data:unsigned int>> m_ParameterBlobIndices; SerializedProgramParameters m_CommonParameters')
+# Unity 2021.3 v3 (Dynablaster, 2021.3.25f1: no bundles, every serialized file stripped): SHADER_2021_3_V2 plus the shader's stageCounts.
+# Matches AssetRipper's 2021.3.25f1 release tree node for node (2,304 nodes, alignment flags included)
+SHADER_2021_3 = SHADER_2021_3_V2.replace('vector<data:UInt8> compressedBlob;', 'vector<data:UInt8> compressedBlob; vector<data:unsigned int> stageCounts;')
 
 CLASS_COMPUTE_SHADER = 72
 KNOWN_TREES = {(CLASS_SHADER, bytes.fromhex('4496e93f2179252104401c8dda0a1751')): ('Shader', SHADER_5_5),
                (CLASS_SHADER, bytes.fromhex('a70f7abc6586fb35b3a0641aa81e9375')): ('Shader', SHADER_5_5),
+               (CLASS_SHADER, bytes.fromhex('e47d12aaab7beae7d1f2f7c9fa1fba32')): ('Shader', SHADER_2021_3_V2),
                (CLASS_SHADER, bytes.fromhex('f0c184272a05e54447e36366ec4876a6')): ('Shader', SHADER_2021_3),
                (CLASS_SHADER, bytes.fromhex('ea424a5fc1e48db62144df956f9e1005')): ('Shader', SHADER_2022_3),
                (CLASS_SHADER, bytes.fromhex('d8236c9bd87d85edb203acf352348124')): ('Shader', SHADER_2021_2),
                (CLASS_SHADER, bytes.fromhex('2ec7223dce3af4232b14ae1441bd7999')): ('Shader', SHADER_6000_0),
                (CLASS_SHADER, bytes.fromhex('57f0dd2d4ef24437b4655529a673a936')): ('Shader', SHADER_6000_3),
                (CLASS_SHADER, bytes.fromhex('a30e3dcf6c6d25153d6f64e5e41caf4e')): ('Shader', SHADER_2020_3),
+               (CLASS_SHADER, bytes.fromhex('472bfa4c1a5c40f3919aaa36ff509188')): ('Shader', SHADER_2020_2),
                (CLASS_SHADER, bytes.fromhex('31c1d774d30883c78dfe966a3fc76e7e')): ('Shader', SHADER_2020_1),
                (CLASS_SHADER, bytes.fromhex('ed2a06ce7fb8203f6efb5ab5e0ce20d5')): ('Shader', SHADER_2019_4),
+               (CLASS_SHADER, bytes.fromhex('ba38e7fa8c2561e09fad219bd4b98f3b')): ('Shader', SHADER_2019_2),
                (CLASS_SHADER, bytes.fromhex('8db760073e1392061e4a36995f0735af')): ('Shader', SHADER_2018_3),
                (CLASS_SHADER, bytes.fromhex('266d53113fa30d2b858f2768f92eaa14')): ('Shader', SHADER_2017_4),
                (CLASS_SHADER, bytes.fromhex('71556c0fc74d861cf024e0cd349bd987')): ('Shader', SHADER_2017_2),
+               (CLASS_SHADER, bytes.fromhex('5d6434c04f879e08410f59355c6dfe0a')): ('Shader', SHADER_2017_1),
                (CLASS_COMPUTE_SHADER, bytes.fromhex('43a0948a3f403068c0b31bff90ba0c9a')): ('ComputeShader', COMPUTE_6000_3),
                (CLASS_COMPUTE_SHADER, bytes.fromhex('bfdf63ab0ce84d5a2c765ee560d90fe7')): ('ComputeShader', COMPUTE_2022_3),
                (CLASS_COMPUTE_SHADER, bytes.fromhex('abd9135b8ce83d043fef4e9ec7f53366')): ('ComputeShader', COMPUTE_2021_3),

@@ -52,6 +52,10 @@ def context2017(at):   # Unity 2017.4 (Return of the Obra Dinn): framed, and H a
     return [0xA9BF7BFD, 0x910003FD, movz(0, 11), bl(at + 12, at + 24), 0xA8C17BFD, RET, ADRP(8, at + 24, CTX), ADDI(8, 8, CTX & 0xfff), 0x8B20CD08, LDRX(0, 8, 0xc0 // 8), RET]
 
 
+def context2018_lr_only(at):   # Unity 2018.4 (Moving Out): no frame pointer, saves only x30: str x30, [sp, #-16]!; mov w0, #11; bl H; ldr x30, [sp], #16; ret
+    return [0xF81F0FFE, movz(0, 11), bl(at + 8, at + 20), 0xF84107FE, RET, ADRP(8, at + 20, CTX), ADDI(8, 8, CTX & 0xfff), 0x8B20CD08, LDRX(0, 8, 0xc0 // 8), RET]
+
+
 GOT = 0xa200   # the relocated slots code registration loads the functions from
 
 
@@ -174,7 +178,7 @@ class FindTest(unittest.TestCase):
 
     def test_unity2019_code_registration(self):
         names = (unity_fps.TFR, OTHER, unity_fps.VSYNC)
-        for ctx, qs in ((context2019, CTX + 8 * 11), (context2017, CTX + 0xc0 + 8 * 11)):
+        for ctx, qs in ((context2019, CTX + 8 * 11), (context2017, CTX + 0xc0 + 8 * 11), (context2018_lr_only, CTX + 0xc0 + 8 * 11)):
             funcs = {'ctx': ctx, 'reg': lambda at: [RET], unity_fps.TFR: setter, OTHER: lambda at: [RET], unity_fps.VSYNC: (getter2021, ['ctx']),
                      'init': (register(names), ['reg'])}
             got = [(GOT + 8 * i, n) for i, n in enumerate(names)]

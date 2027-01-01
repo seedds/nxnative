@@ -246,6 +246,20 @@ int main(void) { @autoreleasepool {
         uint32_t *got = out.contents;
         for (int c = 0; c < 4; c++) EXPECT("absent attribute default or invalid stream zeros", t == 0 && c == 3 ? 0x3f800000u : 0, got[c]);
     }
+    // RGB10A2UI has no native Metal descriptor. Both fetch paths must preserve integer bits.
+    {
+        uint32_t packed[] = { 0, 0xffffffffu, 1u | (512u << 10) | (1022u << 20) | (2u << 30) };
+        uint32_t want[][4] = { {0}, {1023, 1023, 1023, 3}, {1, 512, 1022, 2} };
+        id<MTLBuffer> vb = [g_dev newBufferWithBytes:packed length:sizeof packed options:MTLResourceStorageModeShared];
+        dm_vlayout_c L = {0}; L.s[0].base = vb.gpuAddress; L.s[0].stride = 4; L.attr[0] = NVN_FORMAT_RGB10A2UI;
+        memcpy(lay.contents, &L, sizeof L);
+        run(pull, vb, -1, lay, out, 0, 3, 1, 0);
+        float conv[12]; vconv_fill(NVN_FORMAT_RGB10A2UI, (uintptr_t)packed, 4, 3, conv);
+        uint32_t cpu[3][4]; memcpy(cpu, conv, sizeof cpu);
+        EXPECT("RGB10A2UI element size", 4, vattr_bytes(NVN_FORMAT_RGB10A2UI));
+        EXPECT("RGB10A2UI pulled words", 0, memcmp(out.contents, want, sizeof want));
+        EXPECT("RGB10A2UI CPU words", 0, memcmp(cpu, want, sizeof want));
+    }
     srand(12345);
     int nfmt = 0, nvd = 0, ncpu = 0;
     for (int f = 1; f < 256; f++) {
@@ -358,6 +372,52 @@ int main(void) { @autoreleasepool {
         }
     }
     routing();
+    // float4 input with uint/sint shadows (UE5 BLENDINDICES RGBA8UI / RGBA8I / RGBA16UI / RGBA16I): vin_on selects _bv and pull_conversion returns 0
+    {
+        const struct { int fmt, want_ct, slot; MTLVertexFormat mf; } cases[] = {
+            { 0x27, NVN_CT_UINT, 16, MTLVertexFormatUChar4 }, { 0x28, NVN_CT_INT, 17, MTLVertexFormatChar4 },     // RGBA8UI, RGBA8I
+            { 0x2C, NVN_CT_UINT, 16, MTLVertexFormatUShort4 }, { 0x2D, NVN_CT_INT, 17, MTLVertexFormatShort4 },   // RGBA16UI, RGBA16I
+        };
+        for (unsigned i = 0; i < sizeof cases / sizeof *cases; i++) {
+            NvShader *vs = [NvShader new];
+            vs->fn = [route_lib newFunctionWithName:@"r0_base"];
+            vs->vfn = vs->fn; vs->vfn_state = 1; vs->has_pull = 1;
+            vs->rf.nv = 1; vs->rf.has_vin = 1;
+            vs->rf.v[0].nvn = vs->rf.v[0].loc = 3; vs->rf.v[0].ct = NVN_CT_FLOAT;
+            memset(vs->rf.v[0].sh, 0xff, sizeof vs->rf.v[0].sh);
+            vs->rf.v[0].sh[NVN_CT_UINT] = 16; vs->rf.v[0].sh[NVN_CT_INT] = 17;
+            state_reset(); S.nattr = 4; S.attr[3].fmt = (uint32_t)cases[i].fmt; S.attr[3].stream = 0; S.stream[0].stride = 16;
+            pso_key key; uint32_t cf[8] = {0}; pso_key_fill(&key, vs, nil, cf, 0, 0, 1, 0);
+            int on = vin_on(vs, &key, 0);
+            EXPECT("float4+int shadow: vin_on enables VIN_SHADOW", VIN_SHADOW, on & VIN_SHADOW);
+            EXPECT("float4+int shadow: vin_ct routes to shadow class", cases[i].want_ct, vin_ct(&vs->rf, 0, cases[i].fmt, on));
+            EXPECT("float4+int shadow: vconv_wanted is 0", 0, vconv_wanted(&vs->rf, 0, &key, on));
+            EXPECT("float4+int shadow: pull_conversion is 0", 0, pull_conversion(vs, &key));
+            MTLRenderPipelineDescriptor *d = pso_desc(&key, vs, nil, nil, 0);
+            EXPECT("float4+int shadow: pso_desc uses shadow slot", VB_SLOT(0), d.vertexDescriptor.attributes[cases[i].slot].bufferIndex);
+            EXPECT("float4+int shadow: pso_desc keeps integer format", cases[i].mf, d.vertexDescriptor.attributes[cases[i].slot].format);
+            EXPECT("float4+int shadow: pso_desc zeroes base float4 slot", 30, d.vertexDescriptor.attributes[3].bufferIndex);
+            vs->rf.has_vin = 0;
+            EXPECT("float4+int without shadow: pull_conversion is 1", 1, pull_conversion(vs, &key));
+        }
+        // float and 8-bit i2f formats on the same shadowed float4 input stay on the base float4 declaration (no VIN_SHADOW)
+        const int native_fmts[] = { 0x29, 0x5D };   // RGBA16F, RGBA8_UI2F
+        for (unsigned i = 0; i < sizeof native_fmts / sizeof *native_fmts; i++) {
+            NvShader *vs = [NvShader new];
+            vs->fn = [route_lib newFunctionWithName:@"r0_base"];
+            vs->vfn = vs->fn; vs->vfn_state = 1; vs->has_pull = 1;
+            vs->rf.nv = 1; vs->rf.has_vin = 1;
+            vs->rf.v[0].nvn = vs->rf.v[0].loc = 3; vs->rf.v[0].ct = NVN_CT_FLOAT;
+            memset(vs->rf.v[0].sh, 0xff, sizeof vs->rf.v[0].sh);
+            vs->rf.v[0].sh[NVN_CT_UINT] = 16; vs->rf.v[0].sh[NVN_CT_INT] = 17;
+            state_reset(); S.nattr = 4; S.attr[3].fmt = (uint32_t)native_fmts[i]; S.attr[3].stream = 0; S.stream[0].stride = 16;
+            pso_key key; uint32_t cf[8] = {0}; pso_key_fill(&key, vs, nil, cf, 0, 0, 1, 0);
+            int on = vin_on(vs, &key, 0);
+            EXPECT("float4+native fmt: vin_on leaves VIN_SHADOW off", 0, on & VIN_SHADOW);
+            EXPECT("float4+native fmt: vin_ct stays float", NVN_CT_FLOAT, vin_ct(&vs->rf, 0, native_fmts[i], on));
+            EXPECT("float4+native fmt: pull_conversion is 0", 0, pull_conversion(vs, &key));
+        }
+    }
     printf("t_pull: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 } }

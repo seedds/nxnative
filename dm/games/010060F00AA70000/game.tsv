@@ -1,0 +1,28 @@
+# The Walking Dead: The Final Season 1.0.3. Telltale Tool, Nintendo SDK 4.5.0, NVN.
+
+title_id	010060F00AA70000
+program_id	010060F00AA70000
+name	The Walking Dead: The Final Season
+ipa	TheWalkingDeadTheFinalSeason.ipa
+app_category	public.app-category.games
+
+build	v196608	1.0.3	main=378198130f893592c13ff3068c5a2185	sdk=d95547528dcd684e2813ec83d338a472
+package	v196608
+shader_versions	v196608
+
+modules	main sdk
+romfs_marker	WD4_nx_WalkingDead401_txmesh.ttarch2
+zip_store	.ttarch2:.metallib
+
+# The NPDM declares no system resource.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# The game sets near = 0 before the first present.
+depth_mode	zero
+
+shader_groups	/=romfs
+shader_note	The Walking Dead: The Final Season shaders

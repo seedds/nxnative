@@ -1,0 +1,49 @@
+# Game profile of Darksiders II Deathinitive Edition (Switch, base v0 = 1.0.0). Plays on the Mac
+# Format: see dm/games/README.md
+# Vigil Games / Gunfire Games' engine (OblivionGame, Havok, Wwise) on NVN, SDK 8.2.0. Modules main + subsdk0 (NintendoSDK_movie) + sdk.
+# RomFS: 32 files, 13.76 GB: /darksiders2.nsl (GLSLC shaders), media/*.upak, media/sounds_streamed/nx/*.pck (Wwise), media/video/*.mp4
+
+# ---- Identity ----
+title_id	010071800BA98000
+program_id	010071800BA98000
+
+# ---- App ----
+# Game name: only a label for profile listings and the Mac window title; the iOS app name is the game name in the base NSP, and the bundle ID comes from the base game title ID
+name	Darksiders II Deathinitive Edition
+ipa	DarksidersIiDeathinitiveEdition.ipa
+app_category	public.app-category.action-games
+# A 3D action-adventure game: left stick moves, right stick turns the camera
+pad_layout	full
+
+# ---- Versions ----
+build	v0	1.0.0	main=173e2edea9e5d9408b125f2cb3436422	subsdk0=8df876f80ce4ceee62360b31405c452f	sdk=3ae34e689d7a35f13cbf42bfd672af8b
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# load order as on Horizon: main, subsdk*, sdk (subsdk0 = NintendoSDK_movie)
+modules	main subsdk0 sdk
+romfs_marker	media/media.upak
+zip_store	.bin:.mp4:.nsl:.obsp:.pck:.upak:.metallib
+
+# ---- Memory ----
+# The NPDM declares no system resource (META +0x14 = 0): no virtual address memory; nninitStartup sets a heap of 3.14 GB in the 3.25 GB heap region.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Graphics ----
+# nvnDeviceSetDepthMode(NVN_DEPTH_MODE_NEAR_IS_ZERO) at boot; offline pipeline bases use main0_z.
+depth_mode	zero
+
+# ---- Presentation ----
+# The engine updates from elapsed time (verified by exact 2x frame-count alignment of the 3D main menu camera pan between 30 fps and 60 fps, plus playable Veil riding and combat at 60 fps).
+# Its NVN swap chain initializes with present interval 2 (30 fps), so follow the display at 60 fps.
+present_interval	display
+fps_target	60
+
+# ---- Shader split (shader_split.py; 2,724 GLSLC outputs in /darksiders2.nsl) ----
+shader_groups	/media/=media
+shader_note	Darksiders II Deathinitive Edition shaders

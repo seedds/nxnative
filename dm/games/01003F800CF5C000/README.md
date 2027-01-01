@@ -18,15 +18,9 @@ Switch update 1.1.0 (v65536), SDK 8.2.1, NVN API 53.312, `main` build `d3016fc0c
 
 ## Frame rate
 
-Storm 4 already asks NVN to present on every refresh. The title's display thread separately waits for two vertical blanks because the engine derives its wait from the 30 fps content rate. The same rate byte converts animation and gameplay durations authored in 30 fps units.
+Storm 4 runs unpatched at its stock 30 fps (30.0 fps, 33.26 ms median in a 300-frame 1600 × 900 VS Battle sample on an Apple M4 Pro with macOS 27.2.1). The game already asks NVN to present on every refresh, while its display thread waits for two vertical blanks derived from the 30 fps content rate (`60 / 30`).
 
-[`patches.py`](patches.py) selects a one-blank wait both when creating the display and when applying the rate at startup. The content rate stays at 30 so those duration conversions retain their original units. Setting the same wait before the display thread starts also avoids a 2-to-1 transition, which can strand the original counter at one.
-
-Some Scaleform menus miss button presses and directional input with the shorter update. A movie can advance less than one timeline frame and miss the frame's input poll. On pad press, release or repeat, the patch gives the movie at least one 30 fps timeline tick. With no pad event it passes through the measured elapsed time. The rewriter applies the display and input changes together when the four functions match uniquely. The same fingerprints match base 1.0.0 and update 1.1.0.
-
-On an Apple M4 Pro with macOS 27.2.1, update 1.1.0 averaged 59.3 fps across two 300-frame windows of a 1600 × 900 VS Battle in Hidden Leaf Village. Median frame time was 16.67–16.70 ms. A 300-frame sample from the earlier unpatched battle on that Mac averaged 30.0 fps with a 33.26 ms median. The patched match clock moved from 98 to 90 in 8.01 seconds of wall time.
-
-The 60 fps check covered startup, the mode and team menus, stage changes and confirmation, CPU attacks, assists and pausing. The base game's functions were checked by rewriting and disassembly. Base-game gameplay, other modes, complex controls and physical iOS devices remain untested at 60 fps.
+An earlier unconditional `patches.py` halved that display wait to one vertical blank while keeping the engine's 30 fps content rate and clamping Scaleform movie advances to at least one 30 fps tick on pad events. While the battle countdown clock stayed real-time (`98 → 90` in 8.01 s), combat, animations, and menus ran at roughly double speed, and because the patch was unconditional with no `FPS_CUT_MODE` / `FPS_STATE_OFF` hook, `DM_FPS_TARGET=30` could not restore 30 fps ([discussion #3475](https://github.com/seedds/nxnative/discussions/3475)). That patch has been removed; restoring 60 fps remains open pending a timing-scaled patch that also respects `DM_FPS_TARGET`.
 
 ## Mac gameplay
 

@@ -44,10 +44,32 @@ void *objmap_del(const void *k) {
     pthread_mutex_unlock(&g_om_lock);
     return r;
 }
+static _Atomic int g_tb_mode;   // 0=uninit, 1=1:1, 2=125/3 (Apple Silicon 24 MHz), 3=general
+static uint32_t g_tb_numer, g_tb_denom;
+static pthread_once_t g_tb_once = PTHREAD_ONCE_INIT;
+static void tb_init_once(void) {
+    mach_timebase_info_data_t tb = {0, 0};
+    mach_timebase_info(&tb);
+    g_tb_numer = tb.numer; g_tb_denom = tb.denom ? tb.denom : 1;
+    int m = g_tb_numer == g_tb_denom ? 1 : (g_tb_numer == 125 && g_tb_denom == 3) ? 2 : 3;
+    atomic_store_explicit(&g_tb_mode, m, memory_order_release);
+}
+static inline uint64_t ticks_to_ns(uint64_t t, int mode) {
+    if (__builtin_expect(mode == 2, 1)) {
+        // Exact division by 3 for every 64-bit unsigned x = t * 125: ceil(2^65 / 3) = 0xAAAAAAAAAAAAAAAB.
+        uint64_t x = t * 125u;
+        return (uint64_t)(((__uint128_t)x * 0xAAAAAAAAAAAAAAABull) >> 65);
+    }
+    if (mode == 1) return t;
+    return t * g_tb_numer / g_tb_denom;
+}
 uint64_t now_ns(void) {
-    static mach_timebase_info_data_t tb;
-    if (!tb.denom) mach_timebase_info(&tb);
-    return mach_absolute_time() * tb.numer / tb.denom;
+    int mode = atomic_load_explicit(&g_tb_mode, memory_order_acquire);
+    if (__builtin_expect(!mode, 0)) {
+        pthread_once(&g_tb_once, tb_init_once);
+        mode = atomic_load_explicit(&g_tb_mode, memory_order_acquire);
+    }
+    return ticks_to_ns(mach_absolute_time(), mode);
 }
 // Guest clock: the system counters the guest can read (mrs cntpct gate, svc GetSystemTick) all go through here. Default = now_ns().
 // Freeze (only for the test driver DM_TICK_HOLD): while frozen the guest clock does not advance ⇒ the game's next tick never comes due; after unfreezing the frozen duration is subtracted, the guest clock is continuous with no jump
@@ -73,7 +95,11 @@ uint64_t guest_ns_at_host_time(uint64_t host_ns) {
 // The system counter on that clock: 19.2 MHz on the Switch, 31.25 MHz (32 ns a tick) on the Switch 2, whose SDK reads cntpct_el0 and converts with that rate
 // (nn::os::GetSystemTickFrequency answers 0x1dcd650, sdk 20.5.19 Ounce). Read at 19.2 MHz, every tick span a Switch 2 game measured came out 1.63 times too short, and the
 // same clock's GPU timestamps 1.63 times too late: Donkey Kong Bananza's frame-rate controller took its frame for seconds long and held it at 20 fps (present interval 3)
-uint64_t guest_ticks(void) { return dm_sdk_ounce() ? guest_ns() / 32 : guest_ns() * 12 / 625; }
+uint64_t guest_ticks(void) {
+    uint64_t t = dm_sdk_ounce() ? guest_ns() / 32 : guest_ns() * 12 / 625;
+    dm_clock_ticks[dm_clock_reads & 3] = t;
+    return t;
+}
 __attribute__((weak)) void dm_cheats_present(void) {}   // strong definition in hle_cheats.c; standalone tests linking hle_os.c without cheats stay no-ops
 int dm_detclock_enabled(void) { return detclock_cfg() && atomic_load(&g_gdet_on); }
 void dm_guest_frame_tick(void) {
@@ -115,11 +141,12 @@ static void guest_wait_for(unsigned mask) {
 }
 // Each read also counts on the reading thread: a run of yields whose passes read the clock is a wait for a time, which the yield back-off sleeps from its start (hle_thread.c thr_yield)
 __thread uint64_t dm_clock_reads;
-void guest_clock_read_wait(void) {
-    dm_clock_reads++;
+__thread uint64_t dm_clock_ticks[4];
+void guest_clock_wait(void) {
     if (!atomic_load(&g_gfz_wait)) return;
     guest_wait_for(atomic_load(&dm_host_work) ? GFZ_APPLET : GFZ_WAIT_MASK);
 }
+void guest_clock_read_wait(void) { dm_clock_reads++; guest_clock_wait(); }
 void guest_applet_wait(void) {
     unsigned mask = atomic_load_explicit(&dm_host_work, memory_order_relaxed) ? GFZ_APPLET : GFZ_PARK_MASK;
     if (!(atomic_load_explicit(&g_gfz_wait, memory_order_relaxed) & mask)) return;
@@ -178,20 +205,21 @@ HLE_FORCE("getenv", "the game profile's game_env answers its names; the SDK's ow
     static char *(*orig)(const char *);
     size_t n = name ? strlen(name) : 0;
     for (const char *const *p = game_env(); n && *p; p++) if (!strncmp(*p, name, n) && (*p)[n] == '=') return (char *)*p + n + 1;
+    if (g_is_arm32) return NULL;
     if (!orig && !(orig = guest_sym("getenv"))) return NULL;
     return orig(name);
 }
 
-// ---------- nn::mem::StandardAllocator::Allocate(size): Vanillaware's large blocks aligned to 64 KB (profile key alloc_big_align) ----------
+// ---------- nn::mem::StandardAllocator::Allocate(size): large blocks aligned to 64 KB ----------
 // 13 Sentinels 1.10's own malloc (main 4b632573…, main+0x310550) is StandardAllocator::Allocate(size). It gets the storage of a GPU memory pool from malloc rounded only to 4 KB (main+0x3073b8),
 //   then cuts three ring heaps out of the pool at 64 KB alignment relative to the GPU address (main+0x30c118), and the pool size is exactly their sum (main+0x307adc). On the Switch a pool's GPU address is aligned to a big page;
 //   the host's GPU address is the CPU address, which is only 4 KB aligned, so up to 60 KB is lost at the start, the third ring heap (16 MB, used by the main thread's allocations while a command buffer is recorded) does not fit and keeps base 0,
 //   and the first allocation while recording writes through a null pointer (main+0x2fa9a0, when the prologue enters its first battle).
 // Unicorn Overlord 1.05 (main c841ffe2…), the same engine: operator new (main+0x5a55d4) takes the calling thread's ring heap (bump allocator main+0x5b8504: cursor +0x20 starts at the base) and one kept base 0.
 //   Past the title screen the first allocation from it returned 0, which operator new's null check skipped, and the next returned 0x200; its constructor (main+0x5a3224 via main+0x4c754) wrote to 0x268.
-//   With the profile key, allocations of 64 KB or more are aligned to 64 KB (Allocate(size, 0x10000)), which puts the pool storage on a 64 KB boundary. Other games forward unchanged
+//   Allocations of 64 KB or more are always aligned to 64 KB (Allocate(size, 0x10000)), putting pool storage on a 64 KB boundary for every game under the host's GPU = CPU address space.
 static void *(*g_sa_alloc)(void *, size_t), *(*g_sa_alloc_al)(void *, size_t, size_t);
-static int g_sa_big_align;
+static _Atomic int g_sa_ready;
 static pthread_once_t g_sa_once = PTHREAD_ONCE_INIT;
 static void sa_init(void) {
     module_t *ms[16]; int nms = dm_sdk_modules(ms, 16);   // sdk, else the subsdk module that defines it
@@ -200,10 +228,41 @@ static void sa_init(void) {
         if (!g_sa_alloc_al) g_sa_alloc_al = module_sym(ms[i], "_ZN2nn3mem17StandardAllocator8AllocateEmm");
     }
     if (!g_sa_alloc || !g_sa_alloc_al) die("StandardAllocator::Allocate not found in the SDK");
-    g_sa_big_align = DM_GAME_ALLOC_BIG_ALIGN;
-    if (g_sa_big_align) LOG("StandardAllocator::Allocate: allocations ≥ 64 KB are 64 KB aligned (game profile alloc_big_align: memory pool storage, see hle_os.c)");
+    atomic_store_explicit(&g_sa_ready, 1, memory_order_release);
 }
-HLE_FORCE("_ZN2nn3mem17StandardAllocator8AllocateEm", "passed straight to the SDK; with the profile's alloc_big_align (13 Sentinels, Unicorn Overlord) allocations ≥ 64 KB are 64 KB aligned (memory pool start)", void *, h_mem_SAAllocate, void *self, size_t size) {
-    pthread_once(&g_sa_once, sa_init);
-    return g_sa_big_align && size >= 0x10000 ? g_sa_alloc_al(self, size, 0x10000) : g_sa_alloc(self, size);
+// Direct tail-call into the SDK's own StandardAllocator::Allocate on the caller's stack: avoids a big-stack switch on every allocation.
+HLE_FORCE_DIRECT("_ZN2nn3mem17StandardAllocator8AllocateEm", "passed to the SDK; allocations ≥ 64 KB are 64 KB aligned (memory pool start on the single address space)", void *, h_mem_SAAllocate, void *self, size_t size) {
+    if (__builtin_expect(!atomic_load_explicit(&g_sa_ready, memory_order_acquire), 0))
+        pthread_once(&g_sa_once, sa_init);
+    return size >= 0x10000 ? g_sa_alloc_al(self, size, 0x10000) : g_sa_alloc(self, size);
+}
+
+// ---------- nn::os::TryReceive[Light]MessageQueue: back off tight empty spin loops ----------
+// Forward directly to the SDK's own implementation (zero layout assumptions across SDK versions) on the host stack
+// (some polling threads have 4 KB guest stacks, e.g. Drag x Drive's game::ControllerModule), then notify dm_mq_poll so
+// tight zero-SVC empty-queue spin loops back off instead of pinning a host core.
+__attribute__((weak)) void dm_mq_poll(const void *q, uint64_t lr, int got) { (void)q; (void)lr; (void)got; }   // strong definition in hle_thread.c; standalone tests linking hle_os.c without hle_thread.c stay no-ops
+typedef uint8_t (*try_recv_mq_fn)(uint64_t *, void *);
+static _Atomic(try_recv_mq_fn) g_try_recv_lmq, g_try_recv_mq;
+HLE_FORCE("_ZN2nn2os27TryReceiveLightMessageQueueEPmPNS0_21LightMessageQueueTypeE", "passed to the SDK; tight empty-queue spin loops back off (dm_mq_poll)", uint8_t, h_os_TryReceiveLightMessageQueue, uint64_t *out, void *q) {
+    try_recv_mq_fn fn = atomic_load_explicit(&g_try_recv_lmq, memory_order_acquire);
+    if (__builtin_expect(!fn, 0)) {
+        fn = (try_recv_mq_fn)guest_sym("_ZN2nn2os27TryReceiveLightMessageQueueEPmPNS0_21LightMessageQueueTypeE");
+        if (!fn) die("nn::os::TryReceiveLightMessageQueue not found in the SDK");
+        atomic_store_explicit(&g_try_recv_lmq, fn, memory_order_release);
+    }
+    uint8_t got = fn(out, q);
+    dm_mq_poll(q, (uint64_t)(uintptr_t)dm_bigstack_caller(__builtin_return_address(0)), got != 0);
+    return got;
+}
+HLE_FORCE("_ZN2nn2os22TryReceiveMessageQueueEPmPNS0_16MessageQueueTypeE", "passed to the SDK; tight empty-queue spin loops back off (dm_mq_poll)", uint8_t, h_os_TryReceiveMessageQueue, uint64_t *out, void *q) {
+    try_recv_mq_fn fn = atomic_load_explicit(&g_try_recv_mq, memory_order_acquire);
+    if (__builtin_expect(!fn, 0)) {
+        fn = (try_recv_mq_fn)guest_sym("_ZN2nn2os22TryReceiveMessageQueueEPmPNS0_16MessageQueueTypeE");
+        if (!fn) die("nn::os::TryReceiveMessageQueue not found in the SDK");
+        atomic_store_explicit(&g_try_recv_mq, fn, memory_order_release);
+    }
+    uint8_t got = fn(out, q);
+    dm_mq_poll(q, (uint64_t)(uintptr_t)dm_bigstack_caller(__builtin_return_address(0)), got != 0);
+    return got;
 }

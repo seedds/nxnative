@@ -1,0 +1,37 @@
+# The Legend of Zelda: Breath of the Wild – Nintendo Switch 2 Edition (1.9.0, SDK 20.5.22 Ounce, NVN2).
+
+# ---- Identity ----
+title_id	04007EF00011E001
+program_id	04007EF00011E001
+
+# ---- App ----
+name	The Legend of Zelda: Breath of the Wild – Nintendo Switch 2 Edition
+ipa	ZeldaBreathOfTheWildSwitch2Edition.ipa
+app_category	public.app-category.adventure-games
+# the 3D gamepad layout, as the Switch 1 profile: the right stick turns the camera
+pad_layout	full
+
+# ---- Versions ----
+# The supplied NUP puts 1.9.0 in its base package (with the Switch 2 upgrade add-on at index 3).
+build	v0	1.9.0	main=417ada05f4c747cd9a2b408ff581a526	subsdk0=588265372f2c3e7ca5d069cf073590f2	sdk=559b60868949ff0dbc304f0cc57f361c
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# every module main imports from; subsdk0 is the movie library. main also loads one NRO at boot (.nro/libPorterDll.Nin_Ounce_NVN2.snro from aoc/3.img), which the NSP script collects and rewrites.
+modules	main subsdk0 sdk
+romfs_marker	.nrr/AllDll.Nin_Ounce_NVN2.nrr
+zip_store	.pack:.sbactorpack:.sbeventpack:.sbfarc:.sbfotf:.sbfres:.sbfttf:.sbitemico:.sblarc:.sblwp:.sbmapopen:.sbmaptex:.sbreviewtex:.sbstftex:.sbyml:.sesetlist:.sfmc:.shknm2:.shksc:.shktmrb:.smubin:.srsizetable:.ssarc:.sstats:.sstera:.webm:.metallib
+
+# ---- Memory ----
+# The NPDM declares 0 MB of system resource (SetHeapSize path); nninitStartup requests an 8.71 GB heap in the 9 GB Switch 2 application pool.
+mem_reserve	0x270000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+# the Switch 2's 9 GB application pool
+app_pool	0x240000000
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/Effect/=effect /Pack/=pack /Event/=event /Terrain/=terrain /System/=system /Layout/=layout /Shader/=shader
+shader_note	The Legend of Zelda: Breath of the Wild – Nintendo Switch 2 Edition shaders

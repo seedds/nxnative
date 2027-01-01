@@ -60,3 +60,7 @@ General host changes first needed here; each applies to every game:
 - `game.tsv` says values marked "Mario's" are not measured for this game; none of its rows is marked so.
 - The iPhone retest of the movie backgrounds (#1956). The game is on this Mac since 2026-11-10 (v0 and 1.0.141667), but only a Mac run was made then.
 - Render size: no iPhone run above 1.0 yet (GPU time and heat there), no play past the first Erebus room at a raised size, the anchored rule not run on 1.0.131248 or 1.0.137848 (no copies here).
+
+## iPad community report
+
+[Discussion #4230](https://github.com/seedds/nxnative/discussions/4230) reports **60 fps** on an 11-inch M4 iPad Pro (`iPad16,3`, 8 GB, iPadOS 27.2.1) from Dec 12–18 `main` (title, menu or intro only; gameplay remains untested).

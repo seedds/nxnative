@@ -1,0 +1,27 @@
+# MGS4, program 1 (Database).
+title_id	0100D0B01C4F4001
+program_id	0100D0B01C4F4001
+
+program_of	0100D0B01C4F4000
+name	METAL GEAR SOLID 4: Guns of the Patriots - Master Collection Version (Database)
+ipa	MetalGearSolid4GunsOfThePatriotsMasterCollectionDatabase.ipa
+app_category	public.app-category.games
+
+build	v393216	1.4.4	main=73a37b1268a5b0606457af373278668a	subsdk0=98be7d979f987d444eed189dee9c3b4e	sdk=ad9ee4518b1d8ca811fbdf35fc4f26d5
+package	v393216
+shader_versions	v393216
+
+modules	main subsdk0 sdk
+romfs_marker	MGS4DB/Content/Paks/pakchunk0-Switch.ucas
+zip_store	.pak:.ttf:.ucas:.metallib
+
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1400000
+
+shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
+shader_note	METAL GEAR SOLID 4: Guns of the Patriots - Master Collection Version shaders
+
+depth_mode	zero

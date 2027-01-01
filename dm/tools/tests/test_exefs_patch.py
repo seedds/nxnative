@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO / 'dm/tools'))
@@ -151,6 +152,38 @@ class Readers(unittest.TestCase):
 
             self.assertEqual(ep.fnv64(b''), 'cbf29ce484222325')
 
+    def test_nested_atmosphere_patch_folders_and_display_names(self):
+        with tempfile.TemporaryDirectory() as root:
+            tree = Path(root, 'exefs_patches')
+            mod_a = tree / '4K'
+            mod_b = tree / 'Grass'
+            hidden = tree / '.hidden'
+            for d in (mod_a, mod_b, hidden):
+                d.mkdir(parents=True)
+            ips_a = mod_a / f'{BID[:16]}.ips'
+            ips_a.write_bytes(b'PATCH' + b'\x00\x01\x08\x00\x02\xAA\xBB' + b'EOF')
+            pch_b = mod_b / 'grass.pchtxt'
+            pch_b.write_text(f'@nsobid-{BID}\n@flag offset_shift 0x100\n@enabled\n0000000C 1122\n', encoding='utf-8')
+            (hidden / f'{BID[:16]}.ips').write_bytes(b'NOPE')   # hidden dirs are skipped
+
+            files = ep.files_for([str(tree)], BID[:32].lower())
+            self.assertEqual([ep.display_name(p, [str(tree)]) for p, _h, _r in files], [f'4K/{BID[:16]}.ips', 'Grass/grass.pchtxt'])
+            self.assertEqual(ep.display_name(str(ips_a), [str(mod_a)]), f'{BID[:16]}.ips')
+
+            img = bytearray(32)
+            applied, written = ep.apply(img, 32, files)
+            self.assertEqual(len(applied), 2)
+            self.assertEqual(bytes(img[8:10]), b'\xAA\xBB')
+            self.assertEqual(bytes(img[12:14]), b'\x11\x22')
+            self.assertEqual(written, {8, 9, 12, 13})
+
+            # A module binary inside a nested directory still fails closed.
+            nested_mod = tree / 'bad_exefs'
+            nested_mod.mkdir()
+            (nested_mod / 'subsdk0').write_bytes(b'NSO0')
+            with self.assertRaisesRegex(ep.Error, 'holds a module'):
+                ep.files_for([str(tree)], BID[:32].lower())
+
 
 @unittest.skipIf(Cs is None, 'capstone is not installed')
 class CodeWords(unittest.TestCase):
@@ -227,6 +260,18 @@ class PatchNsoIntegration(unittest.TestCase):
             tsv = (out_mod / 'main.exefs.tsv').read_text(encoding='utf-8')
             self.assertIn(f'{ep.fnv64(pch_file.read_bytes())}\tfast.pchtxt\t', tsv)
 
+            # Nested Atmosphère patch folder records the relative display name in main.exefs.tsv.
+            nested_root = tmp / 'exefs_patches'
+            nested_dir = nested_root / '4K'
+            nested_dir.mkdir(parents=True)
+            nested_pch = nested_dir / 'fast.pchtxt'
+            nested_pch.write_text(pch, encoding='utf-8')
+            out_nested = tmp / 'modded_nested'
+            subprocess.run([sys.executable, str(REPO / 'dm/tools/patch_nso.py'), str(src), str(out_nested), 'main'],
+                           env=dict(env_clean, DM_EXEFS_PATCHES=str(nested_root)), check=True, capture_output=True)
+            nested_tsv = (out_nested / 'main.exefs.tsv').read_text(encoding='utf-8')
+            self.assertIn(f'{ep.fnv64(nested_pch.read_bytes())}\t4K/fast.pchtxt\t', nested_tsv)
+
             patched = (out_mod / 'main.patched.bin').read_bytes()
             # 1) Code cave +0x44 (add w18, w18, #1) was rewritten to a branch into the patch area (not raw 0x11000652).
             w_x18 = struct.unpack_from('<I', patched, 0x44)[0]
@@ -257,9 +302,39 @@ class BuildScriptWiring(unittest.TestCase):
                 nsp.resolve_exefs_patches([str(Path(td, 'missing'))], '', '')
             files1, entries1 = ep.folder_fingerprint_inputs(f'{d1}:{d2}')
             self.assertEqual(files1, [p1])
-            (d2 / 'subsdk0').write_bytes(b'NSO0')
+            nested = d2 / '4K'
+            nested.mkdir()
+            p2 = nested / f'{BID[:16]}.ips'
+            p2.write_bytes(b'PATCHEOF')
+            files_nested, entries_nested = ep.folder_fingerprint_inputs(f'{d1}:{d2}')
+            self.assertEqual(files_nested, [p1, p2])
+            self.assertNotEqual(entries1, entries_nested)
+            (nested / 'subsdk0').write_bytes(b'NSO0')
             _files2, entries2 = ep.folder_fingerprint_inputs(f'{d1}:{d2}')
-            self.assertNotEqual(entries1, entries2)
+            self.assertNotEqual(entries_nested, entries2)
+
+    def test_warn_unmatched_exefs_patches(self):
+        spec = importlib.util.spec_from_file_location('build_ipa_from_nsp_exefs_warn_test', REPO / 'scripts/build_ipa_from_nsp.py')
+        assert spec is not None and spec.loader is not None
+        nsp = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(nsp)
+        with tempfile.TemporaryDirectory() as td:
+            patched = Path(td, 'patched')
+            exefs = Path(td, 'ExeFS')
+            patched.mkdir(); exefs.mkdir()
+            (exefs / 'main').write_bytes(make_nso(b'\x00' * 0x10, b'', b'', BID))
+            said: list[str] = []
+            with mock.patch.object(nsp, 'say', said.append):
+                self.assertFalse(nsp.warn_unmatched_exefs_patches('', [patched], [exefs]))
+                self.assertEqual(said, [])
+                self.assertTrue(nsp.warn_unmatched_exefs_patches('/tmp/patches', [patched], [exefs]))
+                self.assertEqual(len(said), 1)
+                self.assertIn('[RED] ExeFS code patches (/tmp/patches) matched no module', said[0])
+                self.assertIn(BID[:16].upper(), said[0])
+                (patched / 'main.exefs.tsv').write_text('# main\n', encoding='utf-8')
+                said.clear()
+                self.assertFalse(nsp.warn_unmatched_exefs_patches('/tmp/patches', [patched], [exefs]))
+                self.assertEqual(said, [])
 
 
 if __name__ == '__main__':

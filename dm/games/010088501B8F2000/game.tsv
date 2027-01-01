@@ -1,0 +1,39 @@
+# Cat Quest III 1.4.7, Unity 2022.3.55f1 IL2CPP, Nintendo SDK 19.3.13, NVN.
+
+# ---- Identity ----
+title_id	010088501B8F2000
+program_id	010088501B8F2000
+
+# ---- App ----
+name	Cat Quest III
+ipa	CatQuestIII.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v983040	1.4.7	main=a51ed5e6540c49218f9bd140321f2727	subsdk0=ca7f78a09c547c54beac3a33ed6bf364	sdk=7bba185a35ee9b4d0af66a4df910a823
+package	v983040
+shader_versions	v983040
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/aa/Switch/fdf0ba1abee5d317eccea5ff0c3a1eb2.bundle
+zip_store	.bundle:.dat:.mp4:.png:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM requests 16 MiB of system resources. Unity uses SDK address regions.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+# Cap StandardAllocator's virtual reservation at 1 GiB so Unity's other pools fit inside the 4.375 GiB fallback alias region while keeping the stock application pool.
+stdalloc_cap	0x40000000
+
+# ---- Frame rate ----
+fps_target	60
+
+# ---- Shaders ----
+shader_groups	/Data/=data
+shader_note	Cat Quest III shaders
+# NVN initialization sets near-zero depth.
+depth_mode	zero

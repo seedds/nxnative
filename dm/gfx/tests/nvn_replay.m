@@ -59,7 +59,12 @@ static uint64_t g_raw_hits[OP_COUNT_][OP_COUNT_];
 static int raw_addr(void *ctx, uint64_t *field, uint64_t len, int writable) {
     (void)ctx; uint64_t v = *field; if (!cap_is_addr(v)) return 1;
     uint64_t r = cap_addr_region(v), lo = cap_addr_off(v), hi = lo + (len ? len : 1);
-    if (writable && g_raw_write) { if (g_nrw == g_rwcap) { g_rwcap = g_rwcap ? 2 * g_rwcap : 256; g_rw = realloc(g_rw, g_rwcap * sizeof *g_rw); } g_rw[g_nrw++] = (raw_w){r, lo, hi, g_raw_op}; return 1; }
+    if (g_raw_write) {
+        if (!writable) return 1;   // The read walk already counted this field against earlier writes.
+        if (g_nrw == g_rwcap) { g_rwcap = g_rwcap ? 2 * g_rwcap : 256; g_rw = realloc(g_rw, g_rwcap * sizeof *g_rw); }
+        g_rw[g_nrw++] = (raw_w){r, lo, hi, g_raw_op};
+        return 1;
+    }
     for (size_t i = 0; i < g_nrw; i++) if (g_rw[i].r == r && lo < g_rw[i].hi && g_rw[i].lo < hi) { g_raw_hits[g_rw[i].op][g_raw_op]++; break; }
     return 1;
 }
@@ -285,7 +290,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     head_get(head, hn, "title", title, sizeof title); head_get(head, hn, "chain", chain, sizeof chain); head_get(head, hn, "commit", commit, sizeof commit);
     head_get(head, hn, "frame", frame, sizeof frame); head_get(head, hn, "build", build, sizeof build);
     uint64_t mtl_frame = head_get(head, hn, "mtl_frame", v, sizeof v) ? strtoull(v, NULL, 10) : 0;
-    if (strcmp(title, DM_GAME_ID)) RFAIL("the capture is of %s, this replayer is built for %s (make GAME=%s nvn_replay)", title, DM_GAME_ID, title);
+    if (strcmp(title, DM_GAME_ID)) RFAIL("the capture is of %s, loaded profile is %s (set DM_GAME_PROFILE or place game_profile.tsv beside nvn_replay)", title, DM_GAME_ID);
     if (!cap_layout_matches(lay, ln)) RFAIL("the capture's record layout differs from this build's (nvn_obj.h changed since the capture): capture again");
     if (!head_get(head, hn, "iface", v, sizeof v) || atoi(v) != CAP_IFACE)   // the shader interface hashes check_programs compares (nvn_capture.inc cap_iface)
         RFAIL("the capture's shader interface hashes are of another kind (%s, this build %d: before 2 they hashed nvn_refl.h's struct bytes): capture again", head_get(head, hn, "iface", v, sizeof v) ? v : "none", CAP_IFACE);
@@ -403,7 +408,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     char live[65]; cap_hex(pres->sha256, live); int same_all = 1, ok_all = 1; uint64_t worst_px = 0;
     for (int rep = 0; rep < warm; rep++) {
         uint64_t exec_ns = 0, setup_ns = 0, pass0 = 0, draw0 = 0, frame_no = rep == 0 && mtl_frame ? mtl_frame : 1000000 + (uint64_t)rep;   // the first replay takes the live frame number (frame-keyed diagnostics)
-        if (tdir) { char tp[1200]; snprintf(tp, sizeof tp, "%s/r%d_%%d.png", tdir, index + rep); dm_gfx_texdump_next(tp); g_td_frame = (long)frame_no; }
+        if (tdir) { char tp[1200]; snprintf(tp, sizeof tp, "%s/r%d_%%d.png", tdir, index + rep); td_arm_frame((long)frame_no, tp); }
         if (rep) {   // back to the state at the first submit
             for (uint32_t r = 0; r < rp_nrg; r++) if (rp_rg[r].mem) {
                 if (rp_rg[r].sparse) zero_nonzero(rp_rg[r].mem, rp_rg[r].size);
@@ -456,16 +461,17 @@ int main(int argc, char **argv) { @autoreleasepool {
                 if (d) { npx++; big = MAX(big, d); x0 = MIN(x0, x); x1 = MAX(x1, x); y0 = MIN(y0, y); y1 = MAX(y1, y); } } }
         int ok = same || (have_px && npx <= maxpx); ok_all &= ok; if (have_px) worst_px = MAX(worst_px, npx);
         cap_buf_free(&mine);
+        td_apply_pending();
         if (g_td_frame == (long)frame_no && !g_td_done) td_dump();
         if (rep == 0) {   // textures the GPU writes that the frame made itself (no captured content): a second replay starts from what this one left in them
             __block uint64_t n = 0, bytes = 0;
-            pthread_mutex_lock(&g_smu);
+            os_unfair_lock_lock(&g_smu);
             own_each_locked(^(uint64_t ser, id o, int ghost) {
                 if (![o conformsToProtocol:@protocol(MTLTexture)]) return; id<MTLTexture> t = o; if (t.parentTexture) t = t.parentTexture;
                 uint64_t k = (uint64_t)(uintptr_t)(__bridge void *)t; if (t.buffer || nvn_hm_get(&g_filled, &k)) return;
                 n++; bytes += t.allocatedSize;
                 if (opt_made) printf("  made by the frame: ser=%llu %lux%lux%lu format %lu levels %lu%s\n", (unsigned long long)ser, (unsigned long)t.width, (unsigned long)t.height, (unsigned long)t.arrayLength, (unsigned long)t.pixelFormat, (unsigned long)t.mipmapLevelCount, ghost ? " (ghost)" : ""); });
-            pthread_mutex_unlock(&g_smu);
+            os_unfair_lock_unlock(&g_smu);
             printf("render targets and images the frame made without captured content: %llu (%.1f MB)\n", (unsigned long long)n, bytes / 1048576.0);
         }
         if (1) {   // pool blocks after the frame against the live run's: written live but not here = the CPU wrote them while the frame ran (or a GPU write the replay missed)

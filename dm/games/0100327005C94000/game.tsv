@@ -1,0 +1,38 @@
+# Kentucky Route Zero: TV Edition 1.0.4 (Switch, update v262144), Unity 2021.3.24f1 IL2CPP, FMOD, NintendoSDK_movie, SDK 16.2.0, NVN.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	0100327005C94000
+program_id	0100327005C94000
+
+# ---- App ----
+name	Kentucky Route Zero: TV Edition
+ipa	KentuckyRouteZeroTvEdition.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v262144	1.0.4	main=60cf9fd56bb834d69767154fb5429dce	subsdk0=ff0149d0b5e882b87c2f06a981302b13	sdk=3053b22935e32ddf15ef81997603e5c2
+package	v262144
+shader_versions	v262144
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie, imported by main.
+modules	main subsdk0 sdk
+romfs_marker	Data/sharedassets63.resource
+zip_store	.assets:.dat:.png:.resource:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource (virtual address memory). StandardAllocator::Initialize (main+0x6c7980) reserves 3.14 GiB; alias reach stays at +3.75 GiB in Act I gameplay, fitting inside unentitled iOS's 4.375 GiB mem_alias without stdalloc_cap.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Graphics ----
+# The game sets NVN depth mode near = 0 (confirmed in the heap check and runtime log); offline pipeline bases use main0_z.
+depth_mode	zero
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	Kentucky Route Zero: TV Edition shaders

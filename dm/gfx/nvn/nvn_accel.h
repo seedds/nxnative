@@ -5,8 +5,9 @@
 #include <stddef.h>
 
 // Bezel selects bit0 for its update path and bit1 for the path that requests a
-// compacted-size report then compacts. Bits2/3 vary with mesh size; their precise
-// quality preference is not established, so Metal uses its default build policy.
+// compacted-size report then compacts. Bits2/3 select trace/build speed preference;
+// bits4/5 (e.g. Star Wars Outlaws' BLAS flag 0x22 in PrepareRTBuildInfo, main+0x11824b8)
+// are NVIDIA RTCore build flags that require no separate Metal usage flag.
 enum { NVN_AS_ALLOW_UPDATE = 1, NVN_AS_ALLOW_COMPACTION = 2 };
 typedef struct {
     uint32_t type, _pad;
@@ -25,7 +26,7 @@ typedef struct {
 } nvn_as_build;
 typedef struct { uint32_t type, _pad; uint64_t address; } nvn_as_post;
 typedef struct { uint64_t count; const nvn_as_build *builds; uint64_t post_count; const nvn_as_post *post; } p_as_build;
-typedef struct { uint64_t source, destination; uint32_t mode, _pad; } p_as_copy; // 0 copy, 1 compact
+typedef struct { uint64_t source, destination; uint32_t mode, _pad; } p_as_copy; // 0 copy, 1 compact, 2 relocate
 typedef struct { uint32_t stage, index; uint64_t address; } p_bind_as;
 _Static_assert(sizeof(nvn_as_geometry) == 64 && sizeof(nvn_as_build) == 64 && sizeof(nvn_as_post) == 16, "NVN2 AS descriptor ABI");
 _Static_assert(offsetof(nvn_as_build,geometries)==8 && offsetof(nvn_as_build,count)==0x10 &&

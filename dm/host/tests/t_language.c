@@ -70,9 +70,9 @@ int main(void) {
           && (unsigned char)available[24] == 0xa5, "a short buffer takes the first codes");
     CHECK(!h_set_AvailLang(NULL, 0), "an empty buffer writes nothing");
 
-    // SDK 1-3 use settings commands 1/3: a fixed 15-code list. SDK 4+
+    // SDK 0-3 use settings commands 1/3: a fixed 15-code list. SDK 4+
     // use the extended commands 5/6 and retain the existing fallback list.
-    const int legacy_sdks[] = {1, 2, 3};
+    const int legacy_sdks[] = {0, 1, 2, 3};
     for (unsigned i = 0; i < sizeof legacy_sdks / sizeof *legacy_sdks; i++) {
         sdk_major = legacy_sdks[i]; memset(available, 0xa5, sizeof available);
         CHECK(h_set_AvailLangN() == 15, "legacy settings count is 15");
@@ -86,7 +86,7 @@ int main(void) {
         CHECK(h_set_AvailLang(available, 3) == 3, "legacy list respects a smaller buffer");
         CHECK(!h_set_AvailLang(NULL, 0), "legacy empty list writes nothing");
     }
-    const int modern_sdks[] = {0, 4, 10, 20};
+    const int modern_sdks[] = {-1, 4, 10, 20};
     for (unsigned i = 0; i < sizeof modern_sdks / sizeof *modern_sdks; i++) {
         sdk_major = modern_sdks[i];
         CHECK(h_set_AvailLangN() == 18, "modern or unknown SDK retains the fallback count");
@@ -113,18 +113,20 @@ int main(void) {
         setenv("DM_CONTROL_NACP", nacp_path, 1);
         memset(out, 0xaa, sizeof out); h_oe_DispVer(out);
         CHECK(!memcmp(out, "999999999999999\0", 16), "GetDisplayVersion NUL-terminates a full 16-byte NACP field");
-        // Missing control.nacp falls back to DM_GAME_DISPLAY_VERSIONS by main build ID, else "1.0.0".
+        // Missing control.nacp falls back to the profile's display_versions by main build ID, else "1.0.0".
         unlink(nacp_path); rmdir(tmp);
         memset(out, 0xaa, sizeof out); h_oe_DispVer(out);
         CHECK(!strcmp(out, "1.0.0"), "GetDisplayVersion falls back to 1.0.0 without control.nacp or matching build");
-        const struct { const char *build, *ver; } k[] = {DM_GAME_DISPLAY_VERSIONS};
-        if (k[0].build) {
-            module_t fake = {0}; strlcpy(fake.name, "main", sizeof fake.name); strlcpy(fake.build_id, k[0].build, sizeof fake.build_id);
-            g_mod = &fake; g_nmod = 1;
-            memset(out, 0xaa, sizeof out); h_oe_DispVer(out);
-            CHECK(!strcmp(out, k[0].ver), "GetDisplayVersion falls back to profile build row without control.nacp");
-            g_mod = NULL; g_nmod = 0;
-        }
+        dm_game_t ov; dm_game_default_fill(&ov);
+        ov.display_versions[0] = (dm_game_pair_t){"deadbeef0123456789abcdef01234567", "2.3.4"};
+        ov.ndisplay_versions = 1;
+        dm_game_set_override(&ov);
+        module_t fake = {0}; strlcpy(fake.name, "main", sizeof fake.name); strlcpy(fake.build_id, ov.display_versions[0].key, sizeof fake.build_id);
+        g_mod = &fake; g_nmod = 1;
+        memset(out, 0xaa, sizeof out); h_oe_DispVer(out);
+        CHECK(!strcmp(out, "2.3.4"), "GetDisplayVersion falls back to profile build row without control.nacp");
+        g_mod = NULL; g_nmod = 0;
+        dm_game_set_override(NULL);
         unsetenv("DM_CONTROL_NACP"); unsetenv("DM_ROMFS");
     }
 

@@ -1,0 +1,46 @@
+# Game profile of Atelier Firis: The Alchemist and the Mysterious Journey DX (Switch, update v262144 = 1.0.4). Plays on the Mac
+# Format: see dm/games/README.md
+# Gust's engine on Koei Tecmo's KTGL (KtglFsThread), on NVN, SDK 10.6.0. Modules main + subsdk0 (NintendoSDK_movie) + sdk.
+# RomFS: loose files, 7.49 GB, 20,639 files: Data/NX (G1T textures, G1S shader files, 4,217 .gz archives, five MP4 movies), event scripts, XML tables, text
+
+# ---- Identity ----
+title_id	010023201421E000
+program_id	010023201421E000
+
+# ---- App ----
+# Game name: only a label for profile listings and the Mac window title; the iOS app name is the game name in the base NSP, and the bundle ID comes from the base game title ID
+name	Atelier Firis: The Alchemist and the Mysterious Journey DX
+ipa	AtelierFirisTheAlchemistAndTheMysteriousJourneyD.ipa
+app_category	public.app-category.role-playing-games
+# A 3D game: right stick for the camera, D-pad for menus/shortcuts. main reads no touch screen (no GetTouchScreenState import)
+pad_layout	full
+
+# ---- Versions ----
+build	v262144	1.0.4	main=8bb29e319cce6357831babe10f554eaa	subsdk0=c68642470498a189e65f3f745db5b502	sdk=bbc88b74cd99a89dda01ee7be4691612
+package	v262144
+shader_versions	v262144
+
+# ---- Files ----
+# load order as on Horizon: main, subsdk*, sdk (subsdk0 = NintendoSDK_movie)
+modules	main subsdk0 sdk
+romfs_marker	Data/NX/Movie/ending2.mp4
+zip_store	.dat:.fp:.gz:.kno:.mp4:.wbd:.metallib
+
+# ---- Memory ----
+# The NPDM declares no system resource (META +0x14 = 0): no virtual address memory; nninitStartup sets a heap of 3.14 GB in the 3.25 GB heap region.
+# Mac, over the opening and into the first playable mine in Ertona: 3.77 to 3.93 GB resident, 0.99 to 1.17 GB of it Metal allocations.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Presentation ----
+# The game derives its update delta from nn::os::GetSystemTick / GetSystemTickFrequency (main+0x5ae5d0). Its two-refresh NVN interval caps 3D cutscenes and the field at 30 fps,
+# so follow the display at 60 fps (verified 1x speed on identical opening timing, 2 s walk, and 1 s camera rotation against 30 fps).
+present_interval	display
+fps_target	60
+
+# ---- Shader split (shader_split.py; 803 GLSLC outputs in Data/NX and main) ----
+shader_groups	/Event/=event /Data/=data /Saves/=saves /Script/=script /DLC/=dlc
+shader_note	Atelier Firis: The Alchemist and the Mysterious Journey DX shaders

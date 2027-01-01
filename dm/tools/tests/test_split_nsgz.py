@@ -98,7 +98,7 @@ class Nsgz(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, 'BNSH length'): self.scan(package(record(d)))
 
     def test_top_level_expansion_bound(self):
-        with mock.patch.object(ss, 'NSGZ_MAX', 1 << 16):
+        with mock.patch.object(ss._comp, 'NSGZ_MAX', 1 << 16):
             with self.assertRaisesRegex(SystemExit, 'expansion budget'): self.scan(package(record(bytes(1 << 20))))
 
 

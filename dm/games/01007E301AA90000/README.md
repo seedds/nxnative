@@ -31,10 +31,14 @@ Measured on 2026-12-10 on an Apple M6 Mac (16 GB RAM, macOS 27.2.1, Xcode 27.2) 
 - **Resolved: 4 FP64 compute shaders rejected by `uepak.raw_record`.** Four compute shaders in `ShaderArchive-IoStore-a1b6036ed3d34cc5.ushaderbytecode` append NV assembly text past `+0x878`, giving control sections larger than `0x880` (`0x8188` to `0xe4ba8`, matching `+0x20`). [Untagged Unreal shader records with extended Maxwell control sections](../../../docs/reference/shaders.md#untagged-unreal-shader-records-with-extended-maxwell-control-sections)
 - **Resolved: `ue_cvar.py` missed UE 5.5/5.6 out-of-line `TAutoConsoleVariable<T>` constructors.** The static initializers pass `(this=x0, flags=w1, name=x2, &default=x3, help=x4)` to `bl` constructors (`main+0x881e0` for `float`, `main+0x5b050` for `int32`), with `name` in `x2` rather than `x1` and `x0` sometimes offset from a callee-saved base (`x19`). [Unreal's frame limit and present interval, found by name](../../../docs/reference/frame-rate.md#unreals-frame-limit-and-present-interval-found-by-name)
 
+## Touch
+
+The puzzles are played on the touch screen. The host reports touch points only in handheld mode, as a docked Switch has no touch screen (`hle_hid.c`: `GetTouchScreenStates` makes samples with 0 points in console mode), so in the default docked mode the Mac's mouse reached the game as empty samples and clicks did nothing. The profile sets `op_mode handheld`: with it the mouse (left button = finger) taps and drags in the game, the game renders at 1280×720, and buttons keep working (the game supports only No1, `SetSupportedNpadIdType 0x1`, and still reads player 1 on the Handheld npad). Checked on 2026-12-10 headless with `DM_OPMODE=0 DM_TOUCH_LOG=1` and scripted taps: **OK** on the Auto-Saving notice, dialogue, the trunk menu and its tabs. **Console mode: Docked** in the launcher gives 1080p and no touch.
+
 ## Driving it on the Mac
 
 Build the Mac development host with `scripts/build_ipa_from_nsp.py <NSP folder> -k <prod.keys> --platform mac`, then run the printed `dmhost` command with `DM_WINDOW=1 DM_AUDIO=1`. On a fresh save: press `Down`, `Down`, `A` on **Select Language**, `A` twice to confirm, hold `A` (~2 s) on **Button Settings**, `A` to confirm and dismiss **Auto-Saving**, `A` on the title screen, `A` on **New Game**, enter a save name via the text prompt (or `DM_KBD=Layton`), `Down`, `A`, then `A` to create and confirm slot 1. With an existing save: `A` on Auto-Saving, `A` on title, `A` on **Continue**, `A` on **Load**, `A` twice to load slot 1.
 
 ## Open
 
-- Puzzles and later chapters remain untested. Final Mac app and iOS IPA builds were skipped, and iOS device behavior remains unverified.
+- Puzzles beyond the menus and dialogue, by touch, and later chapters remain untested. Final Mac app and iOS IPA builds were skipped, and iOS device behavior remains unverified.

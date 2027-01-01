@@ -107,6 +107,16 @@ class ForgeTests(unittest.TestCase):
         self.assertEqual(shader_split.separable_pairs(keys), ({(solo_key, ps_key)}, [ps_key]))
         self.assertIn(':TitleMat/block0#BNSH@', keys[vs_key][0])
 
+    def test_v27_wide_lzo_chunks(self):
+        # Rogue keeps the u16 count at +15 but uses u32 lengths for 256 KiB chunks.
+        header = forge.BLOCK + struct.pack('<HBIH', 2, 0, 0x80040000, 2)
+        data = header + struct.pack('<IIII', 0x40000, 4, 3, 3) + bytes(4) + b'comp' + bytes(4) + b'end'
+        with mock.patch.object(forge, 'lzo1x', return_value=bytes(0x40000)) as decode:
+            self.assertEqual(forge.read(data, 0, len(data), None, version=27), [bytes(0x40000) + b'end'])
+            decode.assert_called_once_with(b'comp', 0x40000)
+        for bad in (data[:24], data[:-1], header + struct.pack('<I', 0xffffffff) + data[21:]):
+            with self.assertRaises(ValueError): forge.blocks(bad, 0, len(bad), version=27)
+
     def test_blocks_stored_and_decoded(self):   # a chunk whose stored size is its raw size is taken as it is; the others go to the decoder with their raw size
         e = entry('a', [block([(2, b'hi')]), block([(5, b'\x8c\x0aXY'), (3, b'end')], typ=4)])
         seen = []
@@ -157,7 +167,7 @@ class ForgeTests(unittest.TestCase):
             jobs, taken = shader_split.forge_jobs([(p31, 'DataNX_AC2.forge'), (p28, 'DataPC_Fenyx.forge')], parts=4)
             self.assertEqual(taken, {p31, p28})
             keys = {}
-            with mock.patch.object(shader_split, 'oodle', side_effect=lambda blk, n: scim_blob if blk == fake_oodle and n == len(scim_blob) else b''):
+            with mock.patch.object(shader_split._comp, 'oodle', side_effect=lambda blk, n: scim_blob if blk == fake_oodle and n == len(scim_blob) else b''):
                 for job in jobs:
                     _, found, _, _ = shader_split.scan_file_in(job)
                     keys.update(found)

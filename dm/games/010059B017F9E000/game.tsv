@@ -1,0 +1,35 @@
+# 30XX (Switch, base v0 + update 1.3.6 = v851968)
+# Batterystaple Games' engine, FMOD, Nintendo SDK 13.3.5, and OpenGL (EGL).
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	010059B017F9E000
+program_id	010059B017F9E000
+
+# ---- App ----
+name	30XX
+ipa	30XX.ipa
+app_category	public.app-category.action-games
+
+# ---- Versions ----
+build	v851968	1.3.6	main=be1628b747c32d98ce0a98c544377ec3	subsdk0=43211771ed39e7fcef03d88e27091831
+package	v851968
+shader_versions	v851968
+
+# ---- Files ----
+# subsdk0 is nnSdk + NintendoSDK_NVN. The host supplies EGL and OpenGL; subsdk1 (NintendoSDK_OpenGL) and subsdk2 (GLSLC) are not loaded.
+modules	main subsdk0
+romfs_marker	snd/switch/sfx.bank
+zip_store	.30flv:.bank:.png:.metallib
+
+# ---- Memory ----
+# The NPDM declares 0 MB of system resource (IsVirtualAddressMemoryEnabled is false).
+# main sets a 2.93 GB startup heap inside the 3.25 GB heap region.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Shaders ----
+shader_note	30XX shaders (GLSL from RomFS via gl_shaders.py)

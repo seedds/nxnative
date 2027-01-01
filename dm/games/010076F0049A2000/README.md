@@ -36,3 +36,7 @@ Nothing new: the CPK reader and the two rendering fixes made for [Bayonetta 2](.
 ## Open
 
 - Nothing known.
+
+## iPad community report
+
+[Discussion #4230](https://github.com/seedds/nxnative/discussions/4230) reports a short check on an 11-inch M4 iPad Pro (`iPad16,3`, 8 GB, iPadOS 27.2.1) from a late-November build: **60 fps** in the prologue tutorial. Longer play remains untested.

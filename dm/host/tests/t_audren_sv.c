@@ -10,6 +10,10 @@
 #include "../hle_audren_sv.c"
 
 static int checks, fails, signals;
+int dm_sdk_major(void) { return 1; }
+int dm_guest_as_contains(uintptr_t a) { (void)a; return 0; }
+int dm_guest_as_resolve_36(uint64_t a36, uint64_t size, uint64_t *out) { (void)size; if (out) *out = a36; return 0; }
+module_t *module_of(const void *p) { (void)p; return NULL; }
 #define CHECK(c, msg) do { checks++; if (!(c)) { fails++; fprintf(stderr, "FAIL: %s (line %d)\n", msg, __LINE__); } } while (0)
 uint32_t hle_new_event(uint32_t *write_end) { if (write_end) *write_end = 0x2001; return 0x1001; }
 uint32_t hle_dup_readable_handle(uint32_t h) { return h == 0x1001 ? 0x1002 : 0; }
@@ -139,6 +143,34 @@ int main(void) {
     CHECK(update(r) == RES_OK, "an ADPCM voice");
     sv_render(rnd, f);
     CHECK(f[0] == 4 && f[2] == -4 && f[2 * 238] == 4 && f[2 * 239] == -4, "ADPCM: nibble × 2^scale, frame after frame");
+    // REV7 MixInParameterDirtyOnlyUpdate: 0x20-byte {0xcafebabe, dirty_count} header + dirty mixes indexed by mix_id
+    {
+        static uint8_t upd7[HDR + BEH_IN + NMP * MP_IN + NCR * CR_IN + NV * V_IN + NFX * FX_IN + 0x20 + NMIX * MIX_IN + NSINK * SINK_IN + PERF_IO];
+        memset(upd7, 0, sizeof upd7);
+        size_t mix_bytes = 0x20 + NMIX * MIX_IN;
+        wr32(upd7, 0x37564552); wr32(upd7 + 4, BEH_IN); wr32(upd7 + 8, NMP * MP_IN); wr32(upd7 + 0xc, NV * V_IN);
+        wr32(upd7 + 0x10, NCR * CR_IN); wr32(upd7 + 0x14, NFX * FX_IN); wr32(upd7 + 0x18, (uint32_t)mix_bytes);
+        wr32(upd7 + 0x1c, NSINK * SINK_IN); wr32(upd7 + 0x20, PERF_IO); wr32(upd7 + 0x3c, (uint32_t)sizeof upd7);
+        uint8_t *m7 = upd7 + HDR + BEH_IN + NMP * MP_IN + NCR * CR_IN + NV * V_IN + NFX * FX_IN;
+        wr32(m7, 0xcafebabeu); wr32(m7 + 4, 1);
+        wrf(m7 + 0x20, 0.5f); wr32(m7 + 0x20 + 4, 48000); wr32(m7 + 0x20 + 8, 2); m7[0x20 + 0xc] = 1;
+        wr32(m7 + 0x20 + 0x10, 0); wr32(m7 + 0x20 + 0x924, UNUSED_MIX); wr32(m7 + 0x20 + 0x928, 0xffffffffu);
+        uint8_t *s7 = m7 + mix_bytes;
+        s7[0] = 1; s7[1] = 1; wr32(s7 + 0x120, 2); s7[0x124] = 0; s7[0x125] = 1;
+        CHECK(call(r, 4, NULL, 0, 0, NULL, 0, upd7, sizeof upd7, ans,
+                   HDR + NMP * MP_OUT + NV * V_OUT + NFX * FX_OUT + NSINK * SINK_OUT + PERF_IO + BEH_OUT + 0x10, perf, sizeof perf) == RES_OK,
+              "REV7 dirty-only mix update succeeds");
+        CHECK(rdf(rnd->mix) == 0.5f, "REV7 dirty mix updates mix 0 volume");
+        // dirty_count == 0 keeps existing mix 0 state intact
+        size_t sz0 = sizeof upd7 - NMIX * MIX_IN;
+        wr32(upd7 + 0x18, 0x20); wr32(upd7 + 0x3c, (uint32_t)sz0);
+        wr32(m7 + 4, 0);
+        memmove(m7 + 0x20, s7, NSINK * SINK_IN + PERF_IO);
+        CHECK(call(r, 4, NULL, 0, 0, NULL, 0, upd7, sz0, ans,
+                   HDR + NMP * MP_OUT + NV * V_OUT + NFX * FX_OUT + NSINK * SINK_OUT + PERF_IO + BEH_OUT + 0x10, perf, sizeof perf) == RES_OK,
+              "REV7 dirty-only mix update with 0 dirty mixes succeeds");
+        CHECK(rdf(rnd->mix) == 0.5f, "REV7 dirty_count=0 preserves existing mix volume");
+    }
     CHECK(call(r, 6, NULL, 0, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0) == RES_OK && !rnd->started, "Stop");
     // Duplicate the renderer handle and close the original first: the duplicate still serves commands and destroys the renderer once on final close
     uint32_t r_dup = 0;

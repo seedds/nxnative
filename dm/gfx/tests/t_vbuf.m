@@ -55,8 +55,8 @@ static void native_half3(id<MTLBuffer> out, uint8_t *dst, uint8_t *src) {
     mtl_sub_begin();
     mtl_sub_copy((uint64_t)src, (uint64_t)dst, sizeof data);
     uint64_t copies = g_vbuf_copies;
-    unsigned bias = vbuf_prepare_draw(&rf, &draw, NULL, 1);
-    EXPECT("the half3 stream can fetch from an aligned base", 1, bias);
+    uint32_t bias = vbuf_prepare_draw(&rf, &draw, NULL, 1);
+    EXPECT("the half3 stream can fetch from an aligned base", 2, vbuf_bias_of(bias, 0));
     EXPECT("the native fetch needs no second copy", copies, g_vbuf_copies);
     pso_key key = {.attr = {{.fmt = 0x1d}}};
     pso_key_vbuf_bias(&key, bias);
@@ -92,6 +92,155 @@ static void native_half3(id<MTLBuffer> out, uint8_t *dst, uint8_t *src) {
     EXPECT("the copy still pads the last vertex", 18, g_vbuf_need[0]);
     finish();
 }
+static void native_byte_streams(id<MTLBuffer> out, uint8_t *dst, uint8_t *src) {
+    // Paired 3-byte streams (UChar3Normalized at +1 and +3) plus a 1-byte UChar stream
+    // at +1/+2/+3 and a BGRA8 stream at +3, copied on the GPU in the same submission.
+    for (unsigned i = 0; i < 64; i++) src[i] = (uint8_t)(10 + i);
+    nvn_refl rf = {.nv = 4};
+    rf.v[0].nvn = 0; rf.v[1].nvn = 1; rf.v[2].nvn = 2; rf.v[3].nvn = 3;
+    S.nattr = 4;
+    S.attr[0] = (va_st){.fmt = 0x19, .offset = 0, .stream = 2};   // UChar3Normalized, stride 3
+    S.attr[1] = (va_st){.fmt = 0x19, .offset = 0, .stream = 3};   // UChar3Normalized, stride 3
+    S.attr[2] = (va_st){.fmt = 0x03, .offset = 0, .stream = 4};   // UChar, stride 1
+    S.attr[3] = (va_st){.fmt = 0x9A, .offset = 0, .stream = 5};   // UChar4Normalized_BGRA, stride 4
+    S.stream[2].stride = 3; S.stream[3].stride = 3; S.stream[4].stride = 1; S.stream[5].stride = 4;
+    state_vbuf_range(2, (NVNbufferRange){(uint64_t)(dst + 1), 6});
+    state_vbuf_range(3, (NVNbufferRange){(uint64_t)(dst + 19), 6});   // +3 mod 4
+    state_vbuf_range(4, (NVNbufferRange){(uint64_t)(dst + 33), 2});   // +1 mod 4
+    state_vbuf_range(5, (NVNbufferRange){(uint64_t)(dst + 43), 8});   // +3 mod 4
+    p_draw draw = {.first = 0, .count = 2, .instances = 1};
+    mtl_sub_begin();
+    mtl_sub_copy((uint64_t)src, (uint64_t)dst, 64);
+    uint64_t copies = g_vbuf_copies;
+    uint32_t bias = vbuf_prepare_draw(&rf, &draw, NULL, 1);
+    EXPECT("stream 2 biases by 1 byte", 1, vbuf_bias_of(bias, 2));
+    EXPECT("stream 3 biases by 3 bytes", 3, vbuf_bias_of(bias, 3));
+    EXPECT("stream 4 biases by 1 byte", 1, vbuf_bias_of(bias, 4));
+    EXPECT("stream 5 (BGRA8) biases by 3 bytes", 3, vbuf_bias_of(bias, 5));
+    EXPECT("byte-aligned streams need no GPU copy", copies, g_vbuf_copies);
+    pso_key key = {0};
+    for (int i = 0; i < 4; i++) key.attr[i] = S.attr[i];
+    pso_key_vbuf_bias(&key, bias);
+    EXPECT("stream 2 offset shifted by 1", 1, key.attr[0].offset);
+    EXPECT("stream 3 offset shifted by 3", 3, key.attr[1].offset);
+    EXPECT("stream 4 offset shifted by 1", 1, key.attr[2].offset);
+    EXPECT("stream 5 offset shifted by 3", 3, key.attr[3].offset);
+    NSError *error = nil;
+    id<MTLLibrary> lib = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
+        "struct In { float3 a [[attribute(0)]]; float3 b [[attribute(1)]]; uint c [[attribute(2)]]; float4 d [[attribute(3)]]; };\n"
+        "vertex void fetch(In in [[stage_in]], uint id [[vertex_id]], device uint4 *out [[buffer(8)]]) {\n"
+        "    out[id * 2] = uint4(uint3(rint(in.a * 255.0f)), in.c);\n"
+        "    out[id * 2 + 1] = uint4(uint3(rint(in.b * 255.0f)), uint(rint(in.d.r * 255.0f)));\n"
+        "}" options:nil error:&error];
+    if (!lib) { fprintf(stderr, "%s\n", error.localizedDescription.UTF8String); abort(); }
+    MTLRenderPipelineDescriptor *desc = [MTLRenderPipelineDescriptor new];
+    desc.vertexFunction = [lib newFunctionWithName:@"fetch"];
+    desc.rasterizationEnabled = NO;
+    MTLVertexDescriptor *layout = [MTLVertexDescriptor vertexDescriptor];
+    const MTLVertexFormat fmts[4] = {MTLVertexFormatUChar3Normalized, MTLVertexFormatUChar3Normalized, MTLVertexFormatUChar, MTLVertexFormatUChar4Normalized_BGRA};
+    const unsigned sts[4] = {2, 3, 4, 5};
+    for (int i = 0; i < 4; i++) {
+        layout.attributes[i].format = fmts[i];
+        layout.attributes[i].bufferIndex = VB_SLOT(sts[i]);
+        layout.attributes[i].offset = key.attr[i].offset;
+        layout.layouts[VB_SLOT(sts[i])].stride = MTLBufferLayoutStrideDynamic;
+    }
+    desc.vertexDescriptor = layout;
+    id<MTLRenderPipelineState> ps = pso_build(desc, 0, &error);
+    if (!ps) { fprintf(stderr, "%s\n", error.localizedDescription.UTF8String); abort(); }
+    id<MTL4RenderCommandEncoder> en = encoder_prepared(ps);
+    EXPECT("byte-biased streams bind", (uint64_t)-1, (uint64_t)bind_vbufs_(en, &rf, &draw, NULL, bias));
+    enc_r_vbuf(en, TF_SLOT, out.gpuAddress);
+    enc_r_draw(en, MTLPrimitiveTypePoint, 0, 2);
+    enc_r_end(en);
+    finish();
+    const uint32_t *values = out.contents;
+    for (unsigned v = 0; v < 2; v++) {
+        EXPECT("stream 2 (+1) byte 0", src[1 + v * 3 + 0], values[v * 8 + 0]);
+        EXPECT("stream 2 (+1) byte 1", src[1 + v * 3 + 1], values[v * 8 + 1]);
+        EXPECT("stream 2 (+1) byte 2", src[1 + v * 3 + 2], values[v * 8 + 2]);
+        EXPECT("stream 4 (+1) uchar", src[33 + v], values[v * 8 + 3]);
+        EXPECT("stream 3 (+3) byte 0", src[19 + v * 3 + 0], values[v * 8 + 4]);
+        EXPECT("stream 3 (+3) byte 1", src[19 + v * 3 + 1], values[v * 8 + 5]);
+        EXPECT("stream 3 (+3) byte 2", src[19 + v * 3 + 2], values[v * 8 + 6]);
+        EXPECT("stream 5 (+3) bgra red channel", src[43 + v * 4 + 2], values[v * 8 + 7]);
+    }
+    // 16-bit components reject odd (+1/+3) offsets; 32-bit components reject +2 as well.
+    mtl_sub_begin();
+    nvn_refl one = {.nv = 1};
+    S.nattr = 1;
+    S.attr[0] = (va_st){.fmt = 0x1d, .offset = 0, .stream = 0};   // Half3
+    S.stream[0].stride = 6;
+    state_vbuf_range(0, (NVNbufferRange){(uint64_t)(dst + 1), 12});
+    EXPECT("16-bit stream rejects +1 bias", 0, vbuf_prepare_draw(&one, &draw, NULL, 1));
+    state_vbuf_range(0, (NVNbufferRange){(uint64_t)(dst + 3), 12});
+    EXPECT("16-bit stream rejects +3 bias", 0, vbuf_prepare_draw(&one, &draw, NULL, 1));
+    S.attr[0] = (va_st){.fmt = 0x22, .offset = 0, .stream = 0};   // Float3
+    S.stream[0].stride = 12;
+    state_vbuf_range(0, (NVNbufferRange){(uint64_t)(dst + 2), 24});
+    EXPECT("32-bit stream rejects +2 bias", 0, vbuf_prepare_draw(&one, &draw, NULL, 1));
+    finish();
+}
+static void padded_rebind_replay(id<MTLRenderPipelineState> tail, id<MTLBuffer> out, uint32_t *tri) {
+    // On the replay thread, an aligned stream cleaned by an earlier in-range draw must be marked
+    // dirty when a padded draw replaces its slot with a temporary copy, so a subsequent in-range
+    // draw restores the guest buffer and observes later writes even when the guest binding is unchanged.
+    uintptr_t prev_rep = g_pc_rep_tp;
+    mtl_pc_claim();
+    for (int i = 0; i < 9; i++) tri[i] = 0x1000u + (uint32_t)i;
+    nvn_refl rf = {.nv = 1};
+    S.nattr = 1;
+    S.attr[0] = (va_st){.fmt = 0x22, .offset = 0, .stream = 0};
+    S.stream[0] = (vs_st){.stride = 12, .divisor = 0};
+    g_vattr_gen++; g_vstream_gen++;
+    state_vbuf_range(0, (NVNbufferRange){(uint64_t)(uintptr_t)tri, 12});
+    uint64_t tri_gpu = 0, off = 0; void *mb = NULL;
+    mtl_gpu_addr((uint64_t)(uintptr_t)tri, 12, &mb, &off, &tri_gpu);
+
+    p_draw dw = {.prim = 4, .first = 0, .count = 1, .instances = 1};
+    mtl_sub_begin();
+    vbuf_prepare(&rf, &dw, NULL);
+    id<MTL4RenderCommandEncoder> en = encoder_prepared(tail);
+    EXPECT("replay in-range draw binds stream", (uint64_t)-1, (uint64_t)bind_vbufs(en, &rf, &dw, NULL));
+    EXPECT("replay stream 0 is tracked as aligned", 0, g_vbuf_unaligned_mask & (0x10000u | 1u));
+    EXPECT("replay in-range draw clears dirty bit", 0, g_vbuf_dirty & 1u);
+    EXPECT("replay in-range draw binds guest buffer", tri_gpu, g_vt_addr[VB_SLOT(0)]);
+    capture(en, out, 0);
+    enc_r_end(en);
+    finish();
+    EXPECT("initial replay in-range readback", 0x1000u, ((const uint32_t *)out.contents)[0]);
+
+    dw.count = 3;
+    mtl_sub_begin();
+    vbuf_prepare(&rf, &dw, NULL);
+    EXPECT("replay padded draw computes need past bound size", 36, g_vbuf_need[0]);
+    en = encoder_prepared(tail);
+    EXPECT("replay padded draw binds temporary copy", (uint64_t)-1, (uint64_t)bind_vbufs(en, &rf, &dw, NULL));
+    EXPECT("replay padded draw marks stream dirty", 1, g_vbuf_dirty & 1u);
+    EXPECT("replay padded draw replaces guest address with copy", 1, g_vt_addr[VB_SLOT(0)] != tri_gpu);
+    capture(en, out, 1);
+    enc_r_end(en);
+    finish();
+    EXPECT("replay padded draw vertex 0", 0x1000u, ((const uint32_t *)out.contents)[4]);
+    EXPECT("replay padded draw vertex 1 reads zero", 0, ((const uint32_t *)out.contents)[5]);
+
+    tri[0] = 0xabcdefffu;
+    dw.count = 1;
+    mtl_sub_begin();
+    vbuf_prepare(&rf, &dw, NULL);
+    EXPECT("subsequent replay in-range draw needs no padding", 0, g_vbuf_need[0]);
+    en = encoder_prepared(tail);
+    EXPECT("subsequent replay in-range draw rebinds stream", (uint64_t)-1, (uint64_t)bind_vbufs(en, &rf, &dw, NULL));
+    EXPECT("subsequent replay in-range draw restores guest buffer", tri_gpu, g_vt_addr[VB_SLOT(0)]);
+    EXPECT("subsequent replay in-range draw clears dirty bit", 0, g_vbuf_dirty & 1u);
+    capture(en, out, 2);
+    enc_r_end(en);
+    finish();
+    EXPECT("subsequent replay in-range draw sees updated guest word", 0xabcdefffu, ((const uint32_t *)out.contents)[8]);
+    EXPECT("subsequent replay in-range draw reads guest pool tail", 0x1003u, ((const uint32_t *)out.contents)[9]);
+
+    g_pc_rep_tp = prev_rep;
+}
 int main(void) { @autoreleasepool {
     mtl_init(); id<MTLRenderPipelineState> ps = pipeline(@"v"), tail = pipeline(@"w");
     size_t size = (size_t)getpagesize(); uint32_t *mem;
@@ -118,8 +267,8 @@ int main(void) { @autoreleasepool {
     bind_vbufs(en, NULL, NULL, NULL); capture(en, out, 0);
     uint64_t resolves = g_vbuf_resolve, sets = g_vbuf_set;
     for (int i = 0; i < 1000; i++) bind_vbufs(en, NULL, NULL, NULL);
-    EXPECT("unchanged streams avoid lookups", g_vbuf_cache ? 0 : 3000, g_vbuf_resolve - resolves);
-    EXPECT("unchanged table avoids writes", g_vbuf_cache ? 0 : 4000, g_vbuf_set - sets);
+    EXPECT("unchanged streams avoid lookups", 0, g_vbuf_resolve - resolves);
+    EXPECT("unchanged table avoids writes", 0, g_vbuf_set - sets);
     capture(en, out, 1);
     // A converted stream changes the real table, even though the guest stream address is unchanged.
     enc_r_vbuf(en, VB_SLOT(0), other); capture(en, out, 2);
@@ -248,7 +397,8 @@ int main(void) { @autoreleasepool {
     for (int i = 0; i < 4; i++) EXPECT("the read empty stream reads zero", 0, ((const uint32_t *)out.contents)[24 * 4 + i]);
     S.vbuf[0] = (NVNbufferRange){(uint64_t)tri, 8};
     S.nattr = 0; S.stream[0].stride = 0; vbuf_prepare(NULL, NULL, NULL);
-    // Snowdrop binds the whole size of a buffer from an offset inside it. A draw within the mapped prefix can read it; a larger or unknown draw cannot.
+    // Snowdrop and MGS4 bind the whole size of a buffer from an offset inside it. A direct draw within the mapped prefix uses its exact bound,
+    // a draw with unknown CPU bounds (indirect or GPU-written indices) binds the contiguous mapped pool prefix, and a provably over-range draw fails.
     uint32_t *pool_tail = (uint32_t *)((uint8_t *)mem + size - 16);
     *pool_tail = 0x5a17c0deu;
     S.nattr = 1; S.attr[0] = (va_st){.fmt = 0x0a, .stream = 0}; S.stream[0].stride = 4;
@@ -261,7 +411,8 @@ int main(void) { @autoreleasepool {
     uint16_t indices[] = {0, 2, 1};
     memcpy((void *)indexed.ibuf, indices, sizeof indices);
     indexed.ind = (uint64_t)mem;
-    EXPECT("an indirect draw cannot reuse a shorter binding", 0, bind_vbufs(en, &rf, NULL, &indexed));
+    EXPECT("an indirect draw binds the mapped pool tail instead of reusing the 4-byte cache", (uint64_t)-1, (uint64_t)bind_vbufs(en, &rf, NULL, &indexed));
+    EXPECT("indirect draw on physical pool records mapped tail length", 16, g_vbuf_prefix_bytes[0]);
     indexed.ind = 0;
     EXPECT("a direct draw can bind the mapped prefix", (uint64_t)-1, (uint64_t)bind_vbufs(en, &rf, &short_draw, NULL));
     EXPECT("format conversion uses the mapped prefix", 1, g_vbuf_prefix_mask);
@@ -278,15 +429,31 @@ int main(void) { @autoreleasepool {
     EXPECT("indexed prefix includes the largest index plus base vertex", 16, g_vbuf_prefix_bytes[0]);
     pull_layout_fill(&L, &rf, NULL, &indexed);
     EXPECT("indexed pulling can bind the same prefix", g_vt_addr[VB_SLOT(0)], L.s[0].base);
+    // Primitive restart sentinels in CPU-readable index buffers do not count as vertex indices when restart is enabled.
+    uint16_t rst_indices[] = {0, 0xffffu, 1};
+    memcpy((void *)indexed.ibuf, rst_indices, sizeof rst_indices);
+    S.restart = (p_prim_restart){.on = 0, .index = 0xffffu};
+    EXPECT("0xffff index without restart enabled is rejected as out of pool", 0, bind_vbufs(en, &rf, NULL, &indexed));
+    S.restart.on = 1;
+    EXPECT("0xffff restart index with restart enabled binds real vertex prefix", (uint64_t)-1, (uint64_t)bind_vbufs(en, &rf, NULL, &indexed));
+    EXPECT("restart-aware prefix excludes 0xffff sentinel", 12, g_vbuf_prefix_bytes[0]);
+    S.restart.on = 0;
+    memcpy((void *)indexed.ibuf, indices, sizeof indices);
     indexed.base_vertex = 2;
     EXPECT("indexed draw that reaches beyond the pool is rejected", 0, bind_vbufs(en, &rf, NULL, &indexed));
     indexed.base_vertex = -1;
-    EXPECT("negative effective index cannot prove a prefix", 0, bind_vbufs(en, &rf, NULL, &indexed));
-    indexed.base_vertex = 1;
-    pend_add(indexed.ibuf, sizeof indices, 2);
-    EXPECT("pending index copy prevents a prefix based on stale data", 0, bind_vbufs(en, &rf, NULL, &indexed));
+    EXPECT("negative effective index is rejected", 0, bind_vbufs(en, &rf, NULL, &indexed));
     pull_layout_fill(&L, &rf, NULL, &indexed);
-    EXPECT("indexed pulling also rejects pending indices", 0, L.s[0].base);
+    EXPECT("pulling also rejects negative effective index", 0, L.s[0].base);
+    indexed.base_vertex = 1;
+    // Pending GPU copy into the index buffer (e.g. MGS4 dynamic VFX): CPU does not trust stale index bytes and binds the mapped pool tail.
+    uint16_t stale_bad[] = {99, 99, 99};
+    memcpy((void *)indexed.ibuf, stale_bad, sizeof stale_bad);
+    pend_add(indexed.ibuf, sizeof indices, 2);
+    EXPECT("pending index copy ignores stale CPU bytes and binds mapped pool tail", (uint64_t)-1, (uint64_t)bind_vbufs(en, &rf, NULL, &indexed));
+    EXPECT("pending index copy uses pool tail length", 16, g_vbuf_prefix_bytes[0]);
+    pull_layout_fill(&L, &rf, NULL, &indexed);
+    EXPECT("indexed pulling with pending index copy also binds mapped pool tail", g_vt_addr[VB_SLOT(0)], L.s[0].base);
     enc_r_end(en); finish();
     EXPECT("mapped prefix reads its vertex", *pool_tail, ((const uint32_t *)out.contents)[25 * 4]);
     S.vbuf[0] = (NVNbufferRange){(uint64_t)tri, 8};
@@ -341,12 +508,49 @@ int main(void) { @autoreleasepool {
         enc_r_end(en); finish();
         memcpy(S.vbuf, keep, sizeof keep); S.attr[0] = S.attr[1] = (va_st){0}; S.nattr = 0; S.stream[0].stride = 0; S.stream[3].stride = 0; vbuf_prepare(NULL, NULL, NULL);
     }
+    // Sparse virtual vertex buffer whose declared size spans unmapped tail pages (RE Engine indirect vertex streams on Monster Hunter Stories 3):
+    // an indirect draw (unknown fetched range) binds the contiguous mapped prefix of a virtual pool, while a direct draw that demonstrably reads
+    // past the mapped prefix or an indirect draw on a non-virtual pool still fails.
+    {
+        size_t pg = (size_t)getpagesize();
+        uint8_t *vmem = NULL;
+        if (posix_memalign((void **)&vmem, pg, pg)) abort();
+        memset(vmem, 0, pg);
+        mtl_pool_add_flags(vmem, pg, NVN_MEMORY_POOL_FLAGS_VIRTUAL);
+        NVNbufferRange keep[16]; memcpy(keep, S.vbuf, sizeof keep); memset(S.vbuf, 0, sizeof S.vbuf);
+        S.nattr = 1; S.attr[0] = (va_st){.fmt = 0x0a, .offset = 0, .stream = 0}; S.stream[0].stride = 4;
+        rf.nv = 1; rf.v[0].nvn = 0;
+        S.vbuf[0] = (NVNbufferRange){(uint64_t)(uintptr_t)vmem, pg * 4};
+        p_draw ind = {.prim = 4, .ind = (uint64_t)(uintptr_t)mem};
+        p_draw over = {.prim = 4, .first = 0, .count = (int)(pg / 4 + 4), .instances = 1};
+        uint64_t vgpu = 0, o_ = 0; void *b_ = NULL; mtl_gpu_addr((uint64_t)(uintptr_t)vmem, pg, &b_, &o_, &vgpu);
+        mtl_sub_begin(); en = encoder_prepared(tail);
+        EXPECT("indirect draw binds sparse virtual prefix", (uint64_t)-1, (uint64_t)bind_vbufs(en, &rf, &ind, NULL));
+        EXPECT("sparse prefix mask set", 1, (g_vbuf_prefix_mask >> 0) & 1);
+        EXPECT("sparse prefix length matches mapped run", pg, g_vbuf_prefix_bytes[0]);
+        EXPECT("sparse prefix bound GPU address matches pool base", vgpu, g_vt_addr[VB_SLOT(0)]);
+        pull_layout Lp; pull_layout_fill(&Lp, &rf, &ind, NULL);
+        EXPECT("pulling layout binds sparse virtual prefix", vgpu, Lp.s[0].base);
+        EXPECT("direct draw past sparse mapped prefix still fails", 0, (uint64_t)bind_vbufs(en, &rf, &over, NULL));
+        uint64_t p_gpu = 0; mtl_gpu_addr((uint64_t)(uintptr_t)mem, size, &b_, &o_, &p_gpu);
+        S.vbuf[0] = (NVNbufferRange){(uint64_t)(uintptr_t)mem, 1024 * 1024};
+        EXPECT("indirect draw on physical pool binds mapped pool prefix", (uint64_t)-1, (uint64_t)bind_vbufs(en, &rf, &ind, NULL));
+        EXPECT("physical pool prefix length matches pool size", size, g_vbuf_prefix_bytes[0]);
+        EXPECT("physical pool prefix GPU address matches pool base", p_gpu, g_vt_addr[VB_SLOT(0)]);
+        pull_layout_fill(&Lp, &rf, &ind, NULL);
+        EXPECT("pulling layout binds physical pool prefix", p_gpu, Lp.s[0].base);
+        enc_r_end(en); finish();
+        memcpy(S.vbuf, keep, sizeof keep); S.attr[0] = (va_st){0}; S.nattr = 0; S.stream[0].stride = 0;
+        mtl_pool_del(vmem); mtl_drain(); free(vmem);
+    }
     native_half3(out, (uint8_t *)mem + 512, (uint8_t *)mem + 576);
+    native_byte_streams(out, (uint8_t *)mem + 640, (uint8_t *)mem + 768);
+    padded_rebind_replay(tail, out, tri);
     // CPU-only binding microbenchmark, after GPU validation; reports overhead, not game frame time.
-    for (int mode = 0; mode < 2; mode++) {
-        g_vbuf_cache = mode; bind_vbufs(nil, NULL, NULL, NULL); uint64_t start = bp_now(), r = g_vbuf_resolve, w = g_vbuf_set;
+    {
+        bind_vbufs(nil, NULL, NULL, NULL); uint64_t start = bp_now(), r = g_vbuf_resolve, w = g_vbuf_set;
         for (int i = 0; i < 200000; i++) bind_vbufs(nil, NULL, NULL, NULL);
-        printf("bindings cache=%d: %.2f ns/draw, lookups=%llu writes=%llu\n", mode, (bp_now() - start) / 200000.0,
+        printf("bindings cached: %.2f ns/draw, lookups=%llu writes=%llu\n", (bp_now() - start) / 200000.0,
             (unsigned long long)(g_vbuf_resolve - r), (unsigned long long)(g_vbuf_set - w));
     }
     mtl_pool_del(mem); mtl_drain(); old = nil; free(mem);

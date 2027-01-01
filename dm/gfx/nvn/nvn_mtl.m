@@ -7652,12 +7652,19 @@ static void rt_dup_clear_transfer(uint8_t dup_omit) {
         }
     }
 }
-// The layers an attached render target view covers from its attached slice (3D: depth plane) on: the view's layer count (0: the rest), else every layer the texture has from there
+// The layers an attached render target view covers from its attached slice (3D: depth plane) on: the view's target cap and layer count (0: the rest), else every layer the texture has from there
 static NSUInteger att_layers(MTLRenderPassAttachmentDescriptor *a, const view_t *v, int has_v) {
     id<MTLTexture> t = a.texture; if (!t) return 1;
     NSUInteger all = t.textureType == MTLTextureType3D ? MAX(t.depth >> a.level, 1u) : t.arrayLength * (t.textureType == MTLTextureTypeCube || t.textureType == MTLTextureTypeCubeArray ? 6 : 1);
     NSUInteger from = t.textureType == MTLTextureType3D ? a.depthPlane : a.slice, n = all > from ? all - from : 1;
-    if (has_v && v->set_layers && v->nlayers) n = MIN(n, (NSUInteger)v->nlayers);
+    if (has_v) {
+        if (v->set_target) {
+            if (v->target == NVN_TEXTURE_TARGET_1D || v->target == NVN_TEXTURE_TARGET_2D ||
+                v->target == NVN_TEXTURE_TARGET_2D_MULTISAMPLE || v->target == NVN_TEXTURE_TARGET_RECTANGLE) return 1;
+            if (v->target == NVN_TEXTURE_TARGET_CUBEMAP) n = MIN(n, 6u);
+        }
+        if (v->set_layers && v->nlayers) n = MIN(n, (NSUInteger)v->nlayers);
+    }
     return MAX(n, 1u);
 }
 // A colour render target view of another format with the same texel size, on a texture made without the format-view usage (it costs lossless compression, so textures get it only
@@ -7975,6 +7982,30 @@ static void *rp_begin_ex_(int clear_only) {
             }
         }
     }
+    // Layered rendering: a vertex shader that writes the layer selects the attachment layer per primitive only when the pass has renderTargetArrayLength; without it every layer went to the
+    // attached one. Pokémon Legends: Z-A builds its 32x32x32 colour grading LUT this way (b29f08619f379a83, one instance per depth plane) and tone-maps through it: only plane 0 was written and the
+    // whole picture came out black. The pass gets the minimum layer count its attachment views cover (att_layers); cleared attachments covering more layers (or larger than pw x ph) are cleared first in passes of their own.
+    NSUInteger pass_nl = 1;
+    if (g_rp_layered) {
+        NSUInteger nl = NSUIntegerMax;
+        for (uint32_t m = att_mask & AD_MASK_COLOR; m; m &= m - 1) {
+            int ci = __builtin_ctz(m);
+            MTLRenderPassColorAttachmentDescriptor *c = pd.colorAttachments[ci];
+            if (!c.texture) continue;
+            NSUInteger have = att_layers(c, &R.rt.cview[ci], R.rt.has_cview[ci]);
+            if (have < nl) nl = have;
+        }
+        if (att_mask & (AD_MASK_DEPTH | AD_MASK_STENCIL)) {
+            MTLRenderPassAttachmentDescriptor *a = (att_mask & AD_MASK_DEPTH)
+                ? (MTLRenderPassAttachmentDescriptor *)pd.depthAttachment
+                : (MTLRenderPassAttachmentDescriptor *)pd.stencilAttachment;
+            if (a.texture) {
+                NSUInteger have = att_layers(a, &R.rt.dview, R.rt.has_dview);
+                if (have < nl) nl = have;
+            }
+        }
+        if (nl != NSUIntegerMax) pass_nl = nl;
+    }
     {
         for (NSUInteger i = 0; i < (NSUInteger)R.rt.n + 1; i++) {
             int ds = i == (NSUInteger)R.rt.n;
@@ -7982,8 +8013,8 @@ static void *rp_begin_ex_(int clear_only) {
             MTLRenderPassAttachmentDescriptor *a = !ds ? (MTLRenderPassAttachmentDescriptor *)pd.colorAttachments[i] : (att_mask & AD_MASK_DEPTH) ? (MTLRenderPassAttachmentDescriptor *)pd.depthAttachment : (MTLRenderPassAttachmentDescriptor *)pd.stencilAttachment;
             int cd = ds && (att_mask & AD_MASK_DEPTH) && pd.depthAttachment.loadAction == MTLLoadActionClear, cs = ds && (att_mask & AD_MASK_STENCIL) && pd.stencilAttachment.loadAction == MTLLoadActionClear;
             if (!a.texture || (ds ? !cd && !cs : a.loadAction != MTLLoadActionClear)) continue;
-            NSUInteger nl = g_rp_layered ? 1 : att_layers(a, ds ? &R.rt.dview : &R.rt.cview[i], ds ? R.rt.has_dview : R.rt.has_cview[i]);
-            if (nl < 2 && mip_extent(a.texture.width, a.level) <= pw && mip_extent(a.texture.height, a.level) <= ph) continue;
+            NSUInteger nl = att_layers(a, ds ? &R.rt.dview : &R.rt.cview[i], ds ? R.rt.has_dview : R.rt.has_cview[i]);
+            if (nl <= pass_nl && mip_extent(a.texture.width, a.level) <= pw && mip_extent(a.texture.height, a.level) <= ph) continue;
             MTL4RenderPassDescriptor *cp = [MTL4RenderPassDescriptor new];
             if (nl > 1) cp.renderTargetArrayLength = nl;
             if (!ds) { MTLRenderPassColorAttachmentDescriptor *c = cp.colorAttachments[0], *o = pd.colorAttachments[i];
@@ -8124,17 +8155,7 @@ static void *rp_begin_ex_(int clear_only) {
             if (cover_dc & (1u << 8)) pd.depthAttachment.loadAction = MTLLoadActionDontCare;
         }
     }
-    // Layered rendering: a vertex shader that writes the layer selects the attachment layer per primitive only when the pass has renderTargetArrayLength; without it every layer went to the
-    // attached one. Pokémon Legends: Z-A builds its 32x32x32 colour grading LUT this way (b29f08619f379a83, one instance per depth plane) and tone-maps through it: only plane 0 was written and the
-    // whole picture came out black. The pass gets every layer the attachments have from their attached one on (3D: depth planes); the pass is split when the next draw's shader differs (draw)
-    if (g_rp_layered) {
-        NSUInteger nl = NSUIntegerMax;
-        for (uint32_t m = att_mask & AD_MASK_COLOR; m; m &= m - 1) { MTLRenderPassColorAttachmentDescriptor *c = pd.colorAttachments[__builtin_ctz(m)]; id<MTLTexture> t = c.texture; if (!t) continue;
-            NSUInteger have = t.textureType == MTLTextureType3D ? MAX(t.depth >> c.level, 1u) - c.depthPlane : t.arrayLength * (t.textureType == MTLTextureTypeCube || t.textureType == MTLTextureTypeCubeArray ? 6 : 1) - c.slice;
-            if (have < nl) nl = have; }
-        if (att_mask & AD_MASK_DEPTH) { id<MTLTexture> t = pd.depthAttachment.texture; NSUInteger have = t.arrayLength * (t.textureType == MTLTextureTypeCube || t.textureType == MTLTextureTypeCubeArray ? 6 : 1) - pd.depthAttachment.slice; if (have < nl) nl = have; }
-        if (nl != NSUIntegerMax && nl > 1) { pd.renderTargetArrayLength = nl; PD("L %llu layered pass: %lu layers", g_stat_pass + 1, (unsigned long)nl); }
-    }
+    if (g_rp_layered && pass_nl > 1) { pd.renderTargetArrayLength = pass_nl; PD("L %llu layered pass: %lu layers", g_stat_pass + 1, (unsigned long)pass_nl); }
     // The bandwidth ledger covers the full attachment. Keep the pass split heuristic in bytes per layer.
     NSUInteger layer_count = MAX(pd.renderTargetArrayLength, 1u);
     int nload = 0, natt = 0; uint64_t pass_att_bytes = 0, color_bytes[8] = {0}, db = 0, sb = 0;
@@ -23553,11 +23574,19 @@ static void lc_compact(void) {
 }
 static uint32_t rt_view_layers(const tex_t *t, const view_t *v, int has_v, int lv, int sl) {
     uint32_t all = t->d.target == NVN_TEXTURE_TARGET_3D ? MAX(t->d.depth >> lv, 1u)
-        : (t->d.target == NVN_TEXTURE_TARGET_2D_ARRAY || t->d.target == NVN_TEXTURE_TARGET_CUBEMAP_ARRAY) ? MAX(t->d.depth, 1u)
+        : (t->d.target == NVN_TEXTURE_TARGET_2D_ARRAY || t->d.target == NVN_TEXTURE_TARGET_2D_MULTISAMPLE_ARRAY ||
+           t->d.target == NVN_TEXTURE_TARGET_CUBEMAP_ARRAY) ? MAX(t->d.depth, 1u)
         : t->d.target == NVN_TEXTURE_TARGET_CUBEMAP ? 6u
         : t->d.target == NVN_TEXTURE_TARGET_1D_ARRAY ? MAX(t->d.height, 1u) : 1u;
     uint32_t n = all > (uint32_t)sl ? all - (uint32_t)sl : 1u;
-    if (has_v && v->set_layers && v->nlayers) n = MIN(n, v->nlayers);
+    if (has_v) {
+        if (v->set_target) {
+            if (v->target == NVN_TEXTURE_TARGET_1D || v->target == NVN_TEXTURE_TARGET_2D ||
+                v->target == NVN_TEXTURE_TARGET_2D_MULTISAMPLE || v->target == NVN_TEXTURE_TARGET_RECTANGLE) return 1u;
+            if (v->target == NVN_TEXTURE_TARGET_CUBEMAP) n = MIN(n, 6u);
+        }
+        if (v->set_layers && v->nlayers) n = MIN(n, v->nlayers);
+    }
     return MAX(n, 1u);
 }
 static int lc_same(const p_set_rt *a, int ka, const p_set_rt *b, int kb) {   // the same subresource through the same attachment format and layer count (k = 8: depth / stencil)

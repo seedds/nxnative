@@ -269,6 +269,7 @@ int main(void) {
         // Short/corrupt control.nacp falls back cleanly
         put(nacp_path, "short");
         CHECK(h_fs_SaveSize(&size, &journal, uid1) == RES_OK && size == ((int64_t)512 << 20) && journal == ((int64_t)256 << 20), "save size: short control.nacp falls back to 512 MB / 256 MB");
+        CHECK(h_fs_SaveSizeMax(&size, &journal) == RES_OK && size == ((int64_t)512 << 20) && journal == ((int64_t)256 << 20), "save size max: short control.nacp falls back to 512 MB / 256 MB");
         // control.nacp with account (62 MB / 1 MB) and device (32 MB / 2 MB), no separate max
         static uint8_t snacp[0x4000]; memset(snacp, 0, sizeof snacp);
         const int64_t acc[2] = {62 << 20, 1 << 20}, dev[2] = {32 << 20, 2 << 20};
@@ -276,7 +277,7 @@ int main(void) {
         FILE *f = fopen(nacp_path, "wb"); fwrite(snacp, 1, sizeof snacp, f); fclose(f);
         CHECK(h_fs_SaveSize(&size, &journal, uid1) == RES_OK && size == (62 << 20) && journal == (1 << 20), "save size: reads UserAccountSaveDataSize/JournalSize from control.nacp");
         CHECK(h_fs_DeviceSaveSize(&size, &journal) == RES_OK && size == (32 << 20) && journal == (2 << 20), "device save size: reads DeviceSaveDataSize/JournalSize from control.nacp");
-        CHECK(h_fs_SaveSizeMax(&size, &journal) == RES_OK && size == (62 << 20) && journal == (1 << 20), "save size max: falls back to base NACP account size when max is 0");
+        CHECK(h_fs_SaveSizeMax(&size, &journal) == RES_OK && size == 0 && journal == 0, "save size max: 0 / 0 when control.nacp declares a base and no max");
         // Without a separate NACP max, extending above base returns ResultExtensionSizeTooLarge; a no-op within base succeeds without writing a record
         snprintf(rec, sizeof rec, "%s.size", sdir);
         CHECK(h_fs_ExtendSave(uid1, 64 << 20, 1 << 20) == RES_EXT_SIZE_TOO_LARGE && access(rec, F_OK) != 0, "extend save: rejects growth past base when NACP max is 0");

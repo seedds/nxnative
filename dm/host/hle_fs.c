@@ -1001,17 +1001,13 @@ static int save_size_nacp_max(int device, int64_t *size, int64_t *journal) {
     *size = bs; *journal = bj;
     return 0;
 }
-// Effective maximum save size shared by GetSaveDataSizeMax and ExtendSaveData/ExtendDeviceSaveData:
-// explicit NACP max (clamped >= base), else NACP base, else fallback 512 MB / 256 MB.
-static void save_size_max_limit(int device, int64_t *size, int64_t *journal, const char **from) {
-    int m = save_size_nacp_max(device, size, journal);
-    if (m < 0) {
+// Effective maximum save size enforced by ExtendSaveData/ExtendDeviceSaveData:
+// explicit NACP max (clamped >= base), else NACP base (non-extendable), else fallback 512 MB / 256 MB.
+static void save_size_max_limit(int device, int64_t *size, int64_t *journal) {
+    if (save_size_nacp_max(device, size, journal) < 0) {
         *size = SAVE_FALLBACK_SIZE;
         *journal = SAVE_FALLBACK_JOURNAL;
     }
-    if (from) *from = m == 1 ? "the control data's max"
-                    : m == 0 ? "the control data's base size"
-                             : "no control data: 512 MB / 256 MB";
 }
 static int save_size_path(char *out, size_t cap, int device, int user) {
     const char *d = getenv("DM_SAVE");
@@ -1076,7 +1072,7 @@ static Result save_size_get(int64_t *size, int64_t *journal, int device, int use
     return RES_OK;
 }
 // Follows Horizon's ExtendApplicationSaveData + ExtendSaveDataIfNeeded:
-// enforces the same limit GetSaveDataSizeMax reports (NACP max, else NACP base, else 512 MB / 256 MB)
+// enforces save_size_max_limit (NACP max, else NACP base, else 512 MB / 256 MB)
 // on any growing dimension (ResultExtensionSizeTooLarge) while grandfathering already-recorded oversized
 // capacity as monotonic no-ops, grows monotonically per dimension without shrinking (so e.g. journal=0
 // keeps the current journal), requires 1 MiB alignment on each growing dimension (ResultExtensionSizeInvalid),
@@ -1104,7 +1100,7 @@ static Result save_size_extend(int device, int user, int64_t size, int64_t journ
     Result sr = save_sync_or_stop(lock_base, device ? 0 : user);
     if (sr != RES_OK) return sr;
     int64_t max_s = 0, max_j = 0;
-    save_size_max_limit(device, &max_s, &max_j, NULL);
+    save_size_max_limit(device, &max_s, &max_j);
     pthread_mutex_lock(&g_lock);
     int64_t cur_s = 0, cur_j = 0;
     save_size_current_locked(p, device, &cur_s, &cur_j, NULL);
@@ -1144,10 +1140,18 @@ HLE_FORCE("_ZN2nn2fs15GetSaveDataSizeEPlS1_RKNS_7account3UidE", "fsp-srv; save d
 }
 // The largest account save data the game may extend to (Octopath Traveler 0, SDK 19: Unreal's save system asks before its first save, about 13 minutes in; the SDK's version read the
 // fsp-srv object the host never made, SIGSEGV at GetSaveDataSizeMax+0xbc): UserAccountSaveDataSizeMax / JournalSizeMax (s64 at 0x3148 / 0x3150, clamped >= base), else
-// UserAccountSaveDataSize / JournalSize (0x3080 / 0x3088) when the title declares no separate max, else 512 MB data + 256 MB journal
+// 0 / 0 when the control data declares a base size and no max (Horizon passes the fields through; Order of the Sinking Star, SDK 22, asserts both are 0 at boot), else 512 MB data + 256 MB journal
 HLE_FORCE("_ZN2nn2fs18GetSaveDataSizeMaxEPlS1_", "fsp-srv; largest save data size from control.nacp", Result, h_fs_SaveSizeMax, int64_t *size, int64_t *journal) {
-    int64_t s = 0, j = 0; const char *from = NULL;
-    save_size_max_limit(0, &s, &j, &from);
+    int64_t s = 0, j = 0; const char *from;
+    int m = save_size_nacp_max(0, &s, &j);
+    if (m == 1) {
+        from = "the control data's max";
+    } else if (m == 0) {
+        s = j = 0; from = "the control data declares no max";
+    } else {
+        s = SAVE_FALLBACK_SIZE; j = SAVE_FALLBACK_JOURNAL;
+        from = "no control data: 512 MB / 256 MB";
+    }
     if (size) *size = s;
     if (journal) *journal = j;
     LOG("fs save data size max: %lld bytes, journal %lld (%s)", (long long)s, (long long)j, from);

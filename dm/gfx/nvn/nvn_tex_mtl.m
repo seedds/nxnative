@@ -541,16 +541,30 @@ void pkg_prot_span(const NvPkg *pk, const tex_t *t, uintptr_t *plo, uintptr_t *p
     if (hi <= lo) { *plo = e; *phi = e; return; }
     *plo = lo; *phi = hi;
 }
-int pkg_hot_edges_changed(const NvPkg *pk, const tex_t *t) {
-    if (!pk || !pk->hot_edge || !t->mem) return 0;
+// Byte ranges of demoted (unprotected) edge pages that changed since pk->stamp (or cannot be safely compared
+// because a GPU write overlaps the texture or an edge snapshot is missing). Shared by dirty detection
+// (pkg_hot_edges_changed) and partial-upload selection (pkg_written, called after nvn_dirty_protect).
+int pkg_hot_dirty_ranges(const NvPkg *pk, const tex_t *t, uintptr_t out[2][2]) {
+    if (!pk || !pk->hot_edge || !t || !t->mem) return 0;
     uint64_t lo = (uint64_t)(uintptr_t)t->mem, hi = lo + t->L.size;
-    if (tx_pkg_edge_gpu_busy(t, lo, hi)) return 1;
+    int busy = tx_pkg_edge_gpu_busy(t, lo, hi);
     uintptr_t r[2][2], ia, ie; pkg_edge_ranges(t, r, &ia, &ie);
+    int n = 0;
     for (int i = 0; i < 2; i++) {
-        if (!(pk->hot_edge & (1u << i)) || !pk->edge_n[i]) continue;
-        if (!pk->edge[i] || !r[i][0] || memcmp(pk->edge[i], (const void *)r[i][0], pk->edge_n[i])) return 1;
+        if (!(pk->hot_edge & (1u << i)) || r[i][1] <= r[i][0]) continue;
+        size_t len = (size_t)(r[i][1] - r[i][0]);
+        if (busy || !pk->edge[i] || pk->edge_n[i] != (uint32_t)len ||
+            memcmp(pk->edge[i], (const void *)r[i][0], len)) {
+            out[n][0] = r[i][0];
+            out[n][1] = r[i][1];
+            n++;
+        }
     }
-    return 0;
+    return n;
+}
+int pkg_hot_edges_changed(const NvPkg *pk, const tex_t *t) {
+    uintptr_t r[2][2];
+    return pkg_hot_dirty_ranges(pk, t, r) > 0;
 }
 void pkg_hot_edges_poll(void) {
     if (!atomic_load_explicit(&g_pkg_hot_live, memory_order_acquire)) return;

@@ -176,6 +176,7 @@ id<MTLBuffer> pkg_edges_gpu(NvPkg *pk, const tex_t *t, uint64_t *e0n, uint64_t *
 int pkg_inner_written(const NvPkg *pk, const tex_t *t);
 int pkg_edges_clean(NvPkg *pk, const tex_t *t);
 void pkg_prot_span(const NvPkg *pk, const tex_t *t, uintptr_t *plo, uintptr_t *phi);
+int pkg_hot_dirty_ranges(const NvPkg *pk, const tex_t *t, uintptr_t out[2][2]);
 int pkg_hot_edges_changed(const NvPkg *pk, const tex_t *t);
 void pkg_hot_edges_poll(void);
 void reup_note(const NvPkg *pk, const tex_t *t, unsigned taken, uint64_t bytes, uint64_t ns, int used_cpu);

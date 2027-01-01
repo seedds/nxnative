@@ -199,8 +199,124 @@ static void cost(void) {
                f->t.L.size / 1048576.0, 2 * i + 1, i ? "s" : "", ms[i][0][0], ms[i][0][1], ms[i][1][0], ms[i][1][1]);
     drop(f);
 }
+// Demoted hot shared edges (PKG_HOT_EDGE_THRESH neighbor skips) stop write-protecting their shared host page: a subsequent
+// write inside the texture on that page does not update nvn_dirty page generations, so partial upload must agree with
+// pkg_hot_edges_changed instead of copying stale pixels from prev and snapshotting the new bytes as clean.
+static void hot_edge_cases(void) {
+    g_case = "hot edge 2D";
+    {
+        fix_t *f = make(NVN_TEXTURE_TARGET_2D, NVN_FORMAT_RGBA8, 128, 128, 1, 1, 4096);
+        write_image(f, 0, 0);
+        look(f, 1, "first upload");
+        NvPkg *pk = tex_get(f->t.serial);
+        CHECK([pk isKindOfClass:[NvPkg class]], "packaged texture exists");
+        uint64_t r0 = g_pkg_reuploads;
+        for (int i = 0; i < 4; i++) {
+            dm_guest_write_prepare(f->mem, 16);
+            ((uint8_t *)f->mem)[0] ^= 0x11;
+            mtl_sub_begin(); CHECK(tex_mtl(&f->t) != nil, "neighbor skip resolves"); finish();
+        }
+        CHECK(g_pkg_reuploads == r0, "4 neighbor writes trigger no re-upload");
+        CHECK((pk->hot_edge & 1u) != 0, "edge 0 demoted after 4 neighbor writes");
+
+        // Mutate 1 byte inside edge 0 after mtl_sub_begin() (no pkg_hot_edges_poll, no page fault, no dirty-page gen bump).
+        mtl_sub_begin();
+        uint64_t flt0, unp0, flt1, unp1;
+        nvn_dirty_stats(&flt0, &unp0);
+        ((uint8_t *)f->t.mem)[0] ^= 0x55;
+        nvn_dirty_stats(&flt1, &unp1);
+        CHECK(flt1 == flt0, "write in demoted edge 0 causes no fault");
+        CHECK(!nvn_dirty_since_span(pk->span, f->t.mem, f->t.L.size, pk->stamp), "nvn_dirty page gen stays <= pk->stamp");
+        unsigned w, h, z; size_t pitch, rows; geom(f, 0, &w, &h, &z, &pitch, &rows);
+        CHECK(!nvn_deswizzle(&f->t.d, 0, 0, f->t.mem, f->expected, pitch), "reference deswizzle succeeds");
+        uint64_t b0 = mtl_upload_bytes(); r0 = g_pkg_reuploads;
+        id<MTLTexture> cur = tex_mtl(&f->t);
+        finish();
+        CHECK(g_pkg_reuploads == r0 + 1, "1-byte hot-edge write triggers re-upload");
+        CHECK(mtl_upload_bytes() - b0 == f->bytes, "1-byte hot-edge write uploads all 65,536 bytes");
+        CHECK(content_ok(f, cur), "current submission holds the updated byte");
+
+        // Following submission must also retain the updated pixels.
+        mtl_sub_begin();
+        id<MTLTexture> next = tex_mtl(&f->t);
+        finish();
+        CHECK(content_ok(f, next), "following submission holds the updated byte");
+        drop(f);
+    }
+
+    g_case = "hot edge 2D array";
+    {
+        fix_t *f = make(NVN_TEXTURE_TARGET_2D_ARRAY, NVN_FORMAT_RGBA8, 128, 128, 4, 1, 4096);
+        for (unsigned a = 0; a < 4; a++) write_image(f, 0, a);
+        look(f, 1, "first upload");
+        NvPkg *pk = tex_get(f->t.serial);
+        CHECK([pk isKindOfClass:[NvPkg class]], "packaged array exists");
+        unsigned w, h, z; size_t pitch, rows; geom(f, 0, &w, &h, &z, &pitch, &rows);
+
+        // 1. Demote edge 0, mutate 1 byte in layer 0 only -> uploads only layer 0 (65,536 bytes).
+        for (int i = 0; i < 4; i++) {
+            dm_guest_write_prepare(f->mem, 16);
+            ((uint8_t *)f->mem)[0] ^= 0x11;
+            mtl_sub_begin(); CHECK(tex_mtl(&f->t) != nil, "edge 0 neighbor skip resolves"); finish();
+        }
+        CHECK((pk->hot_edge & 1u) != 0 && (pk->hot_edge & 2u) == 0, "only edge 0 demoted");
+        mtl_sub_begin();
+        ((uint8_t *)f->t.mem)[0] ^= 0x55;
+        CHECK(!nvn_dirty_since_span(pk->span, f->t.mem, f->t.L.layer_size, pk->stamp), "layer 0 dirty gen stays <= pk->stamp");
+        CHECK(!nvn_deswizzle(&f->t.d, 0, 0, f->t.mem, f->expected + f->at[img(f, 0, 0)], pitch), "layer 0 reference deswizzle");
+        uint64_t b0 = mtl_upload_bytes(), r0 = g_pkg_reuploads;
+        id<MTLTexture> img1 = tex_mtl(&f->t);
+        finish();
+        CHECK(g_pkg_reuploads == r0 + 1, "array hot edge 0 write re-uploads");
+        CHECK(mtl_upload_bytes() - b0 == f->len[img(f, 0, 0)], "array hot edge 0 uploads only layer 0");
+        CHECK(content_ok(f, img1), "array holds updated layer 0 and intact layers 1..3");
+
+        // 2. Re-demote edge 0, then mutate BOTH an interior page of layer 2 (faulting, unshared with layers 1/3) AND edge 0 of layer 0 (non-faulting).
+        for (int i = 0; i < 4; i++) {
+            dm_guest_write_prepare(f->mem, 16);
+            ((uint8_t *)f->mem)[0] ^= 0x11;
+            mtl_sub_begin(); CHECK(tex_mtl(&f->t) != nil, "edge 0 re-demote skip resolves"); finish();
+        }
+        CHECK((pk->hot_edge & 1u) != 0, "edge 0 demoted again");
+        mtl_sub_begin();
+        size_t mid2 = 2 * f->t.L.layer_size + 32768;   // strictly inside layer 2's own host page (not shared with layers 1 or 3)
+        dm_guest_write_prepare((uint8_t *)f->t.mem + mid2, 1);
+        ((uint8_t *)f->t.mem)[mid2] ^= 0x66;
+        ((uint8_t *)f->t.mem)[0] ^= 0x33;
+        CHECK(!nvn_dirty_since_span(pk->span, f->t.mem, f->t.L.layer_size, pk->stamp), "layer 0 still unstamped in nvn_dirty");
+        CHECK(nvn_dirty_since_span(pk->span, (uint8_t *)f->t.mem + 2 * f->t.L.layer_size, f->t.L.layer_size, pk->stamp), "layer 2 stamped in nvn_dirty");
+        CHECK(!nvn_deswizzle(&f->t.d, 0, 0, f->t.mem, f->expected + f->at[img(f, 0, 0)], pitch), "layer 0 reference deswizzle");
+        CHECK(!nvn_deswizzle(&f->t.d, 0, 2, f->t.mem, f->expected + f->at[img(f, 0, 2)], pitch), "layer 2 reference deswizzle");
+        b0 = mtl_upload_bytes(); r0 = g_pkg_reuploads;
+        id<MTLTexture> img2 = tex_mtl(&f->t);
+        finish();
+        CHECK(g_pkg_reuploads == r0 + 1, "combined interior + hot-edge write re-uploads");
+        CHECK(mtl_upload_bytes() - b0 == f->len[img(f, 0, 0)] + f->len[img(f, 0, 2)], "uploads both layer 0 and layer 2");
+        CHECK(content_ok(f, img2), "array holds both updated layer 0 and layer 2");
+
+        // 3. Demote edge 1 (tail page), mutate 1 byte inside layer 3's edge 1 -> uploads only layer 3.
+        for (int i = 0; i < 4; i++) {
+            dm_guest_write_prepare((uint8_t *)f->t.mem + f->t.L.size, 32);
+            ((uint8_t *)f->t.mem)[f->t.L.size + 16] ^= 0x22;
+            mtl_sub_begin(); CHECK(tex_mtl(&f->t) != nil, "edge 1 neighbor skip resolves"); finish();
+        }
+        CHECK((pk->hot_edge & 2u) != 0, "edge 1 demoted after 4 tail neighbor writes");
+        mtl_sub_begin();
+        ((uint8_t *)f->t.mem)[f->t.L.size - 16] ^= 0x77;
+        CHECK(!nvn_dirty_since_span(pk->span, (uint8_t *)f->t.mem + 3 * f->t.L.layer_size, f->t.L.layer_size, pk->stamp), "layer 3 dirty gen stays <= pk->stamp");
+        CHECK(!nvn_deswizzle(&f->t.d, 0, 3, f->t.mem, f->expected + f->at[img(f, 0, 3)], pitch), "layer 3 reference deswizzle");
+        b0 = mtl_upload_bytes(); r0 = g_pkg_reuploads;
+        id<MTLTexture> img3 = tex_mtl(&f->t);
+        finish();
+        CHECK(g_pkg_reuploads == r0 + 1, "array hot edge 1 write re-uploads");
+        CHECK(mtl_upload_bytes() - b0 == f->len[img(f, 0, 3)], "array hot edge 1 uploads only layer 3");
+        CHECK(content_ok(f, img3), "array holds updated layer 3 and intact layers 0..2");
+        drop(f);
+    }
+}
 int main(void) { @autoreleasepool {
     mtl_init();
+    hot_edge_cases();
     run("R16 array", NVN_TEXTURE_TARGET_2D_ARRAY, NVN_FORMAT_R16, 256, 192, 8, 1, 0);
     run("R16 array beside other data", NVN_TEXTURE_TARGET_2D_ARRAY, NVN_FORMAT_R16, 256, 192, 8, 1, 4096);
     run("RGBA8 array with levels", NVN_TEXTURE_TARGET_2D_ARRAY, NVN_FORMAT_RGBA8, 200, 120, 5, 6, 0);

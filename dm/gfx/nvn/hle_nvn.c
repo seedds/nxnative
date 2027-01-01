@@ -917,8 +917,8 @@ static void ft_drop_pool(const void *pool) {
     if ((!flush_upload_on() && !dirty_upload_on()) || !pool || !atomic_load_explicit(&g_ft_n, memory_order_acquire)) return;
     pthread_mutex_lock(&g_ft_poll_mu);
     pthread_mutex_lock(&g_ft_mu);
-    for (size_t i = 0; i < g_nft;)
-        if (g_ft[i]->t.pool == pool) ft_remove_locked(g_ft[i]); else i++;
+    for (size_t i = g_nft; i-- > 0;)
+        if (g_ft[i]->t.pool == pool) ft_remove_locked(g_ft[i]);
     pthread_mutex_unlock(&g_ft_mu);
     pthread_mutex_unlock(&g_ft_poll_mu);
 }

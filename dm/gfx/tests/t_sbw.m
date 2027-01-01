@@ -2,12 +2,9 @@
 // so a uniform block in another buffer can still be read from memory (GitHub issue #534: Breath of the Wild's shrines)
 #include <stdatomic.h>
 #include <stdlib.h>
-static int g_no_realloc; static _Atomic uint64_t g_reads;   // the growable sets get no memory; the ranges a lookup of the sets kept whole read (GWI_T_READ)
+static int g_no_realloc; static _Atomic uint64_t g_reads;   // the growable sets get no memory; the ranges a lookup of the sets kept whole read (g_gwi_read_counter)
 static void *t_realloc(void *p, size_t n) { return g_no_realloc ? NULL : realloc(p, n); }
-#define realloc t_realloc
-#define GWI_T_READ() atomic_fetch_add_explicit(&g_reads, 1, memory_order_relaxed)
 #include "../nvn/nvn_mtl.m"
-#undef realloc
 void *front_metal_layer(void) { return NULL; }
 module_t *module_of(const void *p) { (void)p; return NULL; }
 module_t *g_mod; int g_nmod;
@@ -23,6 +20,8 @@ static void *note_reader_thread(void *arg){(void)arg;char note[512];for(uint64_t
 static int whole_ok(const gwi_set *w){for(int i=0;i<w->n;i++){if(w->v[i].lo>=w->v[i].hi)return 0;if(i&&(w->v[i].lo<w->v[i-1].hi||(w->v[i].lo==w->v[i-1].hi&&w->v[i].fence==w->v[i-1].fence)))return 0;}return 1;}
 static uint32_t rnd(void){static uint32_t x=0x2545f491;x^=x<<13;x^=x>>17;x^=x<<5;return x;}
 int main(void){@autoreleasepool{
+    nvn_mem_set_realloc(t_realloc);
+    g_gwi_read_counter = &g_reads;
     id<MTLDevice> dev=MTLCreateSystemDefaultDevice();
     id<MTLBuffer> pool=[dev newBufferWithLength:0xa04000 options:MTLResourceStorageModeShared];   // BotW's particle pool: 10 MB at 0x70c5d50000
     void *mb=(__bridge void*)pool;const uint64_t base=0x70c5d50000ull,ub=0x70c38c0000ull;

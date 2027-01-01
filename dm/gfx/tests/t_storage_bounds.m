@@ -54,7 +54,7 @@ static const char *kSource =
     "    out[i] = uint2(old, atomic_fetch_add_explicit((device atomic_uint *)word, 2u, memory_order_relaxed));\n"
     "}\n";
 
-static id<MTLCommandQueue> g_q; static id<MTLLibrary> g_lib;
+static id<MTLLibrary> g_lib;
 static id<MTLComputePipelineState> kernel_named(NSString *name) {
     NSError *error = nil; id<MTLFunction> fn = [g_lib newFunctionWithName:name];
     id<MTLComputePipelineState> pso = fn ? [g_dev newComputePipelineStateWithFunction:fn error:&error] : nil;

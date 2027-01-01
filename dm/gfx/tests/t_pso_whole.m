@@ -14,7 +14,6 @@ uint64_t now_ns(void) { return bp_now(); }
 static int checks, failed;
 #define CHECK(c, label) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s\n", label); } else printf("ok: %s\n", label); } while (0)
 
-static id<MTLCommandQueue> g_q;
 static int same4(const float a[4], const float b[4]) {
     for (int i = 0; i < 4; i++) if (a[i] != b[i]) return 0;
     return 1;

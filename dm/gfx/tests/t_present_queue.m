@@ -191,7 +191,7 @@ static void auto_cases(tex_t *a, tex_t *b) {
     present_enqueue(b, 1. / 60, NULL, 0, 0, NULL); id<CAMetalDrawable> win_dr = tick();
     CHECK("auto: exiting fullscreen returned to g_q4", presents_done() && g_pq_used_q4 == 1 && bad_pixels(win_dr.texture, 100, 100) == 0);
     int left = 0; for (int k = 0; k < 3; k++) left += g_pring[k].tex != nil;
-    CHECK("auto: exiting fullscreen freed g_pring and removed it from residency", left == 0 && ![g_res containsAllocation:pring_tex]);
+    CHECK("auto: exiting fullscreen freed g_pring and removed it from residency", left == 0 && pring_tex != nil && ![g_res containsAllocation:pring_tex]);
 
     // Re-entering external opaque fullscreen works cleanly after g_pring was freed
     g_test_fs = 1; g_test_builtin = 0; g_test_layer.opaque = YES;

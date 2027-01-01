@@ -60,6 +60,7 @@ dm/gfx/nvn/nvn_device.*	api:nvn	Metal device, queues, and residency primitives: 
 dm/gfx/nvn/nvn_mem.*	api:nvn	Guest memory pools, zero-copy buffers, GPU write history, submit-time snapshots, and scratch arenas: every NVN game
 dm/gfx/nvn/nvn_shader.*	api:nvn	Shader maps, packed library I/O, reflection/specialization, c1 constant banks, side libraries, and builtins: every NVN game
 dm/gfx/nvn/nvn_tex_mtl.*	api:nvn	Metal texture metadata, format/row helpers, packaged-texture edge snapshots and spare recycling, placement sparse textures, gws/CPU-written tracking, movie staging, and write-through updates: every NVN game
+dm/gfx/nvn/nvn_pso.*	api:nvn	Metal 4 pipeline compilation, pipeline archives, base specialization, hybrid pulling, parallel pending builds, prewarm scheduling, and JSON descriptor export: every NVN game
 dm/gfx/msl/*	*:*	the host's own Metal shaders (clears, copies, the present, the GPU deswizzle, the OpenGL clear quad): every game
 dm/gfx/tools/host_msl.py	*:*	builds the host's own Metal shaders into the host: every game
 dm/gfx/nvn/dmsh_chain.h	shader:stage:*	the chain version: every game's NVN shader libraries

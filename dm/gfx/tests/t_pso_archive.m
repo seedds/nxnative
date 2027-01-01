@@ -22,9 +22,7 @@ static size_t archive_confstr(int name, char *buffer, size_t length) {
 }
 #define confstr archive_confstr
 static void archive_dispatch_after(dispatch_time_t when, dispatch_queue_t queue, dispatch_block_t block);
-#define dispatch_after archive_dispatch_after
 #include "../nvn/nvn_mtl.m"
-#undef dispatch_after
 static void archive_cache_cleanup(void) {
     [NSFileManager.defaultManager removeItemAtPath:@(archive_cache_root) error:nil];
 }
@@ -295,7 +293,8 @@ static void compute_pipelines(void) {
         arch_flush_wait();
         g_pre_tool = saved_tool; arch_pkg_reset();
         NSArray<NSString *> *after = [archive_files(@(kdir)) sortedArrayUsingSelector:@selector(compare:)];
-        id<MTL4Archive> fa = after.count ? [g_dev newArchiveWithURL:[NSURL fileURLWithPath:[@(kdir) stringByAppendingPathComponent:after.lastObject]] error:&err] : nil;
+        NSString *last = after.lastObject, *fp = last ? [@(kdir) stringByAppendingPathComponent:last] : nil;
+        id<MTL4Archive> fa = fp ? [g_dev newArchiveWithURL:[NSURL fileURLWithPath:fp] error:&err] : nil;
         g_arch4 = fa ? @[fa] : @[];
         built = g_cps_built; run = g_cps_run;
         EXPECT("compute tool direct: archived pipeline serves next start", 1, cps_new(ft, &err) != nil && g_cps_run == run + 1 && g_cps_built == built);
@@ -418,7 +417,8 @@ static void mesh_pipelines(void) {
         arch_flush_wait();
         g_pre_tool = saved_tool; arch_pkg_reset();
         NSArray<NSString *> *after = [archive_files(@(mdir)) sortedArrayUsingSelector:@selector(compare:)];
-        id<MTL4Archive> fa = after.count ? [g_dev newArchiveWithURL:[NSURL fileURLWithPath:[@(mdir) stringByAppendingPathComponent:after.lastObject]] error:&err] : nil;
+        NSString *last = after.lastObject, *fp = last ? [@(mdir) stringByAppendingPathComponent:last] : nil;
+        id<MTL4Archive> fa = fp ? [g_dev newArchiveWithURL:[NSURL fileURLWithPath:fp] error:&err] : nil;
         g_arch4 = @[]; g_arch4p = fa ? @[fa] : @[];
         built = g_mtk_built; arch = g_mtk_arch; int hit = 0;
         id<MTLRenderPipelineState> qt = mtk_build(&kt, nil, ms, fs, &err, &hit);
@@ -1340,6 +1340,8 @@ static void batch_wave(void) {
 }
 
 int main(int argc, char **argv) { @autoreleasepool {
+    static const nvn_pso_sys_ops pso_sys = { .dispatch_after_fn = archive_dispatch_after };
+    nvn_pso_set_sys_ops(&pso_sys);
     if (argc == 2 && !strcmp(argv[1], "--cache-only")) {
         NSString *bin = [NSBundle.mainBundle.executablePath.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"t_gpuarchiver"];
         execl(bin.fileSystemRepresentation, "t_gpuarchiver", (char *)NULL);
@@ -1795,12 +1797,12 @@ int main(int argc, char **argv) { @autoreleasepool {
         NSString *metal = [@(dir) stringByAppendingPathComponent:@"same.metal"], *la = [@(dir) stringByAppendingPathComponent:@"aaaa_b.metallib"],
                  *lb = [@(dir) stringByAppendingPathComponent:@"bbbb_b.metallib"], *lc = [@(dir) stringByAppendingPathComponent:@"cccc_b.metallib"];
         int (^compile)(NSString *, NSString *) = ^int(NSString *code, NSString *out) {
-            if (![code writeToFile:metal atomically:YES encoding:NSUTF8StringEncoding error:nil]) return 0;
+            if (!metal || !out || ![code writeToFile:metal atomically:YES encoding:NSUTF8StringEncoding error:nil]) return 0;
             NSTask *task = [NSTask new]; task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/xcrun"]; task.arguments = @[@"-sdk", @"macosx", @"metal", metal, @"-o", out];
             if (![task launchAndReturnError:nil]) return 0;
             [task waitUntilExit]; return task.terminationStatus == 0;
         };
-        int built = compile(src, la) && [NSFileManager.defaultManager copyItemAtPath:la toPath:lb error:nil] && compile([src stringByAppendingString:@"fragment O fs3() { return { float4(0.3), float4(0) }; }\n"], lc);
+        int built = la && lb && lc && compile(src, la) && [NSFileManager.defaultManager copyItemAtPath:la toPath:lb error:nil] && compile([src stringByAppendingString:@"fragment O fs3() { return { float4(0.3), float4(0) }; }\n"], lc);
         EXPECT("same bytes: the libraries built", 1, built);
         id<MTLLibrary> a = built ? lib_from_file(la, &err) : nil, b = built ? lib_from_file(lb, &err) : nil, c = built ? lib_from_file(lc, &err) : nil;
         EXPECT("same bytes: two library objects", 1, a && b && a != b);

@@ -9,9 +9,7 @@ static void test_clock_freeze(int reason, int on) {
         else { g_freeze_mask &= ~(1u << reason); g_freeze_off[reason]++; }
     }
 }
-#define guest_clock_freeze_for test_clock_freeze
 #include "../nvn/nvn_mtl.m"
-#undef guest_clock_freeze_for
 #include <stdlib.h>
 #include <unistd.h>
 
@@ -57,6 +55,8 @@ static NSData * _Nonnull gzip_utf8(NSString *text) {
 }
 
 int main(void) { @autoreleasepool {
+    static const nvn_pso_sys_ops pso_sys = { .clock_freeze_fn = test_clock_freeze };
+    nvn_pso_set_sys_ops(&pso_sys);
     char tmpl[] = "/tmp/t_shmap_warm.XXXXXX";
     if (!mkdtemp(tmpl)) { perror("mkdtemp"); return 2; }
     NSString *dir = @(tmpl);

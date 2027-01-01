@@ -1,8 +1,6 @@
 #include <pthread.h>
 static int pending_cond_wait(pthread_cond_t *cv, pthread_mutex_t *mu);
-#define pthread_cond_wait pending_cond_wait
 #include "../nvn/nvn_mtl.m"
-#undef pthread_cond_wait
 #include <errno.h>
 #include <pthread.h>
 #include <time.h>
@@ -656,6 +654,8 @@ static void test_prediction_isolates_icb_and_bc(void) {
 
 int main(void) {
     @autoreleasepool {
+        static const nvn_pso_sys_ops pso_sys = { .cond_wait_fn = pending_cond_wait };
+        nvn_pso_set_sys_ops(&pso_sys);
         setvbuf(stdout, NULL, _IONBF, 0);
         test_vs = fixture_shader("pending-base-vs", MTLFunctionTypeVertex);
         test_fs = fixture_shader("pending-base-fs", MTLFunctionTypeFragment);

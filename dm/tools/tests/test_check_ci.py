@@ -166,6 +166,9 @@ class JobSelection(unittest.TestCase):
         self.assertIn('dm/gfx/tests/test_ndve_engine.py', ndve_plan.files)
         self.assertIn('dm/tools/tests/test_host_msl.py', ndve_plan.files)
 
+        for p in ('dm/gfx/nvn/nvn_shader.m', 'dm/gfx/nvn/nvn_pso.m'):
+            self.assertIn('dm/gfx/tests/test_dmsh_metalwa.py', check_ci.select_tool_tests([p]).files)
+
         # Shader-chain ABI/version headers always fall back to full tool-tests.
         self.assertEqual(check_ci.select_tool_tests(['dm/gfx/nvn/dmsh_chain.h']).mode, 'full')
         self.assertEqual(check_ci.select_tool_tests(['dm/gfx/nvn/dmsh_abi.h']).mode, 'full')

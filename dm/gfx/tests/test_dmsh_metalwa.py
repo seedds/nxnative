@@ -275,23 +275,25 @@ kernel void main0(device uint* o [[buffer(0)]])
         h = (TOOLS.parent / 'nvn' / 'dmsh_abi.h').read_text()
         self.assertEqual(int(re.search(r'#define DMSH_MWA_FC (\d+)', h).group(1)), W.FC_KK3)
         self.assertIn("'tools/dmsh_metalwa.py'", (TOOLS / 'dmsh_chain.py').read_text())
-        m = (TOOLS.parent / 'nvn' / 'nvn_mtl.m').read_text()
-        self.assertIn('fc_set_bool(cv, DMSH_MWA_FC,', m)
-        self.assertIn('getenv("DM_NVN_METALWA")', m)
-        mwa_sec = m[m.index('static int mwa_on('):]
-        mwa_sec = mwa_sec[:mwa_sec.index('\n}\n')]
-        self.assertIn('strcmp(e, "0") != 0 : 0', mwa_sec)
+        srcs = '\n'.join(p.read_text() for p in sorted((TOOLS.parent / 'nvn').glob('*.m')))
+        self.assertIn('fc_set_bool(cv, DMSH_MWA_FC,', srcs)
+        self.assertIn('getenv("DM_NVN_METALWA")', srcs)
+
+        def fn_body(head):
+            matches = list(re.finditer(r'(?m)^(?:static\s+)?' + re.escape(head) + r'[^\n]*\{', srcs))
+            self.assertEqual(len(matches), 1, f'expected 1 definition of {head!r}, found {len(matches)}')
+            tail = srcs[matches[0].start():]
+            end = re.search(r'(?m)^\}$', tail)
+            self.assertIsNotNone(end, f'closing brace not found for {head!r}')
+            assert end is not None
+            return tail[:end.end()]
+
+        self.assertIn('strcmp(e, "0") != 0 : 0', fn_body('int mwa_on('))
         # Every host specialization path wires fc_set_mwa, and compute archive lookup recognizes dm_mwa3_fc
-        for fn_head in ('static id<MTLFunction> fn_load(', 'static FnOff *fn_off_sb(', 'static id<MTLFunction> side_spec(', 'static MTL4FunctionDescriptor *pre_fn(', 'static id<MTLFunction> bf_fn(NvShader *fs, const int *fx, uint8_t fbmask, const uint8_t *lmap) {'):
-            sec = m[m.index(fn_head):]
-            sec = sec[:sec.index('\n}\n')]
-            self.assertIn('fc_set_mwa(', sec, fn_head)
-        mask_sec = m[m.index('static uint32_t fc_host_mask('):]
-        mask_sec = mask_sec[:mask_sec.index('\n}\n')]
-        self.assertIn('case DMSH_MWA_FC:', mask_sec)
-        fd_sec = m[m.index('static int fd_host_fc('):]
-        fd_sec = fd_sec[:fd_sec.index('\n}\n')]
-        self.assertIn('fc_host_mask(', fd_sec)
+        for fn_head in ('id<MTLFunction> fn_load(', 'FnOff *fn_off_sb(', 'id<MTLFunction> side_spec(', 'MTL4FunctionDescriptor *pre_fn(', 'id<MTLFunction> bf_fn(NvShader *fs, const int *fx, uint8_t fbmask, const uint8_t *lmap)'):
+            self.assertIn('fc_set_mwa(', fn_body(fn_head), fn_head)
+        self.assertIn('case DMSH_MWA_FC:', fn_body('uint32_t fc_host_mask('))
+        self.assertIn('fc_host_mask(', fn_body('int fd_host_fc('))
 
 
 REPRO = (Path(__file__).resolve().parent / 't_metalwa.metal').read_text()

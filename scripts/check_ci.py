@@ -759,6 +759,8 @@ def select_tool_tests(changed: list[str], *, full: bool = False, repo: Path = RE
                     selected.update(('dm/gfx/tests/test_nvn_rt_api.py', 'dm/gfx/tests/test_nvn_rt_program.py'))
                 if name == 'nvn_ndve.inc':
                     selected.add('dm/gfx/tests/test_ndve_engine.py')
+                if name in ('nvn_shader.m', 'nvn_pso.m'):
+                    selected.add('dm/gfx/tests/test_dmsh_metalwa.py')
             elif p.startswith('dm/gfx/gl/'):
                 selected.add('dm/tools/tests/test_gl_aliases.py')
             elif p.startswith('dm/gfx/msl/') or p == 'dm/host/Makefile':

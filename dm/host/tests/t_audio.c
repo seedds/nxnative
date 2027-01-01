@@ -491,7 +491,7 @@ int main(void) {
     printf("suspend / resume: released %d/6 in order=%d after %d signals, total duration lower bound 520 ms, got %.0f ms %s\n", got2, order_ok, seen2, total, ok2 ? "✓" : "✗");
     if (!ok2) return 1;
 
-    // Scenario 3: the device stops calling back while the output plays (iOS does this when another audio session takes over, without telling the AudioUnit). 20 blocks of 100 ms; at 150 ms the AudioUnit is stopped behind the host's back.
+    // Scenario 3: the device stops calling back while the output plays (iOS does this when another audio session takes over, without telling the AudioUnit). 20 blocks of 100 ms.
     // Expected: the watchdog sees no callback for 200 ms, the silent sink takes over (all 20 blocks still released in order, about 2 s plus the 200-250 ms gap), and the AudioUnit is restarted 1 s later and calls back again
     // Allow 5 s for scheduling and AudioUnit stop/start delays on virtual CI Macs; buffer order, the playback lower bound and resumed callbacks still have to hold.
     // The virtual output of a CI Mac can also pause by itself for more than 200 ms after the restart: the watchdog then rightly stands the silent sink in again and retries 1 s later, which can fall after the
@@ -505,15 +505,21 @@ int main(void) {
     int got3 = 0, order3 = 1, cut = 0, standins = 0, sink = 0, restarted = 0, back = 0; uint64_t cb_restart = 0; double total3 = 0;
     while (!(got3 == 20 && back) && now_ns() - t0 < 20000000000ull) {
         uint64_t ms = (now_ns() - t0) / 1000000;
-        if (!cut && ms >= 150) { AudioOutputUnitStop(a3->au); cut = 1; }
-        // The watchdog changes the backend under g_aos_lock, and a restart comes at least 1 s after the silent sink stood in, so a 1 ms poll sees every stand-in and every restart
+        // Start runs asynchronously and can still be pending at 150 ms. Only BK_AU proves callbacks have begun,
+        // otherwise Stop can precede Start and the watchdog never sees a stall.
         pthread_mutex_lock(&g_aos_lock);
+        AudioUnit stop = !cut && ms >= 150 && a3->backend == BK_AU ? a3->au : NULL;
         if (cut && a3->backend == BK_NULL && a3->stalled) { standins += !sink; sink = 1; restarted = 0; }
         else if (standins && a3->backend == BK_AU && !a3->stalled) {
             uint64_t n = atomic_load(&a3->cb_n); sink = 0;
             if (!restarted) { restarted = 1; cb_restart = n; } else if (n > cb_restart) back = 1;   // callbacks counted after the restart was seen
         }
         pthread_mutex_unlock(&g_aos_lock);
+        if (stop) {
+            OSStatus st = AudioOutputUnitStop(stop);
+            if (st) { printf("FAIL device stall: AudioOutputUnitStop returned %d\n", (int)st); h_au_Close(out3); return 1; }
+            cut = 1;
+        }
         aout_buf *r = got3 < 20 ? h_au_Released(out3) : NULL;
         if (!r) { usleep(1000); continue; }
         order3 &= r == &b3[got3];

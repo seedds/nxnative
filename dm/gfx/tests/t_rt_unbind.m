@@ -525,6 +525,115 @@ static void large_render_area(const prog_t *red_pg, const prog_t *green_pg, tex_
     mtl_pool_del(mem); free(mem);
     mtl_tex_release(&big);
 }
+static void depth_stencil_at(tex_t *t, NSUInteger x, NSUInteger y, float want_d, uint8_t want_s, const char *label) {
+    id<MTLTexture> mt = tex_mtl(t);
+    id<MTLBuffer> bd = [g_dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bs = [g_dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+    CHECK(mt && bd && bs, "ds point readback resources allocate"); if (!mt || !bd || !bs) return;
+    id<MTLCommandQueue> q = [g_dev newCommandQueue]; id<MTLCommandBuffer> cb = [q commandBuffer];
+    id<MTLBlitCommandEncoder> en = [cb blitCommandEncoder];
+    [en copyFromTexture:mt sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(x, y, 0) sourceSize:MTLSizeMake(1, 1, 1) toBuffer:bd destinationOffset:0 destinationBytesPerRow:256 destinationBytesPerImage:256 options:MTLBlitOptionDepthFromDepthStencil];
+    [en copyFromTexture:mt sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(x, y, 0) sourceSize:MTLSizeMake(1, 1, 1) toBuffer:bs destinationOffset:0 destinationBytesPerRow:256 destinationBytesPerImage:256 options:MTLBlitOptionStencilFromDepthStencil];
+    [en endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    CHECK(cb.status == MTLCommandBufferStatusCompleted, "ds point readback completes");
+    if (cb.status != MTLCommandBufferStatusCompleted) return;
+    float d = *(const float *)bd.contents; uint8_t s = *(const uint8_t *)bs.contents;
+    CHECK(d == want_d && s == want_s, label);
+}
+static void subviewport_4k_and_ds_cc(const prog_t *red_pg, const prog_t *green_pg) {
+    // 3840x2160 target (8.3M px >= 4M px) with a 1920x1080 viewport (non-tile-aligned height: 1080 % 32 == 24)
+    // and full 3840x2160 scissor: verifies viewport-clipped rpa_scan, fullscreen-cover DontCare on the shrunken
+    // area (preserving partial-tile pixels at y=1080..1087), and clean-clear depth/stencil tracking across frames.
+    tex_t col4k = texture(882040), ds4k = texture(882041);
+    col4k.d.width = ds4k.d.width = 3840; col4k.d.height = ds4k.d.height = 2160;
+    ds4k.d.format = NVN_FORMAT_DEPTH32F_STENCIL8;
+    nvn_tex_layout(&col4k.d, &col4k.L); nvn_tex_layout(&ds4k.d, &ds4k.L);
+    NvProg *rp = prog_get(red_pg);
+    uint8_t saved_fs_tri = rp->sh[0]->rf.fs_tri;
+    rp->sh[0]->rf.fs_tri = 1 | 2 | 4 | 8;   // v(i): (-1,-1),(3,-1),(-1,3), z=0
+    p_set_rt rt = {.n = 1, .depth = &ds4k}; rt.color[0] = &col4k;
+    p_clear_color blue = {.index = 0, .rgba = {0, 0, 1, 1}, .mask = 15};
+    p_clear_ds cl_init = {.depth = .75f, .depth_mask = 1, .stencil = 0x2d, .stencil_mask = 255};
+    p_scissor full_sc = {.w = 3840, .h = 2160};
+    p_viewports vp1080 = {.first = 0, .n = 1, .v = {{0, 0, 1920, 1080}}};
+
+    // 1. Seed 3840x2160 color=blue, depth=0.75, stencil=0x2d; draw fullscreen red in 1920x1080 with dt=1, df=ALWAYS, dw=0
+    {
+        chain seed = {0};
+        emit(&seed, OP_SET_RT, &rt, sizeof rt); emit(&seed, OP_SCISSOR, &full_sc, sizeof full_sc);
+        emit(&seed, OP_CLEAR_COLOR, &blue, sizeof blue); emit(&seed, OP_CLEAR_DS, &cl_init, sizeof cl_init);
+        run(&seed);
+        chain c = {0};
+        emit(&c, OP_SET_RT, &rt, sizeof rt); emit(&c, OP_SCISSOR, &full_sc, sizeof full_sc);
+        emit(&c, OP_VIEWPORTS, &vp1080, sizeof vp1080); program(&c, red_pg, 3);
+        ds_st ds = {.dt = 1, .dw = 0, .df = NVN_DEPTH_FUNC_ALWAYS};
+        p_bind_state bind = {.kind = 5}; memcpy(bind.bytes, &ds, sizeof ds); emit(&c, OP_BIND_STATE, &bind, sizeof bind);
+        triangle(&c);
+        uint64_t l0 = g_bw_load; run(&c);
+        CHECK(g_rp_aw == 1920 && g_rp_ah == 1080, "3840x2160 viewport-clipped pass shrinks render area to 1920x1080");
+        CHECK(g_bw_load - l0 == (uint64_t)1920 * 1080 * 4, "shrunken 1920x1080 pass with df=ALWAYS dw=0 elides depth load and shrinks color load 4x");
+        pixel_at(&col4k, 100, 100, 255, 0, 0, "inside 1920x1080 viewport rendered red");
+        pixel_at(&col4k, 1919, 1079, 255, 0, 0, "bottom-right corner of 1920x1080 viewport rendered red");
+        pixel_at(&col4k, 100, 1080, 0, 0, 255, "partial-tile row y=1080 outside renderTargetHeight stays blue");
+        pixel_at(&col4k, 100, 1087, 0, 0, 255, "partial-tile row y=1087 outside renderTargetHeight stays blue");
+        pixel_at(&col4k, 1920, 100, 0, 0, 255, "column x=1920 outside renderTargetWidth stays blue");
+        pixel_at(&col4k, 3000, 2000, 0, 0, 255, "far corner outside render area stays blue");
+        depth_stencil_at(&ds4k, 100, 100, .75f, 0x2d, "elided depth/stencil load preserves values inside viewport");
+        depth_stencil_at(&ds4k, 100, 1080, .75f, 0x2d, "elided depth/stencil load preserves partial-tile row y=1080");
+    }
+
+    // 2. Clean-clear depth/stencil tracking across frames:
+    //    Frame 1 clears 3840x2160 to (0.0, 0) and writes stencil=23 in 1920x1080 (dw=0).
+    //    Frame 2 clears (0.0, 0) again and writes stencil=42 in 1920x1080 -> elides depth clear & shrinks to 1920x1080.
+    //    Frame 3 clears depth to a different value (0.5) -> must clear whole 3840x2160.
+    {
+        p_clear_ds cl0 = {.depth = 0.0f, .depth_mask = 1, .stencil = 0, .stencil_mask = 255};
+        p_clear_ds cl5 = {.depth = 0.5f, .depth_mask = 1, .stencil = 0, .stencil_mask = 255};
+        chain f1 = {0};
+        emit(&f1, OP_SET_RT, &rt, sizeof rt); emit(&f1, OP_SCISSOR, &full_sc, sizeof full_sc);
+        emit(&f1, OP_VIEWPORTS, &vp1080, sizeof vp1080); emit(&f1, OP_CLEAR_DS, &cl0, sizeof cl0);
+        program(&f1, green_pg, 3); depth_stencil(&f1, 0, 1); triangle(&f1);
+        run(&f1);
+        CHECK(g_rp_aw == 0 && g_rp_ah == 0, "first clear to new depth/stencil value covers whole 3840x2160 target");
+        depth_stencil_at(&ds4k, 100, 100, 0.0f, 23, "frame 1 wrote stencil 23 inside 1920x1080");
+        depth_stencil_at(&ds4k, 3000, 2000, 0.0f, 0, "frame 1 cleared far corner to depth 0 stencil 0");
+
+        chain f2 = {0};
+        emit(&f2, OP_SET_RT, &rt, sizeof rt); emit(&f2, OP_SCISSOR, &full_sc, sizeof full_sc);
+        emit(&f2, OP_VIEWPORTS, &vp1080, sizeof vp1080); emit(&f2, OP_CLEAR_DS, &cl0, sizeof cl0);
+        program(&f2, green_pg, 3); depth_stencil(&f2, 0, 1);
+        p_stencil sref42 = {.face = NVN_FACE_FRONT_AND_BACK, .which = 2, .ref = 42};
+        emit(&f2, OP_STENCIL, &sref42, sizeof sref42);
+        triangle(&f2);
+        run(&f2);
+        CHECK(g_rp_aw == 1920 && g_rp_ah == 1080, "frame 2 clean-clear pass shrinks to 1920x1080");
+        depth_stencil_at(&ds4k, 100, 100, 0.0f, 42, "frame 2 wrote stencil 42 inside 1920x1080");
+        depth_stencil_at(&ds4k, 100, 1080, 0.0f, 0, "frame 2 kept row y=1080 clean-cleared");
+        depth_stencil_at(&ds4k, 3000, 2000, 0.0f, 0, "frame 2 kept far corner clean-cleared");
+
+        chain f3 = {0};
+        emit(&f3, OP_SET_RT, &rt, sizeof rt); emit(&f3, OP_SCISSOR, &full_sc, sizeof full_sc);
+        emit(&f3, OP_VIEWPORTS, &vp1080, sizeof vp1080); emit(&f3, OP_CLEAR_DS, &cl5, sizeof cl5);
+        program(&f3, green_pg, 3); depth_stencil(&f3, 0, 1); triangle(&f3);
+        run(&f3);
+        CHECK(g_rp_aw == 0 && g_rp_ah == 0, "frame 3 with different depth clear value covers whole 3840x2160 target");
+        depth_stencil_at(&ds4k, 3000, 2000, 0.5f, 0, "frame 3 cleared far corner depth to 0.5");
+    }
+
+    // 3. Heap-placed aliased depth texture must be rejected safely by ds_cc_elig (no NULL deref in ad_owner)
+    {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8 width:64 height:64 mipmapped:NO];
+        td.storageMode = MTLStorageModePrivate; td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        MTLSizeAndAlign sa = [g_dev heapTextureSizeAndAlignWithDescriptor:td];
+        MTLHeapDescriptor *hd = [MTLHeapDescriptor new]; hd.size = sa.size; hd.storageMode = MTLStorageModePrivate;
+        id<MTLHeap> hp = [g_dev newHeapWithDescriptor:hd];
+        id<MTLTexture> ht = [hp newTextureWithDescriptor:td];
+        CHECK(ht != nil && !ds_cc_elig(ht), "heap-placed depth texture is rejected safely by ds_cc_elig");
+    }
+
+    rp->sh[0]->rf.fs_tri = saved_fs_tri;
+    mtl_tex_release(&col4k); mtl_tex_release(&ds4k);
+}
 int main(void) { @autoreleasepool {
     alarm(60); setvbuf(stdout,NULL,_IONBF,0); mtl_init();
     NSError *error=nil;
@@ -560,6 +669,28 @@ int main(void) { @autoreleasepool {
     replay_handles(&pg,&green_pg,lib,pr->sh[0],&t,&cp); handles(&t);
     leading_subset(&pg,&green_pg,lib,pr->sh[0]);
     large_render_area(&pg,&green_pg,&t);
+    subviewport_4k_and_ds_cc(&pg,&green_pg);
+    // Non-empty unused target switch + ORDER_FRAGMENTS|INVALIDATE_TEXTURE barrier (0x12) keeps the open pass
+    // when the original targets are rebound, while ORDER_PRIMITIVES lands the deferred target switch.
+    for (int full_bar = 0; full_bar < 2; full_bar++) {
+        chain c = {0};
+        p_set_rt rt = {.n = 1}; rt.color[0] = &t;
+        p_set_rt other = {.n = 1}; other.color[0] = &cp;
+        p_bind_program bind = {&pg, 3};
+        p_scissor left = {.w = 4, .h = 8}, right = {.x = 4, .w = 4, .h = 8};
+        emit(&c, OP_SET_RT, &rt, sizeof rt); emit(&c, OP_BIND_PROGRAM, &bind, sizeof bind);
+        emit(&c, OP_SCISSOR, &left, sizeof left); triangle(&c);
+        emit(&c, OP_SET_RT, &other, sizeof other);
+        uint32_t bits = full_bar ? NVN_BARRIER_ORDER_PRIMITIVES_BIT : (NVN_BARRIER_ORDER_FRAGMENTS_BIT | NVN_BARRIER_INVALIDATE_TEXTURE_BIT);
+        emit(&c, OP_BARRIER, &bits, sizeof bits);
+        emit(&c, OP_SET_RT, &rt, sizeof rt);
+        emit(&c, OP_SCISSOR, &right, sizeof right); triangle(&c);
+        uint64_t before = g_stat_pass; run(&c);
+        CHECK(g_stat_pass - before == (full_bar || !rtc_on() || !unb_on() ? 2 : 1),
+              full_bar ? "ORDER_PRIMITIVES barrier lands deferred non-empty target switch"
+                       : "unused non-empty target switch + fragment/texture barrier continues one pass");
+        pixels(&t, 255, 0, "non-empty deferred target switch writes both halves of original target");
+    }
     mtl_tex_release(&t); mtl_tex_release(&cp);
     mtl_tex_release(&depth); mtl_tex_release(&other);
     printf("render target unbind: %d checks, %d failed\n",checks,failed); return failed!=0;

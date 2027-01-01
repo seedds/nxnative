@@ -1,0 +1,26 @@
+# Enter the Gungeon 2.1.92, Unity 2017.4.3f1 IL2CPP, Nintendo SDK 4.5.0, NVN.
+title_id	01009D60076F6000
+program_id	01009D60076F6000
+name	Enter the Gungeon
+ipa	EnterTheGungeon.ipa
+app_category	public.app-category.games
+
+build	v983040	2.1.92	main=69b592d46012e54982277568bcd980c8	subsdk0=73f98f5f7a34d4c520bda7c1a19cd9bd	sdk=d95547528dcd684e2813ec83d338a472
+package	v983040
+shader_versions	v983040
+
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/Audio/GeneratedSoundBanks/Switch/SFX.bnk
+zip_store	.assets:.bnk:.dat:.png:.metallib
+
+# The NPDM declares no system resource. The 3.14 GiB heap fits in 3.25 GiB.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# Match offline pipelines to the near-zero depth mode Unity selects at startup.
+depth_mode	zero
+shader_groups	/Data/=data
+shader_note	Enter the Gungeon shaders

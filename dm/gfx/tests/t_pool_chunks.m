@@ -40,11 +40,11 @@ int main(void) { @autoreleasepool {
     mtl_pool_add(mem, GB);
     CHECK("no buffer until a lookup", g_npool == pools0 && g_nbig == 1);
     CHECK("overlapping buffers: barriers carry alias visibility", resource_vis() & MTL4VisibilityOptionResourceAlias);
-    pthread_mutex_lock(&g_mu); int peeked = pool_peek(base + 100), peek_chunks = g_npool; pthread_mutex_unlock(&g_mu);
+    os_unfair_lock_lock(&g_mu); int peeked = pool_peek(base + 100), peek_chunks = g_npool; os_unfair_lock_unlock(&g_mu);
     CHECK("asking where an address is (the pool walk's statistics) makes no chunk", peeked == -1 && peek_chunks == pools0);
     id<MTLBuffer> a = look(base + 100, 4096);
     CHECK("one chunk", g_npool == pools0 + 1);
-    pthread_mutex_lock(&g_mu); int in_stride = pool_peek(base + 9 * MB), other = pool_peek(base + 300 * MB), n_after = g_npool; pthread_mutex_unlock(&g_mu);
+    os_unfair_lock_lock(&g_mu); int in_stride = pool_peek(base + 9 * MB), other = pool_peek(base + 300 * MB), n_after = g_npool; os_unfair_lock_unlock(&g_mu);
     CHECK("peek finds the chunk of a stride that has one", in_stride >= 0 && g_pools[in_stride].buf == a);
     CHECK("peek of a stride with none: -1, and still no new chunk", other == -1 && n_after == pools0 + 1);
     CHECK("a chunk is far smaller than the pool", a.length <= 3 * BIG_S);
@@ -92,21 +92,28 @@ int main(void) { @autoreleasepool {
     mtl_sub_begin(); CHECK("pool table made again", gmem_map_gpu() != 0); finish();
     CHECK("the whole pool has an entry", g_big[0].full > 0 && g_pools[g_big[0].full - 1].end == base + GB);
     CHECK("lookups take it", look(base + 900 * MB, 4096).length == GB);
-    // The 4-level (9+9+9+9) radix directory: a 2 MiB chunk inside the big pool resolves directly at an L2 leaf
+    // Unified 2-level (1 MiB L1 / 4 KiB L2) directory: a 1 MiB interior cell inside the big pool resolves directly in L1/L2 (zero radix fallback)
     {
-        const uint8_t *map = (const uint8_t *)gmem_map().contents;
+        id<MTLBuffer> gm = gmem_map();
+        const uint8_t *map = (const uint8_t *)gm.contents;
         const uint32_t *w = (const uint32_t *)map;
+        const uint32_t *hdr = w + DMSH_GMEM_HDR_WORD;
+        uint64_t l1_base = (uint64_t)hdr[2] | ((uint64_t)hdr[3] << 32);
+        uint64_t l1_span = (uint64_t)hdr[4] | ((uint64_t)hdr[5] << 32);
+        uint32_t l1_off = hdr[6];
+        uint64_t l2_gpu = (uint64_t)hdr[7] | ((uint64_t)hdr[8] << 32);
+        uint64_t l2_off = (l2_gpu - gm.gpuAddress) / sizeof(uint32_t);
         uint64_t a = base + 900 * MB;
-        uint32_t l1 = w[DMSH_GMEM_RADIX_WORD + ((a >> 39) & 511u)];
-        uint32_t l2 = l1 ? w[l1 + ((a >> 30) & 511u)] : 0;
-        uint32_t e2 = l2 ? w[l2 + ((a >> 21) & 511u)] : 0;
-        unsigned entry = (e2 & 0x80000000u) ? (e2 & (DMSH_GMEM_MAP_ENTRIES - 1)) : 0;
-        CHECK("big pool chunk resolves at L2 leaf", entry != 0);
+        CHECK("big pool uses unified L1/L2 with no wide-VA radix fallback", hdr[9] == 0u && (a - l1_base) < l1_span);
+        uint32_t blk = w[l1_off + ((a - l1_base) >> 20)];
+        const uint32_t *leaf = w + l2_off + (((size_t)blk << 8) | ((a >> 12) & 255u)) * 4u;
+        unsigned entry = leaf[3] >> 16;
+        CHECK("big pool chunk resolves at L2 leaf", blk != 0 && entry != 0);
         uint64_t r[2]; memcpy(r, map + (size_t)entry * DMSH_GMEM_MAP_ENTRY, sizeof r);
         uint64_t c2 = a & ~((1ull << 21) - 1);
         CHECK("the L2 leaf entry holds the whole 2 MiB chunk", r[0] <= c2 && r[1] >= c2 + (1ull << 21));
     }
-    // Single-entry < 2 MiB sparse pool gets an L2 leaf, two pools sharing a 2 MiB chunk split cleanly into L3 4 KiB pages, and a 4 GiB-straddling pool splits so every entry has span > 0
+    // Unified L1/L2 handles lone <1 MiB pools, multiple pools sharing a 1 MiB cell (with unmapped gaps), and 4 GiB-straddling pools
     {
         size_t pg = (size_t)getpagesize();
         const size_t chunk = (size_t)1 << 21;
@@ -123,37 +130,50 @@ int main(void) { @autoreleasepool {
         uint64_t s_lo = 0x3fffff0000ull, s_hi = 0x4000010000ull;   // 64 KiB below 4 GiB + 64 KiB above 4 GiB
         mtl_pool_addressed((void *)(uintptr_t)s_lo, s_hi - s_lo);
         int s_idx = -1;
-        pthread_mutex_lock(&g_mu);
+        os_unfair_lock_lock(&g_mu);
         if (g_npool == g_cap) { g_cap = g_cap ? g_cap * 2 : 64; g_pools = realloc_or_die(g_pools, g_cap * sizeof *g_pools, "test"); }
         int li = pool_peek((uint64_t)(uintptr_t)lone);
         pool_materialize(&g_pools[li]);
         g_pools[g_npool] = g_pools[li]; g_pools[g_npool].lo = (uintptr_t)s_lo; g_pools[g_npool].hi = (uintptr_t)s_hi; g_pools[g_npool].base = (uintptr_t)s_lo; g_pools[g_npool].key = (void *)(uintptr_t)s_lo;
         s_idx = g_npool++; g_pidx_ok = 0; atomic_fetch_add(&g_pool_gen, 1);
-        pthread_mutex_unlock(&g_mu);
+        os_unfair_lock_unlock(&g_mu);
         mtl_sub_begin();
-        const uint8_t *map = (const uint8_t *)gmem_map().contents;
+        id<MTLBuffer> gm = gmem_map();
+        const uint8_t *map = (const uint8_t *)gm.contents;
         const uint32_t *w = (const uint32_t *)map;
-        unsigned (^walk_raw)(uint64_t, int *) = ^unsigned(uint64_t addr, int *lvl_out) {
-            uint32_t v = w[DMSH_GMEM_RADIX_WORD + ((addr >> 39) & 511u)];
-            if (v > 0 && !(v & 0x80000000u)) v = w[v + ((addr >> 30) & 511u)];
-            if (v > 0 && !(v & 0x80000000u)) v = w[v + ((addr >> 21) & 511u)];
-            int lvl = 2;
-            if (v > 0 && !(v & 0x80000000u)) { v = w[v + ((addr >> 12) & 511u)]; lvl = 3; }
-            if (lvl_out) *lvl_out = lvl;
-            return (v & 0x80000000u) ? (v & (uint32_t)(DMSH_GMEM_MAP_ENTRIES - 1)) : 0u;
+        const uint32_t *hdr = w + DMSH_GMEM_HDR_WORD;
+        uint64_t l1_base = (uint64_t)hdr[2] | ((uint64_t)hdr[3] << 32);
+        uint64_t l1_span = (uint64_t)hdr[4] | ((uint64_t)hdr[5] << 32);
+        uint32_t l1_off = hdr[6];
+        uint64_t l2_gpu = (uint64_t)hdr[7] | ((uint64_t)hdr[8] << 32);
+        uint64_t l2_off = (l2_gpu - gm.gpuAddress) / sizeof(uint32_t);
+        uint32_t radix_off = hdr[9];
+        unsigned (^walk_raw)(uint64_t) = ^unsigned(uint64_t addr) {
+            if (radix_off) {
+                uint32_t v = w[radix_off + ((addr >> 39) & 511u)];
+                if (v > 0 && !(v & 0x80000000u)) v = w[v + ((addr >> 30) & 511u)];
+                if (v > 0 && !(v & 0x80000000u)) v = w[v + ((addr >> 21) & 511u)];
+                if (v > 0 && !(v & 0x80000000u)) v = w[v + ((addr >> 12) & 511u)];
+                return (v & 0x80000000u) ? (v & (uint32_t)(DMSH_GMEM_MAP_ENTRIES - 1)) : 0u;
+            }
+            uint64_t rel = addr - l1_base;
+            if (rel >= l1_span) return 0u;
+            uint32_t blk = w[l1_off + (rel >> 20)];
+            const uint32_t *leaf = w + l2_off + (((size_t)blk << 8) | ((addr >> 12) & 255u)) * 4u;
+            uint64_t hi = (uint64_t)leaf[2] | ((uint64_t)(leaf[3] & 0xFFFFu) << 32);
+            return addr < hi ? (leaf[3] >> 16) : 0u;
         };
-        int lv_lone = 0; unsigned e_lone = walk_raw((uint64_t)(uintptr_t)lone, &lv_lone);
+        unsigned e_lone = walk_raw((uint64_t)(uintptr_t)lone);
         uint64_t r_lone[2]; memcpy(r_lone, map + (size_t)e_lone * DMSH_GMEM_MAP_ENTRY, sizeof r_lone);
-        CHECK("lone <2 MiB pool gets an L2 leaf", e_lone && lv_lone == 2 && r_lone[0] == (uintptr_t)lone && r_lone[1] == (uintptr_t)lone + 64 * 1024);
-        int lv_sh0 = 0, lv_sh1 = 0, lv_gap = 0;
-        unsigned e_sh0 = walk_raw((uint64_t)(uintptr_t)sh0, &lv_sh0);
-        unsigned e_sh1 = walk_raw((uint64_t)(uintptr_t)sh1, &lv_sh1);
-        unsigned e_gap = walk_raw((uint64_t)(uintptr_t)sh0 + 128 * 1024, &lv_gap);
+        CHECK("lone <2 MiB pool resolves via unified L1/L2", e_lone && r_lone[0] == (uintptr_t)lone && r_lone[1] == (uintptr_t)lone + 64 * 1024);
+        unsigned e_sh0 = walk_raw((uint64_t)(uintptr_t)sh0);
+        unsigned e_sh1 = walk_raw((uint64_t)(uintptr_t)sh1);
+        unsigned e_gap = walk_raw((uint64_t)(uintptr_t)sh0 + 128 * 1024);
         uint64_t r_sh0[2], r_sh1[2];
         memcpy(r_sh0, map + (size_t)e_sh0 * DMSH_GMEM_MAP_ENTRY, sizeof r_sh0);
         memcpy(r_sh1, map + (size_t)e_sh1 * DMSH_GMEM_MAP_ENTRY, sizeof r_sh1);
-        CHECK("multi-pool 2 MiB chunk splits to L3 4 KiB pages",
-              lv_sh0 == 3 && lv_sh1 == 3 && lv_gap == 3 && e_sh0 && e_sh1 && e_sh0 != e_sh1 && !e_gap &&
+        CHECK("multi-pool 1 MiB cell resolves distinct pools and leaves gaps unmapped",
+              e_sh0 && e_sh1 && e_sh0 != e_sh1 && !e_gap &&
               r_sh0[0] == (uintptr_t)sh0 && r_sh1[0] == (uintptr_t)sh1);
         int split_lo_ok = 0, split_hi_ok = 0;
         for (int k = 1; k < DMSH_GMEM_MAP_ENTRIES; k++) {
@@ -163,11 +183,11 @@ int main(void) { @autoreleasepool {
             if (r[0] == s_lo && r[1] == 0x4000000000ull && sp == 0x10000u) split_lo_ok = 1;
             if (r[0] == 0x4000000000ull && r[1] == s_hi && sp == 0x10000u) split_hi_ok = 1;
         }
-        unsigned e_slo = walk_raw(s_lo, NULL), e_shi = walk_raw(0x4000000000ull, NULL);
-        CHECK("4 GiB-straddling pool splits into two non-zero-span entries reachable via radix",
+        unsigned e_slo = walk_raw(s_lo), e_shi = walk_raw(0x4000000000ull);
+        CHECK("4 GiB-straddling pool splits into two non-zero-span entries reachable via unified directory",
               split_lo_ok && split_hi_ok && e_slo && e_shi && e_slo != e_shi);
         finish();
-        pthread_mutex_lock(&g_mu); g_pools[s_idx] = g_pools[--g_npool]; g_pidx_ok = 0; atomic_fetch_add(&g_pool_gen, 1); pthread_mutex_unlock(&g_mu);
+        os_unfair_lock_lock(&g_mu); g_pools[s_idx] = g_pools[--g_npool]; g_pidx_ok = 0; atomic_fetch_add(&g_pool_gen, 1); os_unfair_lock_unlock(&g_mu);
         mtl_pool_del(lone); mtl_pool_del(sh0); mtl_pool_del(sh1); mtl_drain();
         munmap(reg, 3 * chunk); (void)pg;
     }
@@ -178,7 +198,7 @@ int main(void) { @autoreleasepool {
         rd.d = (nvn_texdesc){.target = 1, .format = NVN_FORMAT_RGBA8, .width = 2048, .height = 2048, .depth = 1, .levels = 1, .samples = 1}; nvn_tex_layout(&rd.d, &rd.L);
         rd.pool = &pool; rd.mem = mem + 100 * MB; rd.off = 100 * MB;
         un = rd; un.serial = 99802; un.mem = mem + 110 * MB; un.off = 110 * MB;
-        rt = rd; rt.serial = 99803; rt.mem = mem + 120 * MB; rt.off = 120 * MB; rt.d.flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE;
+        rt = rd; rt.has_layout = 0; rt.serial = 99803; rt.mem = mem + 120 * MB; rt.off = 120 * MB; rt.d.flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE;
         mtl_reg_tex(301, &rd, NULL); mtl_reg_tex(302, &un, NULL); mtl_reg_tex(303, &rt, NULL);
         // Past the budget, so the walk makes none of them
         id<MTLBuffer> hog = [g_dev newBufferWithLength:pool_budget() + (1u << 20) options:MTLResourceStorageModePrivate]; CHECK("over the budget", hog && pool_budget_full());
@@ -313,7 +333,7 @@ int main(void) { @autoreleasepool {
                       ubd_conflict_b(sh_empty, 5, &sh_empty->rf.b[2]) && !g_big[big_of(at)].full);
                 CHECK("ubd_conflict_b ignores size=0 UBOP without promoting",
                       !ubd_conflict_b(sh_empty, 5, &sh_empty->rf.b[1]) && !g_big[big_of(at)].full);
-                ubd_bm_clear(); g_nubd = 0; g_ubd_ver++; memset(g_ubd_pf, 0, sizeof g_ubd_pf); g_ubd_wide = 0; g_ubd_env_lo = UINT64_MAX; g_ubd_env_hi = 0;
+                ubd_pf_reset(); g_nubd = 0; g_ubd_ver++;
                 g_rtmd[0] = (rtmd_ent){.lo = ub + 400 * MB, .hi = ub + 400 * MB + 64}; g_nrtmd = 1;
                 g_rtmd_env_lo = g_rtmd[0].lo; g_rtmd_env_hi = g_rtmd[0].hi;
                 CHECK("rtmd_conflict_sh detects write past size=0 SBUFP without promoting",
@@ -338,11 +358,11 @@ int main(void) { @autoreleasepool {
         // Promotion must drain prior GPU work, drop the buffer-backed texture, retire and release all old chunks before allocating the whole-pool buffer, and let the texture rebuild onto it.
         int base_pools = g_npool;
         {
-            pthread_mutex_lock(&g_mu);
+            os_unfair_lock_lock(&g_mu);
             int cur_chunks = 0;
             for (int i = 0; i < g_npool; i++) if (g_pools[i].key == um) cur_chunks++;
             base_pools = g_npool - cur_chunks;
-            pthread_mutex_unlock(&g_mu);
+            os_unfair_lock_unlock(&g_mu);
         }
         pool_t upool = {.magic = MAGIC('P', 'O', 'O', 'L'), .mem = um, .size = GB, .flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
         tex_t bt = {.magic = MAGIC('T', 'E', 'X', 0), .serial = 99750, .pool = &upool, .mem = um + 100 * MB, .off = 100 * MB};
@@ -584,7 +604,7 @@ int main(void) { @autoreleasepool {
             CHECK("size=0 SBUFP write recorded in sbw", sbw_hits_exact(sb_addr, sb_addr + 4096));
             uint64_t patch0 = g_stat_args_patch;
             S.ssbo[5][0] = (p_bind_buf){.addr = sb_addr + 16, .size = 0};
-            g_args_gen[5]++; g_ssbo_sgen[5][0]++;
+            args_dirty_ssbo_reg(5, 0);
             g_args_geo_only = 1;
             dispatch(&one);
             g_args_geo_only = 0;

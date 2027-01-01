@@ -1,12 +1,5 @@
 # tool	file	rule	count	message   (dm/tools/lint_python.py; shrink with --update, never edit by hand to add)
 pyright	dm/games/profile_guess.py	reportArgumentType	1	Argument of type "set[Unknown]" cannot be assigned to parameter "nro_imports" of type "frozenset[Unknown]" in function "shader_sources" "set[Unknown]" is not assignable to "frozenset[Unknown]"
-pyright	dm/gfx/tools/c1_guard.py	reportOptionalMemberAccess	1	"startswith" is not a known attribute of "None"
-pyright	dm/gfx/tools/c1_guard.py	reportOptionalOperand	1	Operator "+" not supported for "None"
-pyright	dm/gfx/tools/c1_guard.py	reportOptionalOperand	1	Operator "-" not supported for "None"
-pyright	dm/gfx/tools/c1_guard.py	reportOptionalOperand	2	Operator ">=" not supported for "None"
-pyright	dm/gfx/tools/cb_extent.py	reportArgumentType	1	Argument of type "Unknown | None" cannot be assigned to parameter "arg2" of type "SupportsRichComparisonT@max" in function "max" Type "Unknown | None" is not assignable to type "SupportsRichComparison" Type "Unknown | None" is not assignable to type "SupportsRichComparison" Type "None" is not assignable to type "SupportsRichComparison" "None" is incompatible with protocol "SupportsDunderLT[Any]" "__lt__" is not present "None" is incompatible with protocol "SupportsDunderGT[Any]" "__gt__" is not present
-pyright	dm/gfx/tools/cb_extent.py	reportArgumentType	1	Argument of type "Unknown | None" cannot be assigned to parameter "arg2" of type "SupportsRichComparisonT@max" in function "max" Type "Unknown | None" is not assignable to type "int" "None" is not assignable to "int"
-pyright	dm/gfx/tools/cb_extent.py	reportOptionalOperand	1	Operator "<" not supported for "None"
 pyright	dm/gfx/tools/dmsh_build.py	reportArgumentType	1	Argument of type "str | None" cannot be assigned to parameter "file" of type "FileDescriptorOrPath" in function "open" Type "str | None" is not assignable to type "FileDescriptorOrPath" Type "None" is not assignable to type "FileDescriptorOrPath" "None" is not assignable to "int" "None" is not assignable to "str" "None" is not assignable to "bytes" "None" is incompatible with protocol "PathLike[str]" "__fspath__" is not present "None" is incompatible with protocol "PathLike[bytes]" ...
 pyright	dm/gfx/tools/dmsh_build.py	reportAttributeAccessIssue	1	Cannot access attribute "items" for class "str" Attribute "items" is unknown
 pyright	dm/gfx/tools/dmsh_build.py	reportCallIssue	1	No overloads for "open" match the provided arguments

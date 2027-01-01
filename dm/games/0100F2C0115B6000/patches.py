@@ -2,8 +2,9 @@
 # CUTS, OBS and FRAME_STEP as described there ("Registered patches"). Patches of Nintendo SDK module builds are in dm/tools/sdk_patches.py
 import bisect
 import struct
-from nso_asm import ADDI, ADRP, B, BL, BLR, CMPR, LDP, LDP_POST, LDRX, MOVX, NOP, STP, STP_PRE, STRX
-from nso_match import Function, MatchError, adrp_add_target, locator_searches
+from engine_patches import totk_screen_pick_finalization, totk_screen_pick_finalization_binding
+from nso_asm import ADRP, B, NOP, STP_PRE
+from nso_match import Function, MatchError
 
 # Tears of the Kingdom 1.4.x picks a present interval each frame (1.4.3 main+0x2db174: 2 = 30 fps, 3 under load) and steps its game time by 60 / fps (int fps at timing +0x50,
 # read at 1.4.3 main+0x2daa54 and main+0x3e562c). In whole-step mode int fps = 60 / step, and the float fps (timing +0x24, unused, per masagrator's FPSLocker config,
@@ -14,6 +15,8 @@ from nso_match import Function, MatchError, adrp_add_target, locator_searches
 # All six functions are located without fixed addresses or whole-function fingerprints (anchored on the one caller of nn::oe::TryPopNotificationMessage, read1, which calls step
 # directly right before reading timing +0x250), so updates that move code or reallocate registers (such as 1.4.2's D-pad fade using x25/s9 where 1.4.3 uses x24/s10) still match
 # with every assumption verified in that build's code, and earlier layouts (1.0.0's interval-based timing object) fail closed cleanly.
+# 1.5.0's compiler also inlined the D-pad fade's function into its caller, behind a comparison of the virtual call's target with that function: the screens that do not override it
+# run the copy, so every copy gets the stub (FPSLocker's 1.5.0 config changes only the function itself).
 
 _others = ('frame step', 'game step reader 2', 'menu fade', 'swapchain argument', 'view render size')
 _anchor = '_ZN2nn2oe25TryPopNotificationMessageEPj'
@@ -41,6 +44,18 @@ def _overwrites_reg(module, addr, names):
     read = {ins[0].reg_name(r) for r in rd}
     written = {ins[0].reg_name(r) for r in wr}
     return bool(written & names) and not (read & names)
+
+
+def _compares_with(fn, target):
+    """True when fn forms target's address (adrp xN; add xN,xN,#lo) and then compares with it (cmp xM,xN or cmp xN,xM), as before a copy of target inlined in place of a virtual call."""
+    for i, w in enumerate(fn.words[:-1]):
+        rd = w & 31
+        if rd == 31 or w & 0x9f000000 != 0x90000000 or fn.words[i + 1] & 0xffc003ff != 0x91000000 | rd << 5 | rd: continue
+        page = (fn.start + 4 * i & ~0xfff) + (_signed((w >> 5 & 0x7ffff) << 2 | w >> 29 & 3, 21) << 12)
+        if page + (fn.words[i + 1] >> 10 & 0xfff) != target: continue
+        for u in fn.words[i + 2:i + 6]:
+            if u & 0xfffffc1f == 0xeb00001f | rd << 16 or u & 0xffe0ffff == 0xeb00001f | rd << 5: return True
+    return False
 
 
 def _check_reader(fn, site_off):
@@ -196,10 +211,14 @@ def find_frame_step(fn):
         if (0xbc5e0001 | (base << 5)) not in fade_fn.words[max(0, rel_i - 8):rel_i]: continue
         if (0xbc1e0000 | (base << 5) | dst) not in fade_fn.words[rel_i + 5:rel_i + 24]: continue
         if 4 * i + 4 in fade_fn.branch_targets(): continue
-        fade_hits.append((s, (4 * i - s, base, dst)))
-    if len(fade_hits) != 1:
-        raise MatchError(f'{len(fade_hits)} D-pad menu fade sites in main (need one)')
-    (fade_start, fade_info), = fade_hits
+        fade_hits.append((fade_fn, (4 * i - s, base, dst)))
+    # The function itself: the one hit every other hit's function compares a virtual call's target with (1.5.0 inlined it into its caller).
+    owners = [hit for hit in fade_hits if all(other is hit or _compares_with(other[0], hit[0].start) for other in fade_hits)]
+    if len(owners) != 1:
+        raise MatchError(f'{len(fade_hits)} D-pad menu fade sites in main (need one function and its inlined copies)')
+    (fade_fn, fade_info), = owners
+    fade_start = fade_fn.start
+    fade_copies = tuple((copy.start + off - fn.start, base, dst) for copy, (off, base, dst) in fade_hits if copy is not fade_fn)
 
     # 5. Swapchain argument: unique 20-byte triple-buffer setter (2 vs 3 buffers) and its one direct caller.
     setters = []
@@ -268,6 +287,8 @@ def find_frame_step(fn):
     view_info = (view_addr - view_start, dyn_hits[0])
 
     found = {'step': step_info, 'read1': read1_info, 'read2': read2_info, 'fade': fade_info, 'swap': swap_info, 'view': view_info}
+    if fade_copies:
+        found['fade copies'] = fade_copies
     others = {'frame step': step_start, 'game step reader 2': read2_start, 'menu fade': fade_start, 'swapchain argument': swap_start, 'view render size': view_start}
     return found, others
 
@@ -354,21 +375,23 @@ def stub(ctx):
         emit(B(here(), site + 4))
         fs_put(site, [B(site, start)], 'game step reads the float fps (original integer fps and scvtf when off)')
         fs_put(cvt, [NOP], 'scvtf moved into the stub at the load')
-    # D-pad menu fade (w8 is overwritten right after the site; base and dst vary by build: x24/s10 on 1.4.3, x25/s9 on 1.4.2)
-    fade_off, fade_base, fade_dst = f['fade']
-    fmadd = 0x1f080400 | fade_dst
-    fs_site(fade + fade_off, '0820201e' + struct.pack('<I', fmadd).hex())
-    start = here(); emit(ADRP(8, here(), FS_STATE_OFF))
-    for w in (0xb9400108, 0x340001a8,                  # ldr w8,[x8]; cbz w8,off (+52)
-              0x1e202028, 0x54000101,                  # fcmp s1,#0.0; b.ne go
-              0x785fa008 | fade_base << 5, 0x7100151f, 0x540000a1,   # ldurh w8,[x<base>,#-6]; cmp w8,#5; b.ne go
-              0x785f8008 | fade_base << 5, 0x7100151f, 0x54000041,   # ldurh w8,[x<base>,#-8]; cmp w8,#5; b.ne go
-              0x1e2e1008,                              # fmov s8,#1.0
-              fmadd, 0x1e202008, 0x14000003,           # go: fmadd s<dst>,s0,s8,s1; fcmp s0,#0.0; b end
-              0x1e202008, fmadd):                      # off: the original fcmp s0,#0.0; fmadd s<dst>,s0,s8,s1
-        emit(w)
-    emit(B(here(), fade + fade_off + 8))
-    fs_put(fade + fade_off, [B(fade + fade_off, start), NOP], 'D-pad menu fade starts at full rate under fractional steps (FPSLocker)')
+    # D-pad menu fade (w8 is overwritten right after the site; base and dst vary by build: x24/s10 on 1.4.3 and 1.5.0, x25/s9 on 1.4.2 and in 1.5.0's inlined copy;
+    # uses fadd s<dst>,s0,s1 instead of fmov s8,#1.0 so callee-saved s8 stays untouched in both the function and any inlined caller)
+    fade_off, *fade_regs = f['fade']
+    for site, fade_base, fade_dst in ((fade + fade_off, *fade_regs), *((read1 + off, *regs) for off, *regs in f.get('fade copies', ()))):
+        fmadd = 0x1f080400 | fade_dst
+        fs_site(site, '0820201e' + struct.pack('<I', fmadd).hex())
+        start = here(); emit(ADRP(8, here(), FS_STATE_OFF))
+        for w in (0xb9400108, 0x340001c8,                  # ldr w8,[x8]; cbz w8,off (+56)
+                  0x1e202028, 0x54000121,                  # fcmp s1,#0.0; b.ne go (+36)
+                  0x785fa008 | fade_base << 5, 0x7100151f, 0x540000c1,   # ldurh w8,[x<base>,#-6]; cmp w8,#5; b.ne go (+24)
+                  0x785f8008 | fade_base << 5, 0x7100151f, 0x54000061,   # ldurh w8,[x<base>,#-8]; cmp w8,#5; b.ne go (+12)
+                  0x1e212800 | fade_dst, 0x14000002,       # fadd s<dst>,s0,s1 (s0 * 1.0 + s1, s8 untouched); b cmp_s0 (+8)
+                  fmadd, 0x1e202008, 0x14000003,           # go: fmadd s<dst>,s0,s8,s1; cmp_s0: fcmp s0,#0.0; b end (+12)
+                  0x1e202008, fmadd):                      # off: the original fcmp s0,#0.0; fmadd s<dst>,s0,s8,s1
+            emit(w)
+        emit(B(here(), site + 8))
+        fs_put(site, [B(site, start), NOP], 'D-pad menu fade starts at full rate under fractional steps (FPSLocker)')
     # swapchain argument (x16 is dead before the bl that follows)
     swap_off, swap_word = f['swap']
     fs_site(swap + swap_off, struct.pack('<I', swap_word).hex())
@@ -409,485 +432,19 @@ def stub(ctx):
 
 
 # Anchored on the one caller of nn::oe::TryPopNotificationMessage (read1, which calls step directly), locating all six functions and verifying every site's instructions, branches and
-# dead registers in each build's code: survives updates that move code or change register allocation (1.4.3 checked byte-identical; 1.4.2's x25/s9 menu fade variant covered).
+# dead registers in each build's code: survives updates that move code or change register allocation (1.4.3 checked byte-identical; 1.4.2's x25/s9 menu fade variant covered) or inline
+# the menu fade's function into its caller (1.5.0).
 MATCH_FRAME_STEP = {'main': [
     {'name': '60 fps frame step and render scale', 'calls': _anchor, 'others': _others, 'find': find_frame_step, 'stub': stub,
      'reviewed': [
          {'step': (0x18, 0x110), 'read1': (0x34, 0x4c, 19), 'read2': (0x4c, 0x58, 22), 'fade': (0x130, 24, 10), 'swap': (0x1a4, 0x3940a261), 'view': (0x9c, 0x15c)},   # 1.4.3
          {'step': (0x18, 0x110), 'read1': (0x34, 0x4c, 19), 'read2': (0x4c, 0x58, 22), 'fade': (0x130, 25, 9), 'swap': (0x1a4, 0x3940a261), 'view': (0x9c, 0x15c)},    # 1.4.2 fade registers (x25/s9)
+         {'step': (0x18, 0x110), 'read1': (0x34, 0x4c, 19), 'read2': (0x4c, 0x58, 22), 'fade': (0x128, 24, 10), 'fade copies': ((0x15b110, 25, 9),), 'swap': (0x1a4, 0x3940a261), 'view': (0x9c, 0x15c)},   # 1.5.0
      ]},
 ]}
 
 
-# Ultrahand / Recall screen-pick use-after-free (issues #2155, #4232):
-# Model(Analyze/Opa) writes each pickable actor's 8-byte GameModelController->0x20 pointer (holding Actor*) into the transient "ptr" target, ScreenPicker::draw writes it to a
-# double-buffered CPU-visible slot via a graphics-stage SSBO draw, ScreenPicker::update reads it back during render on frame F+2 into [Player+0x6b0] (leaving the slot non-zero),
-# and BaseProcExecutor dereferences *[Player+0x6b0] on frame F+3 after BaseProcMgr::updateDeleteList has already run tryFinalize and enqueued the actor to BaseProcCreateAndDeleteThread
-# (which frees both the 8-byte slot and the Actor on the same frame). ModelComponent::tryFinalize, ModelUnit::isRenderFinished and GameModelController's bit-8 instanced-model check
-# only wait 1 frame (last_drawn_frame < current_frame), and GameModelController::tryFinalize only guards the Camera/Compendium picker ([SceneRenderer+0xb70]), leaving Ultrahand/Recall's
-# ScreenPicker unguarded.
-# Root-cause fix across all five sites (located structurally):
-# 1-3. Require 3 extra frames (last_drawn_frame + 3 < current_frame when != 0, matching gsys's own 3-frame GPU drain) in ModelComponent::tryFinalize, ModelUnit::isRenderFinished,
-#      and InstancedModel::isRenderFinished (GameModelController bit-8 path) so an actor and its 8-byte slot live through frame F+3 until frame F+3's ScreenPicker::update overwrites [Player+0x6b0].
-# 4.   Consume-once ScreenPicker::read: zero [slot+0x10] right after reading it so skipped Analyze passes or late GPU writes never replay a stale, already-freed pointer.
-# 5.   GameModelController::tryFinalize: clear *this->0x20 and, under ScreenPicker #0's mutex, clear any active ScreenPickCallback whose getPtr() still equals this->0x20 (mirroring
-#      Nintendo's Camera/Compendium guard so [Player+0x6b0] can never outlive the freed 8-byte slot even across pauses or inactive pickers).
-_pick_others = (
-    'model unit render finished',
-    'instanced model render finished',
-    'screen picker read',
-    'game model controller try finalize',
-)
-
-
-def _adrp_global_target(img, text, idx, end_i):
-    """Decode `adrp xF, page` at idx followed within 3 insns by `add xF, xF, #imm` or GOT `ldr xF, [xF, #imm]`, returning (f_reg, global_addr, next_i) or None."""
-    w0 = text[idx]
-    if w0 & 0x9f000000 != 0x90000000: return None
-    f = w0 & 31
-    if f == 31: return None
-    imm = (((w0 >> 5) & 0x7ffff) << 2) | ((w0 >> 29) & 3)
-    page = ((idx * 4) & ~0xfff) + (_signed(imm, 21) << 12)
-    for j in range(idx + 1, min(end_i, idx + 4)):
-        w1 = text[j]
-        if w1 & 0xff8003ff == (0x91000000 | (f << 5) | f):   # add xF, xF, #imm
-            off = (w1 >> 10) & 0xfff
-            if w1 & (1 << 22): off <<= 12
-            return f, page + off, j + 1
-        if w1 & 0xffc003ff == (0xf9400000 | (f << 5) | f):   # ldr xF, [xF, #imm] (GOT slot)
-            got = page + (((w1 >> 10) & 0xfff) << 3)
-            if 0 <= got <= len(img) - 8:
-                return f, struct.unpack_from('<Q', img, got)[0], j + 1
-    return None
-
-
-def _locate_screen_pick_finalization(module):
-    """Locate ModelComponent::tryFinalize, ModelUnit::isRenderFinished, InstancedModel::isRenderFinished, ScreenPicker::read and GameModelController::tryFinalize structurally."""
-    img, te, text = module.image, module.text_end, module.text
-    fn_of, scan_words = locator_searches(module)
-
-    mc_hits, mu_hits = [], []
-    for bne_addr in scan_words((0x54ffff41,)):   # b.ne -24 (6-instruction max(model->last_drawn_frame) loop)
-        j = bne_addr // 4
-        i = j - 6
-        if i < 0: continue
-        w0, w1, w2, w3, w4, w5 = text[i], text[i + 1], text[i + 2], text[i + 3], text[i + 4], text[i + 5]
-        if w0 & 0xfffffc00 != 0xf8408400: continue                        # ldr xA, [xB], #8
-        a = w0 & 31
-        if a == 31: continue
-        if w1 != (0xf9400000 | (a << 5) | a): continue                    # ldr xA, [xA]
-        if w2 != (0xb9401800 | (a << 5) | a): continue                    # ldr wA, [xA, #0x18] (last_drawn_frame)
-        if w3 & 0xfffffc1f != (0x6b00001f | (a << 16)): continue          # cmp wM, wA
-        m = (w3 >> 5) & 31
-        if m in (31, a) or w4 != (0x1a808000 | (a << 16) | (m << 5) | m): continue   # csel wM, wM, wA, hi
-        if w5 & 0xfffffc00 != 0xf1002000 or ((w5 >> 5) & 31) != (w5 & 31): continue  # subs xC, xC, #8
-        bounds = fn_of(i * 4)
-        if bounds is None: continue
-        fn_start, fn_end = bounds
-        # Advance to the frame-counter load immediately after the loop (following one optional internal `b`).
-        k = j + 1
-        if k * 4 < fn_end and text[k] & 0xfc000000 == 0x14000000:
-            tgt = k * 4 + _signed(text[k] & 0x3ffffff, 26) * 4
-            if not fn_start <= tgt < fn_end: continue
-            k = tgt // 4
-        if (k + 7) * 4 > fn_end: continue
-        g_addr = adrp_add_target(img, k * 4)
-        if g_addr is None: continue
-        f = text[k] & 31
-        if f in (31, m): continue
-        if text[k + 2] != (0xf9400000 | (f << 5) | f): continue           # ldr xF, [xF]
-        if text[k + 3] != (0xb9400c00 | (f << 5) | f): continue           # ldr wF, [xF, #0xc] (current_frame)
-        w_cmp = text[k + 4]
-        if w_cmp != (0x6b00001f | (f << 16) | (m << 5)): continue         # cmp wM, wF
-        w_next, w_after = text[k + 5], text[k + 6]
-        targets = Function(module, fn_start, []).branch_targets()
-        if w_next & 0xff00001f == 0x54000002 and w_after == 0x52800020:   # b.hs wait_bb; mov w0, #1
-            wait_bb = (k + 5) * 4 + _signed((w_next >> 5) & 0x7ffff, 19) * 4
-            if not fn_start <= wait_bb < fn_end: continue
-            if text[wait_bb // 4] not in (0x2a1f03e0, 0x52800000): continue   # mov w0, wzr
-            if (k + 5) * 4 in targets: continue
-            mc_hits.append((fn_start, g_addr, ((k + 4) * 4 - fn_start, wait_bb - fn_start, m, f, int(w_cmp), int(w_next))))
-        elif w_next == 0x1a9f27e0 and w_after == 0xd65f03c0:              # cset w0, lo; ret
-            if (k + 5) * 4 in targets or (k + 6) * 4 in targets: continue
-            mu_hits.append((fn_start, g_addr, ((k + 4) * 4 - fn_start, m, f, int(w_cmp), int(w_next))))
-
-    if len(mc_hits) != 1:
-        raise MatchError(f'{len(mc_hits)} ModelComponent::tryFinalize sites in main (need one)')
-    if len(mu_hits) != 1:
-        raise MatchError(f'{len(mu_hits)} ModelUnit::isRenderFinished sites in main (need one)')
-    (mc_start, mc_global, mc_info), = mc_hits
-    (mu_start, mu_global, mu_info), = mu_hits
-    if mc_global != mu_global:
-        raise MatchError(f'gsys frame counter global mismatch ({mc_global:#x} vs {mu_global:#x})')
-
-    # Locate GameModelController::tryFinalize via its unique Camera/Compendium picker guard:
-    #   ldr xA,[xG,#8]; cbz xA,skip; ldr xA,[xA]; tst xA,#1; ldr xB,[xS,#0x18]; csel xA,xA,xzr,eq; cmp xB,xA; b.ne skip; mov w0,wzr; strb wzr,[xG]
-    gmc_hits, pos = [], 0
-    while True:
-        at = img.find(b'\x9f\x9a', pos, te)   # upper halfword of `csel xA, xA, xzr, eq` (0x9a9f0000)
-        if at < 0: break
-        pos = at + 1
-        if at < 2 or (at - 2) % 4 != 0: continue
-        i = (at - 2) // 4
-        if i < 5 or i + 5 >= len(text): continue
-        w_csel = text[i]
-        a = w_csel & 31
-        if a == 31 or w_csel != (0x9a9f0000 | (a << 5) | a): continue     # csel xA, xA, xzr, eq
-        if text[i - 2] != (0xf240001f | (a << 5)): continue               # tst xA, #1
-        if text[i - 3] != (0xf9400000 | (a << 5) | a): continue           # ldr xA, [xA]
-        w_cbz, w_ldptr, w_ldact = text[i - 4], text[i - 5], text[i - 1]
-        if w_cbz & 0xff00001f != (0xb4000000 | a): continue               # cbz xA, skip
-        if w_ldptr & 0xfffffc1f != (0xf9400400 | a): continue             # ldr xA, [xG, #8]
-        g = (w_ldptr >> 5) & 31
-        if g in (31, a): continue
-        if w_ldact & 0xfffffc00 != 0xf9400c00: continue                   # ldr xB, [xS, #0x18]
-        s, b = (w_ldact >> 5) & 31, w_ldact & 31
-        if s in (11, 12, 30, 31) or b in (31, a): continue
-        w_cmp, w_bne = text[i + 1], text[i + 2]
-        if w_cmp not in (0xeb00001f | (a << 16) | (b << 5), 0xeb00001f | (b << 16) | (a << 5)): continue
-        if w_bne & 0xff00001f != 0x54000001: continue                     # b.ne skip
-        skip_cbz = (i - 4) * 4 + _signed((w_cbz >> 5) & 0x7ffff, 19) * 4
-        skip_bne = (i + 2) * 4 + _signed((w_bne >> 5) & 0x7ffff, 19) * 4
-        if skip_cbz != skip_bne: continue
-        if text[i + 3] not in (0x2a1f03e0, 0x52800000): continue          # mov w0, wzr
-        if text[i + 4] != (0x3900001f | (g << 5)): continue               # strb wzr, [xG]
-        bounds = fn_of(i * 4)
-        if bounds is None: continue
-        gmc_start, gmc_end = bounds
-        if not gmc_start + 20 <= skip_bne < gmc_end - 4: continue
-        si = skip_bne // 4
-        w_site = text[si]
-        if w_site & 0xffffffe0 != (0xf9400c00 | (s << 5)): continue       # ldr xD, [xS, #0x18]
-        d = w_site & 31
-        if d in (31, s): continue
-        # Verify the Camera/Compendium dispatch right before skip_bne to extract SceneMgr reg and SceneRenderer offset:
-        #   ldr xG, [xMgr]; ldr xG, [xG, #ren_off]; cbz xG, skip_bne; ldr xG, [xG, #cam_off]; cbnz xG, cam_guard
-        w_m, w_ren, w_cz, w_cam, w_cnz = text[si - 5], text[si - 4], text[si - 3], text[si - 2], text[si - 1]
-        if w_m & 0xfffffc00 != 0xf9400000 or (w_m & 31) != g: continue
-        mgr_reg = (w_m >> 5) & 31
-        if mgr_reg in (11, 12, 30, 31, s): continue
-        if w_ren & 0xffc003ff != (0xf9400000 | (g << 5) | g): continue
-        ren_off = ((w_ren >> 10) & 0xfff) << 3
-        if ren_off == 0: continue
-        if w_cz & 0xff00001f != (0xb4000000 | g): continue
-        if (si - 3) * 4 + _signed((w_cz >> 5) & 0x7ffff, 19) * 4 != skip_bne: continue
-        if w_cam & 0xffc003ff != (0xf9400000 | (g << 5) | g): continue
-        if w_cnz & 0xff00001f != (0xb5000000 | g): continue
-        guard_tgt = (si - 1) * 4 + _signed((w_cnz >> 5) & 0x7ffff, 19) * 4
-        if not (i - 7) * 4 <= guard_tgt <= (i - 5) * 4: continue
-        gmc_hits.append((gmc_start, gmc_end, (skip_bne - gmc_start, s, d, mgr_reg, ren_off, int(w_site))))
-
-    if len(gmc_hits) != 1:
-        raise MatchError(f'{len(gmc_hits)} GameModelController::tryFinalize sites in main (need one)')
-    (gmc_start, gmc_end, gmc_raw), = gmc_hits
-
-    # Locate InstancedModel::isRenderFinished (GameModelController bit-8 direct callee) checking last_drawn_frame < current_frame against mc_global.
-    im_hits = []
-    seen_callees = set()
-    for ci in range(gmc_start // 4, gmc_end // 4):
-        w = text[ci]
-        if w & 0xfc000000 != 0x94000000: continue
-        callee = ci * 4 + _signed(w & 0x3ffffff, 26) * 4
-        if callee in seen_callees or callee not in module.functions: continue
-        seen_callees.add(callee)
-        ce = module.functions[callee]
-        c_targets = None
-        for k in range(callee // 4, ce // 4 - 5):
-            dec = _adrp_global_target(img, text, k, ce // 4)
-            if dec is None: continue
-            f, g_addr, nxt = dec
-            if g_addr != mc_global or nxt + 3 >= ce // 4: continue
-            if text[nxt] != (0xf9400000 | (f << 5) | f): continue         # ldr xF, [xF]
-            if text[nxt + 1] != (0xb9400c00 | (f << 5) | f): continue     # ldr wF, [xF, #0xc]
-            w_cmp, w_cset = text[nxt + 2], text[nxt + 3]
-            if w_cmp & 0xfffffc1f != (0x6b00001f | (f << 16)): continue   # cmp wM, wF
-            m = (w_cmp >> 5) & 31
-            if m in (31, f): continue
-            if w_cset & 0xffffffe0 != 0x1a9f27e0: continue                # cset wR, lo
-            r = w_cset & 31
-            if r == 31: continue
-            if c_targets is None: c_targets = Function(module, callee, []).branch_targets()
-            if (nxt + 3) * 4 in c_targets: continue
-            im_hits.append((callee, ((nxt + 2) * 4 - callee, m, f, r, int(w_cmp), int(w_cset))))
-    if len(im_hits) != 1:
-        raise MatchError(f'{len(im_hits)} InstancedModel::isRenderFinished sites called from GameModelController::tryFinalize (need one)')
-    (im_start, im_info), = im_hits
-
-    # Locate ScreenPicker::read's unique pointer-callback dispatch:
-    #   ldr xA, [xC]; mov x0, xC; ldr x1, [xS, #0x10]; ldr xA, [xA, #0x18]; blr xA; ldrb wB, [xC, #8]; b ...
-    spr_hits = []
-    for i in range(2, len(text) - 5):
-        w2 = text[i]
-        if w2 & 0xfffffc1f != 0xf9400801: continue                        # ldr x1, [xS, #0x10]
-        s = (w2 >> 5) & 31
-        if s in (0, 1, 31): continue
-        w0, w1, w3, w4, w5, w6 = text[i - 2], text[i - 1], text[i + 1], text[i + 2], text[i + 3], text[i + 4]
-        if w1 & 0xffe0ffff != 0xaa0003e0: continue                        # mov x0, xC
-        c = (w1 >> 16) & 31
-        if c in (0, 1, 31, s): continue
-        if w0 & 0xffffffe0 != (0xf9400000 | (c << 5)): continue           # ldr xA, [xC]
-        a = w0 & 31
-        if a in (0, 1, 31, c, s): continue
-        if w3 != (0xf9400c00 | (a << 5) | a): continue                    # ldr xA, [xA, #0x18]
-        if w4 != (0xd63f0000 | (a << 5)): continue                        # blr xA
-        if w5 & 0xffffffe0 != (0x39402000 | (c << 5)): continue           # ldrb wB, [xC, #8]
-        if w6 & 0xfc000000 != 0x14000000: continue                        # b ...
-        bounds = fn_of(i * 4)
-        if bounds is None: continue
-        spr_hits.append((bounds[0], (i * 4 - bounds[0], s, int(w2))))
-    if len(spr_hits) != 1:
-        raise MatchError(f'{len(spr_hits)} ScreenPicker::read pointer-callback sites in main (need one)')
-    (spr_start, spr_info), = spr_hits
-
-    # Locate ScreenPicker::update (unique direct caller of ScreenPicker::read) to verify ScreenPicker layout and extract LockMutex / UnlockMutex and ScreenPickerMgr offset.
-    spu_callers = []
-    for i, w in enumerate(text):
-        if w & 0xfc000000 != 0x94000000: continue
-        if i * 4 + _signed(w & 0x3ffffff, 26) * 4 != spr_start: continue
-        bounds = fn_of(i * 4)
-        if bounds is not None and bounds[0] not in [b[0] for b in spu_callers]:
-            spu_callers.append(bounds)
-    if len(spu_callers) != 1:
-        raise MatchError(f'{len(spu_callers)} ScreenPicker::update callers of ScreenPicker::read (need one)')
-    (spu_start, spu_end), = spu_callers
-    spu_words = text[spu_start // 4:spu_end // 4]
-    lock_fn = unlock_fn = None
-    has_stride = has_head = has_sent = has_noff = has_vlen = has_varr = False
-    for k, w in enumerate(spu_words):
-        pc = spu_start + k * 4
-        if lock_fn is None and w & 0xfc000000 == 0x94000000:
-            if any(u & 0xffffffe0 == 0x9100a000 for u in spu_words[max(0, k - 5):k]):   # add x?, x0, #0x28
-                lock_fn = pc + _signed(w & 0x3ffffff, 26) * 4
-        elif unlock_fn is None and w & 0xfc000000 == 0x14000000:
-            tgt = pc + _signed(w & 0x3ffffff, 26) * 4
-            if not spu_start <= tgt < spu_end:
-                unlock_fn = tgt
-        if w & 0xffffffe0 == 0x52802b00: has_stride = True                # mov w?, #0x158
-        if w & 0xfffffc00 == 0xf9409400: has_head = True                  # ldr x?, [x?, #0x128]
-        if w & 0xfffffc00 == 0x91048000: has_sent = True                  # add x?, x?, #0x120
-        if w & 0xfffffc00 == 0xb9813400: has_noff = True                  # ldrsw x?, [x?, #0x134]
-        if w & 0xfffffc00 == 0xb9400800: has_vlen = True                  # ldr w?, [x?, #8]
-        if w & 0xfffffc00 == 0xf9400800: has_varr = True                  # ldr x?, [x?, #0x10]
-    if not (lock_fn and unlock_fn and has_stride and has_head and has_sent and has_noff and has_vlen and has_varr):
-        raise MatchError(f'ScreenPicker::update at {spu_start:#x} does not match expected mutex and intrusive-list layout')
-
-    # Find ScreenPickerMgr::update (caller of ScreenPicker::update passing [x0, #8] for picker #0) and its caller loading [SceneRenderer, #spm_off].
-    spm_updaters = set()
-    for i, w in enumerate(text):
-        if w & 0xfc000000 != 0x94000000: continue
-        if i * 4 + _signed(w & 0x3ffffff, 26) * 4 != spu_start: continue
-        if i >= 2 and any(u & 0xfffffc1f == 0xf9400400 for u in text[i - 2:i]):   # ldr x0, [x?, #8]
-            bounds = fn_of(i * 4)
-            if bounds is not None: spm_updaters.add(bounds[0])
-    if len(spm_updaters) != 1:
-        raise MatchError(f'{len(spm_updaters)} ScreenPickerMgr::update callers of ScreenPicker::update (need one)')
-    spm_upd, = spm_updaters
-    spm_offs = set()
-    for i, w in enumerate(text):
-        if w & 0xfc000000 != 0x94000000: continue
-        if i * 4 + _signed(w & 0x3ffffff, 26) * 4 != spm_upd: continue
-        for u in text[max(0, i - 3):i]:
-            if u & 0xffc0001f == 0xf9400000:                              # ldr x0, [xR, #spm_off]
-                off = ((u >> 10) & 0xfff) << 3
-                if off > 0: spm_offs.add(off)
-    if len(spm_offs) != 1:
-        raise MatchError(f'{len(spm_offs)} ScreenPickerMgr offsets on SceneRenderer (need one)')
-    spm_off, = spm_offs
-
-    gmc_info = gmc_raw + (spm_off, lock_fn, unlock_fn)
-    found = {'mc': mc_info, 'mu': mu_info, 'im': im_info, 'spr': spr_info, 'gmc': gmc_info}
-    others = {
-        'model unit render finished': mu_start,
-        'instanced model render finished': im_start,
-        'screen picker read': spr_start,
-        'game model controller try finalize': gmc_start,
-    }
-    return mc_start, found, others
-
-
-def stub_screen_pick_finalization(ctx):
-    """Hold model finalization 3 extra frames, consume-once ScreenPicker::read, and clear *GameModelController->0x20 plus matching ScreenPicker #0 callbacks on tryFinalize."""
-    here, emit, st_site, st_put = ctx.here, ctx.emit, ctx.site, ctx.put
-    mc_off, wait_off, mc_m, mc_f, mc_cmp_w, mc_bhs_w = ctx.found['mc']
-    mu_off, mu_m, mu_f, mu_cmp_w, mu_cset_w = ctx.found['mu']
-    im_off, im_m, im_f, im_r, im_cmp_w, im_cset_w = ctx.found['im']
-    spr_off, spr_s, spr_site_w = ctx.found['spr']
-    gmc_off, gmc_s, gmc_d, gmc_mgr, ren_off, gmc_site_w, spm_off, lock_fn, unlock_fn = ctx.found['gmc']
-
-    # 1. ModelComponent::tryFinalize: require max_drawn_frame + 3 < current_frame when max_drawn_frame != 0.
-    mc_at, mc_wait, mc_allow = ctx.base + mc_off, ctx.base + wait_off, ctx.base + mc_off + 8
-    st_site(mc_at, struct.pack('<II', mc_cmp_w, mc_bhs_w).hex())
-    start = here()
-    for w in (0x34000060 | mc_m,                                # cbz wM, +12 (never drawn: compare 0 vs wF)
-              0x31000c00 | (mc_m << 5) | mc_m,                  # adds wM, wM, #3
-              0x54000062,                                       # b.hs +12 (carry / overflow -> wait)
-              0x6b00001f | (mc_f << 16) | (mc_m << 5),          # cmp wM, wF
-              0x54000043):                                      # b.lo +8 (< current_frame -> allow)
-        emit(w)
-    emit(B(here(), mc_wait))
-    emit(B(here(), mc_allow))
-    st_put(mc_at, [B(mc_at, start), NOP], 'wait 3 extra frames for ScreenPicker readback before freeing model/actor')
-
-    # 2. ModelUnit::isRenderFinished: same 3-frame margin for CrowdModel / ReplaceModel / SpecialFigure / Terrain.
-    mu_base = ctx.others['model unit render finished']
-    mu_at = mu_base + mu_off
-    st_site(mu_at, struct.pack('<II', mu_cmp_w, mu_cset_w).hex())
-    start = here()
-    for w in (0x340000a0 | mu_m,                                # cbz wM, +20 (never drawn: compare 0 vs wF)
-              0x31000c00 | (mu_m << 5) | mu_m,                  # adds wM, wM, #3
-              0x54000063,                                       # b.lo +12 (no carry -> compare)
-              0x2a1f03e0,                                       # mov w0, wzr
-              0xd65f03c0,                                       # ret
-              0x6b00001f | (mu_f << 16) | (mu_m << 5),          # cmp wM, wF
-              0x1a9f27e0,                                       # cset w0, lo
-              0xd65f03c0):                                      # ret
-        emit(w)
-    st_put(mu_at, [B(mu_at, start), NOP], 'wait 3 extra frames for ScreenPicker readback in ModelUnit::isRenderFinished')
-
-    # 3. InstancedModel::isRenderFinished (GameModelController bit-8 path): same 3-frame margin.
-    im_base = ctx.others['instanced model render finished']
-    im_at = im_base + im_off
-    st_site(im_at, struct.pack('<II', im_cmp_w, im_cset_w).hex())
-    start = here()
-    for w in (0x340000a0 | im_m,                                # cbz wM, +20
-              0x31000c00 | (im_m << 5) | im_m,                  # adds wM, wM, #3
-              0x54000063,                                       # b.lo +12
-              0x2a1f03e0 | im_r):                               # mov wR, wzr
-        emit(w)
-    emit(B(here(), im_at + 8))
-    emit(0x6b00001f | (im_f << 16) | (im_m << 5))               # cmp wM, wF
-    emit(0x1a9f27e0 | im_r)                                     # cset wR, lo
-    emit(B(here(), im_at + 8))
-    st_put(im_at, [B(im_at, start), NOP], 'wait 3 extra frames for ScreenPicker readback in InstancedModel::isRenderFinished')
-
-    # 4. ScreenPicker::read: zero [slot+0x10] right after loading ptr so skipped Analyze passes or late GPU writes never replay a stale pointer.
-    spr_base = ctx.others['screen picker read']
-    spr_at = spr_base + spr_off
-    st_site(spr_at, struct.pack('<I', spr_site_w).hex())
-    start = here()
-    emit(LDRX(1, spr_s, 2))                                     # ldr x1, [xS, #0x10] (original)
-    emit(STRX(31, spr_s, 2))                                    # str xzr, [xS, #0x10] (consume once)
-    emit(B(here(), spr_at + 4))
-    st_put(spr_at, [B(spr_at, start)], 'zero ScreenPicker readback pointer slot after reading so stale pointers cannot replay')
-
-    # 5. GameModelController::tryFinalize: clear *this->0x20 and, under ScreenPicker #0's mutex, clear any active callback holding this->0x20.
-    gmc_base = ctx.others['game model controller try finalize']
-    gmc_at = gmc_base + gmc_off
-    st_site(gmc_at, struct.pack('<I', gmc_site_w).hex())
-    start = here()
-    ops = [
-        LDRX(11, gmc_s, 4),                                     # ldr x11, [xS, #0x20] (analyze user-data slot)
-        ('cbz64', 11, 'done'),                                  # cbz x11, done
-        STRX(31, 11, 0),                                        # str xzr, [x11] (*slot = 0)
-        LDRX(12, gmc_mgr, 0),                                   # ldr x12, [xMgr] (SceneMgr)
-        ('cbz64', 12, 'done'),
-        LDRX(12, 12, ren_off // 8),                             # ldr x12, [x12, #ren_off] (SceneRenderer)
-        ('cbz64', 12, 'done'),
-        LDRX(12, 12, spm_off // 8),                             # ldr x12, [x12, #spm_off] (ScreenPickerMgr)
-        ('cbz64', 12, 'done'),
-        LDRX(12, 12, 1),                                        # ldr x12, [x12, #8] (ScreenPicker #0)
-        ('cbz64', 12, 'done'),
-        STP_PRE(27, 30, 31, -80),
-        STP(19, 20, 31, 16),
-        STP(21, 22, 31, 32),
-        STP(23, 24, 31, 48),
-        STP(25, 26, 31, 64),
-        MOVX(19, gmc_s),                                        # x19 = this
-        MOVX(20, 11),                                           # x20 = this->0x20 (P)
-        MOVX(21, 12),                                           # x21 = ScreenPicker #0
-        ADDI(0, 21, 0x28),                                      # &sp->mutex
-        ('bl', lock_fn),
-        0xb9400800 | (21 << 5) | 27,                            # ldr w27, [x21, #8] (view_count)
-        0x7100001f | (27 << 5),                                 # cmp w27, #0
-        ('bcond', 0xd, 'unlock'),                               # b.le unlock
-        LDRX(26, 21, 2),                                        # ldr x26, [x21, #0x10] (views array)
-        ('cbz64', 26, 'unlock'),
-        ('label', 'view_loop'),
-        ADDI(22, 26, 0x120),                                    # sentinel = &view->list
-        LDRX(23, 26, 0x128 // 8),                               # node = view->list.head
-        ('cbz64', 23, 'next_view'),
-        CMPR(23, 22),
-        ('bcond', 0x0, 'next_view'),                            # b.eq next_view
-        0xb9800000 | ((0x134 // 4) << 10) | (26 << 5) | 24,     # ldrsw x24, [x26, #0x134] (node_off)
-        ('label', 'cb_loop'),
-        0xcb000000 | (24 << 16) | (23 << 5) | 25,               # sub x25, x23, x24 (cb = node - node_off)
-        LDRX(23, 23, 1),                                        # next = node->next
-        0x39402000 | (25 << 5) | 8,                             # ldrb w8, [x25, #8] (cb->flags)
-        ('tbz', 8, 1, 'next_cb'),                               # tbz w8, #1, next_cb
-        MOVX(0, 25),
-        LDRX(8, 25, 0),
-        LDRX(8, 8, 2),                                          # cb->getPtr() (vtable + 0x10)
-        BLR(8),
-        CMPR(0, 20),                                            # getPtr() == P?
-        ('bcond', 0x1, 'next_cb'),                              # b.ne next_cb
-        MOVX(0, 25),
-        MOVX(1, 31),                                            # NULL
-        LDRX(8, 25, 0),
-        LDRX(8, 8, 3),                                          # cb->setPtr(NULL) (vtable + 0x18)
-        BLR(8),
-        ('label', 'next_cb'),
-        ('cbz64', 23, 'next_view'),
-        CMPR(23, 22),
-        ('bcond', 0x1, 'cb_loop'),                              # b.ne cb_loop
-        ('label', 'next_view'),
-        ADDI(26, 26, 0x158),                                    # view += 0x158
-        0x71000400 | (27 << 5) | 27,                            # subs w27, w27, #1
-        ('bcond', 0x1, 'view_loop'),                            # b.ne view_loop
-        ('label', 'unlock'),
-        ADDI(0, 21, 0x28),
-        ('bl', unlock_fn),
-    ]
-    if gmc_s not in range(19, 28):
-        ops.append(MOVX(gmc_s, 19))                             # restore caller-saved this
-    ops += [
-        LDP(25, 26, 31, 64),
-        LDP(23, 24, 31, 48),
-        LDP(21, 22, 31, 32),
-        LDP(19, 20, 31, 16),
-        LDP_POST(27, 30, 31, 80),
-        ('label', 'done'),
-        LDRX(gmc_d, gmc_s, 3),                                  # ldr xD, [xS, #0x18] (original)
-        ('b', gmc_at + 4),
-    ]
-    labels, pc = {}, start
-    for op in ops:
-        if isinstance(op, tuple) and op[0] == 'label': labels[op[1]] = pc
-        else: pc += 4
-    for op in ops:
-        if isinstance(op, tuple):
-            kind = op[0]
-            if kind == 'label': continue
-            cur = here()
-            if kind == 'cbz64':
-                off = labels[op[2]] - cur; assert -(1 << 20) <= off < (1 << 20) and off % 4 == 0
-                emit(0xb4000000 | (((off >> 2) & 0x7ffff) << 5) | op[1])
-            elif kind == 'bcond':
-                off = labels[op[2]] - cur; assert -(1 << 20) <= off < (1 << 20) and off % 4 == 0
-                emit(0x54000000 | (((off >> 2) & 0x7ffff) << 5) | op[1])
-            elif kind == 'tbz':
-                off = labels[op[3]] - cur; assert -(1 << 15) <= off < (1 << 15) and off % 4 == 0
-                emit(0x36000000 | ((op[2] & 0x1f) << 19) | (((off >> 2) & 0x3fff) << 5) | op[1])
-            elif kind == 'bl':
-                emit(BL(cur, op[1]))
-            elif kind == 'b':
-                emit(B(cur, op[1]))
-        else:
-            emit(op)
-    st_put(gmc_at, [B(gmc_at, start)], 'clear *GameModelController->0x20 and matching ScreenPicker #0 callbacks on tryFinalize')
-
-
-MATCH_STUBS = {'main': [
-    {'name': 'screen-pick model finalization lifetime',
-     'anchor': 'ModelComponent::tryFinalize max(last_drawn_frame) vs gsys frame counter',
-     'others': _pick_others, 'locate': _locate_screen_pick_finalization, 'stub': stub_screen_pick_finalization,
-     'reviewed': [
-         {'mc': (0x84, 0x18c, 9, 8, 0x6b08013f, 0x54000822),
-          'mu': (0x48, 8, 9, 0x6b09011f, 0x1a9f27e0),
-          'im': (0xdc, 8, 9, 21, 0x6b09011f, 0x1a9f27f5),
-          'spr': (0x1e8, 21, 0xf9400aa1),
-          'gmc': (0x40, 0, 8, 20, 0x128, 0xf9400c08, 0xb00, 0x2bb7a60, 0x2bb7a70)},   # 1.4.3
-     ]},
-]}
+MATCH_STUBS = {'main': [totk_screen_pick_finalization]}
 
 # How general each patch is and could be (dm/tools/docs_patches.py "Binding", listed in docs/agents/game-patches.md): what, its binding now, the loosest it could have (goal),
 # purpose, why; blocked or kept: why the gap stays open (cannot close yet, or left open on purpose); checked: what was checked on game files (else a judgement)
@@ -898,13 +455,6 @@ BINDING = [
             'without per-build addresses or whole-function fingerprints; no engine sibling shares the code (BotW, SMO, MK8D, ACNH, Splatoon 2 / 3, Kirby, Mario Party, Ocarina, Smash, '
             'Metroid Dread, Origami King: no exact match, 2026-11-09)',
      'checked': '1.4.3 main: all six functions located uniquely and rewritten byte-identical to the former fingerprinted rule; 1.0.0 main (different interval-based timing object): '
-                'fails closed cleanly with no state page; 1.4.2\'s nine sites and x25/s9 fade registers verified against PR #793 disassembly and synthetic image tests'},
-    {'what': 'screen-pick model finalization lifetime', 'now': 'game', 'goal': 'game', 'purpose': 'race',
-     'why': "fixes a guest use-after-free in TotK's Ultrahand/Recall ScreenPicker (issues #2155, #4232): ModelComponent::tryFinalize, ModelUnit::isRenderFinished and "
-            'InstancedModel::isRenderFinished (GameModelController bit-8 path) only wait 1 frame while ScreenPicker reads GameModelController->0x20 back during frame F+2 render '
-            '(consumed by BaseProcExecutor on frame F+3, and leaving the readback slot non-zero) and GameModelController::tryFinalize only guards Camera/Compendium '
-            '([SceneRenderer+0xb70]); located structurally across all five functions without fixed addresses or whole-function fingerprints; Ultrahand/Recall Analyze pick path is '
-            'specific to TotK',
-     'checked': '1.4.3 main: all five functions (ModelComponent::tryFinalize, ModelUnit::isRenderFinished, InstancedModel::isRenderFinished, ScreenPicker::read, '
-                'GameModelController::tryFinalize) located uniquely and verified by full patch_nso.py rewrite, stub disassembly, and synthetic image tests'},
-]
+                'fails closed cleanly with no state page; 1.4.2\'s nine sites and x25/s9 fade registers verified against PR #793 disassembly and synthetic image tests; '
+                '1.5.0 main: all six functions, five of them at the addresses of FPSLocker\'s config, plus the inlined copy of the menu fade, every rewritten site emulated'},
+] + totk_screen_pick_finalization_binding

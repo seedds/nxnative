@@ -123,7 +123,7 @@ int main(void) { @autoreleasepool {
         id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
         [ce copyFromTexture:view sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(8, 8, 1) toTexture:dst destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
         [ce endEncoding]; cb_end(cb, nil);
-        pthread_mutex_lock(&g_res_commit_mu); [g_q4 commit:&cb count:1]; [g_q4 signalEvent:ev value:1]; pthread_mutex_unlock(&g_res_commit_mu);
+        os_unfair_lock_lock(&g_res_commit_mu); [g_q4 commit:&cb count:1]; [g_q4 signalEvent:ev value:1]; os_unfair_lock_unlock(&g_res_commit_mu);
         CHECK("a texture copy from a swizzled view writes the view's storage as stored", [ev waitUntilSignaledValue:1 timeoutMS:2000] && wrong(dst, 30, 20, 10, 0) == 0);   // RGBA bytes 10 20 30, read in wrong's BGRA order
     }
 

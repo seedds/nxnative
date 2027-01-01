@@ -63,12 +63,14 @@ PREPARE_XCODE=NO; [ "${1:-}" != --prepare-xcode ] || PREPARE_XCODE=YES
 OUT_IPA=${1:-$(dirname "$W")/$(gp ipa)}; O=$W/build/ios/pkg; DD=$O/dd
 XCODE_DD=${DM_XCODE_DERIVED_DATA:-$W/build/ios/xcode-dd}
 MARKER=$(gp romfs_marker)
+TITLE_ID=$("${DM_PYTHON:-python3}" "$DM/games/game.py" "$GAME" title_id) || die "game profile $GD: title_id"
+TITLE_ID=$(printf '%s' "$TITLE_ID" | tr 'a-f' 'A-F')
 NACP=$W/data/v0/control.nacp; [ -f "$NACP" ] || NACP=$(dirname "$ROMFS")/control.nacp
 [ -n "${DM_DISPLAY_NAME:-}" ] || DM_DISPLAY_NAME=$("${DM_PYTHON:-python3}" "$DM/tools/nacp.py" "$NACP") || die "no game name in $NACP (re-extract with nx_extract, or set DM_DISPLAY_NAME)"
 VNACP=$(dirname "$ROMFS")/control.nacp; [ -f "$VNACP" ] || VNACP=$W/data/v0/control.nacp
 [ -n "${DM_APP_VERSION:-}" ] || DM_APP_VERSION=$("${DM_PYTHON:-python3}" "$DM/tools/nacp.py" --version "$VNACP") || { t "no display version in $VNACP: the app version is 1.0"; DM_APP_VERSION=1.0; }
 VNACP=${CONTROL:-$VNACP}   # from here on, the file that lists the game's languages for the launcher's settings
-export LC_ALL=C DM_BUNDLE_ID=${DM_BUNDLE_ID:-org.nxnative.$(echo "$GAME" | tr 'A-Z' 'a-z')} DM_DISPLAY_NAME DM_APP_VERSION DM_APP_CATEGORY=$(gp app_category) DM_TEAM_ID=${DM_TEAM_ID:-0000000000}   # placeholder identity: unsigned, the install tool replaces it
+export LC_ALL=C DM_BUNDLE_ID=${DM_BUNDLE_ID:-org.nxnative.$(printf '%s' "$TITLE_ID" | tr 'A-Z' 'a-z')} DM_DISPLAY_NAME DM_APP_VERSION DM_APP_CATEGORY=$(gp app_category) DM_TEAM_ID=${DM_TEAM_ID:-0000000000}   # placeholder identity: unsigned, the install tool replaces it
 if [ "${DM_SHOW_FPS:-0}" = 1 ]; then export DM_SHOW_FPS=YES; else export DM_SHOW_FPS=NO; fi
 export DM_LANG=${DM_LANG:-en-US}
 if [ "$PREPARE_XCODE" = YES ]; then
@@ -142,6 +144,7 @@ fi
 t "app: $DM_DISPLAY_NAME $DM_APP_VERSION ($DM_BUNDLE_ID), language $DM_LANG$([ $DM_SHOW_FPS = YES ] && echo ', frame-rate counter on')"
 t "generate Gen/ (host sources, embedded modules, tables)"
 rm -rf Gen && mkdir -p Gen/dm || die "mkdir Gen"
+"${DM_PYTHON:-python3}" "$DM/games/game.py" profile "$GAME" Gen/dm/game_profile.tsv || die "game_profile.tsv"
 "${DM_PYTHON:-python3}" tools/gen_build.py "$DM/host" Gen > Gen/dm.xcconfig || die "gen_build"
 if [ -n "${PROGRAMS_TSV:-}" ]; then   # each program's modules under its tag (the host is built over a table of the programs' profiles: the first program's profile lists them, game.py header_multi)
   F=; : > Gen/embed.S
@@ -261,7 +264,13 @@ fi
 # DM_COPY_ROMFS=NO also for the prepared project: its Copy game resources phase (stage_resources.sh) then leaves the game files out and writes the image's identity; Gen/dm.xcconfig is made again by every run
 [ "${DM_COPY_ROMFS:-YES}" != NO ] || [ "$PREPARE_XCODE" != YES ] || echo "DM_COPY_ROMFS = NO" >> Gen/dm.xcconfig
 xcodegen generate -q > /dev/null || die "xcodegen"
-plutil -replace DMTitleID -string "$GAME" -- Gen/Info.plist || die "DMTitleID"
+plutil -replace DMTitleID -string "$TITLE_ID" -- Gen/Info.plist || die "DMTitleID"
+MIC_DIRS=("$PATCHED"); [ -z "${PROGRAMS_TSV:-}" ] || MIC_DIRS=("${XP[@]}")
+if "${DM_PYTHON:-python3}" -c 'import pathlib, sys; sys.path.insert(0, sys.argv[1]); import nso_syms; sys.exit(0 if nso_syms.audio_input_capable(p for d in sys.argv[2:] for p in pathlib.Path(d).glob("*.bin")) else 1)' \
+  "$DM/tools" "${MIC_DIRS[@]}"; then
+  plutil -replace NSMicrophoneUsageDescription -string "$DM_DISPLAY_NAME uses the microphone for in-game audio input." -- Gen/Info.plist || die "NSMicrophoneUsageDescription"
+  t "microphone: NSMicrophoneUsageDescription stamped"
+fi
 PREWARM_URL=${DM_PREWARM_UPLOAD_URL-}
 if [ -z "${DM_PREWARM_UPLOAD_URL+x}" ] && [ -f "$DM/services/prewarm-inbox/endpoint.txt" ]; then
   PREWARM_URL=$(<"$DM/services/prewarm-inbox/endpoint.txt")

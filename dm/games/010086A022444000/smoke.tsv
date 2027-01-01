@@ -1,0 +1,10 @@
+# Fresh save: New Game at the title (up by frame 600), the unskipped intro and the descent, then the first dive,
+# where the tutorial's first box ("to move your character") holds the game until a button is pressed. The box is up about 3,100 frames after the press.
+save	new
+keys	f900:A
+secs	95
+quick	92
+reach	4500@90
+window	76	14
+shots	80,90
+hang	20

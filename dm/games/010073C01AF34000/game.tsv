@@ -1,0 +1,49 @@
+# Game profile of LEGO Horizon Adventures (Switch, update v262144 = 1.4.0). Plays on the Mac.
+# Format: see dm/games/README.md
+# Guerrilla / Studio Gobo's Unreal Engine 5 (IoStore, Oodle, Wwise, Bink 2) on NVN, SDK 16.2.0.
+# Modules: main + subsdk0 (NintendoSDK_movie) + sdk.
+
+# ---- Identity ----
+title_id	010073C01AF34000
+program_id	010073C01AF34000
+
+# ---- App ----
+# Game name: only a label for profile listings and the Mac window title; the iOS app name is the game name in the base NSP, and the bundle ID comes from the base game title ID
+name	LEGO® Horizon Adventures™
+ipa	LegoHorizonAdventures.ipa
+app_category	public.app-category.games
+# A 3D action-adventure game: left stick moves Aloy, right stick aims the bow
+pad_layout	full
+
+# ---- Versions ----
+build	v262144	1.4.0	main=c6f56735e3837278923ce2bde4ce275a	subsdk0=ff0149d0b5e882b87c2f06a981302b13	sdk=3053b22935e32ddf15ef81997603e5c2
+package	v262144
+shader_versions	v262144
+
+# ---- Files ----
+# every module main imports from
+modules	main subsdk0 sdk
+romfs_marker	Glow/Content/Paks/Glow-Switch.pak
+zip_store	.bk2:.pak:.ttf:.ucas:.utoc:.metallib
+
+# ---- Memory ----
+# The NPDM declares 20 MiB of system resource (virtual address memory) and main never sets a heap: a 5 GiB block with a 4.375 GiB alias region,
+# where the shared Unreal engine-region gate fits the 62 GiB engine region (main+0x12174, 4.06 GiB on the iPhone layout) and FMallocBinned3 runs on a host malloc zone.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1400000
+
+# ---- Graphics ----
+# nvnDeviceSetDepthMode(NVN_DEPTH_MODE_NEAR_IS_ZERO) at boot; offline pipeline bases use main0_z.
+depth_mode	zero
+
+# ---- Presentation ----
+# The game runs at 30 fps on Switch (rhi.SyncInterval=2). Unreal's structurally matched rhi.SyncInterval (2 -> 1) and frame-rate controls run cleanly at 60 fps.
+fps_target	60
+
+# ---- Shader split ----
+# The two decoded IoStore shader archives: global and material shaders.
+shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
+shader_note	LEGO® Horizon Adventures™ shaders

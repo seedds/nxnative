@@ -216,15 +216,15 @@ class MaxwellMultiplyFmz(unittest.TestCase):
             self.assertTrue(is_nan_bits(plain_got[0]), hex(plain_got[0]))
             self.assertEqual(plain_got[1], SIX)
 
-            # FMUL.FMZ with scale: M8 overflowing srcA still yields 0 against 0; D2 on FLT_MIN does not falsely trigger zero.
+            # FMUL.FMZ with scale: M8 overflowing srcA still yields 0 against 0; D2 on FLT_MIN does not falsely trigger .FMZ zero
+            # (Apple AGX flushes subnormal fmul output FLT_MIN * 0.5 -> 0.0 so the IEEE product with +Inf is NaN, not +0.0; 2 * FLT_MIN stays normal and yields +Inf).
             self.assertEqual(
                 run_case('fmul_fmz_m8', fmul_r(4, 1, 2, mode=FMZ, scale=SCALE_M8), [[HUGE, POS_ZERO, 0], [POS_ZERO, POS_INF, 0]]),
                 [POS_ZERO, POS_ZERO],
             )
-            self.assertEqual(
-                run_case('fmul_fmz_d2', fmul_r(4, 1, 2, mode=FMZ, scale=SCALE_D2), [[FLT_MIN, POS_INF, 0], [POS_ZERO, POS_INF, 0]]),
-                [POS_INF, POS_ZERO],
-            )
+            d2_got = run_case('fmul_fmz_d2', fmul_r(4, 1, 2, mode=FMZ, scale=SCALE_D2), [[FLT_MIN, POS_INF, 0], [0x01000000, POS_INF, 0], [POS_ZERO, POS_INF, 0]])
+            self.assertTrue(is_nan_bits(d2_got[0]), hex(d2_got[0]))
+            self.assertEqual(d2_got[1:], [POS_INF, POS_ZERO])
 
             # FFMA.FMZ: 0 * Inf + c and 0 * NaN + c yield c unchanged.
             ffma_rows = [

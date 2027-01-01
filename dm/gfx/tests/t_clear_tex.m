@@ -217,6 +217,43 @@ int main(void) { @autoreleasepool {
             mtl_tex_release(&t);
         }
     }
+    {   // Partial-region 2D RGB9E5Float clear via clear_tex_tri / clr_pso (mask & mtl_pf_chmask == 0x7 must widen to WriteMaskAll)
+        tex_t t={.magic=MAGIC('T','E','X',0),.serial=99707};
+        t.d=(nvn_texdesc){.target=NVN_TEXTURE_TARGET_2D,.format=NVN_FORMAT_RGB9E5F,.width=8,.height=8,.depth=1,.levels=1,.samples=1};
+        MTLTextureDescriptor *d=tex_desc(&t,0); d.usage|=MTLTextureUsageRenderTarget;
+        id<MTLTexture> base=[g_dev newTextureWithDescriptor:d]; CHECK(base!=nil,"2D RGB9E5 allocates");
+        if(base) {
+            MTLRenderPassDescriptor *rp=[MTLRenderPassDescriptor renderPassDescriptor];
+            rp.colorAttachments[0].texture=base;rp.colorAttachments[0].level=0;
+            rp.colorAttachments[0].loadAction=MTLLoadActionClear;rp.colorAttachments[0].storeAction=MTLStoreActionStore;
+            rp.colorAttachments[0].clearColor=MTLClearColorMake(0.25,0.5,1.0,1.0);
+            id<MTLCommandBuffer> cb0=[queue commandBuffer];[[cb0 renderCommandEncoderWithDescriptor:rp] endEncoding];[cb0 commit];[cb0 waitUntilCompleted];
+            res_add(base);mtl_tex_init(&t);serial_put(t.serial,base);
+            state_reset();memset(&R,0,sizeof R);mtl_sub_begin();
+            struct { op_hdr head; p_clear_tex clear; op_hdr end; } ops={0};
+            ops.head=(op_hdr){OP_CLEAR_TEX,sizeof(op_hdr)+sizeof(p_clear_tex)};
+            ops.clear=(p_clear_tex){.tex=&t,.is_uint=0,.mask=0xf,.r={2,2,0,4,4,1},.c={.f={1.0f,0.25f,0.5f,1.0f}}};
+            ops.end=(op_hdr){OP_END,sizeof(op_hdr)};
+            mtl_exec((const uint8_t *)&ops);mtl_sub_commit();mtl_drain();
+            CHECK(!mtl_last_commit_error(),"partial-region 2D RGB9E5 clear completes");
+            id<MTLBuffer> out=[g_dev newBufferWithLength:256*8 options:MTLResourceStorageModeShared];
+            id<MTLCommandBuffer> cb=[queue commandBuffer];id<MTLBlitCommandEncoder> en=[cb blitCommandEncoder];
+            [en copyFromTexture:base sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(8,8,1) toBuffer:out destinationOffset:0 destinationBytesPerRow:256 destinationBytesPerImage:256*8];
+            [en endEncoding];[cb commit];[cb waitUntilCompleted];
+            const uint8_t *raw=out.contents;
+            uint32_t keep=0, cleared=0;
+            memcpy(&keep,raw,4); memcpy(&cleared,raw+2*256+2*4,4);
+            int valid=keep!=cleared;
+            for(int y=0;y<8;y++)for(int x=0;x<8;x++) {
+                uint32_t v=0; memcpy(&v,raw+y*256+x*4,4);
+                int inside=x>=2&&x<6&&y>=2&&y<6;
+                valid&=v==(inside?cleared:keep);
+            }
+            CHECK(valid,"partial-region 2D RGB9E5Float clear");
+            printf("partial-region 2D RGB9E5Float clear: %s\n",valid?"PASS":"FAIL");
+            mtl_tex_release(&t);
+        }
+    }
     {   // 2DArray Depth32Float_Stencil8 8x8x4: clear slices 1..2
         tex_t t={.magic=MAGIC('T','E','X',0),.serial=99706};
         t.d=(nvn_texdesc){.target=NVN_TEXTURE_TARGET_2D_ARRAY,.format=NVN_FORMAT_DEPTH32F_STENCIL8,.width=8,.height=8,.depth=4,.levels=1,.samples=1};

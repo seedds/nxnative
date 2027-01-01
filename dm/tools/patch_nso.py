@@ -321,6 +321,16 @@ FPS_MODE_U8, fps_mode_why = (
     if NAME == 'main' and not HAS_FRAME_STEP and FPS_INTERVAL_U8 is None else (None, ''))
 if FPS_MODE_U8 is not None: print(f'{NAME}: {fps_mode_why} (fps_target.py)')
 elif fps_mode_why.startswith('[RED] '): print(f'[RED] {NAME}: {fps_mode_why[6:]}: the host cannot write it')
+FPS_MODE_I32, fps_mode_i32_why = (
+    fps_target.find_katana_fps_table_mode(bytes(IMG), TEXT_END, RO_OFF, DATA_OFF, DATA_END)
+    if NAME == 'main' and not HAS_FRAME_STEP and FPS_INTERVAL_U8 is None and FPS_MODE_U8 is None else (None, ''))
+if FPS_MODE_I32 is not None: print(f'{NAME}: {fps_mode_i32_why} (fps_target.py)')
+elif fps_mode_i32_why.startswith('[RED] '): print(f'[RED] {NAME}: {fps_mode_i32_why[6:]}: the host cannot write it')
+DRAGON_FPS_MODE, dragon_fps_why = (
+    fps_target.find_dragon_fps_mode(ORIG_TEXT + bytes(IMG[TEXT_END:]), TEXT_END, RO_OFF, DATA_OFF, DATA_END)
+    if NAME == 'main' and not HAS_FRAME_STEP and FPS_INTERVAL_U8 is None and FPS_MODE_U8 is None and FPS_MODE_I32 is None else (None, ''))
+if DRAGON_FPS_MODE is not None: print(f'{NAME}: {dragon_fps_why} (fps_target.py)')
+elif dragon_fps_why.startswith('[RED] '): print(f'[RED] {NAME}: {dragon_fps_why[6:]}: the host cannot write it')
 FROMSOFT_FLIPPER_TABLE, FROMSOFT_FLIPPER_COUNT, fromsoft_flipper_why = (
     fps_target.fromsoft_flipper_table(bytes(IMG), TEXT_END, RO_OFF, DATA_OFF)
     if NAME == 'main' and not HAS_FRAME_STEP else (None, 0, ''))
@@ -335,6 +345,12 @@ CRITERION_TIMING, criterion_why = (
 )
 if CRITERION_TIMING is not None: print(f'{NAME}: {criterion_why} (fps_target.py)')
 elif criterion_why.startswith('[RED] '): print(f'[RED] {NAME}: {criterion_why[6:]}: the host cannot write it')
+CRYENGINE_FPS, cryengine_why = (
+    fps_target.find_cryengine_fps(ORIG_TEXT + bytes(IMG[TEXT_END:]), TEXT_END, RO_OFF, DATA_OFF, DATA_END)
+    if NAME == 'main' else (None, '')
+)
+if CRYENGINE_FPS is not None: print(f'{NAME}: {cryengine_why} (fps_target.py)')
+elif cryengine_why.startswith('[RED] '): print(f'[RED] {NAME}: {cryengine_why[6:]}: the host cannot write it')
 
 # ---- Monolith's native interval (the wait and simulation step share it; no game/build offsets) ----
 import monolith_fps
@@ -1920,7 +1936,7 @@ if BUILD_ID in STUBS:
     st = types.SimpleNamespace(here=here, emit=emit, site=lambda off, orig: stub_site(off, orig, 'stub'),
                                put=lambda off, words, why: stub_put(off, words, why, 'stub'),
                                address=lambda off, lo_off=None: stub_address(off, 'stub', lo_off),
-                               base=0, others={}, found=None, scratch=0, fps_ready=False, unity_qs=UNITY_FPS.get('qs'), unity_target=UNITY_FPS.get('target'), ue_cvars=UE_CVARS,
+                               base=0, others={}, found=None, scratch=0, fps_mode=TIMING_PAGE if FPS_CUTS else 0, fps_ready=False, unity_qs=UNITY_FPS.get('qs'), unity_target=UNITY_FPS.get('target'), ue_cvars=UE_CVARS,
                                state=FS_STATE_OFF, render_scale=RENDER_SCALE, capabilities=FS_CAPABILITIES)
     STUBS[BUILD_ID](st)
     assert FS_STATE_OFF or not (st.render_scale or st.capabilities), 'frame controls require an installed frame step'
@@ -1934,7 +1950,7 @@ elif STUB_MATCHES:
                                    put=lambda off, words, why: stub_put(off, words, why + ' [function match]', 'stub'),
                                    address=lambda off, lo_off=None: stub_address(off, 'stub', lo_off),
                                    base=base, others=others, found=found, scratch=alloc_stub_scratch(rule.get('scratch', 0)),
-                                   fps_ready=False, unity_qs=UNITY_FPS.get('qs'), unity_target=UNITY_FPS.get('target'), ue_cvars=UE_CVARS,
+                                   fps_mode=TIMING_PAGE if FPS_CUTS else 0, fps_ready=False, unity_qs=UNITY_FPS.get('qs'), unity_target=UNITY_FPS.get('target'), ue_cvars=UE_CVARS,
                                    state=FS_STATE_OFF, render_scale=RENDER_SCALE, capabilities=FS_CAPABILITIES)
         rule['stub'](st)
         assert FS_STATE_OFF or not (st.render_scale or st.capabilities), 'frame controls require an installed frame step'
@@ -1947,9 +1963,374 @@ for rule, base, others, found in SHARED_STUB_MATCHES:
                                put=lambda off, words, why: stub_put(off, words, why + ' [function match]', 'stub'),
                                address=lambda off, lo_off=None: stub_address(off, 'stub', lo_off),
                                base=base, others=others, found=found, scratch=alloc_stub_scratch(rule.get('scratch', 0)),
-                               fps_ready=False, unity_qs=UNITY_FPS.get('qs'), unity_target=UNITY_FPS.get('target'))
+                               fps_mode=TIMING_PAGE if FPS_CUTS else 0, fps_ready=False, unity_qs=UNITY_FPS.get('qs'), unity_target=UNITY_FPS.get('target'))
     rule['stub'](st)
 if NATIVE_FPS_BLOCKED: print(f'[RED] {NAME}: native frame target disabled: a required timing correction did not match')
+
+def katana_worker_wake_sites(img, text_end, ranges, import_slots, fdes=None):
+    """Find Katana Engine's worker-pool condvar sleep loop (AppDefaultWorker / AppHighPrioWorker) and all unlocked
+    std::condition_variable::notify_one(worker + cv_off) callers. The worker locks worker+mu_off, checks atomic
+    head == tail at worker+off / worker+off+4, and calls condition_variable::wait(worker+cv_off, lock), while
+    producers advance tail and call notify_one(worker+cv_off) without locking worker+mu_off: a classic lost-wakeup
+    race that deadlocks KIDSTaskScheduler0 in wait-for-job-count loops under high frame rates (120 fps).
+    To prevent self-deadlock on non-recursive std::mutex or locking an unrelated struct field, each rewritten site
+    must lie in a function with no mutex-lock calls and establish receiver identity against the worker object
+    (wake-flag guard at mu_off-4, atomic queue access at head_off/tail_off on the same base register, or a tiny
+    tail-call thunk referenced exclusively by verified unlocked worker-queue functions).
+    Returns (matches, plan) where plan is (plt_lock, plt_unlock, plt_notify, mu_off, cv_off, [(off, is_bl), ...])
+    when exactly one worker loop matches, else None."""
+    import bisect
+    WANT = {
+        '_ZNSt3__15mutex4lockEv': 'lock',
+        '_ZNSt3__15mutex6unlockEv': 'unlock',
+        '_ZNSt3__118condition_variable4waitERNS_11unique_lockINS_5mutexEEE': 'wait',
+        '_ZNSt3__118condition_variable10notify_oneEv': 'notify',
+    }
+    LOCK_SYMS = {
+        '_ZNSt3__15mutex4lockEv',
+        '_ZNSt3__15mutex8try_lockEv',
+        '_ZN2nn2os9LockMutexEPNS0_9MutexTypeE',
+        '_ZN2nn2os12TryLockMutexEPNS0_9MutexTypeE',
+        'pthread_mutex_lock',
+        'pthread_mutex_trylock',
+    }
+    def s26(v): return v - 0x4000000 if v & 0x2000000 else v
+    def s21(v): return v - 0x200000 if v & 0x100000 else v
+    def s19(v): return v - 0x80000 if v & 0x40000 else v
+    def s14(v): return v - 0x4000 if v & 0x2000 else v
+    plts = {}
+    lock_plts = set()
+    br_x17 = struct.pack('<I', 0xD61F0220)
+    pos = img.find(br_x17, 12, text_end)
+    while pos >= 0:
+        t = pos - 12
+        if t % 4 == 0:
+            a, b, c, _ = struct.unpack_from('<4I', img, t)
+            if (a & 0x9F00001F) == 0x90000010 and (b & 0xFFC003FF) == 0xF9400211 and (c & 0xFFC003FF) == 0x91000210:
+                page = (t & ~0xFFF) + (s21(((a >> 29) & 3) | (((a >> 5) & 0x7FFFF) << 2)) << 12)
+                lo = ((b >> 10) & 0xFFF) * 8
+                if ((c >> 10) & 0xFFF) == lo:
+                    sym = import_slots.get(page + lo)
+                    k = WANT.get(sym)
+                    if k: plts[k] = t
+                    if sym in LOCK_SYMS: lock_plts.add(t)
+        pos = img.find(br_x17, pos + 4, text_end)
+    if len(plts) != 4: return [], None
+    plt_lock, plt_unlock, plt_wait, plt_notify = plts['lock'], plts['unlock'], plts['wait'], plts['notify']
+
+    def branch_target(at, w):
+        if (w & 0xFC000000) in (0x94000000, 0x14000000): return at + s26(w & 0x3FFFFFF) * 4, (w >> 26) == 0x25
+        return None, False
+
+    def jump_target(at, w):
+        if (w & 0xFC000000) == 0x14000000: return at + s26(w & 0x3FFFFFF) * 4
+        if (w & 0x7E000000) == 0x34000000 or (w & 0xFF000010) == 0x54000000: return at + s19((w >> 5) & 0x7FFFF) * 4
+        if (w & 0x7E000000) == 0x36000000: return at + s14((w >> 5) & 0x3FFF) * 4
+        return None
+
+    def is_cf(w):
+        return ((w & 0x7C000000) == 0x14000000 or (w & 0xFE000000) == 0xD6000000 or
+                (w & 0x7E000000) in (0x34000000, 0x36000000) or (w & 0xFF000010) == 0x54000000)
+
+    def writes_reg(w, reg):
+        if is_cf(w): return False
+        if (w & 0x3E400000) == 0x28400000 and not ((w >> 26) & 1):  # ldp / ldnp / ldpsw
+            if (w & 31) == reg or ((w >> 10) & 31) == reg: return True
+            if ((w >> 23) & 3) in (1, 3) and ((w >> 5) & 31) == reg: return True
+            return False
+        if (w & 0x0A000000) == 0x08000000:  # loads and stores
+            if (w >> 26) & 1: return False  # FP/SIMD
+            if (w & 0xFF000000) == 0x88000000:  # exclusive/ordered/cas 32-bit
+                if (w & 0xFFFFFC00) == 0x889FFC00: return False  # stlr
+                if (w & 0xFFA07C00) == 0x88A07C00 or (w & 0xFFE07C00) == 0x88007C00:  # cas* / st(l)xr
+                    return ((w >> 16) & 31) == reg
+                return (w & 31) == reg  # ld(a)(x)r
+            if (w & 0xFFC00000) == 0xB9800000 or (w & 0xFFE00C00) == 0xB8800000:  # ldrsw
+                return (w & 31) == reg
+            if not ((w >> 22) & 1): return False  # store
+            return (w & 31) == reg
+        if (w & 0x1C000000) == 0x14000000: return False
+        if (w & 0x1F000000) == 0x1E000000 and ((w >> 29) & 1) == 0 and (w & 0xFFFFFC00) not in (0x1E260000, 0x9E660000):
+            return False
+        return (w & 31) == reg
+
+    def is_atomic32(pw):
+        return ((pw & 0xFF000000) == 0x88000000 or
+                (pw & 0xFF200C00) == 0xB8200000 or
+                (pw & 0xFFFFFC00) == 0xB8BFC000)
+
+    def mov_x0_src(lo, hi):
+        for p in range(hi - 4, lo - 4, -4):
+            w = struct.unpack_from('<I', img, p)[0]
+            if (w & 0xFFE0FFFF) == 0xAA0003E0: return (w >> 16) & 31
+        return None
+
+    def find_add_imm(lo, hi, rd, base=None):
+        for p in range(hi - 4, lo - 4, -4):
+            w = struct.unpack_from('<I', img, p)[0]
+            if w in (0xD65F03C0, 0xD65F0FFF): break
+            if (w & 0xFFC0001F) == (0x91000000 | rd):
+                rn, imm = (w >> 5) & 31, (w >> 10) & 0xFFF
+                if rn != 31 and (base is None or rn == base): return rn, imm
+            if writes_reg(w, rd): break
+        return None, None
+
+    matches = []
+    loop_queues = []
+    for s, e in ranges:
+        for at in range(s, e, 4):
+            w = struct.unpack_from('<I', img, at)[0]
+            tgt, is_bl = branch_target(at, w)
+            if not is_bl or tgt != plt_wait: continue
+            lock_at = unlock_at = None
+            for p in range(at - 4, max(s, at - 96) - 4, -4):
+                pw = struct.unpack_from('<I', img, p)[0]
+                if pw in (0xD65F03C0, 0xD65F0FFF): break
+                pt, pbl = branch_target(p, pw)
+                if pbl and pt == plt_lock: lock_at = p; break
+            if lock_at is None: continue
+            for p in range(at + 4, min(e, at + 48), 4):
+                pw = struct.unpack_from('<I', img, p)[0]
+                if pw in (0xD65F03C0, 0xD65F0FFF): break
+                pt, pbl = branch_target(p, pw)
+                if pbl and pt == plt_unlock: unlock_at = p; break
+            if unlock_at is None: continue
+            # Between lock_at and wait_at: two adjacent 32-bit atomic loads from base Rb, cmp, b.ne past wait_at
+            loads = []
+            has_cmp = has_bne = False
+            for p in range(lock_at + 4, at, 4):
+                pw = struct.unpack_from('<I', img, p)[0]
+                is_casal_load = (pw & 0xFFE0FC1F) == 0x88E0FC1F
+                is_ldar = (pw & 0xFFFFFC00) in (0x88DFFC00, 0xB8BFC000)
+                if is_casal_load or is_ldar:
+                    addr_r = (pw >> 5) & 31
+                    rb, off = find_add_imm(max(lock_at + 4, p - 16), p, addr_r)
+                    if rb is not None: loads.append((rb, off))
+                elif (pw & 0x7FE0FC1F) == 0x6B00001F:
+                    has_cmp = True
+                elif (pw & 0xFF00001F) == 0x54000001 and has_cmp:
+                    if p + s19((pw >> 5) & 0x7FFFF) * 4 > at: has_bne = True
+            if len(loads) < 2 or not has_bne: continue
+            pair = next(((a[0], a[1], b[1]) for a, b in zip(loads, loads[1:]) if a[0] == b[0] and b[1] == a[1] + 4), None)
+            if not pair: continue
+            rb, head_off, tail_off = pair
+            rm = mov_x0_src(max(s, lock_at - 24), lock_at)
+            rc = mov_x0_src(max(lock_at + 4, at - 16), at)
+            if rm is None or rc is None: continue
+            _, mu_off = find_add_imm(max(s, lock_at - 320), lock_at, rm, base=rb)
+            _, cv_off = find_add_imm(max(s, lock_at - 320), lock_at, rc, base=rb)
+            if mu_off is not None and cv_off is not None and cv_off == mu_off + 8:
+                matches.append((lock_at, mu_off, cv_off))
+                loop_queues.append((head_off, tail_off))
+
+    if len(matches) != 1: return matches, None
+    _, mu_off, cv_off = matches[0]
+    head_off, tail_off = loop_queues[0]
+    queue_offs = (head_off, tail_off)
+
+    fde_list = sorted(fdes) if fdes else None
+    fde_starts = [fs for fs, _ in fde_list] if fde_list else None
+
+    def fn_range(at, s, e):
+        if fde_list is not None and fde_starts is not None:
+            i = bisect.bisect_right(fde_starts, at) - 1
+            if i >= 0 and fde_list[i][0] <= at < fde_list[i][1]:
+                return fde_list[i]
+            return None
+        fs = at
+        while fs > s and struct.unpack_from('<I', img, fs - 4)[0] != 0:
+            fs -= 4
+        fe = at + 4
+        while fe < e and struct.unpack_from('<I', img, fe)[0] != 0:
+            fe += 4
+        return fs, fe
+
+    fn_lock_cache = {}
+    def fn_has_lock(fs, fe):
+        key = (fs, fe)
+        res = fn_lock_cache.get(key)
+        if res is None:
+            res = False
+            for p in range(fs, fe, 4):
+                pt, _ = branch_target(p, struct.unpack_from('<I', img, p)[0])
+                if pt in lock_plts:
+                    res = True
+                    break
+            fn_lock_cache[key] = res
+        return res
+
+    def fn_has_both_queue_atomics(fs, fe):
+        seen = set()
+        for p in range(fs, fe, 4):
+            pw = struct.unpack_from('<I', img, p)[0]
+            if not is_atomic32(pw): continue
+            addr_r = (pw >> 5) & 31
+            _, off = find_add_imm(max(fs, p - 32), p, addr_r)
+            if off in queue_offs:
+                seen.add(off)
+                if len(seen) == 2: return True
+        return False
+
+    def has_wake_flag_guard(fs, fe, at, base_reg):
+        if mu_off < 4: return False
+        flag_off = mu_off - 4
+        skip_pc = None
+        flag_reg = None
+        for p in range(at - 8, max(fs, at - 24) - 4, -4):
+            pw = struct.unpack_from('<I', img, p)[0]
+            if skip_pc is None:
+                if (pw & 0x7E000000) in (0x34000000, 0x36000000):
+                    tgt = jump_target(p, pw)
+                    if tgt is not None and fs <= tgt < fe and not (p <= tgt <= at):
+                        skip_pc = tgt
+                        flag_reg = pw & 31
+                        continue
+                if is_cf(pw) or writes_reg(pw, base_reg): return False
+            else:
+                if pw == (0x39400000 | (flag_off << 10) | (base_reg << 5) | flag_reg):
+                    for q in range(skip_pc, min(fe, skip_pc + 16), 4):
+                        qw = struct.unpack_from('<I', img, q)[0]
+                        if (qw & 0xFFFFFC1F) == (0x3900001F | (flag_off << 10)) and ((qw >> 5) & 31) != 31:
+                            return True
+                        if is_cf(qw): break
+                    return False
+                if is_cf(pw) or writes_reg(pw, base_reg) or writes_reg(pw, flag_reg): return False
+        return False
+
+    def is_uncond_cf(w):
+        return (w & 0x7C000000) == 0x14000000 or (w & 0xFE000000) == 0xD6000000
+
+    def block_has_queue_atomic(fs, end_pc, base_reg):
+        for p in range(end_pc - 4, max(fs, end_pc - 64) - 4, -4):
+            pw = struct.unpack_from('<I', img, p)[0]
+            if is_uncond_cf(pw): break
+            if is_atomic32(pw):
+                addr_r = (pw >> 5) & 31
+                rb, off = find_add_imm(max(fs, p - 32), p, addr_r, base=base_reg)
+                if rb == base_reg and off in queue_offs:
+                    return True
+            if writes_reg(pw, base_reg): break
+        return False
+
+    def has_queue_atomic_receiver(fs, fe, at, base_reg):
+        if block_has_queue_atomic(fs, at - 4, base_reg):
+            return True
+        blk_lo = at - 4
+        for p in range(at - 8, fs - 4, -4):
+            pw = struct.unpack_from('<I', img, p)[0]
+            if is_cf(pw): break
+            if writes_reg(pw, base_reg): return False
+            blk_lo = p
+        for p in range(fs, fe, 4):
+            if jump_target(p, struct.unpack_from('<I', img, p)[0]) == blk_lo:
+                if block_has_queue_atomic(fs, p, base_reg):
+                    return True
+        return False
+
+    def is_verified_wake_thunk(fs, fe, at, is_bl, base_reg):
+        if is_bl or fe - fs > 32 or at < fs + 8: return False
+        # Require tiny thunk: ldr xBase, [x0, #imm]; (optional cbz xBase, ret); add x0, xBase, #cv_off; b notify_one
+        has_ldr = False
+        for p in range(fs, at - 4, 4):
+            pw = struct.unpack_from('<I', img, p)[0]
+            if (pw & 0xFFC003FF) == (0xF9400000 | base_reg):
+                has_ldr = True
+            elif (pw & 0xFF00001F) == (0xB4000000 | base_reg):
+                tgt = jump_target(p, pw)
+                if tgt is None or not (at < tgt < fe): return False
+            else:
+                return False
+        if not has_ldr: return False
+        # Reject if the thunk address appears in rodata/data (vtable or function-pointer table).
+        if img.find(struct.pack('<Q', fs), text_end) >= 0: return False
+        # Every code reference (adrp+add or direct branch) to fs must come from an unlocked worker-queue function.
+        f_page, f_lo = fs & ~0xFFF, fs & 0xFFF
+        add_hi2 = struct.pack('<H', 0x9100 | (f_lo >> 6))
+        refs = 0
+        for rs, rend in ranges:
+            pos = img.find(add_hi2, rs + 2, rend)
+            while pos >= 0:
+                p = pos - 2
+                if (p & 3) == 0:
+                    pw = struct.unpack_from('<I', img, p)[0]
+                    if (pw & 0xFFFFFC00) == (0x91000000 | (f_lo << 10)):
+                        rn = (pw >> 5) & 31
+                        for q in range(p - 4, max(rs, p - 24) - 4, -4):
+                            qw = struct.unpack_from('<I', img, q)[0]
+                            if (qw & 0x9F00001F) == (0x90000000 | rn):
+                                pg = (q & ~0xFFF) + (s21(((qw >> 29) & 3) | (((qw >> 5) & 0x7FFFF) << 2)) << 12)
+                                if pg == f_page:
+                                    rf = fn_range(p, rs, rend)
+                                    if rf is None or fn_has_lock(*rf) or not fn_has_both_queue_atomics(*rf):
+                                        return False
+                                    refs += 1
+                                break
+                            if is_cf(qw) or writes_reg(qw, rn): break
+                pos = img.find(add_hi2, pos + 2, rend)
+            for p in range(rs, rend, 4):
+                pt, _ = branch_target(p, struct.unpack_from('<I', img, p)[0])
+                if pt == fs:
+                    rf = fn_range(p, rs, rend)
+                    if rf is None or fn_has_lock(*rf) or not fn_has_both_queue_atomics(*rf):
+                        return False
+                    refs += 1
+        return refs > 0
+
+    sites = []
+    for s, e in ranges:
+        for at in range(s + 4, e, 4):
+            w = struct.unpack_from('<I', img, at)[0]
+            tgt, is_bl = branch_target(at, w)
+            if tgt != plt_notify: continue
+            prev = struct.unpack_from('<I', img, at - 4)[0]
+            if (prev & 0xFFC0001F) != 0x91000000 or ((prev >> 10) & 0xFFF) != cv_off or ((prev >> 5) & 31) == 31: continue
+            base_reg = (prev >> 5) & 31
+            fr = fn_range(at, s, e)
+            if fr is None: continue
+            fs, fe = fr
+            if fn_has_lock(fs, fe): continue
+            if (has_wake_flag_guard(fs, fe, at, base_reg) or
+                    has_queue_atomic_receiver(fs, fe, at, base_reg) or
+                    is_verified_wake_thunk(fs, fe, at, is_bl, base_reg)):
+                sites.append((at, is_bl))
+    if not sites: return matches, None
+    return matches, (plt_lock, plt_unlock, plt_notify, mu_off, cv_off, sites)
+
+if NAME == 'main':
+    from nso_match import Image as _NsoImage
+    _kw_img = ORIG_TEXT + bytes(IMG[TEXT_END:])
+    _kw_matches, _kw_plan = katana_worker_wake_sites(_kw_img, TEXT_END, CODE_RANGES, _NsoImage(_kw_img, TEXT_END)._import_slots(), fdes=sorted(function_ends.items()))
+    if len(_kw_matches) > 1:
+        print(f'[RED] {NAME}: {len(_kw_matches)} functions match Katana worker wake loop, leaving notify_one callers alone')
+    elif _kw_plan:
+        _kw_lock, _kw_unlock, _kw_notify, _kw_mu, _kw_cv, _kw_sites = _kw_plan
+        _kw_tramps = {}
+        _kw_patched = 0
+        for _off, _is_bl in _kw_sites:
+            if _off in kinds or in_windows(_off): continue
+            use_area(_off)
+            if PATCH_BASE not in _kw_tramps:
+                _t = here()
+                _delta = _kw_cv - _kw_mu
+                emit(0xA9BE7BFD)                              # stp x29, x30, [sp, #-0x20]!
+                emit(0xF9000BF3)                              # str x19, [sp, #0x10]
+                emit(0x910003FD)                              # mov x29, sp
+                emit(0xD1000013 | (_delta << 10))             # sub x19, x0, #(cv_off - mu_off)
+                emit(0xAA1303E0)                              # mov x0, x19
+                emit(BL(here(), _kw_lock))                    # bl std::mutex::lock
+                emit(0xAA1303E0)                              # mov x0, x19
+                emit(BL(here(), _kw_unlock))                  # bl std::mutex::unlock
+                emit(0x91000260 | (_delta << 10))             # add x0, x19, #(cv_off - mu_off)
+                emit(BL(here(), _kw_notify))                  # bl std::condition_variable::notify_one
+                emit(0xF9400BF3)                              # ldr x19, [sp, #0x10]
+                emit(0xA8C27BFD)                              # ldp x29, x30, [sp], #0x20
+                emit(0xD65F03C0)                              # ret
+                _kw_tramps[PATCH_BASE] = _t
+            _tramp = _kw_tramps[PATCH_BASE]
+            stub_put(_off, [BL(_off, _tramp) if _is_bl else B(_off, _tramp)],
+                     f'Katana worker wake: lock+unlock +{_kw_mu:#x} before notify_one +{_kw_cv:#x}', 'katana_worker_wake')
+            _kw_patched += 1
+        print(f'{NAME}: Katana worker wake fix at {_kw_patched} notify_one callers (mutex +{_kw_mu:#x}, cv +{_kw_cv:#x}, loop {NAME}+{_kw_matches[0][0]:#x})')
 
 # ---- Spin waits (every module) ----
 # A guest loop that polls memory until another thread changes it fills only its own core on the Switch, where any higher-priority thread pinned there preempts it, so the
@@ -2351,10 +2732,16 @@ with open(P('fixups.tsv'), 'w') as f:
     if LANOIRE_CLOCK: f.write(f'# LANOIRE_RENDER_SKIP\t{LANOIRE_CLOCK[2]:#x}\n')
     if FPS_INTERVAL_U8 is not None: f.write(f'# FPS_INTERVAL_U8\t{FPS_INTERVAL_U8:#x}\n')
     if FPS_MODE_U8 is not None: f.write(f'# FPS_MODE_U8\t{FPS_MODE_U8:#x}\n')
+    if FPS_MODE_I32 is not None: f.write(f'# FPS_MODE_I32\t{FPS_MODE_I32:#x}\n')
+    if DRAGON_FPS_MODE is not None: f.write(f'# DRAGON_FPS_MODE\t{DRAGON_FPS_MODE:#x}\n')
     if FROMSOFT_FLIPPER_TABLE is not None: f.write(f'# FROMSOFT_FLIPPER_TABLE\t{FROMSOFT_FLIPPER_TABLE:#x}\n# FROMSOFT_FLIPPER_COUNT\t{FROMSOFT_FLIPPER_COUNT:#x}\n')   # FromSoftware CSFlipper frame-time table (fps_target.py)
     if NLG_LIMIT_MS is not None: f.write(f'# NLG_LIMIT_MS\t{NLG_LIMIT_MS:#x}\n')
     if CRITERION_TIMING is not None:
         f.write(f'# CRITERION_MODE_OFF\t{CRITERION_TIMING[0]:#x}\n# CRITERION_STEP_PTR\t{CRITERION_TIMING[1]:#x}\n# CRITERION_TICKS_OFF\t{CRITERION_TIMING[2]:#x}\n')
+    if CRYENGINE_FPS is not None:
+        f.write(f'# CRY_MAXFPS\t{CRYENGINE_FPS[0]:#x}\n')
+        if CRYENGINE_FPS[1] is not None:
+            f.write(f'# CRY_RENDER_PERIOD\t{CRYENGINE_FPS[1]:#x}\n')
     if LEVEL5_STARTUP: f.write(f'# FPS_STARTUP_INTERVAL\t{TIMING_PAGE:#x}\n')
     if FPS_CUTS: f.write(f'# FPS_CUT_MODE\t{TIMING_PAGE:#x}\n')
     if LIQUID_SITES: f.write(f'# LIQUID_RENDER_PERIOD\t{TIMING_PAGE:#x}\n')

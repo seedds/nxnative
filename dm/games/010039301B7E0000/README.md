@@ -17,3 +17,7 @@ The profile targets 60 fps through the shared Unreal `t.MaxFPS` lookup and NVN p
 The development host on an Apple M6 Mac mini with macOS 27.2.1 (26B131) and Xcode 27.2 (27B52) rendered the title backdrop, autosave notice and first-run licence agreement with the Metal HUD enabled. All 19,913 shader stages built, with zero unresolved bindings. The host reported all 12 supplied add-ons and logged zero `[RED]` lines during the run.
 
 Campaign flight and iOS gameplay await verification. Testing used the development host, and packaging for macOS and iOS was skipped.
+
+## Found on this game
+
+- Reported cloud mosaic cutoffs (GitHub issue #4313) from query-only 3D `TXQ` on slot 131 in shared trueSKY shaders `1ab0afe629408955` and `47617f333997d188`. [A query-only texture slot with no other instruction gets a 2D binding](../../../docs/reference/shaders.md#a-query-only-texture-slot-with-no-other-instruction-gets-a-2d-binding)

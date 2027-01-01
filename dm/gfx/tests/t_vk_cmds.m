@@ -18,6 +18,19 @@ static int checks, fails;
 static VkDevice dev; static VkQueue queue; static VkCommandPool pool; static VkDeviceMemory mem; static VkDeviceSize mem_top;
 static id<MTLLibrary> lib;
 
+@interface VkFakeCmdBuf : NSObject
+@property (nonatomic) MTLCommandBufferStatus status;
+@property (nonatomic, strong) NSError *error;
+@property (nonatomic) uint64_t encodedVal;
+@property (nonatomic, copy) MTLCommandBufferHandler handler;
+@end
+@implementation VkFakeCmdBuf
+- (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value { (void)event; self.encodedVal = value; }
+- (void)addCompletedHandler:(MTLCommandBufferHandler)block { self.handler = block; }
+- (void)commit { if (self.handler) self.handler((id<MTLCommandBuffer>)self); }
+- (CFTimeInterval)GPUEndTime { return 0; }
+@end
+
 static VkBuffer new_buf(VkDeviceSize size, int fill) {   // host-visible memory, its bytes set to `fill`
     VkBufferCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size,
                              .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT};
@@ -1195,6 +1208,84 @@ int main(void) {
               dr_px[0], dr_px[1], dr_px[2], dr_px[3]);
         h_vkDestroyFence(dev, f2_sub, NULL);
         h_vkDestroyPipeline(dev, p_dr, NULL); h_vkDestroyPipeline(dev, p_dr_eq, NULL);
+    }
+    // ---- Failed command buffer raises g_ev.signaledValue so presentation/suspend waits cannot hang ----
+    @autoreleasepool {
+        h_vkQueueWaitIdle(queue);
+        uint64_t base_ev = g_ev.signaledValue;
+        // 1. Positive control: non-error completion does not prematurely raise g_ev from the CPU.
+        VkFakeCmdBuf *ok_cb = [VkFakeCmdBuf new];
+        ok_cb.status = MTLCommandBufferStatusCompleted;
+        subq_t *sq_ok = zalloc(sizeof *sq_ok);
+        uint64_t v_ok = submit_segment((id<MTLCommandBuffer>)ok_cb, sq_ok, NULL, 1);
+        CHECK(ok_cb.encodedVal == v_ok && atomic_load(&g_done) >= v_ok && g_ev.signaledValue == base_ev,
+              "non-error completion leaves g_ev to the GPU signal (ev=%llu, base=%llu)",
+              (unsigned long long)g_ev.signaledValue, (unsigned long long)base_ev);
+        // 2. Failed command buffer whose GPU encodeSignalEvent did not run raises g_ev and wakes waiters.
+        uint64_t target_v = g_ev_val + 1;
+        dispatch_semaphore_t woke = dispatch_semaphore_create(0);
+        MTLSharedEventListener *listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0)];
+        [g_ev notifyListener:listener atValue:target_v block:^(id<MTLSharedEvent> e, uint64_t val) { (void)e; (void)val; dispatch_semaphore_signal(woke); }];
+        VkFakeCmdBuf *err_cb = [VkFakeCmdBuf new];
+        err_cb.status = MTLCommandBufferStatusError;
+        err_cb.error = [NSError errorWithDomain:@"VkTest" code:1 userInfo:@{NSLocalizedDescriptionKey: @"synthetic GPU fault"}];
+        subq_t *sq_err = zalloc(sizeof *sq_err);
+        uint64_t v_err = submit_segment((id<MTLCommandBuffer>)err_cb, sq_err, NULL, 1);
+        CHECK(v_err == target_v && err_cb.encodedVal == v_err && g_ev.signaledValue == v_err && atomic_load(&g_done) >= v_err,
+              "failed command buffer raises g_ev.signaledValue (%llu == %llu) and advances g_done",
+              (unsigned long long)g_ev.signaledValue, (unsigned long long)v_err);
+        CHECK(dispatch_semaphore_wait(woke, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0,
+              "MTLSharedEvent waiter on failed submission value wakes up");
+        // 3. Monotonicity: an older failed value never lowers g_ev.signaledValue.
+        done_advance(base_ev, 1);
+        CHECK(g_ev.signaledValue == v_err, "older failed value does not lower g_ev.signaledValue (%llu == %llu)",
+              (unsigned long long)g_ev.signaledValue, (unsigned long long)v_err);
+    }
+    // ---- Switch VI swapchain instance layer, A2B10G10R10_SNORM vertex format, and ETC2/EAC + full ASTC texture formats ----
+    {
+        uint32_t nl = 0;
+        CHECK(h_vkEnumerateInstanceLayerProperties(&nl, NULL) == VK_SUCCESS && nl == 1,
+              "vkEnumerateInstanceLayerProperties reports 1 layer (got %u)", nl);
+        VkLayerProperties lp = {0};
+        uint32_t zero = 0;
+        CHECK(h_vkEnumerateInstanceLayerProperties(&zero, &lp) == VK_INCOMPLETE,
+              "vkEnumerateInstanceLayerProperties with count 0 returns VK_INCOMPLETE");
+        CHECK(h_vkEnumerateInstanceLayerProperties(&nl, &lp) == VK_SUCCESS && nl == 1 && !strcmp(lp.layerName, "VK_LAYER_NN_vi_swapchain"),
+              "vkEnumerateInstanceLayerProperties lists VK_LAYER_NN_vi_swapchain (got '%s')", lp.layerName);
+        uint32_t n_ext = 99;
+        CHECK(h_vkEnumerateInstanceExtensionProperties("VK_LAYER_NN_vi_swapchain", &n_ext, NULL) == VK_SUCCESS && n_ext == 0,
+              "vkEnumerateInstanceExtensionProperties accepts VK_LAYER_NN_vi_swapchain");
+        CHECK(h_vkEnumerateInstanceExtensionProperties("VK_LAYER_UNKNOWN", &n_ext, NULL) == VK_ERROR_LAYER_NOT_PRESENT,
+              "vkEnumerateInstanceExtensionProperties rejects unknown layer");
+        n_ext = 99;
+        CHECK(h_vkEnumerateDeviceExtensionProperties(&g_pdev, "VK_LAYER_NN_vi_swapchain", &n_ext, NULL) == VK_SUCCESS && n_ext == 0,
+              "vkEnumerateDeviceExtensionProperties accepts VK_LAYER_NN_vi_swapchain");
+        CHECK(h_vkEnumerateDeviceExtensionProperties(&g_pdev, "VK_LAYER_UNKNOWN", &n_ext, NULL) == VK_ERROR_LAYER_NOT_PRESENT,
+              "vkEnumerateDeviceExtensionProperties rejects unknown layer");
+
+        VkPhysicalDeviceFeatures feats = {0};
+        h_vkGetPhysicalDeviceFeatures(&g_pdev, &feats);
+        CHECK(feats.textureCompressionETC2 == VK_TRUE && feats.textureCompressionASTC_LDR == VK_TRUE,
+              "physical device advertises ETC2 and ASTC_LDR compression");
+
+        VkFormatProperties fp = {0};
+        h_vkGetPhysicalDeviceFormatProperties(&g_pdev, VK_FORMAT_A2B10G10R10_SNORM_PACK32, &fp);
+        CHECK((fp.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) != 0,
+              "VK_FORMAT_A2B10G10R10_SNORM_PACK32 supports VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT");
+        const VkFormat comp_fmts[] = {
+            VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK, VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK,
+            VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK, VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK,
+            VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK, VK_FORMAT_EAC_R11_UNORM_BLOCK,
+            VK_FORMAT_EAC_R11G11_SNORM_BLOCK, VK_FORMAT_ASTC_5x4_UNORM_BLOCK,
+            VK_FORMAT_ASTC_6x5_UNORM_BLOCK, VK_FORMAT_ASTC_12x12_SRGB_BLOCK,
+        };
+        int all_sampled = 1;
+        for (size_t i = 0; i < sizeof comp_fmts / sizeof *comp_fmts; i++) {
+            memset(&fp, 0, sizeof fp);
+            h_vkGetPhysicalDeviceFormatProperties(&g_pdev, comp_fmts[i], &fp);
+            all_sampled &= (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0;
+        }
+        CHECK(all_sampled, "ETC2/EAC and non-square/large ASTC formats advertise SAMPLED_IMAGE_BIT");
     }
     printf("Vulkan commands: %d checks, %d failed\n", checks, fails);
     return fails != 0;

@@ -3,13 +3,58 @@
 // Included after dispatch_enc: all work stays on the existing Metal4 queue.
 // Metal's ordinary query returns IDs/transforms, but not the original instance
 // SBT contribution. Retain only that GPU-consumed word, not a second AS model.
+enum { AS_SBT_POOL_MAX = 8 };
+static struct { __strong id<MTLBuffer> buf; uint64_t fence; } g_as_sbt_pool[AS_SBT_POOL_MAX];
+static int g_as_sbt_pool_n;
+static os_unfair_lock g_as_sbt_mu = OS_UNFAIR_LOCK_INIT;
+static id<MTLBuffer> as_sbt_alloc(size_t bytes) {
+    size_t need = 4096u;
+    while (need < bytes && need < (SIZE_MAX >> 1)) need <<= 1;
+    if (need < bytes) need = (bytes + 4095u) & ~(size_t)4095u;
+    uint64_t done = atomic_load_explicit(&g_done, memory_order_acquire);
+    id<MTLBuffer> hit = nil;
+    os_unfair_lock_lock(&g_as_sbt_mu);
+    for (int i = 0; i < g_as_sbt_pool_n; i++) {
+        id<MTLBuffer> b = g_as_sbt_pool[i].buf;
+        if (g_as_sbt_pool[i].fence <= done && b.length >= need && b.length <= need * 2u) {
+            hit = b;
+            for (int j = i + 1; j < g_as_sbt_pool_n; j++) g_as_sbt_pool[j - 1] = g_as_sbt_pool[j];
+            g_as_sbt_pool[--g_as_sbt_pool_n].buf = nil;
+            break;
+        }
+    }
+    os_unfair_lock_unlock(&g_as_sbt_mu);
+    if (hit) return hit;
+    id<MTLBuffer> b = [g_dev newBufferWithLength:need options:MTLResourceStorageModeShared];
+    if (!b) MDIE("[RED] AS SBT snapshot allocation failed");
+    b.label = @"AS SBT snapshot";
+    res_add(b);
+    return b;
+}
+static void as_sbt_recycle(id<MTLBuffer> b, uint64_t fence) {
+    if (!b) return;
+    id<MTLBuffer> evict = nil;
+    uint64_t evict_fence = 0;
+    os_unfair_lock_lock(&g_as_sbt_mu);
+    if (g_as_sbt_pool_n == AS_SBT_POOL_MAX) {
+        evict = g_as_sbt_pool[0].buf;
+        evict_fence = g_as_sbt_pool[0].fence;
+        for (int j = 1; j < g_as_sbt_pool_n; j++) g_as_sbt_pool[j - 1] = g_as_sbt_pool[j];
+        g_as_sbt_pool_n--;
+    }
+    g_as_sbt_pool[g_as_sbt_pool_n].buf = b;
+    g_as_sbt_pool[g_as_sbt_pool_n].fence = fence;
+    g_as_sbt_pool_n++;
+    os_unfair_lock_unlock(&g_as_sbt_mu);
+    if (evict) defer_obj_at(evict, 0, evict_fence);
+}
 @interface NvAsSbt : NSObject
 @property id<MTLBuffer> buffer;
 @property uint64_t fence;
 @property uint32_t count;
 @end
 @implementation NvAsSbt
-- (void)dealloc { if(_buffer)defer_obj_at(_buffer,0,_fence); }
+- (void)dealloc { if(_buffer)as_sbt_recycle(_buffer,_fence); }
 @end
 @interface NvAccel : NSObject
 @property id<MTLAccelerationStructure> object;
@@ -32,16 +77,116 @@
     if(_compactSize)defer_obj_at(_compactSize,0,fence);
 }
 @end
+@interface NvAsCopy : NSObject
+@property NvAccel *source;
+@property const void *pool;
+@property uint64_t guestSize;
+@end
+@implementation NvAsCopy
+@end
 // A buffer is a view of pool bytes, so its Initialize/Finalize cannot prove the
 // opaque contents dead. Keep address identities until an overlapping AS write or
 // pool retirement. This conservatively retains freed suballocations in a pool
 // whose allocator gives no content-lifetime notification.
+// g_as_copied tracks raw buffer-to-buffer copies of built AS storage so a
+// subsequent nvnCommandBufferRelocateAccelerationStructure(cmdBuf, dst) can
+// materialize the relocated Metal AS at dst even if src was overwritten.
+// Entries track the destination pool for retirement and detach copy-on-write
+// if the source NvAccel is later mutated in place before relocation.
 static NSMutableDictionary<NSNumber *, NvAccel *> *g_as;
+static NSMutableDictionary<NSNumber *, NvAsCopy *> *g_as_copied;
 static pthread_mutex_t g_as_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static NvAccel *as_find(uint64_t address) {
     pthread_mutex_lock(&g_as_mu); NvAccel *a = g_as[@(address)]; pthread_mutex_unlock(&g_as_mu);
     return a;
+}
+static void as_note_b2b(uint64_t src, uint64_t dst, uint64_t size) {
+    if (!size || src == dst) return;
+    uint64_t src_end = src <= UINT64_MAX - size ? src + size : UINT64_MAX;
+    uint64_t dst_end = dst <= UINT64_MAX - size ? dst + size : UINT64_MAX;
+    int interesting = 0;
+    pthread_mutex_lock(&g_as_mu);
+    if (g_as.count || g_as_copied.count) {
+        NvAccel *exact = g_as[@(src)] ?: g_as_copied[@(src)].source;
+        if (exact && exact.guestSize <= size) interesting = 1;
+        if (!interesting) {
+            for (NSNumber *k in g_as) {
+                uint64_t addr = k.unsignedLongLongValue;
+                if (addr >= src && addr < src_end && g_as[k].guestSize <= src_end - addr) { interesting = 1; break; }
+            }
+        }
+        if (!interesting) {
+            for (NSNumber *k in g_as_copied) {
+                uint64_t addr = k.unsignedLongLongValue;
+                NvAsCopy *c = g_as_copied[k];
+                if ((addr >= src && addr < src_end && c.guestSize <= src_end - addr) ||
+                    (addr < dst_end && dst < addr + c.guestSize)) {
+                    interesting = 1; break;
+                }
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_as_mu);
+    if (!interesting) return;
+
+    // Acquire g_mu before g_as_mu (same lock order as as_new / as_drop_pool)
+    // so destination pool lookup is atomic with pool retirement.
+    NSMutableArray *gone = [NSMutableArray array];
+    os_unfair_lock_lock(&g_mu);
+    int pi = pool_find(dst, 1);
+    const void *dst_pool = pi >= 0 ? g_pools[pi].key : NULL;
+    pthread_mutex_lock(&g_as_mu);
+    NSMutableArray<NSNumber *> *dst_keys = nil;
+    NSMutableArray<NvAccel *> *sources = nil;
+    if (dst_pool) {
+        for (NSNumber *k in g_as) {
+            uint64_t addr = k.unsignedLongLongValue;
+            NvAccel *v = g_as[k];
+            if (addr >= src && addr < src_end && v.guestSize <= src_end - addr) {
+                uint64_t off = addr - src;
+                if (dst <= UINT64_MAX - off) {
+                    if (!dst_keys) { dst_keys = [NSMutableArray array]; sources = [NSMutableArray array]; }
+                    [dst_keys addObject:@(dst + off)];
+                    [sources addObject:v];
+                }
+            }
+        }
+        for (NSNumber *k in g_as_copied) {
+            uint64_t addr = k.unsignedLongLongValue;
+            NvAsCopy *c = g_as_copied[k];
+            if (addr >= src && addr < src_end && c.guestSize <= src_end - addr && !g_as[k]) {
+                uint64_t off = addr - src;
+                if (dst <= UINT64_MAX - off) {
+                    if (!dst_keys) { dst_keys = [NSMutableArray array]; sources = [NSMutableArray array]; }
+                    [dst_keys addObject:@(dst + off)];
+                    [sources addObject:c.source];
+                }
+            }
+        }
+    }
+    for (NSNumber *k in g_as_copied.allKeys) {
+        uint64_t addr = k.unsignedLongLongValue;
+        NvAsCopy *old = g_as_copied[k];
+        if (addr < dst_end && dst < addr + old.guestSize) {
+            [gone addObject:old];
+            [g_as_copied removeObjectForKey:k];
+        }
+    }
+    for (NSUInteger i = 0; i < dst_keys.count; i++) {
+        uint64_t daddr = dst_keys[i].unsignedLongLongValue;
+        NvAccel *s = sources[i];
+        if (s.guestSize > UINT64_MAX - daddr) continue;
+        NvAsCopy *entry = [NvAsCopy new];
+        entry.source = s;
+        entry.pool = dst_pool;
+        entry.guestSize = s.guestSize;
+        if (!g_as_copied) g_as_copied = [NSMutableDictionary dictionary];
+        if (g_as_copied[dst_keys[i]]) [gone addObject:g_as_copied[dst_keys[i]]];
+        g_as_copied[dst_keys[i]] = entry;
+    }
+    pthread_mutex_unlock(&g_as_mu);
+    os_unfair_lock_unlock(&g_mu);
 }
 uint64_t mtl_as_resource_id(uint64_t address) {
     NvAccel *a = as_find(address);
@@ -67,6 +212,7 @@ static void as_drop_pool(const void *pool) {   // g_mu held: cannot race a new A
     NSMutableArray *gone = [NSMutableArray array];
     pthread_mutex_lock(&g_as_mu);
     for (NSNumber *key in g_as.allKeys) if (g_as[key].pool == pool) { [gone addObject:g_as[key]]; [g_as removeObjectForKey:key]; }
+    for (NSNumber *key in g_as_copied.allKeys) if (g_as_copied[key].pool == pool) { [gone addObject:g_as_copied[key]]; [g_as_copied removeObjectForKey:key]; }
     pthread_mutex_unlock(&g_as_mu);
 }
 // Metal 4 AS descriptors and MTL4ComputeCommandEncoder AS operations require
@@ -254,9 +400,8 @@ static MTLAccelerationStructureDescriptor *as_descriptor(const nvn_as_build *b, 
             if(!keys.count)MDIE("[RED] nonempty AS instance input has no built child acceleration structures");
             if(children)*children=keep;
             NvAsSbt *snapshot=[NvAsSbt new];snapshot.count=(uint32_t)count;snapshot.fence=atomic_load(&g_sub_open);
-            snapshot.buffer=[g_dev newBufferWithLength:count*sizeof(uint32_t) options:MTLResourceStorageModeShared];
-            if(!snapshot.buffer)MDIE("[RED] AS SBT snapshot allocation failed");
-            res_add(snapshot.buffer);*sbt=snapshot;
+            snapshot.buffer=as_sbt_alloc(count*sizeof(uint32_t));
+            *sbt=snapshot;
             as_buf src=as_buf_range(g->instances.address,count*64);
             id<MTLBuffer> params,status; oo=arena_alloc(count*stride,&out); size_t po=arena_alloc(8,&params),so=arena_alloc(16,&status);
             memset((uint8_t *)status.contents+so,0,16);
@@ -367,6 +512,10 @@ static void as_evict_locked(uint64_t address, uint64_t guest_size, NvAccel *keep
         if(v==keep) continue;
         if(old<address+guest_size && address<old+v.guestSize) { [gone addObject:v];[g_as removeObjectForKey:key]; }
     }
+    for(NSNumber *key in g_as_copied.allKeys) {
+        uint64_t old=key.unsignedLongLongValue;NvAsCopy *v=g_as_copied[key];
+        if(old<address+guest_size && address<old+v.guestSize) { [gone addObject:v];[g_as_copied removeObjectForKey:key]; }
+    }
 }
 static void as_set_guest_size(uint64_t address, NvAccel *a, uint64_t guest_size) {
     NSMutableArray *gone=[NSMutableArray array];
@@ -381,14 +530,14 @@ static NvAccel *as_new(uint64_t address,uint64_t metal_size,uint64_t guest_size)
     // The owner lookup, allocation and registry reservation form one transaction
     // with pool_take_out. There is no later republish that can resurrect a pool
     // finalized (or replaced at the same address) while this build is encoded.
-    pthread_mutex_lock(&g_mu);int i=pool_find(address,guest_size);
+    os_unfair_lock_lock(&g_mu);int i=pool_find(address,guest_size);
     if(i<0)MDIE("[RED] acceleration-structure storage was retired before allocation");
     a.pool=g_pools[i].key;a.guestSize=guest_size;a.object=[g_dev newAccelerationStructureWithSize:metal_size];
     if(!a.object)MDIE("[RED] Metal AS allocation of %llu bytes failed",(unsigned long long)metal_size);
     res_add(a.object);
     pthread_mutex_lock(&g_as_mu);if(!g_as)g_as=[NSMutableDictionary dictionary];
     as_evict_locked(address, guest_size, nil, gone);
-    g_as[@(address)]=a;pthread_mutex_unlock(&g_as_mu);pthread_mutex_unlock(&g_mu);return a;
+    g_as[@(address)]=a;pthread_mutex_unlock(&g_as_mu);os_unfair_lock_unlock(&g_mu);return a;
 }
 static void as_compact_buf(NvAccel *a, int force) {
     if(!force && !(a.flags&NVN_AS_ALLOW_COMPACTION))return;
@@ -441,12 +590,56 @@ static void as_mtl3_exec(void (^encode)(id<MTLAccelerationStructureCommandEncode
             }];
         }];
         [cb commit];
-        pthread_mutex_lock(&g_res_commit_mu);
+        os_unfair_lock_lock(&g_res_commit_mu);
         [g_q4 waitForEvent:event value:done];
-        pthread_mutex_unlock(&g_res_commit_mu);
+        os_unfair_lock_unlock(&g_res_commit_mu);
     });
     rec_publish();
     g_last_end_relaxed=0;
+}
+// Copy-on-write snapshot of `a` before an in-place build, refit, or copy
+// overwrites `a.object` and its metadata, so any pending relocation recorded by
+// CopyBufferToBuffer receives the geometry that existed at copy time.
+static void as_detach_copied(NvAccel *a) {
+    if (!a) return;
+    NSMutableArray<NvAsCopy *> *refs = nil;
+    pthread_mutex_lock(&g_as_mu);
+    if (g_as_copied.count) {
+        for (NvAsCopy *c in g_as_copied.allValues) {
+            if (c.source == a) {
+                if (!refs) refs = [NSMutableArray array];
+                [refs addObject:c];
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_as_mu);
+    if (!refs) return;
+    NvAccel *snap = [NvAccel new];
+    snap.guestSize = a.guestSize;
+    snap.guestMetaSize = a.guestMetaSize;
+    snap.pool = a.pool;
+    snap.flags = a.flags;
+    snap.instances = a.instances;
+    snap.children = a.children;
+    snap.sbt = a.sbt;
+    snap.object = [g_dev newAccelerationStructureWithSize:a.object.size];
+    if (!snap.object) MDIE("[RED] Metal AS snapshot allocation of %llu bytes failed", (unsigned long long)a.object.size);
+    res_add(snap.object);
+    if (as_use_mtl3()) {
+        blit_raw();
+        id<MTLAccelerationStructure> src = a.object, dst = snap.object;
+        as_mtl3_exec(^(id<MTLAccelerationStructureCommandEncoder> e) {
+            [e copyAccelerationStructure:src toAccelerationStructure:dst];
+        });
+    } else {
+        id<MTL4ComputeCommandEncoder> e = blit();
+        as_barrier();
+        [e copyAccelerationStructure:a.object toAccelerationStructure:snap.object];
+        as_barrier();
+    }
+    pthread_mutex_lock(&g_as_mu);
+    for (NvAsCopy *c in refs) if (c.source == a) c.source = snap;
+    pthread_mutex_unlock(&g_as_mu);
 }
 static void as_exec_build(const p_as_build *p) {
     for(uint64_t i=0;i<p->count;i++) {
@@ -485,7 +678,7 @@ static void as_exec_build(const p_as_build *p) {
         // a larger allocation for a smaller AS does not falsely evict adjacent ASes.
         NvAccel *a=source && (!b->source || b->source==b->destination)?source:
             previous && previous.instances==instances && previous.object.size>=metal_size?previous:as_new(b->destination,metal_size,guest_size);
-        if(a==previous || a==source) as_set_guest_size(b->destination,a,guest_size);
+        if(a==previous || a==source) { as_detach_copied(a); as_set_guest_size(b->destination,a,guest_size); }
         else args_dirty_all();
         a.flags=b->flags;a.instances=instances;a.children=children;a.sbt=sbt;a.guestMetaSize=meta_size;
         g_as_dirty=1;
@@ -526,10 +719,28 @@ static void as_exec_build(const p_as_build *p) {
     }
 }
 static void as_exec_copy(const p_as_copy *p) {
-    NvAccel *source=as_find(p->source);if(!source)MDIE("[RED] AS copy source %#llx was not built",(unsigned long long)p->source);
+    int relocate = p->mode == 2;
+    NvAccel *source = nil;
+    if (relocate) {
+        pthread_mutex_lock(&g_as_mu);
+        NvAsCopy *copied = g_as_copied[@(p->destination)];
+        if (copied) { source = copied.source; [g_as_copied removeObjectForKey:@(p->destination)]; }
+        pthread_mutex_unlock(&g_as_mu);
+        if (!source) {
+            if (as_find(p->destination)) return; // already resident at destination (no-op relocate)
+            MDIE("[RED] AS relocate destination %#llx has no copied acceleration structure", (unsigned long long)p->destination);
+        }
+        static int rlog;
+        if (rlog++ < 4) MLOG("AS relocate: dst=%#llx guest=%#llx metal=%#llx inst=%d",
+            (unsigned long long)p->destination, (unsigned long long)source.guestSize, (unsigned long long)source.object.size, (int)source.instances);
+    } else {
+        source = as_find(p->source);
+        if (!source) MDIE("[RED] AS copy source %#llx was not built", (unsigned long long)p->source);
+    }
     uint64_t guest_size=source.guestSize, metal_size=source.object.size;
-    if(p->mode) {
-        if(p->mode!=1 || !(source.flags&NVN_AS_ALLOW_COMPACTION) || !source.compactSize)MDIE("[RED] AS compaction source has no measured compacted size");
+    int compact_mode = p->mode == 1;
+    if(compact_mode) {
+        if(!(source.flags&NVN_AS_ALLOW_COMPACTION) || !source.compactSize)MDIE("[RED] AS compaction source has no measured compacted size");
         // Metal AS allocation is CPU-only. An immediate compact must complete the
         // real GPU size query first; a later-submit compact usually has it already.
         if(atomic_load(&g_done)<source.compactFence) {mtl_sub_commit();mtl_finish();mtl_sub_begin();}
@@ -537,14 +748,15 @@ static void as_exec_copy(const p_as_copy *p) {
         metal_size=MIN(guest_size,source.object.size);
     }
     (void)as_storage(p->destination,guest_size);
-    if(p->destination<p->source+source.guestSize && p->source<p->destination+guest_size)MDIE("[RED] AS copy source and destination storage overlap");
+    if (!relocate && p->destination < p->source + source.guestSize && p->source < p->destination + guest_size)
+        MDIE("[RED] AS copy source and destination storage overlap");
     NvAccel *previous=as_find(p->destination);
-    NvAccel *a=previous && previous.instances==source.instances && previous.object.size>=metal_size?previous:as_new(p->destination,metal_size,guest_size);
-    if(a==previous) as_set_guest_size(p->destination,a,guest_size);
+    NvAccel *a=(previous && previous!=source && previous.instances==source.instances && previous.object.size>=metal_size)?previous:as_new(p->destination,metal_size,guest_size);
+    if(a==previous) { as_detach_copied(a); as_set_guest_size(p->destination,a,guest_size); }
     else args_dirty_all();
     a.flags=source.flags;a.instances=source.instances;a.children=source.children;a.sbt=source.sbt;a.guestMetaSize=source.guestMetaSize;
     g_as_dirty=1;
-    if(source.guestMetaSize) {
+    if(!relocate && source.guestMetaSize) {
         as_buf sdst=as_buf_range(p->source,source.guestMetaSize), ddst=as_buf_range(p->destination,source.guestMetaSize);
         [dispatch_enc() copyFromBuffer:sdst.buffer sourceOffset:sdst.offset toBuffer:ddst.buffer destinationOffset:ddst.offset size:source.guestMetaSize];
         blit_barrier();
@@ -555,9 +767,8 @@ static void as_exec_copy(const p_as_copy *p) {
         as_compact_buf(a,0);
         id<MTLAccelerationStructure> src=source.object, dst=a.object;
         id<MTLBuffer> compact=(a.flags&NVN_AS_ALLOW_COMPACTION)?a.compactSize:nil;
-        unsigned mode=p->mode;
         as_mtl3_exec(^(id<MTLAccelerationStructureCommandEncoder> e) {
-            if(mode)[e copyAndCompactAccelerationStructure:src toAccelerationStructure:dst];
+            if(compact_mode)[e copyAndCompactAccelerationStructure:src toAccelerationStructure:dst];
             else [e copyAccelerationStructure:src toAccelerationStructure:dst];
             if(compact)[e writeCompactedAccelerationStructureSize:dst toBuffer:compact offset:0 sizeDataType:MTLDataTypeULong];
         });
@@ -565,7 +776,7 @@ static void as_exec_copy(const p_as_copy *p) {
     } else {
         id<MTL4ComputeCommandEncoder> e=blit();
         as_barrier();
-        if(p->mode)[e copyAndCompactAccelerationStructure:source.object toAccelerationStructure:a.object];else[e copyAccelerationStructure:source.object toAccelerationStructure:a.object];
+        if(compact_mode)[e copyAndCompactAccelerationStructure:source.object toAccelerationStructure:a.object];else[e copyAccelerationStructure:source.object toAccelerationStructure:a.object];
         as_barrier();as_measure(a,e,0);
     }
 }
@@ -573,6 +784,6 @@ static void as_exec_bind(const p_bind_as *p) {
     if(p->stage>=9 || p->index>=32)MDIE("[RED] invalid acceleration-structure binding stage %u slot %u",p->stage,p->index);
     if(S.acceleration[p->stage][p->index]!=p->address) {
         S.acceleration[p->stage][p->index]=p->address;
-        if(p->stage<NVN_RESOURCE_STAGES) g_args_gen[p->stage]++;
+        if(p->stage<NVN_RESOURCE_STAGES) args_dirty_as(p->stage);
     }
 }

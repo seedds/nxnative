@@ -10,7 +10,7 @@ uint64_t now_ns(void) { return bp_now(); }
 static int checks, failed;
 #define CHECK(label, c) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s (line %d)\n", label, __LINE__); } } while (0)
 static void finish(void) { CHECK("submission completes", mtl_wait(mtl_sub_commit(), 5000000000ull)); CHECK("GPU has no submission error", !mtl_last_commit_error()); }
-static int resident(id o) { pthread_mutex_lock(&g_res_mu); int r = [g_res_objects containsObject:o]; pthread_mutex_unlock(&g_res_mu); return r; }
+static int resident(id o) { os_unfair_lock_lock(&g_res_mu); int r = [g_res_objects containsObject:o]; os_unfair_lock_unlock(&g_res_mu); return r; }
 enum { NT = 4, ID0 = 401 };   // 0 idle, 1 used lately, 2 written by the GPU, 3 pinned
 static uint64_t entry(int id_, uint64_t *dummy) {   // the pool table's entry for id_ after a walk, in a submission of its own
     __unsafe_unretained id<MTLBuffer> tb = nil; uint64_t v;
@@ -152,7 +152,7 @@ int main(void) { @autoreleasepool {
     was_n = g_evict_n; mtl_sub_begin(); finish();
     CHECK("sustained critical sweep evicts 10 s-idle texture using 5 s critical cutoff", g_evict_n == was_n + 1 && tex_get(t[0].serial) == nil && tex_get(t[1].serial) != nil);
     mem_pressure_event(0);
-    pthread_mutex_lock(&g_smu); char why[256] = ""; int ok = own_check_locked(why, sizeof why); pthread_mutex_unlock(&g_smu);
+    os_unfair_lock_lock(&g_smu); char why[256] = ""; int ok = own_check_locked(why, sizeof why); os_unfair_lock_unlock(&g_smu);
     CHECK("resource owner invariants hold", ok);
     if (!ok) fprintf(stderr, "own_check_locked: %s\n", why);
     mtl_tex_unpin(t[3].serial);

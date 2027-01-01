@@ -153,7 +153,7 @@ static void test_cbsize_and_arg_patch(uint8_t *pool) {
     args_dirty_all();
     CHECK(encode_args((id<MTLCommandEncoder>)ce2, gsh, 2, 0), "geo shader full encode");
     // Simulate a new submission clearing sbw state; a subsequent g_args_geo_only patch MUST still note the writable SSBO.
-    g_pend_gen++; g_nsbw = 0; g_nsbw_w = 0; g_sbw_over = 0;
+    g_pend_gen++; g_nsbw = 0; gwi_clear(&g_sbw_w); g_sbw_over = 0;
     CHECK(!sbw_hits((uint64_t)(uintptr_t)out, (uint64_t)(uintptr_t)out + 64), "sbw cleared before geo patch");
     uint64_t patch_g0 = g_stat_args_patch;
     g_geo_bind[3] = g_cur_arena->gpu + 256;
@@ -273,12 +273,21 @@ static void test_pso_dyn_vbuf_border_udc(uint8_t *pool) {
     draw_(&tri, NULL);
     CHECK(g_stat_draw == d0 + 1 && g_ed.sc.x == 1 && g_ed.sc.y == 1 && g_ed.sc.width == 2 && g_ed.sc.height == 2 && g_ed_dirty == 0, "valid scissor updated g_ed.sc and drew");
 
-    // 6. Front+back cull skips draw without clearing g_ed_dirty; restoring NONE draws.
+    // 6. Front+back cull skips draw without clearing g_ed_dirty; polygon state is dynamic and does not dirty PSOs.
     p_bind_state st_poly = {.kind = 4};
     poly_st ps_fb = {.cull = NVN_FACE_FRONT_AND_BACK, .front = NVN_FRONT_FACE_CCW, .mode = NVN_POLYGON_MODE_FILL};
     memcpy(st_poly.bytes, &ps_fb, sizeof ps_fb);
     state_op(OP_BIND_STATE, &st_poly);
-    CHECK(g_pso_st_sgen > stgen0 && g_mpso_sgen > mgen0, "OP_BIND_STATE(poly) bumps g_pso_st_sgen and g_mpso_sgen");
+    CHECK(g_pso_st_sgen == stgen0 && g_mpso_sgen == mgen0 && (g_ed_dirty & ED_CULL) != 0, "OP_BIND_STATE(poly) dirties dynamic state without bumping PSO gens");
+    CHECK(bound_tex(-1, 0) == 0 && bound_tex(NVN_RESOURCE_STAGES, 0) == 0 && bound_tex(0, NTEX) == 0, "bound_tex rejects out-of-range stage/reg");
+    CHECK(bound_img(-1, 0) == 0 && bound_img(NVN_RESOURCE_STAGES, 0) == 0 && bound_img(0, 32) == 0, "bound_img rejects out-of-range stage/reg");
+    {
+        int prev_nattr = S.nattr, prev_nstream = S.nstream;
+        p_bind_vattr va_neg = {.n = -1}; p_bind_vstream vs_neg = {.n = -1};
+        state_bind_vattr(&va_neg); state_bind_vstream(&vs_neg);
+        CHECK(S.nattr == 0 && S.nstream == 0, "negative vattr/vstream counts clamp to 0");
+        S.nattr = prev_nattr; S.nstream = prev_nstream;
+    }
     d0 = g_stat_draw;
     draw_(&tri, NULL);
     CHECK(g_stat_draw == d0 && g_ed_dirty != 0, "front+back cull skipped draw without clearing g_ed_dirty");
@@ -639,6 +648,63 @@ static void test_probe_split_depth(void) {
     atomic_store(&g_cur_frame, saved_frame);
 }
 
+static void test_m4_end_local_preserves_cb_state(void) {
+    // Ending encoders on non-g_cb command buffers (g_up_cb, present, GPU ReadTexels) must not clear g_cb's barrier/relaxed state.
+    g_last_end_relaxed = 1;
+    g_prim_pend = 1;
+    g_rp_wrote_buf = 1;
+    rpw_clear();
+    rpw_add((void *)(uintptr_t)0x1234);
+    up_begin();
+    up_flush();
+    CHECK(g_last_end_relaxed == 1 && g_prim_pend == 1 && g_rp_wrote_buf == 1 && g_rpw_n == 1,
+          "up_flush (m4_end_local) preserves g_cb relaxed/prim/wrote/rpw state");
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:8 height:8 mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    id<MTLTexture> dt = [g_dev newTextureWithDescriptor:td];
+    CHECK(dt != nil, "created depth texture for tex_zero_fill check");
+    if (dt) {
+        tex_zero_fill(dt);
+        CHECK(g_last_end_relaxed == 1 && g_prim_pend == 1 && g_rp_wrote_buf == 1 && g_rpw_n == 1,
+              "tex_zero_fill render clear on g_up_cb preserves g_cb relaxed/prim/wrote/rpw state");
+    }
+    // present_encode_m4 on a separate command buffer (display/present thread) must preserve g_cb state.
+    MTLTextureDescriptor *cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:8 height:8 mipmapped:NO];
+    cd.storageMode = MTLStorageModePrivate;
+    cd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    id<MTLTexture> psrc = [g_dev newTextureWithDescriptor:cd];
+    id<MTLTexture> pdst = [g_dev newTextureWithDescriptor:cd];
+    id<MTL4CommandAllocator> pal = [g_dev newCommandAllocator];
+    id<MTL4CommandBuffer> pcb = [g_dev newCommandBuffer];
+    id<MTLBuffer> uvb = [g_dev newBufferWithLength:sizeof(float) * PRESENT_UNIFORMS options:MTLResourceStorageModeShared];
+    CHECK(psrc && pdst && pal && pcb && uvb, "created present_encode_m4 resources");
+    if (psrc && pdst && pal && pcb && uvb) {
+        res_add(psrc); res_add(pdst); res_add(uvb); res_commit();
+        [pcb beginCommandBufferWithAllocator:pal];
+        int kind = present_encode_m4(pcb, psrc, pdst, NULL, uvb, NULL);
+        [pcb endCommandBuffer];
+        CHECK(kind == PRESENT_STANDARD && g_last_end_relaxed == 1 && g_prim_pend == 1 && g_rp_wrote_buf == 1 && g_rpw_n == 1,
+              "present_encode_m4 (m4_end_local) preserves g_cb relaxed/prim/wrote/rpw state");
+        res_remove(psrc); res_remove(pdst); res_remove(uvb);
+    }
+    // mtl_read_texels on a guest thread's q_cb() command buffer must preserve g_cb state.
+    tex_t rtex;
+    id<MTLTexture> rmt = make_tex(&rtex, 95010, NVN_FORMAT_RGBA8);
+    if (rmt) {
+        uint8_t rbuf[4 * 4 * 4] = {0};
+        NVNcopyRegion rreg = {0, 0, 0, 4, 4, 1};
+        mtl_read_texels(&rtex, 0, 0, &rreg, rbuf, 16, 64);
+        CHECK(g_last_end_relaxed == 1 && g_prim_pend == 1 && g_rp_wrote_buf == 1 && g_rpw_n == 1,
+              "mtl_read_texels (q_cb blit) preserves g_cb relaxed/prim/wrote/rpw state");
+        res_remove(rmt);
+    }
+    g_last_end_relaxed = 0;
+    g_prim_pend = 0;
+    g_rp_wrote_buf = 0;
+    rpw_clear();
+}
+
 int main(void) {
     @autoreleasepool {
         char pso_user_tmp[] = "/tmp/t_draw_cache_pso_user.XXXXXX";
@@ -659,6 +725,7 @@ int main(void) {
             test_cbsize_and_arg_patch(pool);
             test_pso_dyn_vbuf_border_udc(pool);
             test_probe_split_depth();
+            test_m4_end_local_preserves_cb_state();
             mtl_drain();
             mtl_pool_del(pool);
             munmap(pool, plen);

@@ -57,6 +57,7 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
         private readonly Dictionary<int, int> _boundedStorageBuffers = new();
         public IReadOnlyDictionary<int, int> BoundedStorageBuffers => _boundedStorageBuffers;
         public HashSet<int> SparseStorageBuffers { get; } = new();
+        public HashSet<int> CoherentStorageBuffers { get; } = new();
         public int StorageLengthsBinding { get; set; } = -1;
 
         public void AddBoundedStorageBuffer(int binding, int lengthIndex)

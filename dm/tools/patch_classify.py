@@ -423,6 +423,8 @@ def _run_stub_mock(fn, base, others, found):
         site=lambda off, orig: None,
         put=lambda off, words, why: puts.append((off, why)),
         state=0x9000000,
+        scratch=0x9000100,
+        fps_mode=0x9000000,
         render_scale=0,
         step_max=0,
         base=base,

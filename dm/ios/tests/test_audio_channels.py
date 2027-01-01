@@ -86,6 +86,66 @@ int main(void) {
             subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", "-I", str(header.parent), str(c), "-o", str(exe)], check=True)
             subprocess.run([str(exe)], check=True)
 
+    def test_audio_session_policy_and_input_format(self):
+        host_dir = pathlib.Path(__file__).resolve().parents[2] / "host"
+        source = r'''
+#include <assert.h>
+#include <math.h>
+#include "ios_audio_session.h"
+
+int main(void) {
+    dm_ios_audio_session_plan p;
+    const unsigned mic_opts = DM_IOS_AUDIO_OPT_DEFAULT_SPEAKER |
+                              DM_IOS_AUDIO_OPT_ALLOW_BT_A2DP |
+                              DM_IOS_AUDIO_OPT_ALLOW_AIRPLAY |
+                              DM_IOS_AUDIO_OPT_OVERRIDE_MUTED_MIC;
+
+    // Mic inactive: stay strictly in Playback (MixWithOthers only while muted).
+    p = dm_ios_audio_session_plan_for(0, 0);
+    assert(!p.play_and_record && p.options == 0);
+    p = dm_ios_audio_session_plan_for(0, 1);
+    assert(!p.play_and_record && p.options == DM_IOS_AUDIO_OPT_MIX);
+
+    // Mic active: PlayAndRecord with speaker, A2DP, AirPlay, hardware-mute override, plus MixWithOthers when muted.
+    p = dm_ios_audio_session_plan_for(1, 0);
+    assert(p.play_and_record && p.options == mic_opts);
+    p = dm_ios_audio_session_plan_for(1, 1);
+    assert(p.play_and_record && p.options == (mic_opts | DM_IOS_AUDIO_OPT_MIX));
+
+    // Hardware input sample-rate and channel sanitization.
+    assert(dm_ios_audio_input_rate(48000.0) == 48000.0);
+    assert(dm_ios_audio_input_rate(44100.0) == 44100.0);
+    assert(dm_ios_audio_input_rate(16000.0) == 16000.0);
+    assert(dm_ios_audio_input_rate(0.0) == 48000.0);
+    assert(dm_ios_audio_input_rate(-48000.0) == 48000.0);
+    assert(dm_ios_audio_input_rate(4000.0) == 48000.0);
+    assert(dm_ios_audio_input_rate(384000.0) == 48000.0);
+    assert(dm_ios_audio_input_rate(NAN) == 48000.0);
+
+    assert(dm_ios_audio_input_channels(-2) == 1);
+    assert(dm_ios_audio_input_channels(0) == 1);
+    assert(dm_ios_audio_input_channels(1) == 1);
+    assert(dm_ios_audio_input_channels(2) == 2);
+    assert(dm_ios_audio_input_channels(8) == 8);
+    assert(dm_ios_audio_input_channels(16) == 8);
+
+    // Input route-change notification filter policy.
+    assert(!dm_ios_audio_input_route_should_handle(1, 0, 0, 0)); // CategoryChange ignored even if inputs differ (Playback <-> PlayAndRecord)
+    assert(!dm_ios_audio_input_route_should_handle(1, 0, 1, 1));
+    assert(!dm_ios_audio_input_route_should_handle(0, 1, 1, 0)); // Output-only RouteConfigurationChange ignored
+    assert(dm_ios_audio_input_route_should_handle(0, 1, 1, 1));  // RouteConfigurationChange that changes active capture rate/channels handled
+    assert(dm_ios_audio_input_route_should_handle(0, 1, 0, 0));  // RouteConfigurationChange with changed input port handled
+    assert(dm_ios_audio_input_route_should_handle(0, 0, 1, 0));  // Hardware plug/unplug handled even while idle in Playback
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            c = pathlib.Path(tmp) / "test_session.c"
+            exe = pathlib.Path(tmp) / "test_session"
+            c.write_text(source)
+            subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", "-I", str(host_dir), str(c), "-o", str(exe)], check=True)
+            subprocess.run([str(exe)], check=True)
+
 
 if __name__ == "__main__":
     unittest.main()

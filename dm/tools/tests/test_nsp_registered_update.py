@@ -24,10 +24,11 @@ nsp: Any = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(nsp)
 nsp.pg, nsp.nacp = profile_guess, nacp   # main sets them
 
-PROFILE = 0x0100AAAA00000000
+PROFILE, OTHER = 0x0100AAAA00000000, 0x0100AAAA00FFF000
 BASE_MAIN, BASE_SDK = 'ab' * 16, '11' * 16
 UPD_MAIN, UPD_SDK = 'cd' * 16, '22' * 16
 NEW_MAIN = 'ef' * 16
+SUB_BID, OTHER_SUB_BID = '33' * 16, '44' * 16
 
 
 def nso(path: Path, bid: str) -> None:   # an NSO header: the build ID at +0x40
@@ -67,15 +68,16 @@ class RegisteredUpdate(unittest.TestCase):
         ]
         (self.prof / 'game.tsv').write_text('\n'.join(rows) + '\n')
 
-    def derive(self, ver: str, main_bid: str, sdk_bid: str, nacp_ver: str = '') -> tuple[Any, Any]:
-        d = self.tmp / 'extract' / f'{ver}_{main_bid[:4]}_{sdk_bid[:4]}'
+    def derive(self, ver: str, main_bid: str, sdk_bid: str, nacp_ver: str = '', app: int | None = None) -> tuple[Any, Any]:
+        tag = f'{ver}_{main_bid[:4]}_{sdk_bid[:4]}_{app or PROFILE:016X}'
+        d = self.tmp / 'extract' / tag
         nso(d / 'ExeFS/main', main_bid)
         nso(d / 'ExeFS/sdk', sdk_bid)
         if nacp_ver:
             (d / 'control.nacp').write_bytes(bytes(0x3060) + nacp_ver.encode() + bytes(0x1000))
         reg = game.load(f'{PROFILE:016X}')
-        out = self.tmp / 'derived' / f'{ver}_{main_bid[:4]}_{sdk_bid[:4]}'
-        nsp.derive_profile(reg, out, ver, d, ['main', 'sdk'])
+        out = self.tmp / 'derived' / tag
+        nsp.derive_profile(reg, out, ver, d, ['main', 'sdk'], app=app)
         self.said.clear()   # deriving logs its own line; tests check report_profile_status output only
         return reg, game.Game(out)
 
@@ -134,6 +136,59 @@ class RegisteredUpdate(unittest.TestCase):
         nsp.report_profile_status(g, reg, 'v131072', why, False)
         self.assertTrue(self.said[0].startswith('[RED] '), self.said)
         self.assertIn('was not brought up on', self.said[0])
+
+    def test_merged_update_tagged_v0_reports_matching_row_without_red(self) -> None:
+        reg, g = self.derive('v0', UPD_MAIN, UPD_SDK)
+        nsp.report_profile_status(g, reg, 'v0', 'module build IDs differ', False)
+        self.assertEqual(len(self.said), 1)
+        self.assertNotIn('[RED]', self.said[0])
+        self.assertIn('tagged v0 (1.1.0).', self.said[0])
+        self.assertIn(f'match v65536 in game profile {PROFILE:016X}', self.said[0])
+
+    def test_other_title_id_matches_complete_row_and_rejects_mixed_modules(self) -> None:
+        reg, g = self.derive('v65536', UPD_MAIN, UPD_SDK, app=OTHER)
+        nsp.report_profile_status(g, reg, 'v65536', 'other title', False)
+        self.assertNotIn('[RED]', self.said[0])
+        self.assertIn(f"game profile {PROFILE:016X}'s v65536 (1.1.0) under title ID {OTHER:016X}", self.said[0])
+
+        reg, g = self.derive('v0', UPD_MAIN, UPD_SDK, app=OTHER)
+        nsp.report_profile_status(g, reg, 'v0', 'other title', False)
+        self.assertNotIn('[RED]', self.said[0])
+        self.assertIn(f'tagged v0 (1.1.0) under title ID {OTHER:016X}.', self.said[0])
+        self.assertIn(f'match v65536 in game profile {PROFILE:016X}', self.said[0])
+
+        reg, g = self.derive('v65536', BASE_MAIN, UPD_SDK, app=OTHER)
+        nsp.report_profile_status(g, reg, 'v65536', 'other title', False)
+        self.assertTrue(self.said[0].startswith('[RED] '), self.said)
+        self.assertIn('every module is a registered build, but the set does not match any one version', self.said[0])
+
+    def test_duplicate_code_rows_prefer_tag_and_list_all_matches_under_other_tag(self) -> None:
+        self.write_profile(extra=(f'build\tv131072\t1.1.1\tmain={UPD_MAIN}\tsdk={UPD_SDK}',))
+        reg, g = self.derive('v65536', UPD_MAIN, UPD_SDK)
+        nsp.report_profile_status(g, reg, 'v65536', 'shader tables cover v0, not v65536', False)
+        self.assertNotIn('[RED]', self.said[0])
+        self.assertIn('uses the registered v65536 (1.1.0) builds', self.said[0])
+
+        reg, g = self.derive('v0', UPD_MAIN, UPD_SDK)
+        nsp.report_profile_status(g, reg, 'v0', 'module build IDs differ', False)
+        self.assertNotIn('[RED]', self.said[0])
+        self.assertIn(f'match v65536, v131072 in game profile {PROFILE:016X}', self.said[0])
+
+    def test_unloaded_modules_extra_imports_and_missing_loaded_modules(self) -> None:
+        self.write_profile(extra=(f'build\tv131072\t1.2.0\tmain={NEW_MAIN}\tsubsdk0={SUB_BID}\tsdk={UPD_SDK}',))
+        reg, g = self.derive('v131072', NEW_MAIN, UPD_SDK)
+        nsp.report_profile_status(g, reg, 'v131072', 'shader tables cover v0, not v131072', False)
+        self.assertNotIn('[RED]', self.said[0])
+        self.assertIn('uses the registered v131072 (1.2.0) builds', self.said[0])
+
+        want = {'display': '1.2.0', 'main': NEW_MAIN, 'subsdk0': SUB_BID, 'sdk': UPD_SDK}
+        mods = ['main', 'sdk']
+        self.assertTrue(nsp.build_modules_match({'display': '1.2.0', 'main': NEW_MAIN, 'sdk': UPD_SDK}, want, mods))
+        self.assertTrue(nsp.build_modules_match({'display': '1.2.0', 'main': NEW_MAIN, 'subsdk0': SUB_BID, 'sdk': UPD_SDK}, want, mods))
+        self.assertFalse(nsp.build_modules_match({'display': '1.2.0', 'main': NEW_MAIN, 'subsdk0': OTHER_SUB_BID, 'sdk': UPD_SDK}, want, mods))
+        self.assertFalse(nsp.build_modules_match({'display': '1.2.0', 'main': NEW_MAIN, 'subsdk1': OTHER_SUB_BID, 'sdk': UPD_SDK}, want, mods))
+        self.assertFalse(nsp.build_modules_match({'display': '1.2.0', 'main': NEW_MAIN}, want, mods))
+        self.assertFalse(nsp.build_modules_match({'display': '1.2.0'}, want, mods))
 
 
 if __name__ == '__main__':

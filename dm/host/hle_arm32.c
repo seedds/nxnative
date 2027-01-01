@@ -13,13 +13,34 @@ int g_is_arm32;
 uint8_t *g_guest32_base;
 arm32_mod_desc_t *g_arm32_mod_dir[65536];
 
-static _Atomic uint32_t g_tls32_next = ARM32_TLS_START;
 static _Atomic uint32_t g_aux32_next = ARM32_AUX_START;
+static pthread_key_t g_tls32_key;                                             // the thread's region page (tls32_take)
+static pthread_mutex_t g_tls32_mu = PTHREAD_MUTEX_INITIALIZER;
+enum { TLS32_PAGES = ARM32_TLS_SIZE / 0x1000u };
+static uint16_t g_tls32_free[TLS32_PAGES]; static uint32_t g_tls32_nfree, g_tls32_used;   // the pages given back, and how many were ever handed out
 static __thread arm32_ctx_t g_arm32_ctx;
 static __thread int g_arm32_ctx_init;
 
 uint64_t svc_dispatch(int num, uint64_t *regs);
 uint64_t guest_ticks(void);
+
+// A thread's ThreadLocalRegion page goes back to the pool when the thread ends, however it ends (ExitThread, a return, cancellation): pthread runs the key's destructor once the thread
+// is past its last guest code and its last SVC, as thread.c's own_free frees a 64-bit thread's region. No other thread reads it: a wait on the thread goes by its handle.
+static void tls32_give(void *page) {
+    pthread_mutex_lock(&g_tls32_mu);
+    g_tls32_free[g_tls32_nfree++] = (uint16_t)(((uint32_t)(uintptr_t)page - ARM32_TLS_START) / 0x1000u);
+    pthread_mutex_unlock(&g_tls32_mu);
+}
+static uint32_t tls32_take(void) {
+    uint32_t tlr32 = (uint32_t)(uintptr_t)pthread_getspecific(g_tls32_key);
+    if (tlr32) return tlr32;   // set up again on the same thread: keep its page
+    pthread_mutex_lock(&g_tls32_mu);
+    if (!g_tls32_nfree && g_tls32_used == TLS32_PAGES) die("arm32: TLS pool exhausted (%d threads alive)", TLS32_PAGES);
+    tlr32 = ARM32_TLS_START + (g_tls32_nfree ? g_tls32_free[--g_tls32_nfree] : g_tls32_used++) * 0x1000u;
+    pthread_mutex_unlock(&g_tls32_mu);
+    pthread_setspecific(g_tls32_key, (void *)(uintptr_t)tlr32);
+    return tlr32;
+}
 
 void arm32_runtime_init(void) {
     if (g_guest32_base) return;
@@ -28,6 +49,7 @@ void arm32_runtime_init(void) {
     if (g_guest32_base == MAP_FAILED) die("arm32: cannot reserve 4 GiB guest address space (errno %d)", errno);
     if (mprotect(g_guest32_base + ARM32_TLS_START, ARM32_TLS_SIZE, PROT_READ | PROT_WRITE))
         die("arm32: mprotect TLS pool failed (errno %d)", errno);
+    if (pthread_key_create(&g_tls32_key, tls32_give)) die("arm32: cannot create the key for TLS pages");
     if (mprotect(g_guest32_base + ARM32_AUX_START, ARM32_AUX_SIZE, PROT_READ | PROT_WRITE))
         die("arm32: mprotect aux pool failed (errno %d)", errno);
     // Commit 4 MiB for the main thread's guest stack at the start of ARM32_STACK_START
@@ -37,20 +59,23 @@ void arm32_runtime_init(void) {
 }
 
 void arm32_register_module(arm32_mod_desc_t *desc) {
+    if (!desc || !desc->text_size) return;
     uint32_t first = desc->guest_base >> 16;
-    uint32_t last = (desc->guest_base + desc->text_size - 1u) >> 16;
+    uint64_t end = (uint64_t)desc->guest_base + desc->text_size - 1u;
+    uint32_t last = end > 0xFFFFFFFFu ? 0xFFFFu : (uint32_t)(end >> 16);
     for (uint32_t p = first; p <= last; p++) g_arm32_mod_dir[p] = desc;
 }
 
 uint32_t arm32_alloc_aux(size_t size, size_t align) {
     if (align < 4) align = 4;
-    uint32_t cur = atomic_load(&g_aux32_next), next;
+    const uint64_t end = (uint64_t)ARM32_AUX_START + ARM32_AUX_SIZE;
+    uint32_t cur = atomic_load(&g_aux32_next);
+    uint64_t at;
     do {
-        uint32_t aligned = (cur + (uint32_t)align - 1u) & ~((uint32_t)align - 1u);
-        next = aligned + (uint32_t)size;
-        if (next > ARM32_AUX_START + ARM32_AUX_SIZE) die("arm32: aux pool exhausted");
-    } while (!atomic_compare_exchange_weak(&g_aux32_next, &cur, next));
-    return next - (uint32_t)size;
+        at = ((uint64_t)cur + align - 1u) & ~((uint64_t)align - 1u);   // 64-bit sums: a large size does not wrap past the check
+        if (at > end || size > end - at) die("arm32: aux pool exhausted (%#zx more bytes, %#x used)", size, cur - ARM32_AUX_START);
+    } while (!atomic_compare_exchange_weak(&g_aux32_next, &cur, (uint32_t)(at + size)));
+    return (uint32_t)at;
 }
 
 uint32_t arm32_dup_str(const char *s) {
@@ -74,8 +99,7 @@ arm32_ctx_t *arm32_thread_ctx(void) { return &g_arm32_ctx; }
 void arm32_thread_init(uint32_t stack_top32) {
     arm32_ctx_t *c = &g_arm32_ctx;
     memset(c, 0, sizeof *c);
-    uint32_t tlr32 = atomic_fetch_add(&g_tls32_next, 0x1000u);
-    if (tlr32 + 0x1000u > ARM32_TLS_START + ARM32_TLS_SIZE) die("arm32: TLS pool exhausted");
+    uint32_t tlr32 = tls32_take();
     uint8_t *tlr = g_guest32_base + tlr32;
     memset(tlr, 0, 0x1000u);
     // Horizon 32-bit TLR: current thread object pointer at +0x1FC (verified in RF4S sdk.bin)
@@ -143,7 +167,9 @@ uint32_t arm32_call(uint32_t fn_addr32, uint32_t r0, uint32_t r1, uint32_t r2, u
     return arm32_call6(fn_addr32, r0, r1, r2, r3, 0, 0);
 }
 
-uint64_t arm32_read_cntpct(void) { return guest_ticks(); }
+// The counter read of translated code (MRRC). It waits while the game is suspended, as the cntpct gate of a 64-bit game does (hle.c gate_dispatch), or two frames read the same time.
+// Not counted in dm_clock_reads: that would turn on the clock waits' prediction (hle_thread.c clock_wait), which no 32-bit game has been tried with
+uint64_t arm32_read_cntpct(void) { guest_clock_wait(); return guest_ticks(); }
 
 static const char *arm32_pc_desc(uint32_t pc, uint32_t *out_off) {
     arm32_mod_desc_t *d = g_arm32_mod_dir[pc >> 16];
@@ -189,7 +215,7 @@ static inline uint32_t host_to_g32(uint64_t a) {
     return (uint32_t)a;
 }
 
-void arm32_svc_dispatch(uint32_t num, arm32_ctx_t *ctx) {
+static void svc_adapt(uint32_t num, arm32_ctx_t *ctx) {
     uint64_t r[32] = {0};
     uint32_t *g = ctx->r;
     switch (num) {
@@ -387,6 +413,8 @@ void arm32_svc_dispatch(uint32_t num, arm32_ctx_t *ctx) {
         return;
     }
 }
+// A system call of translated code. While an applet or the Mac's focus pause suspends the game its thread stays here, as in the SVC gate of a 64-bit game (hle.c gate_dispatch)
+void arm32_svc_dispatch(uint32_t num, arm32_ctx_t *ctx) { svc_adapt(num, ctx); guest_applet_wait(); }
 
 // ---- 32-bit <-> 64-bit HLE / OpenGL ABI Bridge ----
 
@@ -554,23 +582,30 @@ static void arm32_marshal_call(arm32_ctx_t *ctx, void *fn, const char *sig) {
     #undef NEXT_U32
     #undef NEXT_U64
 
-    // Invoke host AArch64 function cleanly by float/int signature shape
+    // Invoke host AArch64 function cleanly by float/int signature shape and return class (AAPCS64 returns float/double in s0/d0).
     uint64_t r64 = 0;
+    float rf = 0.0f;
+    double rd = 0.0;
+    #define INVOKE_RET(DECL, CALL) do { \
+        if (ret_t == 'f') { typedef float (*fn_t) DECL; rf = ((fn_t)fn) CALL; } \
+        else if (ret_t == 'd') { typedef double (*fn_t) DECL; rd = ((fn_t)fn) CALL; } \
+        else { typedef uint64_t (*fn_t) DECL; r64 = ((fn_t)fn) CALL; } \
+    } while (0)
     if (nf == 0) {
-        typedef uint64_t (*fn12_t)(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t);
-        r64 = ((fn12_t)fn)(ia[0],ia[1],ia[2],ia[3],ia[4],ia[5],ia[6],ia[7],ia[8],ia[9],ia[10],ia[11]);
+        INVOKE_RET((uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t),
+                   (ia[0],ia[1],ia[2],ia[3],ia[4],ia[5],ia[6],ia[7],ia[8],ia[9],ia[10],ia[11]));
     } else if (float_mask == ((1 << nf) - 1)) { // all floats
         float f0, f1, f2, f3;
         memcpy(&f0, &fa[0], 4); memcpy(&f1, &fa[1], 4); memcpy(&f2, &fa[2], 4); memcpy(&f3, &fa[3], 4);
-        if (ni == 0 && nf == 4) { typedef uint64_t (*ff4_t)(float,float,float,float); r64 = ((ff4_t)fn)(f0,f1,f2,f3); }
-        else if (ni == 1 && nf == 1) { typedef uint64_t (*fif1_t)(uint64_t,float); r64 = ((fif1_t)fn)(ia[0],f0); }
-        else if (ni == 1 && nf == 2) { typedef uint64_t (*fif2_t)(uint64_t,float,float); r64 = ((fif2_t)fn)(ia[0],f0,f1); }
-        else if (ni == 1 && nf == 4) { typedef uint64_t (*fif4_t)(uint64_t,float,float,float,float); r64 = ((fif4_t)fn)(ia[0],f0,f1,f2,f3); }
-        else { typedef uint64_t (*fmix_t)(uint64_t,uint64_t,uint64_t,uint64_t,float,float,float,float); r64 = ((fmix_t)fn)(ia[0],ia[1],ia[2],ia[3],f0,f1,f2,f3); }
+        if (ni == 0 && nf == 4) INVOKE_RET((float,float,float,float), (f0,f1,f2,f3));
+        else if (ni == 1 && nf == 1) INVOKE_RET((uint64_t,float), (ia[0],f0));
+        else if (ni == 1 && nf == 2) INVOKE_RET((uint64_t,float,float), (ia[0],f0,f1));
+        else if (ni == 1 && nf == 4) INVOKE_RET((uint64_t,float,float,float,float), (ia[0],f0,f1,f2,f3));
+        else INVOKE_RET((uint64_t,uint64_t,uint64_t,uint64_t,float,float,float,float), (ia[0],ia[1],ia[2],ia[3],f0,f1,f2,f3));
     } else {
-        typedef uint64_t (*fdmix_t)(uint64_t,uint64_t,uint64_t,uint64_t,double,double,double,double);
-        r64 = ((fdmix_t)fn)(ia[0],ia[1],ia[2],ia[3],fa[0],fa[1],fa[2],fa[3]);
+        INVOKE_RET((uint64_t,uint64_t,uint64_t,uint64_t,double,double,double,double), (ia[0],ia[1],ia[2],ia[3],fa[0],fa[1],fa[2],fa[3]));
     }
+    #undef INVOKE_RET
 
     if (close_tok) arm32_h64_free(close_tok);
     for (int k = 0; k < nout; k++) {
@@ -582,6 +617,8 @@ static void arm32_marshal_call(arm32_ctx_t *ctx, void *fn, const char *sig) {
     case 'v': break;
     case 'i': ctx->r[0] = (uint32_t)r64; break;
     case 'l': ctx->r[0] = (uint32_t)r64; ctx->r[1] = (uint32_t)(r64 >> 32); break;
+    case 'f': memcpy(ctx->v, &rf, 4); break;
+    case 'd': memcpy(ctx->v, &rd, 8); break;
     case 'R':
         if (sret_g32) *(uint64_t *)arm32_ptr(sret_g32) = r64;
         ctx->r[0] = sret_g32;
@@ -737,17 +774,11 @@ static uint32_t arm32_mirror_host_buf(const void *host_ptr, size_t size) {
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_lock(&mu);
     for (int i = 0; i < ntab; i++) if (tab[i].h == host_ptr) { uint32_t r = tab[i].g; pthread_mutex_unlock(&mu); return r; }
-    // Shared fonts can be several MB; reserve from high aux/end of alias if larger than 64 KiB
-    static uint32_t font_next = 0x0C000000u; // [0x0C000000, 0x0F000000) = 48 MiB for host-mirrored blobs (shared fonts)
-    uint32_t aligned = (font_next + 0xFFFu) & ~0xFFFu;
-    size_t map_sz = (size + 0x3FFFu) & ~0x3FFFull;
-    if (aligned + map_sz > 0x0F000000u) die("arm32: host blob mirror pool exhausted");
-    if (mprotect(g_guest32_base + aligned, map_sz, PROT_READ | PROT_WRITE)) die("arm32: mprotect blob mirror failed");
-    memcpy(g_guest32_base + aligned, host_ptr, size);
-    font_next = aligned + (uint32_t)map_sz;
-    if (ntab < 16) { tab[ntab].h = host_ptr; tab[ntab].g = aligned; ntab++; }
+    uint32_t g32 = arm32_alloc_aux(size, 0x1000);
+    memcpy(arm32_ptr(g32), host_ptr, size);
+    if (ntab < 16) { tab[ntab].h = host_ptr; tab[ntab].g = g32; ntab++; }
     pthread_mutex_unlock(&mu);
-    return aligned;
+    return g32;
 }
 
 static void custom_nvnProgramSetShadersExt(arm32_ctx_t *ctx, void *fn) {
@@ -1028,23 +1059,24 @@ typedef struct {
     const char *name;
     const arm32_bridge_ent *bridge;
     void *host_fn;
-    uint8_t seen;
+    _Atomic uint8_t seen;
 } arm32_hle_slot_t;
 
 static arm32_hle_slot_t g_slots[ARM32_HLE_MAX_SLOTS];
-static uint32_t g_nslots = 1; // slot 0 unused
+static _Atomic uint32_t g_nslots = 1; // slot 0 unused; published with release after g_slots[id] is populated
 static pthread_mutex_t g_slots_mu = PTHREAD_MUTEX_INITIALIZER;
 
 uint32_t arm32_hle_register(const char *name) {
     pthread_mutex_lock(&g_slots_mu);
-    for (uint32_t i = 1; i < g_nslots; i++) {
+    uint32_t n = atomic_load_explicit(&g_nslots, memory_order_relaxed);
+    for (uint32_t i = 1; i < n; i++) {
         if (!strcmp(g_slots[i].name, name)) {
             pthread_mutex_unlock(&g_slots_mu);
             return ARM32_HLE_BASE + i * 4;
         }
     }
-    if (g_nslots >= ARM32_HLE_MAX_SLOTS) die("arm32: HLE slot overflow");
-    uint32_t id = g_nslots++;
+    if (n >= ARM32_HLE_MAX_SLOTS) die("arm32: HLE slot overflow");
+    uint32_t id = n;
     const arm32_bridge_ent *b = find_bridge(name);
     void *hfn = NULL;
     if (b) {
@@ -1053,20 +1085,24 @@ uint32_t arm32_hle_register(const char *name) {
     } else {
         hfn = find_host_fn(name, NULL);
     }
-    g_slots[id] = (arm32_hle_slot_t){ strdup(name), b, hfn, 0 };
+    g_slots[id].name = strdup(name);
+    g_slots[id].bridge = b;
+    g_slots[id].host_fn = hfn;
+    atomic_store_explicit(&g_slots[id].seen, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_nslots, id + 1, memory_order_release);
     pthread_mutex_unlock(&g_slots_mu);
     return ARM32_HLE_BASE + id * 4;
 }
 
 void arm32_hle_dispatch(uint32_t slot, arm32_ctx_t *ctx) {
-    if (slot == 0 || slot >= g_nslots) die("arm32: bad HLE slot %u", slot);
+    uint32_t n = atomic_load_explicit(&g_nslots, memory_order_acquire);
+    if (slot == 0 || slot >= n) die("arm32: bad HLE slot %u", slot);
     arm32_hle_slot_t *s = &g_slots[slot];
     if (s->bridge) {
         if (s->bridge->custom) { s->bridge->custom(ctx, s->host_fn); return; }
         if (s->host_fn && s->bridge->sig) { arm32_marshal_call(ctx, s->host_fn, s->bridge->sig); return; }
     }
-    if (!s->seen) {
-        s->seen = 1;
+    if (!atomic_exchange_explicit(&s->seen, 1, memory_order_relaxed)) {
         LOG("[RED] arm32 UNBRIDGED HLE: %s (r0=%#x r1=%#x r2=%#x r3=%#x lr=%#x)%s",
             s->name, ctx->r[0], ctx->r[1], ctx->r[2], ctx->r[3], ctx->r[14],
             s->host_fn ? " [host fn exists, needs sig]" : " [not in host]");

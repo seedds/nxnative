@@ -70,6 +70,11 @@ class StorageBounds(unittest.TestCase):
         self.assertIn('\nstatic inline __attribute__((always_inline))\nuint dmsh_sparse_storage_load(', mesh)
         self.assertEqual(mesh.count('dm_sparse_off [[function_constant('), 1)
         self.assertEqual(mesh.count('if (!dm_sparse_live)'), 1)
+        many = msl + '// dmsh_sparse_storage_load(' * dmsh_rewrite.SPARSE_CALLS_MAX   # LLVM hangs inlining this many into one loop
+        many_vs = dmsh_rewrite.sparse_storage_inline(many, 'vs')
+        self.assertIn('\nstatic __attribute__((noinline))\nuint dmsh_sparse_storage_load(', many_vs)
+        self.assertIn('\nstatic inline __attribute__((always_inline))\nuint dmsh_sparse_storage_load(', dmsh_rewrite.sparse_storage_inline(many_vs, 'ms'))
+        self.assertEqual(dmsh_rewrite.sparse_storage_inline(many_vs, 'vs').count('if (!dm_sparse_live)'), 1)
         kinds = {b['kind'] for b in binds}
         self.assertIn(abi.KIND_SBLEN, kinds)
         ubo = [b for b in binds if b['kind'] == abi.KIND_SBUF_UBO]
@@ -130,10 +135,10 @@ class StorageBounds(unittest.TestCase):
         body = code(s2r_tid(4), ldg(2, 4), sts(2, 8), call, EXIT, NOP, stg(4, 2), ret)
         _, msl, binds = self.translate(dict(stage='cs', shared=0x1000), body)
         self.assertIn(('gmem_log', True), [(b['kind'], b['rw']) for b in binds])
-        load = re.search(r'^int _\d+\(thread const int& _\d+, thread const int& _\d+, device _\d+& \w+\)\n\{([\s\S]*?)^\}', msl, re.M)
+        load = re.search(r'^int _\d+\((?:thread const int& _\d+, ){2,12}device _\d+& \w+\)\n\{([\s\S]*?)^\}', msl, re.M)
         self.assertIsNotNone(load, msl)
         self.assertRegex(load.group(1), r'dmsh_raw_find\w*\(')
-        store = re.search(r'^void _\d+\(thread const int& _\d+, thread const int& _\d+, thread const int& _\d+, device _\d+& \w+, device _\d+& \w+\)\n\{([\s\S]*?)^\}', msl, re.M)
+        store = re.search(r'^void _\d+\((?:thread const int& _\d+, ){3,13}device _\d+& \w+, device _\d+& \w+\)\n\{([\s\S]*?)^\}', msl, re.M)
         self.assertIsNotNone(store, msl)
         self.assertRegex(store.group(1), r'dmsh_raw_find\w*\(')
         self.assertIn('atomic_fetch_or_explicit(', store.group(1))

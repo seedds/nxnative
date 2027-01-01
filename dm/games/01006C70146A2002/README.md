@@ -13,3 +13,4 @@ Audio output 1 logged 104 underruns in the first ten seconds and none in the nex
 ## Found on this game
 
 - **Resolved.** The [extended version 7 IPK header](../../../docs/reference/shaders.md#glslc-outputs-in-ubiart-ipk-archives) caused the split to reject `bundle_nn.ipk` at entry zero. With the corrected offset, the table of 12,067 entries ends exactly at the data boundary. None are `.fxb` files, so the shader count stays the same.
+- **Resolved.** The standalone release, `010099700B01A000`, has the same `main` build (`e1f89b546895f124`) and is packed from this profile. It got none of the prewarm rows its players recorded: [the build looked for a list only under this title ID](../../../docs/reference/packing.md#a-game-packed-under-another-title-id-starts-without-its-players-prewarm-list). Not run on the game.

@@ -43,7 +43,9 @@ class Toolchain(unittest.TestCase):
         named = re.findall(r"(?m)^XCODE_VERSION = '(\d+\.\d+)'", text)
         self.assertEqual(named, [self.xcode], f'dm/gfx/tools/own_compilers.py: XCODE_VERSION is not CI\'s {self.xcode}')
         min_v = tuple(int(p) for p in self.min_xcode.split('.'))
+        sdk_v = tuple(int(p) for p in own_compilers.MIN_SDK_VERSION.split('.'))
         rec_v = tuple(int(p) for p in self.xcode.split('.'))
+        self.assertLessEqual(sdk_v, min_v, 'MIN_SDK_VERSION must not exceed MIN_XCODE_VERSION')
         self.assertLessEqual(min_v, rec_v, 'MIN_XCODE_VERSION must not exceed recommended XCODE_VERSION')
 
     def test_nsp_script_names_the_same_xcode(self):

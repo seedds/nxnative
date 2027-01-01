@@ -1,0 +1,38 @@
+# Biped 1.1.0 (Switch, v131072), Unity 2017.4.37f1 IL2CPP, Wwise, FMOD, NintendoSDK_movie, Nintendo SDK 9.4.1, NVN.
+
+# ---- Identity ----
+title_id	010053B0117F8000
+program_id	010053B0117F8000
+
+# ---- App ----
+name	Biped
+ipa	Biped.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v131072	1.1.0	main=a8fc639f4c852b41ad31d32f02729ada	subsdk0=fbb0b46fb4fdbf4be47b76f2285f53ed	sdk=290c9a04234847a176aa1c375c16af99
+package	v131072
+shader_versions	v131072
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/resources.assets.resS
+zip_store	.assets:.bnk:.dat:.mp4:.png:.resource:.ress:.vrc:.wem:.metallib
+
+# ---- Memory ----
+# main.npdm declares 0 MB of system resource (IsVirtualAddressMemoryEnabled is false);
+# the 3.14 GiB boot heap fits cleanly in the 3.25 GiB heap region.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	Biped shaders
+
+# ---- Graphics ----
+# The game calls nvnDeviceSetDepthMode with near = 0. Build offline pipeline bases for that mode.
+depth_mode	zero

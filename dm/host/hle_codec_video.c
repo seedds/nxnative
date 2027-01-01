@@ -56,7 +56,7 @@ typedef struct {
     uint32_t fifo[8], fhead, fcount;          // acquirable indices
     uint32_t pend[CV_BUFS], phead, pcount;    // registered or released, waiting for a picture
     vpx_image_t *held[CV_HOLD]; int64_t held_ts[CV_HOLD]; uint8_t held_eos[CV_HOLD]; int nheld;
-    int eos_pending;
+    int eos_pending; int64_t eos_ts, last_ts;  // an end of stream with no picture to carry it, and its packet's time; the time of the last picture given to a buffer
     // The decoder's thread (cv_worker). The codec state above (vpx, avc, av1) is its own from Initialize to Finalize: it decodes outside mu
     pthread_t th; pthread_cond_t work;         // work: a packet was queued, room for pictures came back, a Stop / Flush or Finalize came
     int quit, busy, reopen;                    // busy: the thread decodes a packet; reopen: a Stop / Flush came, so it makes a new codec state before its next packet
@@ -127,12 +127,15 @@ static void fill(cv_dec *d, int decoded) {
             vpx_image_t *im = d->held[0]; int64_t ts = d->held_ts[0]; uint8_t eos = d->held_eos[0];
             memmove(d->held, d->held + 1, sizeof d->held[0] * (CV_HOLD - 1)); memmove(d->held_ts, d->held_ts + 1, sizeof d->held_ts[0] * (CV_HOLD - 1));
             memmove(d->held_eos, d->held_eos + 1, CV_HOLD - 1); d->nheld--;
-            b->w = (uint16_t)im->d_w; b->h = (uint16_t)im->d_h; b->ts = ts; b->eos = eos;
+            b->w = (uint16_t)im->d_w; b->h = (uint16_t)im->d_h; b->ts = d->last_ts = ts; b->eos = eos;
             if (b->pool && b->pidx < b->pool->count) { pool_native_write(b->pool, b->pidx, im); if (b->pool->img[b->pidx]) vpx_img_free(b->pool->img[b->pidx]); b->pool->img[b->pidx] = im; } else vpx_img_free(im);
             if (!d->pictures++) LOG("[codec] %s decoder %u: first picture %ux%u into buffer %u", k_cv_name[d->codec], d->id, b->w, b->h, i);
             dm_movie_picture(d, "nn::codec", ts, 0, decoded ? d->dec_ns : 0);   // the frame step follows its rate (hle_movie.c); its times are in ns
             if (decoded) d->st.late++;
-        } else { b->w = b->h = 0; b->ts = 0; b->eos = 1; d->eos_pending = 0; }
+        } else {   // never earlier than the last picture (as hle_movie.c's md_eos_pts): at time 0, or at the -1000 its packet carries, the end looked long overdue to DAVE THE DIVER's Unity player,
+                   // which in some starts kept that buffer and never ended its logo movie
+            b->w = b->h = 0; b->ts = d->eos_ts > d->last_ts ? d->eos_ts : d->last_ts; b->eos = 1; d->eos_pending = 0;
+        }
         if (b->eos) LOG("[codec] %s decoder %u: end of stream after %llu pictures", k_cv_name[d->codec], d->id, (unsigned long long)d->pictures);
         b->filled = 1; b->filled_gen = b->gen;
         spt_fire(d, i);
@@ -369,7 +372,7 @@ static Result cv_dec_reset(void *t, int stop) {
     for (uint32_t k = 0; k < d->qcount; k++) free(d->q[(d->qhead + k) % CV_HOLD].data);
     d->qhead = d->qcount = 0;
     for (int i = 0; i < d->nheld; i++) vpx_img_free(d->held[i]);
-    d->nheld = 0; d->eos_pending = 0;
+    d->nheld = 0; d->eos_pending = 0; d->last_ts = 0;
     d->epoch++; d->reopen = 1;
     movie_vt_cancel(&d->vt);
     cv_stat_sum(d);
@@ -479,7 +482,7 @@ static void *cv_worker(void *arg) {
         d->dec_ns = dt;
         if (d->quit || o.epoch != d->epoch) { if (o.last) vpx_img_free(o.last); if (d->quit) break; }   // Finalize, or a Stop / Flush since the packet was taken: its pictures are dropped
         else {
-            if (o.last) cv_hold(d, o.last, o.last_ts, p.eos); else if (p.eos) d->eos_pending = 1;
+            if (o.last) cv_hold(d, o.last, o.last_ts, p.eos); else if (p.eos) { d->eos_pending = 1; d->eos_ts = p.ts; }
             fill(d, 1);
         }
         ready(d, before, 0);

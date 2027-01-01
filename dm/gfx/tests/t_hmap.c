@@ -24,7 +24,7 @@ static int run(uint32_t klen, int ops) {
     return bad;
 }
 int main(void) {
-    int fail = run(8, 190000) + run(20, 190000);
-    printf("== 2 checks, %d failed ==\n", fail);
+    int fail = run(8, 190000) + run(16, 190000) + run(20, 190000) + run(24, 190000);
+    printf("== 4 checks, %d failed ==\n", fail);
     return fail != 0;
 }

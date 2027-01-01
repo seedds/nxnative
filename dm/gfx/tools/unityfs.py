@@ -271,11 +271,14 @@ SHADER_2017_2 = SHADER_2017_4.replace('; bool m_MultiSampled', '').replace(
 # StructsDump/release/2017.1.2p4.dump. All 123 Shader objects read to their exact ends and yield 14,492 programs.
 SHADER_2017_1 = SHADER_2017_2.replace('; SerializedShaderFloatValue zClip', '').replace(
     '; int m_ShaderRequirements', '')
+# Unity 2019.2.21f1 (Boomerang Fu 1.0, v0; PR #4239): the 2018.3 layout with 2019.1's global and local keyword indices per subprogram, before 2019.3's ray tracing program and per-platform
+# segments. All 1,345 nodes, alignment flags and MD4 hash match AssetRipper's StructsDump/release/2019.1.14f1.dump, 2019.2.0f1.dump and 2019.2.21f1.dump.
+SHADER_2019_2 = SHADER_2018_3.replace('vector<data:UInt16> m_KeywordIndices', 'vector<data:UInt16> m_GlobalKeywordIndices; vector<data:UInt16> m_LocalKeywordIndices')
 # The Unity 2019.4 Shader (Dodgeball Academia, Unity 2019.4.21f1: every serialized file is stripped and no bundle carries a tree), from Unity 2019.4.21f1's type tree as AssetRipper's
-# TypeTreeDumps records it (StructsDump/release/2019.4.21f1.dump): the 2018.3 layout with global and local keyword indices per subprogram, a ray tracing program in each pass, and 2019.3's
-# segments (offsets, compressedLengths and decompressedLengths hold one list per platform). Checked node for node with the flags (1,481 nodes), and equal to the tree Subnautica's 2019.4.36f1
+# TypeTreeDumps records it (StructsDump/release/2019.4.21f1.dump): the 2019.2 layout with a ray tracing program in each pass and 2019.3's segments (offsets, compressedLengths and
+# decompressedLengths hold one list per platform). Checked node for node with the flags (1,481 nodes), and equal to the tree Subnautica's 2019.4.36f1
 # bundles carry under the same hash; all 62 of Dodgeball Academia's Shader objects read to their exact ends.
-SHADER_2019_4 = SHADER_2018_3.replace('vector<data:UInt16> m_KeywordIndices', 'vector<data:UInt16> m_GlobalKeywordIndices; vector<data:UInt16> m_LocalKeywordIndices').replace(
+SHADER_2019_4 = SHADER_2019_2.replace(
     'SerializedProgram progDomain; bool', 'SerializedProgram progDomain; SerializedProgram progRayTracing; bool').replace(
     'vector<data:unsigned int> offsets; vector<data:unsigned int> compressedLengths; vector<data:unsigned int> decompressedLengths',
     'vector<data:vector<data:unsigned int>> offsets; vector<data:vector<data:unsigned int>> compressedLengths; vector<data:vector<data:unsigned int>> decompressedLengths')
@@ -394,6 +397,7 @@ KNOWN_TREES = {(CLASS_SHADER, bytes.fromhex('4496e93f2179252104401c8dda0a1751'))
                (CLASS_SHADER, bytes.fromhex('472bfa4c1a5c40f3919aaa36ff509188')): ('Shader', SHADER_2020_2),
                (CLASS_SHADER, bytes.fromhex('31c1d774d30883c78dfe966a3fc76e7e')): ('Shader', SHADER_2020_1),
                (CLASS_SHADER, bytes.fromhex('ed2a06ce7fb8203f6efb5ab5e0ce20d5')): ('Shader', SHADER_2019_4),
+               (CLASS_SHADER, bytes.fromhex('ba38e7fa8c2561e09fad219bd4b98f3b')): ('Shader', SHADER_2019_2),
                (CLASS_SHADER, bytes.fromhex('8db760073e1392061e4a36995f0735af')): ('Shader', SHADER_2018_3),
                (CLASS_SHADER, bytes.fromhex('266d53113fa30d2b858f2768f92eaa14')): ('Shader', SHADER_2017_4),
                (CLASS_SHADER, bytes.fromhex('71556c0fc74d861cf024e0cd349bd987')): ('Shader', SHADER_2017_2),

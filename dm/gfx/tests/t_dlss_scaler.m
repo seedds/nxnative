@@ -30,6 +30,13 @@ static id<MTLTexture> tex(MTLPixelFormat f, NSUInteger w, NSUInteger h) {
 }
 static int held(id o) { int r = 0; pthread_mutex_lock(&g_deferred_mu); for (NvDeferredRelease *d in g_deferred) r |= d->object == o; pthread_mutex_unlock(&g_deferred_mu); return r; }
 
+// Advance the simulated commit too, or the next retirement is already eligible for an asynchronous drain.
+static void complete_submission(void) {
+    g_fence++;
+    pthread_mutex_lock(&g_done_mu); g_done = g_fence; pthread_mutex_unlock(&g_done_mu);
+    defer_drain_wait();
+}
+
 int main(void) { @autoreleasepool {
     mtl_init();
     if (![MTLFXTemporalScalerDescriptor supportsMetal4FX:g_dev]) { printf("t_dlss_scaler: no Metal 4 MetalFX on this GPU, skipped\n"); return 0; }
@@ -74,7 +81,7 @@ int main(void) { @autoreleasepool {
     // Once the fences complete, the held scalers are released
     __weak id<MTL4FXTemporalScaler> w2 = sc[2];
     sc[2] = nil;
-    g_done = g_fence + 1; defer_drain();
+    complete_submission();
     check(!held(w2), "a completed fence releases them");
     @autoreleasepool {} check(w2 == nil, "and nothing else keeps them alive");
 
@@ -114,7 +121,7 @@ int main(void) { @autoreleasepool {
     check(left == 0 && held(sb1) && held(sb2), "finalizing a network frees its slots and holds its scalers until completion");
     __weak id<MTL4FXTemporalScaler> wb1 = sb1, wb2 = sb2;
     sb1 = sb2 = nil;
-    g_done = g_fence + 1; defer_drain();
+    complete_submission();
     @autoreleasepool {} check(wb1 == nil && wb2 == nil, "completed fence releases the finalized network's scalers");
 
     // A network can return to a supported input size while keeping the same textures.
@@ -145,6 +152,26 @@ int main(void) { @autoreleasepool {
     check(!dlss_scaler_for(&sub, big_col, big_dep, big_mot, out, nil, 1600, 900), "an input larger than ow x oh falls back cleanly without replacing the scaler");
     dlss_scaler *esub_back = dlss_scaler_for(&sub, big_col, big_dep, big_mot, out, nil, 1024, 576);
     check(esub_back == esub && esub_back->fresh, "returning from a downscale reuses the sub-output scaler with reset history");
+
+    // Device flags getter (NVN2, queried by Unity's Switch 2 DLSS plugin for bit 10) and DLSS raster state resetters
+    void (*db_def)(NVNdeviceBuilder *) = (void (*)(NVNdeviceBuilder *))nvn_entry("nvnDeviceBuilderSetDefaults");
+    void (*db_set_f)(NVNdeviceBuilder *, int) = (void (*)(NVNdeviceBuilder *, int))nvn_entry("nvnDeviceBuilderSetFlags");
+    int (*dev_init)(NVNdevice *, const NVNdeviceBuilder *) = (int (*)(NVNdevice *, const NVNdeviceBuilder *))nvn_entry("nvnDeviceInitialize");
+    int (*dev_get_f)(const NVNdevice *) = (int (*)(const NVNdevice *))nvn_entry("nvnDeviceGetFlags");
+    void (*dev_fin)(NVNdevice *) = (void (*)(NVNdevice *))nvn_entry("nvnDeviceFinalize");
+    void (*cb_dilate)(NVNcommandBuffer *, float) = (void (*)(NVNcommandBuffer *, float))nvn_entry("nvnCommandBufferSetConservativeRasterDilate");
+    void (*cb_subpix)(NVNcommandBuffer *, int, int) = (void (*)(NVNcommandBuffer *, int, int))nvn_entry("nvnCommandBufferSetSubpixelPrecisionBias");
+    check(db_def && db_set_f && dev_init && dev_get_f && dev_fin && cb_dilate && cb_subpix, "nvnDeviceGetFlags and DLSS raster state resetters exist");
+    if (db_def && db_set_f && dev_init && dev_get_f && dev_fin) {
+        NVNdeviceBuilder db; NVNdevice dev;
+        db_def(&db); db_set_f(&db, 0x400); dev_init(&dev, &db);
+        check(dev_get_f(&dev) == 0x400, "nvnDeviceGetFlags returns the flags set on the device builder");
+        dev_fin(&dev);
+    }
+    if (cb_dilate && cb_subpix) {
+        cb_dilate(NULL, 0.0f);
+        cb_subpix(NULL, 0, 0);
+    }
 
     printf("t_dlss_scaler: %d checks, %s\n", checks, fails ? "FAILED" : "ok");
     return fails != 0;

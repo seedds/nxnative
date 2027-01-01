@@ -1,11 +1,13 @@
 // A texture buffer read through a slot the translator made a 2D read of wrapped 1D fetches (InstEmitTexture.cs nxnative: x & 0x3FFF, x >> 14): nvn_mtl.m tbuf_as_2d binds a linear
 // 2D texture of 16384-texel rows (nvn_tbuf_rows) over the same buffer bytes. Checks, for element counts from 1 to 1,048,576, pool offsets at the linear-texture alignment and two
 // formats, that every element read through the alias at the wrapped address equals the texture_buffer view's read and the memory itself; and that a one-row 2D texture (how the
-// host creates a 1D texture) reads the same at x & 0x3FFF, x >> 14 as at (x, 0)
+// host creates a 1D texture) reads the same at x & 0x3FFF, x >> 14 as at (x, 0). And that rows whose last one ends past the pool's buffer (nvn_rows_alias) read every element, also those
+// written after the mapping was made, and 0 past the pool
 #import <Metal/Metal.h>
 #include <stdio.h>
 #include <string.h>
 #include "../nvn/nvn_tex.h"
+#include "../nvn/nvn_rows.h"
 
 static const char *k_msl =
     "#include <metal_stdlib>\nusing namespace metal;\n"
@@ -62,6 +64,37 @@ int main(void) {
         const uint32_t *r = o.contents; int bad = -1; for (uint32_t i = 0; i < n && bad < 0; i++) if (r[8 * i] != r[8 * i + 4] || r[8 * i] != v[i]) bad = (int)i;
         check("a 16384-wide one-row 2D texture (a 1D texture) reads the same at the wrapped address", bad < 0, "differs");
         free(v);
+    }
+    for (int oi = 0; oi < 2; oi++) {   // a pool that ends with the texture buffer, before its last row does (The Adventures of Elliot: 924,884 RGBA8 elements in a pool of 0x388000 bytes)
+        const uint32_t n = 924884; size_t pg = (size_t)getpagesize(), off = oi ? 256 : 0, len = (off + (size_t)n * 4 + pg - 1) & ~(pg - 1), at = 0; uint32_t w, h, row;
+        nvn_tbuf_rows(n, 4, 256, &w, &h, &row);
+        vm_address_t pool = 0; vm_allocate(mach_task_self(), &pool, len, VM_FLAGS_ANYWHERE);
+        uint32_t *v = (uint32_t *)(pool + off);
+        for (uint32_t i = 0; i < n; i++) v[i] = i * 2654435761u ^ 5;
+        id<MTLBuffer> b = [dev newBufferWithBytesNoCopy:(void *)pool length:len options:MTLResourceStorageModeShared deallocator:nil];
+        check("the last row ends past the pool", off + (size_t)row * h > len, "the case does not test it");
+        mprotect((void *)pool, len, PROT_READ);   // as the dirty tracker leaves an uploaded pool
+        id<MTLBuffer> a = nvn_rows_alias(dev, b, off, (size_t)row * h, &at);
+        mprotect((void *)pool, len, PROT_READ | PROT_WRITE);
+        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Uint width:w height:h mipmapped:NO]; d.resourceOptions = a.resourceOptions; d.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> t = a ? [a newTextureWithDescriptor:d offset:at bytesPerRow:row] : nil;
+        if (!t) { check("rows of a second mapping", 0, "not created"); vm_deallocate(mach_task_self(), pool, len); continue; }
+        v[n - 1] = 0xC0FFEE;   // the CPU, after the mapping
+        id<MTLCommandBuffer> cb = [q commandBuffer]; id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+        [be fillBuffer:b range:NSMakeRange(off + (size_t)(n - 3) * 4, 4) value:0x5A]; [be endEncoding];   // the GPU, through the pool's own buffer
+        [cb commit]; [cb waitUntilCompleted];
+        uint32_t all = w * h; id<MTLBuffer> o = [dev newBufferWithLength:(size_t)all * 32 options:MTLResourceStorageModeShared];
+        cb = [q commandBuffer]; id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+        [ce setComputePipelineState:p1]; [ce setTexture:t atIndex:1]; [ce setBuffer:o offset:0 atIndex:0]; [ce setBytes:&all length:4 atIndex:1];
+        [ce dispatchThreads:MTLSizeMake(all, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)]; [ce endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        const uint32_t *r = o.contents; int bad = -1, tail = -1; uint32_t inpool = (uint32_t)((len - off) / 4);
+        for (uint32_t i = 0; i < n && bad < 0; i++) if (r[8 * i + 4] != v[i]) bad = (int)i;
+        for (uint32_t i = inpool; i < all && tail < 0; i++) if (r[8 * i + 4]) tail = (int)i;
+        char det[96]; snprintf(det, sizeof det, "element %d", bad >= 0 ? bad : tail);
+        check(oi ? "last row past the pool, at an offset: every element, CPU and GPU writes" : "last row past the pool: every element, CPU and GPU writes", bad < 0 && r[8 * (n - 1) + 4] == 0xC0FFEE && r[8 * (n - 3) + 4] == 0x5A5A5A5A, det);
+        check("0 past the pool", tail < 0, det);
+        t = nil; a = nil; b = nil;
+        vm_deallocate(mach_task_self(), pool, len);
     }
     printf("== %d checks, %d failed ==\n", g_n, g_fail);
     return g_fail != 0;

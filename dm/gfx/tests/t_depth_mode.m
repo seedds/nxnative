@@ -84,23 +84,23 @@ static id<MTLLibrary> make_fixtures(NSString *dir) {
         if (![placeholder writeToFile:[dir stringByAppendingPathComponent:[name stringByAppendingString:@".metallib"]] atomically:YES]) return nil;
     }
     NSDictionary *vs_refl = @{
-        @"chain": @DMSH_CHAIN, @"route": @"B",
+        @"chain": @(DMSH_CHAIN), @"route": @"B",
         @"entry": @"vs_gl", @"entry_z": @"vs_z",
         @"entry_layer": @"vs_l", @"entry_layer_z": @"vs_lz",
         @"bindings": @[], @"vertex_inputs": @[]
     };
     NSDictionary *fs_refl = @{
-        @"chain": @DMSH_CHAIN, @"route": @"B",
+        @"chain": @(DMSH_CHAIN), @"route": @"B",
         @"entry": @"fs_main", @"bindings": @[], @"vertex_inputs": @[]
     };
     NSDictionary *ms_refl = @{
-        @"chain": @DMSH_CHAIN, @"route": @"B",
+        @"chain": @(DMSH_CHAIN), @"route": @"B",
         @"entry": @"ms_gl", @"entry_z": @"ms_z", @"entry_object": @"ms_o",
         @"mesh_stage": @{@"kind": @"ms", @"threads": @1},
         @"bindings": @[], @"vertex_inputs": @[]
     };
     NSDictionary *gs_refl = @{
-        @"chain": @DMSH_CHAIN, @"route": @"B", @"entry": @"gs_main",
+        @"chain": @(DMSH_CHAIN), @"route": @"B", @"entry": @"gs_main",
         @"bindings": @[], @"vertex_inputs": @[]
     };
     NSDictionary *all = @{@"depth-vs": vs_refl, @"depth-fs": fs_refl, @"depth-ms": ms_refl,

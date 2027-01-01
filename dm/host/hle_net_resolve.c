@@ -23,7 +23,7 @@
 enum { NX_EAI_AGAIN = 2, NX_EAI_BADFLAGS = 3, NX_EAI_FAIL = 4, NX_EAI_FAMILY = 5, NX_EAI_MEMORY = 6, NX_EAI_NONAME = 8, NX_EAI_SERVICE = 9, NX_EAI_SOCKTYPE = 10,
        NX_EAI_SYSTEM = 11, NX_EAI_PROTOCOL = 13 };
 enum { NX_EIO = 5, NX_EAGAIN = 11, NX_ENOMEM = 12, NX_EACCES = 13, NX_EFAULT = 14, NX_EINVAL = 22, NX_EOVERFLOW = 75, NX_EOPNOTSUPP = 95,
-       NX_ENETDOWN = 100, NX_ENETDOWN_OFFLINE = 50, NX_ETIMEDOUT = 110, NX_ECANCELED = 125 };
+       NX_ENETDOWN = 100, NX_ETIMEDOUT = 110, NX_ECANCELED = 125 };
 enum { NX_AI_PASSIVE = 1, NX_AI_CANONNAME = 2, NX_AI_NUMERICHOST = 4, NX_AI_NUMERICSERV = 8, NX_AI_ADDRCONFIG = 0x400 };
 enum { RES_ADDRESSES = 64, RES_JOBS = 64, RES_NO_ADDRESS = -1 };
 
@@ -113,7 +113,7 @@ static void res_cancel_job(void *context) {   // on the queue
 static int res_lookup(const char *name, uint32_t id, uint32_t *addresses, size_t *count) {
     struct in_addr literal;
     if (inet_pton(AF_INET, name, &literal) == 1) { addresses[0] = literal.s_addr; *count = 1; return 0; }
-    if (!dm_net_online_enabled()) return dm_net_enabled() ? NX_ENETDOWN : NX_ENETDOWN_OFFLINE;
+    if (!dm_net_online_enabled()) return NX_ENETDOWN;
     dispatch_queue_t queue = res_queue();
     res_job *job = queue ? calloc(1, sizeof *job) : NULL;
     if (!job) return NX_ENOMEM;
@@ -136,13 +136,13 @@ static int res_lookup(const char *name, uint32_t id, uint32_t *addresses, size_t
 }
 
 uint32_t dm_net_request_cancel_handle(void) {
-    if (!dm_net_online_enabled()) { dm_sk_set_errno(dm_net_enabled() ? NX_ENETDOWN : NX_ENETDOWN_OFFLINE); return 0; }
+    if (!dm_net_online_enabled()) { dm_sk_set_errno(NX_ENETDOWN); return 0; }
     uint64_t id = atomic_load(&g_res_next_id);
     while (id <= UINT32_MAX) if (atomic_compare_exchange_weak(&g_res_next_id, &id, id + 1)) return (uint32_t)id;
     dm_sk_set_errno(NX_EAGAIN); return 0;   // 2^32 - 1 handles in one process
 }
 int dm_net_cancel(uint32_t id) {
-    if (!dm_net_online_enabled()) { dm_sk_set_errno(dm_net_enabled() ? NX_ENETDOWN : NX_ENETDOWN_OFFLINE); return -1; }
+    if (!dm_net_online_enabled()) { dm_sk_set_errno(NX_ENETDOWN); return -1; }
     if (!id) { dm_sk_set_errno(NX_EINVAL); return 0; }   // the SDK's Cancel(0): EINVAL, returns 0
     dispatch_queue_t queue = res_queue();
     if (!queue) { dm_sk_set_errno(NX_ENOMEM); return -1; }

@@ -9,11 +9,15 @@ added to dmhost without adding it to host_headers, even on a dirty tree.
 from __future__ import annotations
 
 from pathlib import Path
+import os
 import re
 import subprocess
 import sys
 import tempfile
 import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import lint_c as lint
 
 REPO = Path(__file__).resolve().parents[3]
 GAME = '010015100B514000'
@@ -22,7 +26,7 @@ GEN_H_RE = re.compile(r'\bgen/[A-Za-z0-9_./-]+\.h\b')
 
 def dry_run_generated_headers(target: str, *extra_args: str) -> set[str]:
     r = subprocess.run(
-        ['make', '-s', '-n', '-B', '-C', str(REPO / 'dm/host'), f'GAME={GAME}', *extra_args, target],
+        ['make', '-s', '-n', '-B', '-C', str(REPO / 'dm/host'), f'GAME={GAME}', 'CCACHE=', *extra_args, target],
         capture_output=True,
         text=True,
         check=True,
@@ -48,7 +52,7 @@ class HostHeaders(unittest.TestCase):
                     dmhost_hdrs,
                     'dm/host/Makefile: host_headers must build every gen/*.h header that dmhost builds',
                 )
-                self.assertIn(f'gen/{GAME}/game_profile.h', target_hdrs)
+                self.assertNotIn(f'gen/{GAME}/game_profile.h', target_hdrs)
                 self.assertIn(f'gen/msl-{sdk}/host_msl_gen.h', target_hdrs)
                 self.assertIn('gen/arm32_bridges_gen.h', target_hdrs)
 
@@ -63,12 +67,78 @@ class HostHeaders(unittest.TestCase):
             with self.subTest(caller=rel):
                 text = (REPO / rel).read_text()
                 self.assertIn("'host_headers'", text, f'{rel} must build host_headers before make -n dmhost')
+                self.assertIn("'CCACHE='", text, f'{rel} must suppress CCACHE during make -n discovery')
+
+    def test_dry_run_discovery_ignores_exported_ccache(self):
+        # Exporting CCACHE=ccache must not hide compile commands from gen_build.py or lint_c.py.
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            gen_stock, gen_ccache = d / 'stock', d / 'ccache'
+            base_env = {k: v for k, v in os.environ.items() if k != 'CCACHE'}
+            base_env['GAME'] = GAME
+            r_stock = subprocess.run(
+                [sys.executable, str(REPO / 'dm/ios/tools/gen_build.py'), str(REPO / 'dm/host'), str(gen_stock)],
+                env={**base_env, 'CCACHE': ''},
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            r_ccache = subprocess.run(
+                [sys.executable, str(REPO / 'dm/ios/tools/gen_build.py'), str(REPO / 'dm/host'), str(gen_ccache)],
+                env={**base_env, 'CCACHE': 'ccache'},
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(r_ccache.stdout, r_stock.stdout)
+            self.assertEqual(
+                sorted(p.name for p in (gen_ccache / 'src').iterdir()),
+                sorted(p.name for p in (gen_stock / 'src').iterdir()),
+            )
+            self.assertGreater(len(list((gen_ccache / 'src').iterdir())), 100)
+
+        old_ccache = os.environ.get('CCACHE')
+        try:
+            os.environ['CCACHE'] = ''
+            stock_entries = [e for cwd, line in lint.dry_run('dm/host', ['dmhost'], GAME) for e in lint.entries(cwd, line, '')]
+            os.environ['CCACHE'] = 'ccache'
+            ccache_entries = [e for cwd, line in lint.dry_run('dm/host', ['dmhost'], GAME) for e in lint.entries(cwd, line, '')]
+        finally:
+            if old_ccache is None:
+                os.environ.pop('CCACHE', None)
+            else:
+                os.environ['CCACHE'] = old_ccache
+        self.assertEqual(ccache_entries, stock_entries)
+        self.assertGreater(len(ccache_entries), 100)
+
+    def test_lint_c_dry_run_ignores_ambient_makeflags(self):
+        # Parallel or --no-print-directory MAKEFLAGS must not corrupt recursive submake directory tracking.
+        clean_keys = ('MAKEFLAGS', 'GNUMAKEFLAGS', 'MFLAGS', 'MAKELEVEL')
+        saved = {k: os.environ.get(k) for k in clean_keys}
+        try:
+            for d in ('dm/gfx/tests', 'dm/host/tests'):
+                targets = lint.make_targets(d)
+                for k in clean_keys:
+                    os.environ.pop(k, None)
+                baseline = lint.merge_entries(e for cwd, line in lint.dry_run(d, targets, GAME) for e in lint.entries(cwd, line, ''))
+                os.environ['MAKEFLAGS'] = '-j5 --no-print-directory'
+                os.environ['GNUMAKEFLAGS'] = '-j5'
+                os.environ['MAKELEVEL'] = '1'
+                isolated = lint.merge_entries(e for cwd, line in lint.dry_run(d, targets, GAME) for e in lint.entries(cwd, line, ''))
+                self.assertEqual(isolated, baseline, f'{d} dry_run differed under ambient MAKEFLAGS')
+                missing = [e['file'] for e in isolated if not Path(e['file']).exists()]
+                self.assertEqual(missing, [], f'{d} dry_run emitted missing source paths: {missing[:5]}')
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
 
     def test_build_ipa_from_nsp_fingerprints_every_generated_header(self):
         text = (REPO / 'scripts/build_ipa_from_nsp.py').read_text()
         for hdr in sorted(dry_run_generated_headers('host_headers')):
-            needle = 'game_profile.h' if hdr.endswith('/game_profile.h') else hdr
-            self.assertIn(needle, text, f'scripts/build_ipa_from_nsp.py must fingerprint {hdr}')
+            self.assertIn(hdr, text, f'scripts/build_ipa_from_nsp.py must fingerprint {hdr}')
 
     def test_gen_build_isolates_stdout_for_xcconfig(self):
         # gen_build.py writes xcconfig lines to stdout; header generators must not leak into it.

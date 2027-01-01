@@ -53,6 +53,14 @@ int main(void) { @autoreleasepool {
     assert(samples == 1 && player == 1 && rot[1] == 0.001f);
     dm_motion_detach((id)c, 1);
     assert(!m.sensorsActive && !m.valueChangedHandler && cleared == 1);
+    // Non-finite rotation samples before qualification must neither poison first nor falsely qualify a constant-zero stream.
+    samples = 0; dm_motion_attach((id)c, 0);
+    m.rotationRate = (GCRotationRate){NAN, 0, 0}; m.valueChangedHandler((id)m);
+    m.rotationRate = (GCRotationRate){INFINITY, 0, 0}; m.valueChangedHandler((id)m);
+    m.rotationRate = (GCRotationRate){0, 0, 0};
+    for (int i = 0; i < 4; i++) m.valueChangedHandler((id)m);
+    assert(!samples);
+    dm_motion_detach((id)c, 0);
     puts("t_motion_apple: passed");
     return 0;
 } }

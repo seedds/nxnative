@@ -30,7 +30,7 @@ No code of the game is cut and no rewriter patch is involved: the stock host and
 - RomFS: 66 files, 6.25 GB. 27 `.vfs0` archives (5.82 GB) carry the bulk, with 8 `.html` pages, 7 `.dat`, 4 `.ogv` movies (0.34 GB), 3 `.css`, the `2033` folder (4 files, 0.34 GB) and the `nxLauncher.nspd` legal / control / meta trees.
 - **Current:** 854 shaders (463 pixel, 391 vertex), every one from `/shaders.nx` — 16,473,485 B at the RomFS root, read by the split's generic GLSLC reader (control marker at +0x10). 913 variation pairs in `shader_pairs.tsv`; 15 vertex shaders are single-stage and take the one pixel cover `0f0f9aad985c3cec`.
 - All 854 compile for the Mac (`shaders 854: ok 854`, 0 failed), `c1_full.tsv: not proven bounded: 0 shaders`, and no run logged a shader missing from the map. `pso_pairs.tsv` is the empty provisional table.
-- **Open:** `pso_manifest.tsv` is the provisional empty list, so the first start builds the pipeline bases itself (854 shaders / 217 render pipelines in 220 ms, one base written for the depth convention below). A recorded list is the obvious next win, not a fault.
+- **Current:** the prewarm list is [`pso_manifest.tsv.gz`](pso_manifest.tsv.gz). With the provisional empty list, the first start built the pipeline bases itself (854 shaders / 217 render pipelines in 220 ms, one base written for the depth convention below).
 - The `.vfs0` archives are not read by anything in this repository. The shader library is whole without them: all 854 keys come from `/shaders.nx`, the runs logged 0 keys not in the map, and the GLSLC marker appears 0 times in `main` and `sdk`, so the executables hold no shader either ([Open](#open)).
 
 ## Memory
@@ -58,7 +58,7 @@ No code of the game is cut and no rewriter patch is involved: the stock host and
 - From a fresh save, headless (`DM_AUDIO=0`, `DM_WINDOW` **unset**, `DM_OE_SCRIPT=focus=1@5`, `DM_CTL=<file>`): `A` skips the intro movie, `A` at the title opens the main menu (NEW GAME), `A` takes the play style (Survival / Spartan), `A` the difficulty (NORMAL …), `A` closes the PROLOGUE card, and the opening level loads into first person. The "PRESS (A) TO SKIP" prompt on the load before the title needs one `A`, the title one more.
 - Stick input is `LUp~<s>` / `LLeft~<s>` / `LRight~<s>` / `LDown~<s>`; `shot <png>` captures the next presented frame headless, and `DM_NVN_SHOT=<frame>:<path%d>` works before the first drawable too. About 3.5 minutes of stick input in gameplay drove frames 18,000–30,900 on the fork build.
 - `DM_WINDOW=0` **opens** a window (the host tests `!getenv("DM_WINDOW")`), so leave it unset. Running `Contents/MacOS/dmhost` directly writes the log to stdout, not to `~/Library/Logs/nxnative/<id>.log`; only the launcher opens that file.
-- With `--no-prebake` the first frame arrives at about 45 s and the title at about 2 min: the pipeline bases are built on first start because `pso_manifest.tsv` is empty.
+- With `--no-prebake` and no prewarm list, the first frame arrived at about 45 s and the title at about 2 min: the pipeline bases were built on first start.
 
 ## Open
 

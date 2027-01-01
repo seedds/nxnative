@@ -436,10 +436,11 @@ def domain(src, spv, mode):
     m, lines = _struct(src, 'main0_patchIn')
     if bool(m) != (patch_param in params):
         raise ValueError('tessellation: domain patch input struct and parameter disagree')
-    patch_loads, plain = [], []
+    patch_loads, plain, has_cps = [], [], False
     for ln in lines:
         if ln.strip() == 'patch_control_point<main0_in> gl_in;':
             plain.append('    dm_cps<main0_in> gl_in;')
+            has_cps = True
             continue
         v = _MEMBER.match(ln)
         if not v or not v.group(4) or not v.group(4).startswith('attribute('):
@@ -472,17 +473,21 @@ def domain(src, spv, mode):
            '    device const half* dm_lev = (device const half*)((device const uchar*)dm_tbuf + dm_tinfo[1].x) + ulong(gl_PrimitiveID) * 6u;',
            '    float3 gl_TessCoord = dm_tvert(dm_e & 4095u, dm_k, dm_lev, float(dm_tinfo[1].w), dm_tinfo[1].z);']
     # SPIRV-Cross omits the stage-in struct for procedural domain shaders that read
-    # tessellation coordinates or a primitive ID without consuming patch attributes.
-    if m:
+    # tessellation coordinates or a primitive ID without consuming patch attributes, and
+    # its gl_in member for those that read no control point.
+    if has_cps:
         pro.insert(0, '    uint dm_ncp = dm_tinfo[0].y;')
-        pro += ['    device const float4* dm_cp = dm_tbuf + ulong(gl_PrimitiveID) * dm_ncp * ' + str(CP_SLOTS) + 'u;',
-                '    device const float4* dm_pp = dm_tbuf + dm_tinfo[0].z / 16u + ulong(gl_PrimitiveID) * ' + str(PATCH_SLOTS) + 'u;',
-                '    main0_patchIn patchIn;',
-                '    patchIn.gl_in.n = dm_ncp;',
+        pro += ['    device const float4* dm_cp = dm_tbuf + ulong(gl_PrimitiveID) * dm_ncp * ' + str(CP_SLOTS) + 'u;']
+    if m:
+        pro += ['    device const float4* dm_pp = dm_tbuf + dm_tinfo[0].z / 16u + ulong(gl_PrimitiveID) * ' + str(PATCH_SLOTS) + 'u;',
+                '    main0_patchIn patchIn;']
+    if has_cps:
+        pro += ['    patchIn.gl_in.n = dm_ncp;',
                 '    for (uint dm_i = 0; dm_i < dm_ncp && dm_i < 32u; dm_i++)',
                 '    {']
         pro += [f'        patchIn.gl_in.e[dm_i].{mem} = {ld(mem, ty, f"dm_cp[dm_i * {CP_SLOTS}u + {slot}u]")};' for mem, ty, slot in cp_loads]
         pro += ['    }']
+    if m:
         pro += [f'    patchIn.{mem} = {ld(mem, ty, f"dm_pp[{slot}u]")};' for mem, ty, slot in patch_loads]
     body_start = entry.end()
     end, depth = body_start, 1
@@ -492,6 +497,8 @@ def domain(src, spv, mode):
     body = src[body_start:end - 1]
     if 'return out;' not in body:
         raise ValueError('tessellation: domain without return')
+    if not has_cps:   # SPIRV-Cross still reads gl_PatchVerticesIn as the size of the gl_in it left out
+        body = re.sub(r'(uint gl_PatchVerticesIn = )\w+\.gl_in\.size\(\);', r'\1dm_tinfo[0].y;', body)
     head = 'vertex main0_out main0(' + ', '.join(keep) + ')\n{\n'
     src = src[:entry.start()] + ('' if m else TESS_MSL + '\n') + head + '\n'.join(pro) + '\n' + body + src[end - 1:]
     facts = {'md': md, 'md_mask': md_mask, 'cp_slots': CP_SLOTS, 'patch_slots': PATCH_SLOTS}

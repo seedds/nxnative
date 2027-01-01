@@ -17,10 +17,11 @@ from test_uepak_key import aes_encrypt
 ss = iostore.ss
 
 
-def frozen_pak(path, files, key=None, mount='../../../'):
+def frozen_pak(path, files, key=None, mount='../../../', method='Zlib', compress=None):
     """Build a UE4 memory image with holes in both sparse maps and backward string pointers.
     files = [(path, raw bytes, compress)]; file data has serialized headers, never frozen headers."""
     body, index, labels = bytearray(), bytearray(88), {}
+    comp_fn = compress or zlib.compress
 
     def alloc(data):
         index.extend(bytes(-len(index) % 8))
@@ -47,7 +48,7 @@ def frozen_pak(path, files, key=None, mount='../../../'):
     directories = {}
     for i, (name, data, comp) in enumerate(files):
         off, blocks = len(body), []
-        chunks = [zlib.compress(data[j:j + 64]) for j in range(0, len(data), 64)] if comp else []
+        chunks = [comp_fn(data[j:j + 64]) for j in range(0, len(data), 64)] if comp else []
         cur = 53 + (4 + 16 * len(chunks) if comp else 0)
         for chunk in chunks: blocks.append((cur, cur + len(chunk))); cur += len(chunk)
         stored = b''.join(chunks) if comp else data
@@ -68,7 +69,7 @@ def frozen_pak(path, files, key=None, mount='../../../'):
             labels[dn + fn] = item
     raw = bytes(index)
     encoded = aes_encrypt(key, raw + bytes(-len(raw) % 16)) if key else raw
-    names = b'Zlib'.ljust(32, b'\0') + bytes(32 * 4)
+    names = method.encode('ascii').ljust(32, b'\0') + bytes(32 * 4)
     footer = bytes(16) + bytes([bool(key)]) + struct.pack('<IIQQ', uepak.PAK_MAGIC, 9, len(body), len(raw)) + bytes(20) + b'\1' + names
     path.write_bytes(body + encoded + footer)
     return raw, labels
@@ -176,6 +177,23 @@ class Version9(unittest.TestCase):
         self.assertEqual([s[1] for s in shaders.values()], ['ps'])
         work, out = self.p.parent / 'work', self.p.parent / 'ue_shaders'
         listing, need_oodle = uepak.job(self.tmp.name, 'unused-main', str(work))
+        self.assertEqual(([entry['name'] for entry in listing], need_oodle), ([archive], 0))
+        self.assertEqual(uepak.finish(str(work), str(out)), [archive])
+        self.assertEqual([s[1] for s in ss.ue_shaders((out / archive).read_bytes(), archive)], ['ps'])
+
+    def test_oodle_compressed_shader_archive_in_pak(self):
+        archive = 'ShaderArchive-Game.ushaderbytecode'
+        record = shader_record()
+        raw_arch = iostore.IoStore.decoded_archive([(record, 3)])
+        # Synthetic Oodle block encoding: prepend a 2-byte marker and invert bytes.
+        encode = lambda b: b'\x8c\x0a' + bytes(x ^ 0x5a for x in b)
+        decode = lambda b, n: bytes(x ^ 0x5a for x in b[2:2 + n])
+        frozen_pak(self.p, [(f'Game/Content/{archive}', raw_arch, True)], method='Oodle', compress=encode)
+        self.assertTrue(uepak.pak_archives_need_decoder(self.tmp.name))
+        work, out = self.p.parent / 'work_oodle', self.p.parent / 'ue_shaders_oodle'
+        with self.assertRaisesRegex(ValueError, 'Oodle-compressed in the pak'):
+            uepak.job(self.tmp.name, 'unused-main', str(work))
+        listing, need_oodle = uepak.job(self.tmp.name, 'unused-main', str(work), decode=decode)
         self.assertEqual(([entry['name'] for entry in listing], need_oodle), ([archive], 0))
         self.assertEqual(uepak.finish(str(work), str(out)), [archive])
         self.assertEqual([s[1] for s in ss.ue_shaders((out / archive).read_bytes(), archive)], ['ps'])

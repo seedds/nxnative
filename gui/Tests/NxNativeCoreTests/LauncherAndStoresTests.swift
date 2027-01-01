@@ -114,6 +114,42 @@ final class LauncherAndStoresTests: XCTestCase {
         XCTAssertEqual(store.selectedUserSlot, 1)
     }
 
+    /// The game's own settings window writes the same keys while the game page is open: "Save Preferences" may write only
+    /// what was changed on the page.
+    func testSavePreferencesKeepsWhatTheGamesSettingsWindowSaved() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("nxnative-prefs-page-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        let store = PreferencesStore(domain: tmp.appendingPathComponent("game").path)   // a domain named by a path is a file there
+        store.keyMap = "KEY_A=A"
+
+        // The page opens; then a cloud folder is chosen in the game's window
+        var cloud = SavedField(store.cloudSavesFolder), pad = SavedField(store.padMap), keys = SavedField(store.keyMap)
+        store.cloudSavesFolder = "/Volumes/Cloud/Saves"
+
+        // "Save Preferences" with a new controller map, and with the keyboard map cleared on purpose
+        pad.text = "A=B,B=A"
+        keys.text = ""
+        cloud.save(to: store, \.cloudSavesFolder)
+        pad.save(to: store, \.padMap)
+        keys.save(to: store, \.keyMap)
+        XCTAssertEqual(store.cloudSavesFolder, "/Volumes/Cloud/Saves")
+        XCTAssertEqual(store.padMap, "A=B,B=A")
+        XCTAssertNil(store.readString(forKey: "launcher.DM_KEYMAP"))
+        XCTAssertEqual(cloud.text, "/Volumes/Cloud/Saves")
+
+        // The page takes newer saved values, but never over text that is not saved yet
+        pad.text = "X=Y"
+        store.padMap = "L=R"
+        store.cloudSavesFolder = "icloud"
+        pad.reload(store.padMap)
+        cloud.reload(store.cloudSavesFolder)
+        XCTAssertEqual(pad.text, "X=Y")
+        XCTAssertEqual(cloud.text, "icloud")
+        pad.save(to: store, \.padMap)
+        XCTAssertEqual(store.padMap, "X=Y")
+    }
+
     func testEnvFileParserMatchesLauncherCRules() {
         let sample = """
         # Comment line
@@ -673,6 +709,40 @@ final class LauncherAndStoresTests: XCTestCase {
             ),
             URL(fileURLWithPath: "/abs/cheats", isDirectory: true).standardizedFileURL
         )
+    }
+
+    /// The game page stays open while the game runs. The host rewrites `<build ID>.enabled` on every toggle in the game
+    /// (docs/frontends.md, "Cheats"), so a click on the page may change only its own cheat.
+    func testCheatClickKeepsWhatTheGameChangedSinceThePageLoaded() throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("nxnative-cheats-page-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tmp) }
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        let tid = "010015100B514000", bid = "B424BE150A8E7D78"
+        let cheatFile = tmp.appendingPathComponent("\(bid).txt")
+        let enabledFile = tmp.appendingPathComponent("\(bid).enabled")
+        let code = "04000000 00123460 00000001\n"
+        try ["Max HP", "Infinite Ammo", "Moon Jump", "Moon Jump"].map { "[\($0)]\n\(code)" }.joined(separator: "\n")
+            .write(to: cheatFile, atomically: true, encoding: .utf8)
+
+        // The page opens with nothing on; then two cheats are turned on in the game
+        let page = CheatsStore.loadOverview(cheatsFolder: tmp, titleID: tid)
+        try CheatsStore.writeEnabledKeys(["Max HP", "Infinite Ammo"], to: enabledFile)
+        try CheatsStore.setCheat("Moon Jump #2", enabled: true, buildID: bid, in: page)
+        XCTAssertEqual(CheatsStore.readEnabledFile(at: enabledFile), ["Max HP", "Infinite Ammo", "Moon Jump #2"])
+
+        // The page shows those three; then the game turns all but one off
+        let later = CheatsStore.loadOverview(cheatsFolder: tmp, titleID: tid)
+        try CheatsStore.writeEnabledKeys(["Infinite Ammo"], to: enabledFile)
+        try CheatsStore.setCheat("Moon Jump #2", enabled: false, buildID: bid, in: later)
+        XCTAssertEqual(CheatsStore.readEnabledFile(at: enabledFile), ["Infinite Ammo"])
+
+        // The cheat file was replaced, then removed: a click on a cheat it no longer has writes nothing
+        try "[Infinite Ammo]\n\(code)".write(to: cheatFile, atomically: true, encoding: .utf8)
+        try CheatsStore.setCheat("Max HP", enabled: true, buildID: bid, in: later)
+        try fm.removeItem(at: cheatFile)
+        try CheatsStore.setCheat("Infinite Ammo", enabled: false, buildID: bid, in: later)
+        XCTAssertEqual(CheatsStore.readEnabledFile(at: enabledFile), ["Infinite Ammo"])
     }
 
     func testCheatImportPreservesActiveAndBackupOnFailureAndSelfImport() throws {

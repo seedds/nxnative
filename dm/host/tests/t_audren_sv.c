@@ -10,6 +10,10 @@
 #include "../hle_audren_sv.c"
 
 static int checks, fails, signals;
+int dm_sdk_major(void) { return 1; }
+int dm_guest_as_contains(uintptr_t a) { (void)a; return 0; }
+int dm_guest_as_resolve_36(uint64_t a36, uint64_t size, uint64_t *out) { (void)size; if (out) *out = a36; return 0; }
+module_t *module_of(const void *p) { (void)p; return NULL; }
 #define CHECK(c, msg) do { checks++; if (!(c)) { fails++; fprintf(stderr, "FAIL: %s (line %d)\n", msg, __LINE__); } } while (0)
 uint32_t hle_new_event(uint32_t *write_end) { if (write_end) *write_end = 0x2001; return 0x1001; }
 uint32_t hle_dup_readable_handle(uint32_t h) { return h == 0x1001 ? 0x1002 : 0; }

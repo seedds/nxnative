@@ -91,6 +91,120 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             return OperationResult.Invalid;
         }
 
+        private static OperationResult GenerateRayQueryInit(CodeGenContext context, AstOperation operation)
+        {
+            if (operation.SourcesCount != 10 || context.RayQueryScene == null)
+            {
+                throw new InvalidOperationException("RayQueryInit requires a scene and 10 ray parameters.");
+            }
+            SpvInstruction f32 = context.TypeFP32();
+            SpvInstruction Src(int index, AggregateType type) => context.Get(type, operation.GetSource(index));
+            SpvInstruction Vector(int first) => context.CompositeConstruct(context.TypeVector(f32, 3),
+                Src(first, AggregateType.FP32), Src(first + 1, AggregateType.FP32), Src(first + 2, AggregateType.FP32));
+            context.RayQueryInitializeKHR(context.RayQueryVariable,
+                context.Load(context.TypeAccelerationStructureKHR(), context.RayQueryScene),
+                Src(0, AggregateType.U32), Src(1, AggregateType.U32),
+                Vector(2), Src(5, AggregateType.FP32), Vector(6), Src(9, AggregateType.FP32));
+            return OperationResult.Invalid;
+        }
+
+        private static OperationResult GenerateRayQueryProceed(CodeGenContext context, AstOperation operation)
+        {
+            if (operation.SourcesCount != 1 || operation.GetSource(0) is not AstOperand { Type: OperandType.Constant } memory ||
+                !context.Properties.LocalMemories.TryGetValue(memory.Value, out MemoryDefinition definition) ||
+                definition.ArrayLength < 22 || definition.Type != (AggregateType.Array | AggregateType.U32))
+            {
+                throw new InvalidOperationException("RayQueryProceed requires a 22-word private hit context.");
+            }
+            SpvInstruction u32 = context.TypeU32(), boolean = context.TypeBool();
+            SpvInstruction proceed = context.RayQueryProceedKHR(boolean, context.RayQueryVariable);
+            SpvInstruction val = context.Select(u32, proceed, context.Constant(u32, 1), context.Constant(u32, 0));
+            context.Store(context.AccessChain(context.TypePointer(StorageClass.Private, u32),
+                context.LocalMemories[memory.Value], context.Constant(context.TypeS32(), 21)), val);
+            return OperationResult.Invalid;
+        }
+
+        private static OperationResult GenerateRayQueryReadHit(CodeGenContext context, AstOperation operation)
+        {
+            if (operation.SourcesCount != 2 ||
+                operation.GetSource(0) is not AstOperand { Type: OperandType.Constant } memory ||
+                operation.GetSource(1) is not AstOperand { Type: OperandType.Constant } scopeOp ||
+                scopeOp.Value is not (0 or 1) ||
+                !context.Properties.LocalMemories.TryGetValue(memory.Value, out MemoryDefinition definition) ||
+                definition.ArrayLength < 22 || definition.Type != (AggregateType.Array | AggregateType.U32))
+            {
+                throw new InvalidOperationException("RayQueryReadHit requires a 22-word private hit context and scope 0/1.");
+            }
+            SpvInstruction u32 = context.TypeU32(), f32 = context.TypeFP32(), boolean = context.TypeBool();
+            SpvInstruction query = context.RayQueryVariable;
+            SpvInstruction zero = context.Constant(u32, 0), one = context.Constant(u32, 1), two = context.Constant(u32, 2);
+            SpvInstruction scope = context.Constant(context.TypeS32(), scopeOp.Value);
+            void Store(int index, SpvInstruction value)
+            {
+                context.Store(context.AccessChain(context.TypePointer(StorageClass.Private, u32),
+                    context.LocalMemories[memory.Value], context.Constant(context.TypeS32(), index)), value);
+            }
+            SpvInstruction Bits(SpvInstruction value) => context.Bitcast(u32, value);
+            SpvInstruction rawType = context.RayQueryGetIntersectionTypeKHR(u32, query, scope);
+            SpvInstruction isTriangle = scopeOp.Value == 1
+                ? context.IEqual(boolean, rawType, one)
+                : context.IEqual(boolean, rawType, zero);
+            SpvInstruction normType = scopeOp.Value == 1 ? rawType : context.Select(u32, isTriangle, one, two);
+            Store(0, normType);
+            SpvInstruction hit = context.Label(), merge = context.Label();
+            context.SelectionMerge(merge, SelectionControlMask.MaskNone);
+            context.BranchConditional(isTriangle, hit, merge);
+            context.AddLabel(hit);
+            Store(1, Bits(context.RayQueryGetIntersectionTKHR(f32, query, scope)));
+            Store(2, context.RayQueryGetIntersectionPrimitiveIndexKHR(u32, query, scope));
+            Store(3, context.RayQueryGetIntersectionGeometryIndexKHR(u32, query, scope));
+            Store(4, context.RayQueryGetIntersectionInstanceIdKHR(u32, query, scope));
+            Store(5, context.RayQueryGetIntersectionInstanceCustomIndexKHR(u32, query, scope));
+            Store(6, context.Select(u32, context.RayQueryGetIntersectionFrontFaceKHR(boolean, query, scope), one, zero));
+            SpvInstruction barycentric = context.RayQueryGetIntersectionBarycentricsKHR(context.TypeVector(f32, 2), query, scope);
+            Store(7, Bits(context.CompositeExtract(f32, barycentric, 0)));
+            Store(8, Bits(context.CompositeExtract(f32, barycentric, 1)));
+            if (scopeOp.Value == 1)
+            {
+                SpvInstruction inverse = context.RayQueryGetIntersectionWorldToObjectKHR(
+                    context.TypeMatrix(context.TypeVector(f32, 3), 4), query, scope);
+                for (int row = 0; row < 3; row++)
+                {
+                    for (int column = 0; column < 4; column++)
+                    {
+                        Store(9 + row * 4 + column, Bits(context.CompositeExtract(f32, inverse, column, row)));
+                    }
+                }
+                if (definition.ArrayLength >= 34)
+                {
+                    SpvInstruction forward = context.RayQueryGetIntersectionObjectToWorldKHR(
+                        context.TypeMatrix(context.TypeVector(f32, 3), 4), query, scope);
+                    for (int row = 0; row < 3; row++)
+                    {
+                        for (int column = 0; column < 4; column++)
+                        {
+                            Store(22 + row * 4 + column, Bits(context.CompositeExtract(f32, forward, column, row)));
+                        }
+                    }
+                }
+            }
+            context.Branch(merge);
+            context.AddLabel(merge);
+            return OperationResult.Invalid;
+        }
+
+        private static OperationResult GenerateRayQueryConfirm(CodeGenContext context, AstOperation operation)
+        {
+            context.RayQueryConfirmIntersectionKHR(context.RayQueryVariable);
+            return OperationResult.Invalid;
+        }
+
+        private static OperationResult GenerateRayQueryTerminate(CodeGenContext context, AstOperation operation)
+        {
+            context.RayQueryTerminateKHR(context.RayQueryVariable);
+            return OperationResult.Invalid;
+        }
+
         // Ampere TTU inline RayQuery step (InstEmitAmpereTtu.ATtuGo).
         // Sources: private ttu_state memory ID (48 x u32), c[0] constant buffer binding.
         private static OperationResult GenerateTtuStep(CodeGenContext context, AstOperation operation)

@@ -14,6 +14,15 @@ static int checks, failed;
 #define CHECK(name, ok) do { int pass = !!(ok); checks++; failed += !pass; printf("%s: %s\n", name, pass ? "PASS" : "FAIL"); } while (0)
 static NVNdevice fixture_device;
 static NVNqueue fixture_queue;
+static void init_win(win_t *w, tex_t *textures, int n) {
+    NVNtexture *ptrs[4] = {0};
+    for (int i = 0; i < n; i++) ptrs[i] = (NVNtexture *)&textures[i];
+    NVNwindowBuilder wb = {0};
+    h_nvnWindowBuilderSetDefaults(&wb);
+    h_nvnWindowBuilderSetDevice(&wb, &fixture_device);
+    h_nvnWindowBuilderSetTextures(&wb, n, ptrs);
+    CHECK("window initialized", h_nvnWindowInitialize((NVNwindow *)w, &wb));
+}
 static void queue_encoded(void) {
     NVNsync sync; h_nvnSyncInitialize(&sync, &fixture_device);
     h_nvnQueueFenceSync(&fixture_queue, &sync, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
@@ -34,6 +43,7 @@ static tex_t source_n(unsigned i, int n) {   // n x n texels of 73 + i (n at mos
 static tex_t source(unsigned i) { return source_n(i, 8); }
 static void pixels(id<MTLTexture> t, int value) {
     id<MTLBuffer> out = [g_dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+    if (!out) { CHECK("snapshot readback buffer allocated", 0); return; }
     id<MTLCommandBuffer> cb = [g_q commandBuffer]; id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
     [b copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(8,8,1)
         toBuffer:out destinationOffset:0 destinationBytesPerRow:32 destinationBytesPerImage:256];
@@ -44,7 +54,7 @@ static void pixels(id<MTLTexture> t, int value) {
 static _Atomic uint64_t gate_note;
 static void gate_encoder(void) {
     pthread_mutex_lock(&g_note_mu);
-    rec_t *r = rec_put(RO_NOTE, 0); r->a[0] = (uint64_t)(uintptr_t)&gate_note; r->a[1] = 1; rec_publish();
+    uint64_t *q = rec_putn(RO_NOTE, 0, 2); q[0] = (uint64_t)(uintptr_t)&gate_note; q[1] = 1; rec_publish();
 }
 static dispatch_semaphore_t suspend_started, suspend_done;
 static void *suspend_thread(void *arg) {
@@ -57,6 +67,7 @@ static void suspend_case(void) {
     state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
     CHECK("prior submission completed", mtl_wait(mtl_sub_commit(), 2000000000ull));
     id<MTLSharedEvent> gpu_gate = [g_dev newSharedEvent];
+    if (!gpu_gate) { CHECK("gpu gate event created", 0); return; }
     [g_q4 waitForEvent:gpu_gate value:1];
     gate_encoder();
     // The OS has stopped the display link before notifying the app to suspend.
@@ -78,8 +89,9 @@ static void suspend_case(void) {
 static void pacing_case(void) {
     state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
     CHECK("prior submission completed", mtl_wait(mtl_sub_commit(), 2000000000ull));
-    tex_t textures[4]; win_t win = {.ntex=4}; int indices[4];
-    for (int i = 0; i < 4; i++) { textures[i] = source(i); win.tex[i] = (NVNtexture *)&textures[i]; }
+    tex_t textures[4]; win_t win; int indices[4];
+    for (int i = 0; i < 4; i++) textures[i] = source(i);
+    init_win(&win, textures, 4);
     // Several acquires can precede their presents. A full snapshot ring must fall back to texture tickets.
     for (int i = 0; i < 4; i++) h_nvnWindowAcquireTexture((NVNwindow *)&win, NULL, &indices[i]);
     mtl_present_test_stall(150000000); double longest = 0; uint64_t copies = g_snap_v;
@@ -118,6 +130,16 @@ static void pacing_case(void) {
         CHECK("reused snapshot completed", [g_snap_ev waitUntilSignaledValue:g_snap_v timeoutMS:2000]);
         int slot = (g_snap_next - 1) % g_snap_n; pixels(g_snap[slot].tex, 73 + idx);
     }
+    // A ready snapshot slot (non-zero completed ticket and ev) must report 0 waited ns and ALREADY_SIGNALED on acquire SyncWait.
+    h_nvnQueueFinish(&fixture_queue);
+    CHECK("ready snapshot slot reports zero wait", mtl_snap_acquire_wait() == 0);
+    NVNsync ready_sync; h_nvnSyncInitialize(&ready_sync, &fixture_device);
+    h_nvnWindowAcquireTexture((NVNwindow *)&win, &ready_sync, &idx);
+    CHECK("ready snapshot acquire zero-timeout nvnSyncWait returns ALREADY_SIGNALED", h_nvnSyncWait(&ready_sync, 0) == NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED);
+    h_nvnWindowAcquireTexture((NVNwindow *)&win, &ready_sync, &idx);
+    CHECK("ready snapshot acquire blocking nvnSyncWait returns ALREADY_SIGNALED", h_nvnSyncWait(&ready_sync, UINT64_MAX) == NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED);
+    h_nvnSyncFinalize(&ready_sync);
+    h_nvnWindowFinalize((NVNwindow *)&win);
 }
 static void pending_copy_case(void) {
     tex_t t = source(0);
@@ -176,8 +198,9 @@ static void ticket_case(void) {
     state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
     CHECK("prior submission completed", mtl_wait(mtl_sub_commit(), 2000000000ull));
     g_snap_n = 4;   // more ring slots than window textures: ring capacity alone does not hold the acquire
-    tex_t textures[2]; win_t win = {.ntex=2};
-    for (int i = 0; i < 2; i++) { textures[i] = source(i); win.tex[i] = (NVNtexture *)&textures[i]; }
+    tex_t textures[2]; win_t win;
+    for (int i = 0; i < 2; i++) textures[i] = source(i);
+    init_win(&win, textures, 2);
     id<MTLSharedEvent> gpu_gate = [g_dev newSharedEvent]; if (!gpu_gate) abort();
     mtl_present_test_stall(400000000); uint64_t copies = g_snap_v; int idx;
     h_nvnWindowAcquireTexture((NVNwindow *)&win, NULL, &idx); h_nvnQueuePresentTexture(&fixture_queue, (NVNwindow *)&win, idx);
@@ -211,6 +234,7 @@ static void ticket_case(void) {
     h_nvnQueuePresentTexture(&fixture_queue, (NVNwindow *)&win, job.index); queue_encoded();
     mtl_present_flush(); mtl_present_test_stall(0); snap_commit_wait(g_snap_v);
     CHECK("the last snapshot completes", [g_snap_ev waitUntilSignaledValue:g_snap_v timeoutMS:2000]);
+    h_nvnWindowFinalize((NVNwindow *)&win);
 }
 static void queued_case(void) {
     uint8_t *memory = NULL; if (posix_memalign((void **)&memory, getpagesize(), 65536)) exit(2); memset(memory, 0, 65536);
@@ -223,7 +247,7 @@ static void queued_case(void) {
     h_nvnCommandBufferBeginRecording(&command); h_nvnCommandBufferWaitEvent(&command, &event, NVN_EVENT_WAIT_MODE_EQUAL, 1);
     NVNcommandHandle handle = h_nvnCommandBufferEndRecording(&command);
     tex_t texture = source(0); id<MTLTexture> original = serial_get(texture.serial);   // retain the original GPU backing throughout descriptor reuse
-    win_t win = {.ntex = 1}; win.tex[0] = (NVNtexture *)&texture;
+    win_t win; init_win(&win, &texture, 1);
     int index; h_nvnWindowAcquireTexture((NVNwindow *)&win, NULL, &index);
     dispatch_semaphore_t cancel = dispatch_semaphore_create(0), rescued = dispatch_semaphore_create(0);
     NVNevent *event_ptr = &event;
@@ -304,8 +328,7 @@ static void screen_case(void) {
     // Finite nvnSyncWait on a deferred acquire sync must honor its deadline when screen feedback is stalled (and must not latch g_sdw_silent).
     {
         tex_t stex[2] = {source(0), source(1)};
-        win_t swin = {.ntex = 2, .interval = 1};
-        swin.tex[0] = (NVNtexture *)&stex[0]; swin.tex[1] = (NVNtexture *)&stex[1];
+        win_t swin; init_win(&swin, stex, 2);
         NVNsync ssync; h_nvnSyncInitialize(&ssync, &fixture_device);
         uint64_t seen_now = atomic_load(&g_pres_seen);
         pthread_mutex_lock(&g_pq_mu); g_pq_in = seen_now + 3; pthread_mutex_unlock(&g_pq_mu);

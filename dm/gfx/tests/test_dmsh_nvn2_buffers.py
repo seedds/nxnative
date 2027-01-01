@@ -78,6 +78,17 @@ class Nvn2Buffers(unittest.TestCase):
         res = self.translate(inst(*ULDC64_C0_10) + inst(*ULDCX) + inst(*MOV_R5_UR5) + inst(*SUATOM_R5) + inst(*EXIT), [1, 0, 0, 0x40, 0, 0, 0, 0x10])
         self.assertIn((24, 0x100 // 4), [(s['cb_slot'], s['cb_offset']) for s in res['sbufs']])
 
+    def test_bindless_uldc64_reads_both_words_before_writing_its_handle(self):
+        # UR4:UR5 holds the handle. Keep both results live as colour 0's x and y. Overwriting either handle word
+        # before the second read makes that read use the raw address fallback instead of the same pushed buffer.
+        for rd in (4, 5, 6):
+            with self.subTest(rd=rd):
+                pair = (0x000fe40008000a00, 0x0000080004007ab9 | rd << 16)  # ULDC.64 URd, cx[UR4][0x20]
+                x = (0x000fe20008000000, 0x7c02 | rd << 32)              # MOV R0, URd
+                y = (0x000fe20008000000, 0x17c02 | (rd + 1) << 32)       # MOV R1, URd+1
+                res = self.translate_ps(b''.join(inst(*op) for op in (ULDC64_C29_10, pair, x, y, EXIT)))
+                self.assertEqual([(s['cb_slot'], s['cb_offset']) for s in res['sbufs']], [(24, (5 * 0x100 + 0x10) // 4)])
+
     def test_a_texture_id_loaded_on_one_path_indexes_the_pools(self):
         # The handle is (a word loaded from memory, or on the other path a word of c[3]) | constant sampler 0x104, as PRAGMATA's compute shader 02e1292114121308 reads a material's texture.
         # The loaded word may name any texture, so the read indexes the pools by its ID; the uniform word alone was taken as the handle, a binding the host has no slot for

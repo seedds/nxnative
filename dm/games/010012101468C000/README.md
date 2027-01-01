@@ -51,6 +51,6 @@ General host and tool changes first needed here; each applies to every game:
 
 ## Open
 
-- The iPhone: no IPA built or tested yet, and the pipeline prewarm list `pso_manifest.tsv` is still empty.
+- The iPhone: no IPA built or tested yet.
 - Only the opening and the Frigate's landing deck have been played; the Frigate's interior, Tallon IV, the visors, the Morph Ball, bosses and the movies (`FMV0` resources, the SDK movie library in `subsdk0`) are untested.
 - Sample shading and the sample position table were met only on single-sample targets; the table's nibble order for several samples is the hardware's, not seen in a game.

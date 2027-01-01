@@ -159,6 +159,74 @@ class NativeDefaults(unittest.TestCase):
             self.assertEqual(nsp.packed_romfs(REPO, existing, title), source)
             self.assertEqual((source / path).read_bytes(), b'<Application/>')
 
+    def test_optional_defaults_follow_matched_profile_dir(self):
+        title = 0x01004B10157F2000
+        path = 'app_config/boot_config.xml'
+        profile = nsp.gamemod.load('01005CA01580E000')
+        bid = profile.builds()['v65536']['main']
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            make_image(root, 'app_config/region_asia.txt', b'ASIA')
+            main = root / 'ExeFS/main'
+            main.parent.mkdir()
+            main.write_bytes(b'NSO0' + bytes(0x3c) + bytes.fromhex(bid))
+            alias = nsp.same_build(root, title, {'extracted': True, 'updates': [(65536, root)]}, None, REPO, {})
+            self.assertEqual(alias[0].id, profile.id)
+            source = nsp.rfs.source(root)
+            self.assertEqual(nsp.packed_romfs(REPO, root, title), source)
+            packed = nsp.packed_romfs(REPO, root, title, profile_dir=alias[0].dir)
+            self.assertEqual((packed / path).read_bytes(), profile.table('romfs_defaults/' + path).read_bytes())
+            self.assertEqual((packed / 'app_config/region_asia.txt').read_bytes(), b'ASIA')
+            self.assertFalse((source / path).exists())
+
+            # Different update of the same aliased title (e.g., --package v0) still inherits game-bound defaults.
+            other_build = root / 'other-build'
+            make_image(other_build, 'app_config/region_asia.txt', b'ASIA')
+            (other_build / 'ExeFS').mkdir()
+            (other_build / 'ExeFS/main').write_bytes(b'NSO0' + bytes(0x4c))
+            packed_other = nsp.packed_romfs(REPO, other_build, title, profile_dir=alias[0].dir)
+            self.assertEqual((packed_other / path).read_bytes(), profile.table('romfs_defaults/' + path).read_bytes())
+
+            own = root / 'dm/games' / f'{title:016X}' / 'romfs_defaults' / path
+            own.parent.mkdir(parents=True)
+            own.write_bytes(b'<Application/>')
+            self.assertEqual((nsp.packed_romfs(root, root, title, profile_dir=alias[0].dir) / path).read_bytes(), own.read_bytes())
+
+            existing = root / 'custom'
+            make_image(existing, path, b'<Application custom="1"/>')
+            self.assertEqual(nsp.packed_romfs(REPO, existing, title, profile_dir=alias[0].dir), nsp.rfs.source(existing))
+
+    def test_table_defaults_follow_matched_profile_dir(self):
+        title = 0x0100E0A01DD2FFFF
+        profile = nsp.gamemod.load('0100E0A01DD20000')
+        path = 'Config/BGE.ini'
+        config = b'RefreshRate_Switch = 30\r\nPresentationInterval_Switch = 2\r\n'
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            make_image(root, path, config)
+            source = nsp.rfs.source(root)
+            self.assertEqual(nsp.packed_romfs(REPO, root, title), source)
+            packed = nsp.packed_romfs(REPO, root, title, profile_dir=profile.dir)
+            self.assertEqual((packed / path).read_bytes(), b'RefreshRate_Switch = 60\r\nPresentationInterval_Switch = 1\r\n')
+            self.assertEqual((source / path).read_bytes(), config)
+
+            # An edition's own *_defaults.tsv takes precedence over the matched profile's table, regardless of adapter order.
+            own_dir = root / 'dm/games' / f'{title:016X}'
+            own_dir.mkdir(parents=True)
+            (own_dir / 'ini_defaults.tsv').write_text(f'{path}\nRefreshRate_Switch\t30\t120\n')
+            other_profile = root / 'other_profile'
+            other_profile.mkdir()
+            (other_profile / 'feral_defaults.tsv').write_text('Software\\X\tFPS\t60\n')
+            packed_own = nsp.packed_romfs(root, root, title, profile_dir=other_profile)
+            self.assertEqual((packed_own / path).read_bytes(), b'RefreshRate_Switch = 120\r\nPresentationInterval_Switch = 2\r\n')
+
+            # Unrecognized values still fail closed to the stock image.
+            mismatch = root / 'mismatch'
+            make_image(mismatch, path, b'RefreshRate_Switch = 45\r\nPresentationInterval_Switch = 2\r\n')
+            with mock.patch.object(nsp, 'say') as say:
+                self.assertEqual(nsp.packed_romfs(REPO, mismatch, title, profile_dir=profile.dir), nsp.rfs.source(mismatch))
+            self.assertIn('Using the original game image', say.call_args.args[0])
+
     def test_pack_game_defaults_without_touching_original(self):
         with tempfile.TemporaryDirectory() as t:
             root = Path(t)

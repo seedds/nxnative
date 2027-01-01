@@ -52,15 +52,15 @@ int main(void) { @autoreleasepool {
         CHECK(!tex_get(s2.serial), "finalized: its live entry goes");
         id<MTLTexture> gv = tex_mtl(&s2);
         CHECK(gv.parentTexture == p && tex_get(s2.serial) == gv && !serial_get(s2.serial), "resolved again after its finalize: a view of the shared texture, in the ghost ring");
-        char why[256] = ""; pthread_mutex_lock(&g_smu); int ok = own_check_locked(why, sizeof why); pthread_mutex_unlock(&g_smu);
+        char why[256] = ""; os_unfair_lock_lock(&g_smu); int ok = own_check_locked(why, sizeof why); os_unfair_lock_unlock(&g_smu);
         CHECK(ok, why);
         alias_key ak = tex_alias_key(&l2);
-        pthread_mutex_lock(&g_smu); int gone = own_alias_del_locked(&ak); pthread_mutex_unlock(&g_smu);   // as a pool's finalize evicts it
+        os_unfair_lock_lock(&g_smu); int gone = own_alias_del_locked(&ak); os_unfair_lock_unlock(&g_smu);   // as a pool's finalize evicts it
         CHECK(gone && tex_get(s2.serial) == gv, "the parent leaves the sharing table; the ghost entry still names the view");
         id<MTLTexture> own = tex_mtl(&s2);
-        pthread_mutex_lock(&g_smu); int held = entry_holds((__bridge void *)gv); pthread_mutex_unlock(&g_smu);
+        os_unfair_lock_lock(&g_smu); int held = entry_holds((__bridge void *)gv); os_unfair_lock_unlock(&g_smu);
         CHECK(own && own != gv && !own.parentTexture && tex_get(s2.serial) == own && !held, "the next resolution drops the stale view and makes the texture's own, in its ghost entry");
-        pthread_mutex_lock(&g_smu); ok = own_check_locked(why, sizeof why); pthread_mutex_unlock(&g_smu);
+        os_unfair_lock_lock(&g_smu); ok = own_check_locked(why, sizeof why); os_unfair_lock_unlock(&g_smu);
         CHECK(ok, why);
         mtl_tex_release(&l2);
     }

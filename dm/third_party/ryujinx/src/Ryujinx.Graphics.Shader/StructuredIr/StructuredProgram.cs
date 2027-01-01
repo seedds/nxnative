@@ -127,7 +127,7 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
                 }
             }
 
-            bool vectorDest = IsVectorDestInst(inst);
+            bool vectorDest = IsVectorDestInst(inst) || (inst == Instruction.Load && storageKind == StorageKind.GlobalMemoryVector && operation.DestsCount > 1);
 
             int sourcesCount = operation.SourcesCount;
             int outDestsCount = operation.DestsCount != 0 && !vectorDest ? operation.DestsCount - 1 : 0;
@@ -207,7 +207,7 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
                     sources);
             }
 
-            int componentsCount = BitOperations.PopCount((uint)operation.Index);
+            int componentsCount = vectorDest && inst == Instruction.Load ? operation.DestsCount : BitOperations.PopCount((uint)operation.Index);
 
             if (vectorDest && componentsCount > 1)
             {
@@ -226,6 +226,11 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
                 }
                 else
                 {
+                    if (operation.StorageKind == StorageKind.GlobalMemoryVector)
+                    {
+                        destType = AggregateType.U32;
+                    }
+
                     source = new AstOperation(
                         inst,
                         operation.StorageKind,

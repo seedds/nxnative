@@ -43,6 +43,7 @@ General host changes first needed here; each applies to every game:
 - [Multi-program applications: `oe::ExecuteProgram`](../../../docs/reference/services.md#multi-program-applications-oeexecuteprogram).
 - [Offline HTML pages in a web view](../../../docs/reference/services.md#offline-html-pages-in-a-web-view).
 - [Under `--work-dir` the programs of one game overwrote each other's RomFS](../../../docs/reference/packing.md#under---work-dir-the-programs-of-one-game-overwrote-each-others-romfs): the app build stopped at the launcher's RomFS marker.
+- [Switching cloud destinations or multi-program profiles could silently roll back saves](../../../docs/reference/services.md#switching-cloud-destinations-or-multi-program-profiles-could-silently-roll-back-saves): child programs share Program 0's `DM_SAVE`, so cloud sync now uses Program 0's title ID (`dm_save_title`) and binds `<save>.sync` to the canonical cloud destination and user.
 
 Not needed here: the same-pass gamma draw over each movie tile (agl's `021631192bc452b6`) that earlier patches gave a `feedback_snap` for: main's general snapshot of an attachment a draw samples (`fb_prepare`, `nvn_mtl.m`) already handles it.
 

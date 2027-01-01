@@ -1,4 +1,5 @@
 #import <XCTest/XCTest.h>
+#import <AVFAudio/AVFAudio.h>
 #import <GameController/GameController.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <objc/runtime.h>
@@ -14,6 +15,7 @@
 #import "DuoHarnessRuntime.h"
 #import "DmRotation.h"
 #include "dm_input.h"
+#include "haptics_apple.h"
 #include "hle.h"
 #include <math.h>
 #include <stdio.h>
@@ -23,8 +25,12 @@ static BOOL DuoRectsMatch(CGRect a, CGRect b) {
     return fabs(a.origin.x - b.origin.x) < 0.001 && fabs(a.origin.y - b.origin.y) < 0.001 &&
            fabs(a.size.width - b.size.width) < 0.001 && fabs(a.size.height - b.size.height) < 0.001;
 }
+Result swkbd_show(void *out, const void *arg, int (*input)(const char *, const char *, const char *, const char *, int, int, char *, int));   // hle_swkbd.c: ShowKeyboard
 void front_picture_shape(int w, int h);   // front_ios.m (dm/host/front.h)
 void dm_gamepad_inactive(void);           // DmGamepad.m
+int front_text_input(const char *title, const char *sub, const char *guide, const char *initial, int min_chars, int max_chars, char *out, int out_cap);   // front_ios.m (dm/host/front.h)
+int front_message(const char *title, const char *text);   // front_ios.m (dm/host/front.h)
+void front_ios_focus_event(int ev);       // front_ios.m, called by main.m's scene delegate
 
 static NSArray<GCController *> *gDuoHarnessControllers;
 static BOOL gDuoHarnessControllerSwizzleInstalled;
@@ -211,6 +217,7 @@ typedef void (^DuoLiveHandler)(id<GCDevicePhysicalInput>, id<GCPhysicalInputElem
 - (NSString *)vendorName { return self.productCategory; }
 - (GCExtendedGamepad *)extendedGamepad { return nil; }
 - (GCMotion *)motion { return nil; }
+- (GCDeviceHaptics *)haptics { return nil; }
 @end
 
 #if DUO_HARNESS_HAS_NATIVE_POSE_API
@@ -268,6 +275,9 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
 }
 
 #endif
+
+static float gDuoRumble;   // what the vibration output plays for player 1; written on the rumble queue, read after settledRumble has emptied it
+static void DuoRumbleSink(const dm_haptic_state *state) { gDuoRumble = state->motor[0].amplitude_low; }
 
 @interface DuoHarnessTests : XCTestCase
 @property (nonatomic, strong) id savedLayout;
@@ -1178,8 +1188,8 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
         [root.view layoutIfNeeded];
     }
 
-    dm_setting_live("DM_RUMBLE", "0"); XCTAssertEqual(duo_harness_rumble(), 0);
-    dm_setting_live("DM_RUMBLE", "1"); XCTAssertEqual(duo_harness_rumble(), 1);
+    dm_setting_live("DM_RUMBLE", "0"); XCTAssertEqual(dm_haptics_enabled(), 0);
+    dm_setting_live("DM_RUMBLE", "1"); XCTAssertEqual(dm_haptics_enabled(), 1);
     dm_setting_live("DM_AUDIO_MUTE", "1"); XCTAssertEqual(dm_audio_muted(), 1);
     dm_setting_live("DM_AUDIO_MUTE", "0"); XCTAssertEqual(dm_audio_muted(), 0);
     dm_setting_live("DM_OPMODE", "1"); XCTAssertEqual(dm_opmode(), 1);
@@ -1188,6 +1198,70 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
     UILabel *fps = [root valueForKey:@"fps"];
     XCTAssertNotNil(fps); XCTAssertFalse(fps.hidden);
     dm_setting_live("DM_SHOW_FPS", "0"); XCTAssertTrue(fps.hidden);
+}
+
+// Sound (front_ios.m) and vibration (haptics_apple.m) through a call or an alarm, as iOS reports them: an audio session interruption, and the app inactive meanwhile. iOS does not
+// always say that an interruption ended; becoming active again ends it then, for the vibration as for the sound
+- (float)settledRumble {
+    dm_haptics_apple_set_sink(DM_PLAYERS - 1, NULL);   // waits for what is queued before it
+    return gDuoRumble;
+}
+- (void)interruption:(AVAudioSessionInterruptionType)type {
+    [NSNotificationCenter.defaultCenter postNotificationName:AVAudioSessionInterruptionNotification object:AVAudioSession.sharedInstance
+                                                    userInfo:@{AVAudioSessionInterruptionTypeKey: @(type)}];
+}
+- (void)appActive:(BOOL)active {   // as main.m's scene delegate and UIKit report it
+    front_ios_focus_event(active ? 3 : 0);
+    [NSNotificationCenter.defaultCenter postNotificationName:active ? UIApplicationDidBecomeActiveNotification : UIApplicationWillResignActiveNotification
+                                                      object:UIApplication.sharedApplication];
+}
+- (void)expectVibration:(BOOL)vibration sound:(BOOL)sound after:(NSString *)what {
+    dm_vibration_update off = {0, 0, {0, 160, 0, 320}}, on = {0, 0, {0.5, 160, 0, 320}};
+    dm_haptics_send(&off, 1); dm_haptics_send(&on, 1);   // the game's next effect
+    XCTAssertEqual([self settledRumble], vibration ? 0.5f : 0, @"vibration after: %@", what);
+    XCTAssertEqual(duo_harness_audio_suspended(), !sound, @"sound suspended after: %@", what);
+}
+- (void)testVibrationComesBackAfterAnInterruptionWithoutAnEnd {
+    XCTAssertNotNil([self harnessRootViewController]);
+    dm_haptics_apple_set_sink(0, DuoRumbleSink);
+    @try {
+        [self appActive:YES];
+        [self expectVibration:YES sound:YES after:@"start"];
+
+        [self interruption:AVAudioSessionInterruptionTypeBegan];
+        XCTAssertEqual([self settledRumble], 0, @"the effect that played stops");
+        [self expectVibration:NO sound:NO after:@"an interruption while the app stays active"];
+        [self interruption:AVAudioSessionInterruptionTypeEnded];
+        [self expectVibration:YES sound:YES after:@"its end"];
+
+        [self interruption:AVAudioSessionInterruptionTypeBegan];
+        [self appActive:NO];
+        [self interruption:AVAudioSessionInterruptionTypeEnded];
+        XCTAssertEqual([self settledRumble], 0);
+        dm_vibration_update on = {0, 0, {0.5, 160, 0, 320}}; dm_haptics_send(&on, 1);
+        XCTAssertEqual([self settledRumble], 0, @"no vibration while the app is inactive");
+        [self appActive:YES];
+        [self expectVibration:YES sound:YES after:@"an interruption that ended, then active"];
+
+        [self interruption:AVAudioSessionInterruptionTypeBegan];
+        [self appActive:NO];
+        [self appActive:YES];
+        [self expectVibration:YES sound:YES after:@"an interruption with no end, then active"];
+        [self interruption:AVAudioSessionInterruptionTypeEnded];
+        [self expectVibration:YES sound:YES after:@"its end, late"];
+
+        [self appActive:NO];
+        [self interruption:AVAudioSessionInterruptionTypeBegan];
+        [self appActive:YES];
+        [self expectVibration:YES sound:YES after:@"an interruption with no end while inactive, then active"];
+
+        [self interruption:AVAudioSessionInterruptionTypeBegan];
+        [self expectVibration:NO sound:NO after:@"the next interruption"];
+    } @finally {
+        [self interruption:AVAudioSessionInterruptionTypeEnded];
+        [self appActive:YES];
+        dm_haptics_apple_set_sink(0, NULL);
+    }
 }
 
 - (void)testGameViewDrawableHonoursAPixelCap {
@@ -1695,6 +1769,52 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
     XCTAssertEqualWithAccuracy(input.touches[0].x, 0.997, 0.002);
     XCTAssertEqualWithAccuracy(input.touches[0].y, 0.5, 0.001);
     [self endTouches:@[rightThirdVideo] onPad:pad cancelled:NO];
+}
+
+- (void)testTouchSlidingOntoThePictureStartsThere {
+    CGRect bounds = CGRectMake(0, 0, 390, 844);
+    DmLayout layout = [self separatedLayout:bounds];
+    UIView *pad = [self padForLayout:layout bounds:bounds];
+    CGFloat midX = CGRectGetMidX(layout.game), below = CGRectGetMaxY(layout.game) + 6;
+    DuoFakeTouch *slide = [self touchAt:CGPointMake(midX, below) time:1];
+    [self beginTouches:@[slide] onPad:pad];
+    XCTAssertEqual(duo_harness_input().touch_count, 0);
+    [self moveTouch:slide to:CGPointMake(midX + 20, below) onPad:pad];
+    XCTAssertEqual(duo_harness_input().touch_count, 0, @"Still beside the picture");
+    [self moveTouch:slide to:CGPointMake(midX, CGRectGetMaxY(layout.game) - 1) onPad:pad];
+    DuoHarnessInput input = duo_harness_input();
+    XCTAssertEqual(input.touch_count, 1);
+    XCTAssertEqualWithAccuracy(input.touches[0].x, 0.5, 0.001);
+    XCTAssertGreaterThan(input.touches[0].y, 0.98);
+    [self moveTouch:slide to:CGPointMake(midX, CGRectGetMidY(layout.game)) onPad:pad];
+    XCTAssertEqualWithAccuracy(duo_harness_input().touches[0].y, 0.5, 0.001);
+    [self endTouches:@[slide] onPad:pad cancelled:NO];
+    XCTAssertEqual(duo_harness_input().touch_count, 0);
+
+    // A finger a layout change released does not come back by moving
+    DuoFakeTouch *released = [self touchAt:CGPointMake(midX, below) time:2];
+    [self beginTouches:@[released] onPad:pad];
+    dm_gamepad_arrange(pad, dm_layout(bounds, UIEdgeInsetsZero, NO, CGRectNull, DM_PICTURE_16_9));
+    dm_gamepad_arrange(pad, layout);
+    [self moveTouch:released to:CGPointMake(midX, CGRectGetMidY(layout.game)) onPad:pad];
+    XCTAssertEqual(duo_harness_input().touch_count, 0);
+    [self endTouches:@[released] onPad:pad cancelled:NO];
+}
+
+- (void)testLiftReportsWhereTheFingerLeft {
+    CGRect bounds = CGRectMake(0, 0, 390, 844);
+    DmLayout layout = [self separatedLayout:bounds];
+    UIView *pad = [self padForLayout:layout bounds:bounds];
+    CGFloat midY = CGRectGetMidY(layout.game);
+    DuoFakeTouch *flick = [self touchAt:CGPointMake(CGRectGetMidX(layout.game), midY) time:1];
+    [self beginTouches:@[flick] onPad:pad];
+    [self moveTouch:flick to:CGPointMake(CGRectGetMinX(layout.game) + layout.game.size.width * 0.8, midY) onPad:pad];
+    flick.point = CGPointMake(CGRectGetMaxX(layout.game) - 1, midY);   // the lift is past the last move
+    [self endTouches:@[flick] onPad:pad cancelled:NO];
+    DuoHarnessInput input = duo_harness_input();
+    XCTAssertEqual(input.touch_count, 0);
+    XCTAssertEqual(input.last_touch_count, 1);
+    XCTAssertGreaterThan(input.last_touches[0].x, 0.99);
 }
 
 - (void)testNoOpArrangePreservesHeldInputs {
@@ -2598,6 +2718,360 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
     unsetenv("DM_SAVED_CHOICES");
     XCTAssertEqualObjects([defaults objectForKey:@"DmPadScale"], @120);
     XCTAssertEqualObjects([defaults objectForKey:@"DmPadOpacity"], @50);
+}
+
+static void *duo_invoke_exit_done(void *arg) {
+    void (*cb)(void) = (void (*)(void))arg;
+    cb();
+    return NULL;
+}
+
+- (BOOL)waitUntil:(NSTimeInterval)timeout condition:(BOOL (^)(void))cond {
+    NSDate *limit = [NSDate dateWithTimeIntervalSinceNow:timeout];
+    while (!cond()) {
+        if ([limit timeIntervalSinceNow] <= 0) return NO;
+        [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    }
+    return YES;
+}
+
+- (void)testInGameQuitHonorsExitLockAndTimeout {
+    UIViewController *root = [self harnessRootViewController];
+    XCTAssertNotNil(root);
+    [root.view layoutIfNeeded];
+    @try {
+        // 1. Unlocked game: front_ios_quit flushes cloud saves and shuts down at once; duplicate calls are ignored.
+        duo_harness_quit_reset(0);
+        front_ios_quit_reset_for_test(500ull * NSEC_PER_MSEC);
+        front_ios_quit();
+        front_ios_quit();
+        XCTAssertTrue([self waitUntil:2.0 condition:^BOOL { return duo_harness_shutdown_count() == 1; }]);
+        XCTAssertEqual(duo_harness_exit_request_count(), 1);
+        XCTAssertEqual(duo_harness_save_sync_flush_count(), 1);
+        XCTAssertEqual(duo_harness_shutdown_after_flush(), 1);
+        XCTAssertEqualObjects(@(duo_harness_shutdown_reason()), @"in-game quit");
+
+        // 2. Locked game: shutdown waits until the guest's LeaveExitRequestHandlingSection callback runs,
+        // and the fallback timeout never triggers a second shutdown afterwards.
+        duo_harness_quit_reset(1);
+        front_ios_quit_reset_for_test(200ull * NSEC_PER_MSEC);
+        front_ios_quit();
+        XCTAssertEqual(duo_harness_exit_request_count(), 1);
+        XCTAssertEqual(duo_harness_shutdown_count(), 0);
+        void (*done)(void) = duo_harness_exit_done_cb();
+        XCTAssertTrue(done != NULL);
+        pthread_t th;
+        XCTAssertEqual(pthread_create(&th, NULL, duo_invoke_exit_done, (void *)done), 0);
+        pthread_detach(th);
+        XCTAssertTrue([self waitUntil:2.0 condition:^BOOL { return duo_harness_shutdown_count() == 1; }]);
+        [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.3]];
+        XCTAssertEqual(duo_harness_shutdown_count(), 1);
+        XCTAssertEqual(duo_harness_save_sync_flush_count(), 1);
+        XCTAssertEqual(duo_harness_shutdown_after_flush(), 1);
+
+        // 3. Locked game that never unlocks: timeout forces flush + shutdown once.
+        duo_harness_quit_reset(1);
+        front_ios_quit_reset_for_test(120ull * NSEC_PER_MSEC);
+        front_ios_quit();
+        XCTAssertEqual(duo_harness_shutdown_count(), 0);
+        XCTAssertTrue([self waitUntil:2.0 condition:^BOOL { return duo_harness_shutdown_count() == 1; }]);
+        XCTAssertEqual(duo_harness_save_sync_flush_count(), 1);
+        XCTAssertEqual(duo_harness_shutdown_after_flush(), 1);
+        XCTAssertEqualObjects(@(duo_harness_shutdown_reason()), @"in-game quit");
+    } @finally {
+        front_ios_quit_reset_for_test(0);
+        duo_harness_quit_reset(0);
+    }
+}
+
+- (UIAlertController *)topAlertFrom:(UIViewController *)root withTextField:(BOOL)wantField {
+    UIViewController *vc = root;
+    while (vc.presentedViewController) vc = vc.presentedViewController;
+    if (![vc isKindOfClass:UIAlertController.class]) return nil;
+    UIAlertController *ac = (UIAlertController *)vc;
+    return wantField ? (ac.textFields.count == 1 ? ac : nil) : ac;
+}
+
+- (void)confirmKeyboardAlert:(UIAlertController *)box text:(NSString *)text {
+    box.textFields.firstObject.text = text;
+    void (^ok)(UIAlertAction *) = [box.actions.firstObject valueForKey:@"handler"];   // what a tap on OK runs, after the box is dismissed
+    XCTestExpectation *closed = [self expectationWithDescription:@"the box closed"];
+    [box.presentingViewController dismissViewControllerAnimated:NO completion:^{ ok(box.actions.firstObject); [closed fulfill]; }];
+    [self waitForExpectations:@[closed] timeout:5];
+}
+
+// The software keyboard (front_text_input) while another alert is on screen, "Save failed" for one: the box comes up over it and the game gets the text. Presented on the root view
+// controller it was refused by UIKit, and the game's thread waited for good
+- (void)testSoftwareKeyboardOpensOverAnotherAlert {
+    UIViewController *root = [self harnessRootViewController];
+    XCTAssertNotNil(root);
+    XCTAssertNil(root.presentedViewController);
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Save failed" message:@"The save could not be written." preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+    XCTestExpectation *up = [self expectationWithDescription:@"the other alert is up"];
+    [root presentViewController:alert animated:NO completion:^{ [up fulfill]; }];
+    [self waitForExpectations:@[up] timeout:5];
+
+    __block int result = -2; __block NSString *typed = nil;
+    XCTestExpectation *answered = [[XCTestExpectation alloc] initWithDescription:@"the keyboard's caller got its answer"];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        char out[64] = "";
+        result = front_text_input("Name", "", "", "Link", 0, 8, out, sizeof out);
+        typed = @(out);
+        [answered fulfill];
+    });
+    BOOL shown = [self waitUntil:5.0 condition:^BOOL { UIAlertController *b = [self topAlertFrom:root withTextField:YES]; return b && !b.isBeingPresented; }];
+    XCTAssertTrue(shown, @"the keyboard's box is on screen over the other alert");
+    XCTAssertEqual(root.presentedViewController, alert, @"the other alert is still there");
+    if (shown) {
+        UIAlertController *b = [self topAlertFrom:root withTextField:YES];
+        XCTAssertEqualObjects(b.textFields.firstObject.text, @"Link");
+        [self confirmKeyboardAlert:b text:@"Zelda"];
+    }
+    XCTAssertEqual([XCTWaiter waitForExpectations:@[answered] timeout:5], XCTWaiterResultCompleted, @"front_text_input returned: the game goes on");
+    XCTAssertEqual(result, 1);
+    XCTAssertEqualObjects(typed, @"Zelda");
+    XCTestExpectation *down = [self expectationWithDescription:@"the other alert closed"];
+    [root dismissViewControllerAnimated:NO completion:^{ [down fulfill]; }];
+    [self waitForExpectations:@[down] timeout:5];
+}
+
+// The software keyboard's minimum length, from the game's side: the argument block as the SDK writes it, the production ShowKeyboard (hle_swkbd.c) and input box (front_ios.m), and
+// what the game reads back. Calls `answered` on the main thread with the Result and the text
+- (void)askGameKeyboardMin:(int32_t)min max:(int32_t)max initial:(NSString *)initial answered:(void (^)(Result r, NSString *text))answered {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        uint8_t arg[0x580] = {0}, text[0x7d4] = {0}; uint16_t work[0x400] = {0}, *workBuf = work;
+        int32_t offset = 0x14, length = (int32_t)initial.length;
+        [@"Name" getCharacters:(unichar *)(arg + 0x24) range:NSMakeRange(0, 4)];
+        [initial getCharacters:work + offset / 2 range:NSMakeRange(0, initial.length)];
+        memcpy(arg + 0x3ac, &max, 4); memcpy(arg + 0x3b0, &min, 4); arg[0x3bd] = 1;   // UTF-8 output
+        memcpy(arg + 0x3c0, &offset, 4); memcpy(arg + 0x3c4, &length, 4); memcpy(arg + 0x4d0, &workBuf, sizeof workBuf);
+        struct { uint8_t *p; uint64_t n; } out = {text, sizeof text};
+        Result r = swkbd_show(&out, arg, front_text_input);
+        NSString *got = @((const char *)text);
+        dispatch_async(dispatch_get_main_queue(), ^{ answered(r, got); });
+    });
+}
+
+- (UIAlertController *)waitForKeyboardBox {
+    UIViewController *root = [self harnessRootViewController];
+    BOOL shown = [self waitUntil:5.0 condition:^BOOL { UIAlertController *b = [self topAlertFrom:root withTextField:YES]; return b && !b.isBeingPresented; }];
+    XCTAssertTrue(shown, @"the keyboard's box is on screen");
+    UIAlertController *box = shown ? [self topAlertFrom:root withTextField:YES] : nil;
+    [box.textFields.firstObject becomeFirstResponder];
+    return box;
+}
+
+// A tap on one of the box's buttons: a disabled one does nothing, any other closes the box and runs its handler
+- (void)tapAction:(NSUInteger)index of:(UIAlertController *)box {
+    UIAlertAction *action = box.actions[index];
+    if (!action.enabled || !box.presentingViewController) return;
+    void (^handler)(UIAlertAction *) = [action valueForKey:@"handler"];
+    XCTestExpectation *closed = [self expectationWithDescription:@"the box closed"];
+    [box.presentingViewController dismissViewControllerAnimated:NO completion:^{ handler(action); [closed fulfill]; }];
+    [self waitForExpectations:@[closed] timeout:5];
+}
+
+// ShowKeyboardArg's minimum length: on the Switch OK stays disabled until the text is long enough, so a game never reads a shorter one
+- (void)testSoftwareKeyboardKeepsOKDisabledUntilTheTextIsLongEnough {
+    __block int answers = 0; __block Result result = 0; __block NSString *text = nil;
+    void (^answered)(Result, NSString *) = ^(Result r, NSString *t) { result = r; text = t; answers++; };
+
+    [self askGameKeyboardMin:3 max:8 initial:@"" answered:answered];
+    UIAlertController *box = [self waitForKeyboardBox];
+    UITextField *field = box.textFields.firstObject;
+    UIAlertAction *ok = box.actions.firstObject;
+    XCTAssertFalse(ok.enabled, @"nothing typed yet, 3 characters needed");
+    [field insertText:@"A"];
+    XCTAssertFalse(ok.enabled, @"1 character of 3");
+    [self tapAction:0 of:box];
+    [self waitUntil:0.5 condition:^BOOL { return answers > 0; }];
+    XCTAssertEqual(answers, 0, @"the game asked for at least 3 characters and got '%@' (Result %#x)", text, result);
+    if (answers) return;
+    [field insertText:@"B"];
+    XCTAssertFalse(ok.enabled, @"2 characters of 3");
+    [field insertText:@"C"];
+    XCTAssertTrue(ok.enabled, @"3 characters of 3");
+    [field deleteBackward];
+    XCTAssertFalse(ok.enabled, @"back to 2 characters");
+    [field setMarkedText:@"\u304B\u306A" selectedRange:NSMakeRange(2, 0)];   // two kana being composed: OK would take them as they are
+    XCTAssertEqual(field.text.length, 4);
+    XCTAssertTrue(ok.enabled, @"text being composed counts as the game would get it");
+    [field setMarkedText:@"" selectedRange:NSMakeRange(0, 0)];
+    XCTAssertFalse(ok.enabled, @"the composition was dropped");
+    [field insertText:@"D"];
+    [self tapAction:0 of:box];
+    XCTAssertTrue([self waitUntil:5.0 condition:^BOOL { return answers == 1; }]);
+    XCTAssertEqual(result, 0);
+    XCTAssertEqualObjects(text, @"ABD");
+}
+
+// The keyboard's Return key: it asks the field's delegate first, then types the line break, which a text field answers by ending its editing (UIAlertController runs a button for that).
+// insertText: alone does not ask the delegate
+- (void)pressReturnIn:(UITextField *)field {
+    id<UITextFieldDelegate> delegate = field.delegate;
+    if ([delegate respondsToSelector:@selector(textFieldShouldReturn:)] && ![delegate textFieldShouldReturn:field]) return;
+    [field insertText:@"\n"];
+}
+
+// Return in the box's field answers it, as OK does, so it needs the minimum length too: a shorter text neither reaches the game nor closes the box
+- (void)testSoftwareKeyboardReturnKeyNeedsTheMinimumLength {
+    __block int answers = 0; __block Result result = 0; __block NSString *text = nil;
+    [self askGameKeyboardMin:3 max:8 initial:@"" answered:^(Result r, NSString *t) { result = r; text = t; answers++; }];
+    UIAlertController *box = [self waitForKeyboardBox];
+    UITextField *field = box.textFields.firstObject;
+    [field insertText:@"A"];
+    [self pressReturnIn:field];
+    [self waitUntil:1.5 condition:^BOOL { return answers > 0; }];
+    XCTAssertEqual(answers, 0, @"Return with 1 character of 3 answered the game: Result %#x, '%@'", result, text);
+    if (answers) return;
+    XCTAssertNotNil(box.presentingViewController, @"the box is still up");
+    [field insertText:@"BC"];
+    [self pressReturnIn:field];
+    XCTAssertTrue([self waitUntil:5.0 condition:^BOOL { return answers == 1; }], @"Return with 3 characters answers the game");
+    if (!answers) [self tapAction:1 of:box];
+    XCTAssertEqual(result, 0);
+    XCTAssertEqualObjects(text, @"ABC");
+}
+
+// The text the game starts from counts, and characters are UTF-16 units, as the SDK and the Mac's box count them
+- (void)testSoftwareKeyboardCountsTheInitialTextInUTF16Units {
+    struct { int32_t min; NSString *initial; BOOL enabled; } cases[] = {
+        {3, @"Li", NO}, {3, @"Lin", YES}, {3, @"Link", YES},
+        {2, @"\u540D", NO},             // one unit, three UTF-8 bytes
+        {2, @"\U0001F600", YES},        // one character on screen, two units
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+        __block int answers = 0; __block Result result = 0; __block NSString *text = nil;
+        [self askGameKeyboardMin:cases[i].min max:8 initial:cases[i].initial answered:^(Result r, NSString *t) { result = r; text = t; answers++; }];
+        UIAlertController *box = [self waitForKeyboardBox];
+        XCTAssertEqualObjects(box.textFields.firstObject.text, cases[i].initial);
+        XCTAssertEqual(box.actions.firstObject.enabled, cases[i].enabled, @"'%@', at least %d", cases[i].initial, cases[i].min);
+        [self tapAction:cases[i].enabled ? 0 : 1 of:box];
+        XCTAssertTrue([self waitUntil:5.0 condition:^BOOL { return answers == 1; }]);
+        XCTAssertEqual(result, cases[i].enabled ? 0u : 0x29Fu);
+        XCTAssertEqualObjects(text, cases[i].enabled ? cases[i].initial : @"");
+    }
+}
+
+// Cancel works whatever was typed, and a keyboard without a minimum (0, or the inline keyboard's box, which has none) takes an empty text, also right after one with a minimum
+- (void)testSoftwareKeyboardCancelAndNoMinimumLength {
+    __block int answers = 0; __block Result result = 0; __block NSString *text = nil;
+    void (^answered)(Result, NSString *) = ^(Result r, NSString *t) { result = r; text = t; answers++; };
+    [self askGameKeyboardMin:3 max:8 initial:@"" answered:answered];
+    UIAlertController *box = [self waitForKeyboardBox];
+    [box.textFields.firstObject insertText:@"A"];
+    XCTAssertTrue(box.actions.lastObject.enabled);
+    [self tapAction:1 of:box];
+    XCTAssertTrue([self waitUntil:5.0 condition:^BOOL { return answers == 1; }]);
+    XCTAssertEqual(result, 0x29Fu, @"the SDK's cancelled Result");
+    XCTAssertEqualObjects(text, @"");
+
+    __block int inlineResult = -2;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{   // as InlineKeyboard::Calc calls it
+        char out[64] = "x";
+        int r = front_text_input("", "", "", "", 0, 8, out, sizeof out);
+        dispatch_async(dispatch_get_main_queue(), ^{ inlineResult = r; });
+    });
+    box = [self waitForKeyboardBox];
+    XCTAssertTrue(box.actions.firstObject.enabled, @"inline keyboard has no minimum even right after one with a minimum");
+    [self tapAction:0 of:box];
+    XCTAssertTrue([self waitUntil:5.0 condition:^BOOL { return inlineResult != -2; }]);
+    XCTAssertEqual(inlineResult, 1);
+
+    [self askGameKeyboardMin:0 max:8 initial:@"" answered:answered];
+    box = [self waitForKeyboardBox];
+    XCTAssertTrue(box.actions.firstObject.enabled, @"no minimum: an empty text is fine");
+    [self tapAction:0 of:box];
+    XCTAssertTrue([self waitUntil:5.0 condition:^BOOL { return answers == 2; }]);
+    XCTAssertEqual(result, 0);
+    XCTAssertEqualObjects(text, @"");
+}
+
+// An animated alert ("Save failed") that is mid-presentation or mid-dismissal must neither deadlock nor spuriously cancel the keyboard or error dialog:
+// front_ios_present_alert waits for the active transition to finish and presents on the settled top controller.
+- (void)testAlertsWaitForPresentationAndDismissalTransitions {
+    UIViewController *root = [self harnessRootViewController];
+    XCTAssertNotNil(root);
+    XCTAssertNil(root.presentedViewController);
+
+    // 1. Mid-presentation: "Save failed" starts an animated presentation, and front_text_input arrives before it finishes.
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Save failed" message:@"Storage is full." preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+    [root presentViewController:alert animated:YES completion:nil];
+    XCTAssertTrue(alert.isBeingPresented);
+
+    __block int result = -2; __block NSString *typed = nil;
+    XCTestExpectation *answered1 = [[XCTestExpectation alloc] initWithDescription:@"keyboard answered after presentation transition"];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        char out[64] = "";
+        result = front_text_input("Name", "", "", "Mario", 0, 8, out, sizeof out);
+        typed = @(out);
+        [answered1 fulfill];
+    });
+    BOOL shown1 = [self waitUntil:5.0 condition:^BOOL { UIAlertController *b = [self topAlertFrom:root withTextField:YES]; return b && !b.isBeingPresented; }];
+    XCTAssertTrue(shown1, @"keyboard waited for the animated alert to settle and opened over it");
+    XCTAssertEqual(root.presentedViewController, alert, @"the underlying alert is still presented");
+    if (shown1) [self confirmKeyboardAlert:[self topAlertFrom:root withTextField:YES] text:@"Luigi"];
+    XCTAssertEqual([XCTWaiter waitForExpectations:@[answered1] timeout:5], XCTWaiterResultCompleted);
+    XCTAssertEqual(result, 1);
+    XCTAssertEqualObjects(typed, @"Luigi");
+
+    // 2. Mid-dismissal: "Save failed" starts an animated dismissal, and front_text_input arrives while it is closing.
+    [root dismissViewControllerAnimated:YES completion:nil];
+    XCTAssertTrue(alert.isBeingDismissed);
+
+    result = -2; typed = nil;
+    XCTestExpectation *answered2 = [[XCTestExpectation alloc] initWithDescription:@"keyboard answered after dismissal transition"];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        char out[64] = "";
+        result = front_text_input("Name", "", "", "Peach", 0, 8, out, sizeof out);
+        typed = @(out);
+        [answered2 fulfill];
+    });
+    BOOL shown2 = [self waitUntil:5.0 condition:^BOOL { UIAlertController *b = [self topAlertFrom:root withTextField:YES]; return b && !b.isBeingPresented; }];
+    XCTAssertTrue(shown2, @"keyboard waited for the dismissal to finish and opened on root");
+    UIAlertController *b2 = [self topAlertFrom:root withTextField:YES];
+    XCTAssertEqual(root.presentedViewController, b2, @"the dismissed alert is gone and the keyboard sits directly on root");
+    if (shown2) [self confirmKeyboardAlert:b2 text:@"Toad"];
+    XCTAssertEqual([XCTWaiter waitForExpectations:@[answered2] timeout:5], XCTWaiterResultCompleted);
+    XCTAssertEqual(result, 1);
+    XCTAssertEqualObjects(typed, @"Toad");
+
+    // 3. Shared path check: front_message also opens cleanly while another alert is dismissing.
+    UIAlertController *notice = [UIAlertController alertControllerWithTitle:@"Save failed" message:@"Storage is full." preferredStyle:UIAlertControllerStyleAlert];
+    [notice addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+    XCTestExpectation *noticeUp = [self expectationWithDescription:@"notice alert is up"];
+    [root presentViewController:notice animated:NO completion:^{ [noticeUp fulfill]; }];
+    [self waitForExpectations:@[noticeUp] timeout:5];
+    [root dismissViewControllerAnimated:YES completion:nil];
+    XCTAssertTrue(notice.isBeingDismissed);
+
+    __block int msgResult = -2;
+    XCTestExpectation *msgDone = [[XCTestExpectation alloc] initWithDescription:@"front_message answered after dismissal transition"];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        msgResult = front_message("Error 2162-0102", "Update required.");
+        [msgDone fulfill];
+    });
+    BOOL msgShown = [self waitUntil:5.0 condition:^BOOL {
+        UIAlertController *m = [self topAlertFrom:root withTextField:NO];
+        return m && [m.title isEqualToString:@"Error 2162-0102"] && !m.isBeingPresented;
+    }];
+    XCTAssertTrue(msgShown, @"front_message waited for the dismissal to finish and opened on root");
+    if (msgShown) {
+        UIAlertController *m = [self topAlertFrom:root withTextField:NO];
+        void (^ok)(UIAlertAction *) = [m.actions.firstObject valueForKey:@"handler"];
+        XCTestExpectation *closed = [self expectationWithDescription:@"error dialog closed"];
+        [m.presentingViewController dismissViewControllerAnimated:NO completion:^{ ok(m.actions.firstObject); [closed fulfill]; }];
+        [self waitForExpectations:@[closed] timeout:5];
+    }
+    XCTAssertEqual([XCTWaiter waitForExpectations:@[msgDone] timeout:5], XCTWaiterResultCompleted);
+    XCTAssertEqual(msgResult, 1);
+    if (root.presentedViewController) {
+        XCTestExpectation *cleanup = [self expectationWithDescription:@"cleanup presented controller"];
+        [root dismissViewControllerAnimated:NO completion:^{ [cleanup fulfill]; }];
+        [self waitForExpectations:@[cleanup] timeout:5];
+    }
 }
 
 @end

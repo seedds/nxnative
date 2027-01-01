@@ -1121,6 +1121,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             }
 
             SamplerType type;
+            int metaSlot = -1;
 
             if (isBindless)
             {
@@ -1135,7 +1136,8 @@ namespace Ryujinx.Graphics.Shader.Instructions
             }
             else
             {
-                type = context.TranslatorContext.GpuAccessor.QuerySamplerType(imm);
+                metaSlot = context.TranslatorContext.GpuAccessor.QueryTextureMetadataSlot(imm);
+                type = metaSlot >= 0 ? SamplerType.Texture2D : context.TranslatorContext.GpuAccessor.QuerySamplerType(imm);
             }
 
             TextureFlags flags = isBindless ? TextureFlags.Bindless : TextureFlags.None;
@@ -1144,7 +1146,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             switch (query)
             {
                 case TexQuery.TexHeaderDimension:
-                    setAndBinding = isBindless ? default : context.ResourceManager.GetTextureOrImageBinding(
+                    setAndBinding = isBindless ? default : metaSlot >= 0 ? new SetBindingPair(TextureOperation.SlotQuerySet, metaSlot) : context.ResourceManager.GetTextureOrImageBinding(
                         Instruction.TextureQuerySize,
                         type,
                         TextureFormat.Unknown,
@@ -1170,7 +1172,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
                     break;
 
                 case TexQuery.TexHeaderTextureType:
-                    setAndBinding = isBindless ? default : context.ResourceManager.GetTextureOrImageBinding(
+                    setAndBinding = isBindless ? default : metaSlot >= 0 ? new SetBindingPair(TextureOperation.SlotQuerySet, metaSlot) : context.ResourceManager.GetTextureOrImageBinding(
                         Instruction.TextureQuerySamples,
                         type,
                         TextureFormat.Unknown,

@@ -137,6 +137,20 @@ int main(void) {
     key_map_default(&k);
     CHECK(key_map_parse(&k, "GL=40,GR=38,GL=none") == 3 && key_map_fn(&k, 40) == 1 && key_map_fn(&k, 38) == 0, "GL and GR are rejected in DM_KEYMAP");
 
+    // GameController extras share the source-only rules, never the keyboard's function names or the guest's button bits.
+    pad_map_default(&m);
+    const char *extras = "Paddle1=A,Paddle2=B,Paddle3=X,Paddle4=Y,BackL=L,BackR=R,BackL2=ZL,BackR2=ZR,Touchpad=Minus";
+    CHECK(input_map_valid(extras, 1) && pad_map_parse(&m, extras) == 0 && !pad_map_is_default(&m), "numbered paddles, back buttons and touchpad click parse");
+    CHECK(pad_map_apply(&m, UINT64_MAX) == (UINT64_MAX & ~(DM_BTN_GL | DM_BTN_GR)), "extra mappings do not claim any input bits");
+    CHECK(!pad_map_parse(&m, "paddle1=none,Paddle2=none,Paddle3=none,Paddle4=none,backl=none,BackR=none,BackL2=none,BackR2=none,TOUCHPAD=none")
+          && pad_map_is_default(&m), "none restores every extra to its unassigned default");
+    CHECK(!input_map_valid("Paddle1=40", 0) && !input_map_valid("BackR=none", 0) && !input_map_valid("Touchpad=38", 0), "extras are not keyboard functions");
+    CHECK(!input_map_valid("A=Paddle1", 1) && !input_map_valid("GL=BackR", 1) && !input_map_valid("Paddle2=Touchpad", 1), "extras are never destinations");
+    CHECK(!input_map_valid("Paddle0=A", 1) && !input_map_valid("Paddle5=B", 1) && !input_map_valid("BackL3=A", 1)
+          && !input_map_valid("Touchpad=Shake", 1) && !input_map_valid("A=B,Touchpad=GL", 1), "launcher rejects unknown sources and malformed values whole");
+    CHECK(pad_map_parse(&m, "Touchpad=GL,GL=X,BackR=Y,A=B") == 1 && pad_map_apply(&m, DM_BTN_A | DM_BTN_GL) == (DM_BTN_B | DM_BTN_X),
+          "host skips only the bad entry in a mixed map");
+
     // input_map_valid (strict whole-value launcher check)
     CHECK(input_map_valid("A=40,B=38", 0) && input_map_valid("RUp=126,Up=none,SL=33,SR=30,Shake=49", 0) && input_map_valid("a=49,", 0), "keymap: valid swaps, sticks, SL/SR, none, trailing comma");
     CHECK(input_map_valid("A=0,B=53,X=64,Y=127", 0), "keymap: boundary codes valid");

@@ -20,7 +20,8 @@ namespace Ryujinx.Graphics.Shader.Decoders
             IGpuAccessor gpuAccessor,
             ulong startAddress,
             IReadOnlyList<ulong> entryPoints = null,
-            bool returnToDriver = false)
+            bool returnToDriver = false,
+            IReadOnlySet<ulong> anyHitEntries = null)
         {
             if (returnToDriver)
             {
@@ -28,14 +29,14 @@ namespace Ryujinx.Graphics.Shader.Decoders
                 {
                     throw new ArgumentException("RT decoding needs aligned native entry points.");
                 }
-                return DecodeAmpere(definitions, gpuAccessor, startAddress, [], entryPoints, true);
+                return DecodeAmpere(definitions, gpuAccessor, startAddress, [], entryPoints, true, anyHitEntries);
             }
 
             HashSet<ulong> jumps = [];
 
             while (true)
             {
-                DecodedProgram program = DecodeAmpere(definitions, gpuAccessor, startAddress, jumps, entryPoints, false);
+                DecodedProgram program = DecodeAmpere(definitions, gpuAccessor, startAddress, jumps, entryPoints, false, null);
                 bool changed = false;
 
                 foreach (DecodedFunction function in program)
@@ -66,7 +67,8 @@ namespace Ryujinx.Graphics.Shader.Decoders
             ulong startAddress,
             HashSet<ulong> jumps,
             IReadOnlyList<ulong> entryPoints,
-            bool returnToDriver)
+            bool returnToDriver,
+            IReadOnlySet<ulong> anyHitEntries)
         {
             Context context = new(gpuAccessor);
             Dictionary<ulong, BrxTableAmpere> brxTables = new();
@@ -92,6 +94,7 @@ namespace Ryujinx.Graphics.Shader.Decoders
 
             while (functionsQueue.TryDequeue(out DecodedFunction currentFunction))
             {
+                bool anyHit = anyHitEntries != null && anyHitEntries.Contains(currentFunction.Address);
                 List<Block> blocks = [];
                 Queue<Block> workQueue = new();
                 Dictionary<ulong, Block> visited = new();
@@ -150,7 +153,7 @@ namespace Ryujinx.Graphics.Shader.Decoders
                             }
                         }
 
-                        FillBlockAmpere(definitions, gpuAccessor, context, currBlock, limitAddress, startAddress, returnToDriver);
+                        FillBlockAmpere(definitions, gpuAccessor, context, currBlock, limitAddress, startAddress, returnToDriver, anyHit);
 
                         if (currBlock.OpCodes.Count != 0)
                         {
@@ -247,7 +250,8 @@ namespace Ryujinx.Graphics.Shader.Decoders
             Block block,
             ulong limitAddress,
             ulong startAddress,
-            bool returnToDriver)
+            bool returnToDriver,
+            bool anyHit)
         {
             ulong address = block.Address;
             InstOp op;
@@ -277,7 +281,7 @@ namespace Ryujinx.Graphics.Shader.Decoders
 
                 op = AmpereTable.GetOp(address, words[0], words[1]);
                 AmpereOp a = new(op);
-                if (returnToDriver) RayTracingControlFlow.ValidateInstruction(op);
+                if (returnToDriver) RayTracingControlFlow.ValidateInstruction(op, anyHit);
 
                 switch (a.Opcode)
                 {
@@ -322,8 +326,16 @@ namespace Ryujinx.Graphics.Shader.Decoders
                     case 0xf8c:
                         context.SetUsedFeature(FeatureFlags.SharedMemory);
                         break;
+                    case 0x919:
+                    case 0x9c3:
+                        if (definitions.Stage == ShaderStage.Fragment && a.Bits(72, 80) == (int)SReg.OrderingTicket)
+                        {
+                            context.SetUsedFeature(FeatureFlags.OrderingTicket);
+                        }
+                        break;
                     case 0x986:
                     case 0x386:
+                    case 0x385:
                     case 0x98e:
                     case 0x9a8:
                     case 0x3a8:
@@ -459,8 +471,9 @@ namespace Ryujinx.Graphics.Shader.Decoders
                 for (int i = current.OpCodes.Count - 1; i >= 0 && !written; i--)
                 {
                     AmpereOp op = new(current.OpCodes[i]);
+                    int rd = uniform ? op.Bits(16, 22) : op.Rd;
 
-                    if (op.Opcode == (uniform ? 0xabb : AmpereOpcodes.Ldc) && op.Rd == reg)
+                    if (op.Opcode == (uniform ? 0xabb : AmpereOpcodes.Ldc) && rd == reg)
                     {
                         int offset = op.Bits(54, 59) == 1 && op.Bits(78, 80) == 0 ? (int)op.SignedField(38, 54) : -1;
 
@@ -472,7 +485,7 @@ namespace Ryujinx.Graphics.Shader.Decoders
                         table = offset;
                         written = true;
                     }
-                    else if (op.Rd == reg && AmpereTable.WritesRd(op.Opcode) && AmpereTable.HasUniformGuard(op.Opcode) == uniform)
+                    else if (rd == reg && AmpereTable.WritesRd(op.Opcode, uniform))
                     {
                         return -1;
                     }

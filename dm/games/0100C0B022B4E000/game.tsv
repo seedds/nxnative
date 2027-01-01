@@ -1,0 +1,36 @@
+# RAIDEN FIGHTERS REMIX COLLECTION 1.2.0 (Switch, update v196608; DxLib, Nintendo SDK 21.4.4, NVN + GLSLC + NintendoSDK_movie).
+# See README.md for the bring-up and test results.
+
+# ---- Identity ----
+title_id	0100C0B022B4E000
+program_id	0100C0B022B4E000
+
+# ---- App ----
+name	RAIDEN FIGHTERS REMIX COLLECTION
+ipa	RaidenFightersRemixCollection.ipa
+app_category	public.app-category.arcade-games
+
+# ---- Versions ----
+build	v196608	1.2.0	main=fb4e744ece68e4927c1bcc66183bfc4f	subsdk0=d2f30df7fe91f56a5f9c95bcabe291ea	subsdk1=fc537f0b21c880e89d6f247d22a150ca	sdk=148394139d9d26ca8afd5c9ba5d30601
+package	v196608
+shader_versions	v196608
+
+# ---- Files ----
+# Load order as on Horizon: main, subsdk*, sdk (subsdk0 = GLSLC, subsdk1 = NintendoSDK_movie).
+modules	main subsdk0 subsdk1 sdk
+romfs_marker	menu/12_MOV/rdf_mov_ed_rdj_00_en.mp4
+zip_store	.217:.322:.323:.324:.410:.415:.416:.49:.bmp:.dat:.mp4:.ogg:.png:.u0217:.u0219:.u0227:.u0322:.u0323:.u0324:.u0410:.u0415:.u0424:.u0429:.u0430:.u0431:.u0432:.u0433:.u0434:.u0442:.u0443:.u0444:.u049:.u0535:.u0536:.u0537:.u0538:.u0543:.u0544:.u0545:.u0546:.u1053:.wav:.metallib
+
+# ---- Memory ----
+# The NPDM declares 0 MB of system resource (IsVirtualAddressMemoryEnabled is false);
+# startup allocates a 3.14 GB heap (pool − 64 MB) within the 3.25 GB heap region.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Shader split ----
+# All 5,948 shaders are DxLib LZ-compressed GLSL sources embedded in main, compiled offline via subsdk0 (DM_GLSLC_SERVE).
+shader_groups	/menu/=menu /BGM/=bgm /ROMS/=roms /JJ8/=jj8 /JJ7/=jj7 /JJ6/=jj6
+shader_note	RAIDEN FIGHTERS REMIX COLLECTION shaders

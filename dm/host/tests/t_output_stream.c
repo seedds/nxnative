@@ -1,7 +1,35 @@
 // hle_audio.c unit test (silent sink): SDK 21's OutputStream on the host's AudioOut. A write of interleaved float frames becomes one 16-bit interleaved block,
 // the free frame count is the capacity less the frames queued, played blocks come back (the release event fires) and the count recovers; a purge after a stop
-// drops what was queued; the states are 0 not open, 1 stopped, 2 started. The default virtual device's properties name it, and the overload without flags opens too.
+// drops what was queued, and so does one while it plays, once the consumer has finished its copy; the states are 0 not open, 1 stopped, 2 started. The default
+// virtual device's properties name it, and the overload without flags opens too.
+#include <dispatch/dispatch.h>
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
+// purge_while_playing holds the consumer as it copies one block, where the system can preempt it too, and keeps the blocks the host frees meanwhile
+static const char no_src;
+static _Atomic(const void *) held_src = &no_src;
+static dispatch_semaphore_t copy_entered, copy_go;
+static void *test_memcpy(void *d, const void *s, size_t n) {
+    const void *want = s;
+    if (atomic_compare_exchange_strong(&held_src, &want, &no_src)) {
+        dispatch_semaphore_signal(copy_entered); dispatch_semaphore_wait(copy_go, DISPATCH_TIME_FOREVER);
+    }
+    return memcpy(d, s, n);
+}
+static _Atomic int keep_freed, nfreed;
+static void *freed[32];
+static void test_free(void *p) {
+    if (!atomic_load(&keep_freed)) { free(p); return; }
+    int i = atomic_fetch_add(&nfreed, 1);
+    if (i < 32) freed[i] = p;
+}
+#undef memcpy
+#define memcpy test_memcpy
+#define free test_free
 #include "../hle_audio.c"
+#undef free
+#undef memcpy
 #include <time.h>
 __thread _Atomic int dm_host_work;   // defined by the graphics host in a full build
 uint64_t now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + t.tv_nsec; }
@@ -20,6 +48,88 @@ int dm_guest_as_contains(uintptr_t a) { (void)a; return 0; }
 void dm_host_helper_qos(qos_class_t q) { (void)q; }
 
 #define FAIL(...) do { printf("FAIL " __VA_ARGS__); puts(""); return 1; } while (0)
+static int signaled(dispatch_semaphore_t s, int ms) { return !dispatch_semaphore_wait(s, dispatch_time(DISPATCH_TIME_NOW, ms * 1000000ll)); }
+static int freed_times(const void *p) { int n = 0; for (int i = 0; i < 32 && i < atomic_load(&nfreed); i++) n += freed[i] == p; return n; }
+enum { PERIOD = 240 };   // 5 ms, what a device callback asks for
+typedef struct { aout *a; int16_t out[2 * PERIOD]; } callback;
+static void *device_callback(void *p) {
+    callback *c = p; AudioBufferList bl = {.mNumberBuffers = 1, .mBuffers = {{2, sizeof c->out, c->out}}};
+    au_render(c->a, NULL, NULL, 0, PERIOD, &bl);
+    return NULL;
+}
+static dispatch_semaphore_t purged;
+static void *purge(void *g) { h_os_Purge(g); dispatch_semaphore_signal(purged); return NULL; }
+// PurgeOutputStream on a started stream, with the silent sink (device 0) or the AudioUnit's callback (1) copying a block. The purge frees the blocks: until the copy ends it must
+// free none. Afterwards every block is freed once, none plays again, the same consumer goes on without a restart and the next write plays from its first sample.
+static int purge_while_playing(int device) {
+    enum { BLOCKS = 3, CAP = 4800 };
+    const char *who = device ? "device callback" : "silent sink";
+    static char streams[2][0x350]; char *g = streams[device];
+    int32_t fmt[3] = {OS_PCM16, 2, RATE};
+    int16_t pcm[2 * PERIOD]; const oblock *block[BLOCKS];
+    if (h_os_Open(g, NULL, NULL, 0, VDEV_OUT, fmt, CAP, 0, 0)) FAIL("purge while playing: open");
+    aout *a = ao(os_of(g)->key);
+    copy_entered = dispatch_semaphore_create(0); copy_go = dispatch_semaphore_create(0); purged = dispatch_semaphore_create(0);
+    if (device) {   // the watchdog hands the queue to the AudioUnit after its first callback
+        if (h_os_Start(g)) FAIL("purge while playing: start");
+        pthread_mutex_lock(&g_aos_lock);
+        a->start_phase = AU_WAIT_CALLBACK; atomic_store(&a->cb_n, a->wd_n + 1);
+        au_watchdog_output(a, now_ns(), 0);
+        pthread_mutex_unlock(&g_aos_lock);
+        if (a->backend != BK_AU) FAIL("purge while playing: the device has not taken over");
+    }
+    for (int i = 0; i < BLOCKS; i++) {
+        for (int j = 0; j < 2 * PERIOD; j++) pcm[j] = (int16_t)(1000 * (i + 1));
+        if (h_os_Write(g, pcm, PERIOD) != PERIOD) FAIL("purge while playing: write %d", i);
+        block[i] = (oblock *)a->q[i];
+    }
+    atomic_store(&nfreed, 0); atomic_store(&keep_freed, 1);
+    atomic_store(&held_src, block[0]->pcm);
+    callback c = {.a = a}, next = {.a = a};
+    pthread_t callback_th, purge_th;
+    if (device) pthread_create(&callback_th, NULL, device_callback, &c);
+    else if (h_os_Start(g)) FAIL("purge while playing: start");
+    if (!signaled(copy_entered, 5000)) FAIL("purge while playing: the %s has not reached the first block", who);
+    pthread_create(&purge_th, NULL, purge, g);
+    int early = signaled(purged, 100), early_freed = atomic_load(&nfreed);
+    dispatch_semaphore_signal(copy_go);
+    if (device) pthread_join(callback_th, NULL);
+    pthread_join(purge_th, NULL);
+    int failed = 0;
+    if (early || early_freed) { failed = 1; printf("FAIL purge while playing: %d blocks freed while the %s was copying the first\n", early_freed, who); }
+    if (device) {
+        device_callback(&next);
+        if (next.out[0]) { failed = 1; printf("FAIL purge while playing: the callback after the purge plays %d, a sample of a purged block\n", next.out[0]); }
+        if (a->backend != BK_AU) { failed = 1; puts("FAIL purge while playing: the purge took the queue from the device"); }
+    } else usleep(20000);   // the sink's next periods: on the queue the purge left
+    int left = CAP - h_os_Free(g);
+    if (left) { failed = 1; printf("FAIL purge while playing: %d frames queued after it (%s)\n", left, who); }
+    for (int i = 0; i < BLOCKS; i++) {
+        int n = freed_times(block[i]);
+        if (n != 1) { failed = 1; printf("FAIL purge while playing: block %d freed %d times (%s)\n", i, n, who); }
+    }
+    if (failed) return 1;   // the queue is corrupt: nothing to close
+    for (int i = 0; i < BLOCKS; i++) free(freed[i]);
+    atomic_store(&keep_freed, 0);
+    if (h_os_State(g) != OS_STARTED || h_au_State(os_of(g)->key) != STATE_STARTED) FAIL("purge while playing: the stream stopped (%s)", who);
+    for (int j = 0; j < 2 * PERIOD; j++) pcm[j] = (int16_t)(j + 1);
+    if (h_os_Write(g, pcm, PERIOD) != PERIOD) FAIL("purge while playing: write after the purge");
+    if (device) {
+        device_callback(&next);
+        if (memcmp(next.out, pcm, sizeof pcm)) FAIL("purge while playing: the next write starts at sample %d", next.out[0] - 1);
+    }
+    uint64_t t0 = now_ns();
+    while (h_os_Free(g) != CAP && now_ns() - t0 < 5000000000ull) usleep(1000);
+    if (h_os_Free(g) != CAP) FAIL("purge while playing: the next write does not play (%s)", who);
+    dm_audio_pause(1);   // paused, nothing consumes: a purge still drops the frames and must not start a consumer
+    if (h_os_Write(g, pcm, PERIOD) != PERIOD) FAIL("purge while paused: write");
+    h_os_Purge(g);
+    if (h_os_Free(g) != CAP || a->backend != BK_NONE) FAIL("purge while paused: %d frames queued, backend %d", CAP - h_os_Free(g), a->backend);
+    dm_audio_pause(0);
+    h_os_Close(g);
+    dispatch_release(copy_entered); dispatch_release(copy_go); dispatch_release(purged);
+    return 0;
+}
 int main(void) {
     enum { CAP = 4800, FRAMES = 960 };   // capacity 100 ms, writes of 20 ms
     static char stream[0x350], ev[64];
@@ -121,6 +231,8 @@ int main(void) {
 
     h_os_Close(stream);
     if (h_os_State(stream) != OS_NONE) FAIL("state after close");
+    int purge_failed = purge_while_playing(0); purge_failed |= purge_while_playing(1);
+    if (purge_failed) return 1;
     printf("OutputStream: 100 ms played in %llu ms, %d release events\n", (unsigned long long)ms, atomic_load(&release_signals));
     return 0;
 }

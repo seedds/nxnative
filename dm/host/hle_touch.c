@@ -49,8 +49,8 @@ void dm_touch_script(const dm_touch *t, int n) { touch_apply(t, n); }
 static int32_t clampi(float v, int hi) { int32_t r = (int32_t)(v * (float)(hi + 1)); return r < 0 ? 0 : r > hi ? hi : r; }
 // Fill one TouchScreenState<max> (out is 0x10 + 0x28 · max bytes; max 1–16); now_ns is used for delta_time. Returns the number of touch points written.
 // Fingers beyond max are left for a later read (their Start / End is not used up). points 0 is a read in console mode, when the screen is out of reach: the state
-// has no touch points and the fingers are left as they are, but it takes the next sample number, so the numbers rise from sample to sample whatever the mode. Unity's
-// touch reader (Aokana main+0xd2bde0) takes a state only if its number is above the last one it took, empty states included
+// has no touch points and the fingers are left as they are (those lifted unseen go when the mode changes: dm_touch_mode_change), but it takes the next sample number, so the
+// numbers rise from sample to sample whatever the mode. Unity's touch reader (Aokana main+0xd2bde0) takes a state only if its number is above the last one it took, empty states included
 int touch_fill_n(void *out, int max, uint64_t now_ns, int points) {
     if (max < 1) max = 1; else if (max > 16) max = 16;
     uint8_t *o = out; memset(o, 0, 0x10 + 0x28 * (size_t)max);
@@ -137,8 +137,9 @@ static void gesture_sample(uint64_t now) {
         if (!g_glast.n) {   // a new gesture
             g_gctx++; type = GT_TOUCH; g_gdown = g; g_gslop = 0;
             if (ltype != GT_CANCEL) { attr |= 1u << 4; g_gtap_ok = 1; }
-        } else if (g.n != g_glast.n) {   // the finger count changed: cancel and start over at the next sample
-            type = GT_CANCEL; g_gtap_ok = 0; memset(&g, 0, sizeof g);
+        } else if (g.n != g_glast.n) {   // the finger count changed: cancel and start over at the next sample, which writes the Idle entry if no finger is left by then. yuzu does not
+                                         // force that one: it samples every 4 ms, so it sees the last finger alone first; reads a frame apart often do not
+            type = GT_CANCEL; g_gforce = 1; g_gtap_ok = 0; memset(&g, 0, sizeof g);
         } else if (memcmp(g.pt, g_glast.pt, sizeof g.pt)) {
             type = GT_PAN; s.dx = g.mx - (le ? le->x : g.mx); s.dy = g.my - (le ? le->y : g.my);
             if (dt > 0) { s.vx = (float)s.dx / dt; s.vy = (float)s.dy / dt; }
@@ -181,4 +182,17 @@ int gesture_fill(void *out, int n, uint64_t now_ns) {
     for (int i = 0; i < k; i++) memcpy((uint8_t *)out + 0x60 * (size_t)i, &g_gr[(g_gw - 1 - (uint64_t)i) % 16], 0x60);
     pthread_mutex_unlock(&g_tl);
     return k;
+}
+// The console mode is about to change (dm_set_opmode, hle_oe.c). In console mode the screen is out of reach and no read takes a finger, so a tap made there stayed latched and came out
+// at the first handheld read, however much later. Forget the fingers that were lifted before the game saw them. One still down keeps its Start, and one the game has seen keeps its End;
+// a gesture whose fingers are all up by now ends as a Cancel, not as a late Tap
+void dm_touch_mode_change(void) {
+    pthread_mutex_lock(&g_tl);
+    int down = 0;
+    for (int id = 0; id < 16; id++) {
+        if (g_f[id].st == F_LIFTED && !g_f[id].reported) g_f[id].st = F_EMPTY;
+        if (g_gf[id].down) down = 1; else g_gf[id].pend = 0;
+    }
+    if (!down) g_gtap_ok = 0;
+    pthread_mutex_unlock(&g_tl);
 }

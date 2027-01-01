@@ -31,8 +31,11 @@ static void read_check(int tid, id<MTLTexture> view, const float expected[8], fl
     float *actual = output.contents;
     for (int i = 0; i < 8; i++) { if (fabsf(actual[i] - expected[i]) > tol) fprintf(stderr, "case %d component %d: got %g expected %g\n", tid, i, actual[i], expected[i]); CHECK(fabsf(actual[i] - expected[i]) <= tol, "sampled channel matches NVN format and mapping"); }
 }
-// uploaded: as tex_mtl leaves a texture uploaded from guest memory, an NvPkg in the serial table, clean since its upload (no guest write since, so its pages are not looked at), its bits in
-// Metal's order as the upload repacks them
+// Guest storage of the uploaded textures: a tracked range, as a memory pool is, with a page each, so that nothing writes a texture's page after its upload
+enum { STORE_PAGE = 16384, STORE_CASES = 16 };
+static _Alignas(STORE_PAGE) uint8_t g_store[STORE_CASES][STORE_PAGE];
+// uploaded: as tex_mtl leaves a texture uploaded from guest memory, an NvPkg in the serial table, clean since its upload (no guest write since), its bits in Metal's order as the upload
+// repacks them
 static void swizzle_case(int tid, int format, int view_format, int uploaded, const void *pixels, unsigned bytes, const uint8_t *builder, const uint8_t *mapping, const float expected[8]) {
     tex_t t = {.magic=MAGIC('T','E','X',0), .serial=98000+(unsigned)tid};
     t.d = (nvn_texdesc){.target=NVN_TEXTURE_TARGET_2D, .format=format, .width=2, .height=1, .depth=1, .levels=1, .samples=1};
@@ -43,7 +46,13 @@ static void swizzle_case(int tid, int format, int view_format, int uploaded, con
     uint8_t host[16]; memcpy(host, pixels, bytes);   // an upload stores the RGB565 family in Metal's order (pkg_upload_)
     if (uploaded && rb_packed_shift(format)) rb_swap_rows(host, bytes, 1, 1, bytes, bytes, rb_packed_shift(format));
     [base replaceRegion:MTLRegionMake2D(0, 0, 2, 1) mipmapLevel:0 withBytes:host bytesPerRow:bytes];
-    if (uploaded) { t.has_layout = 1; t.mem = (uint8_t *)pixels; NvPkg *pk = [NvPkg new]; pk->tex = base; pk->span = pixels; pk->seen = nvn_dirty_now(); serial_put(t.serial, pk); }
+    if (uploaded) {
+        static int used; CHECK(used < STORE_CASES, "a page of storage for each uploaded case");
+        t.has_layout = 1; t.mem = g_store[used++ % STORE_CASES]; t.L.size = bytes; memcpy(t.mem, pixels, bytes);
+        NvPkg *pk = [NvPkg new]; pk->tex = base; pk->span = nvn_dirty_span(t.mem, bytes); pk->stamp = pk->seen = nvn_dirty_now();
+        CHECK(pk->span != NULL, "the storage is tracked");
+        nvn_dirty_protect(t.mem, bytes); serial_put(t.serial, pk);
+    }
     else serial_put(t.serial, base);
     view_t v = {0}; if (mapping) { v.set_swizzle = 1; memcpy(v.swz, mapping, 4); }
     if (view_format) { v.set_format = 1; v.format = view_format; }
@@ -187,6 +196,7 @@ static void depth_red_case(int tid, int depth_format, int red_format) {
 }
 int main(void) { @autoreleasepool {
     mtl_init();
+    nvn_dirty_add_range(g_store, sizeof g_store);
     uint16_t pixels[2] = {0x001f, 0xf800};
     uint8_t rgb1[4] = {NVN_SWZ_R, NVN_SWZ_G, NVN_SWZ_B, NVN_SWZ_ONE};
     uint8_t map[4] = {NVN_SWZ_B, NVN_SWZ_R, NVN_SWZ_ONE, NVN_SWZ_ZERO};

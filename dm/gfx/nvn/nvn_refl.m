@@ -37,12 +37,17 @@ static int arr_len(NSString *ty, NSString **el) {
 static int sbuf_rw(NSDictionary *b) { id rw = b[@"rw"]; if (rw) return [rw boolValue]; id ty = b[@"msl_type"]; return !([ty isKindOfClass:[NSString class]] && [ty hasPrefix:@"const "]); }
 int nvn_refl_from_json(NSDictionary *j, nvn_refl *o, char *err, int errlen) {
     memset(o, 0, sizeof *o);
-    #define FAIL(...) do { free(o->c1); o->c1 = NULL; snprintf(err, errlen, __VA_ARGS__); return 1; } while (0)
+    #define FAIL(...) do { snprintf(err, errlen, __VA_ARGS__); nvn_refl_free(o); return 1; } while (0)
     if (![j[@"route"] isEqual:@"B"]) FAIL("not a B reflection (route ≠ B; route A / PC-chain reflection is retired)");
     {   // Translated original Switch shaders: kind and NVN slot number are already parsed from the MSL member names by dmsh_build.py
         NSArray *bs = j[@"bindings"];
         if (![bs isKindOfClass:[NSArray class]]) FAIL("missing bindings");
         if (bs.count > NVN_REFL_MAXB) FAIL("%lu bindings, over the limit %d", (unsigned long)bs.count, NVN_REFL_MAXB);
+        if (bs.count) {
+            o->b = calloc(bs.count, sizeof(nvn_rbind));
+            if (!o->b) FAIL("out of memory");
+            o->b_cap = (uint16_t)bs.count;
+        }
         o->route_b = 1; o->abi = 0;   // spirv-cross set 0 → [[buffer(0)]]
         int sbx_sized = 0, sbx_unsized = 0;
         for (NSDictionary *b in bs) {
@@ -68,6 +73,7 @@ int nvn_refl_from_json(NSDictionary *j, nvn_refl *o, char *err, int errlen) {
             // The pools, indexed by the handle's IDs (nvn_refl.h TEXP / SAMPP): which texture is read is known only when the GPU runs the draw
             else if ([k isEqualToString:@DMSH_KIND_TEX_POOL]) { r->kind = NVN_RB_TEXP; dummy_kind(b[@"elem"], &r->dtt, &r->dpf); r->f1d = [b[@"fetch1d"] boolValue]; o->bindless = o->pool = o->tex_pool = 1; }
             else if ([k isEqualToString:@DMSH_KIND_TEX_QUERY]) r->kind = NVN_RB_TEXQUERY;
+            else if ([k isEqualToString:@DMSH_KIND_TEX_META]) { if (reg < 0 || reg >= DMSH_SEPTEX_SLOT0 + DMSH_C2_SEP_SLOTS) FAIL("B binding %s: texture metadata slot %d out of range", nm.UTF8String, reg); r->kind = NVN_RB_TEXMETA; }
             else if ([k isEqualToString:@DMSH_KIND_SAMP_POOL]) { r->kind = NVN_RB_SAMPP; o->bindless = o->pool = 1; }
             else if ([k isEqualToString:@DMSH_KIND_IMG_POOL]) { NSString *el_p = b[@"elem"]; r->kind = NVN_RB_IMGP; dummy_kind(el_p, &r->dtt, &r->dpf);
                 r->img_rd = [el_p isKindOfClass:[NSString class]] && [el_p containsString:@"access::read_write"];
@@ -127,14 +133,20 @@ int nvn_refl_from_json(NSDictionary *j, nvn_refl *o, char *err, int errlen) {
             else if ([k isEqualToString:@DMSH_KIND_SUPPORT]) r->kind = NVN_RB_SUPPORT;
             else if ([k isEqualToString:@DMSH_KIND_GMEM_MAP]) {
                 r->kind = NVN_RB_GMEM; r->rw = [b[@"rw"] boolValue];
-                _Static_assert(DMSH_GPTR_MAX == sizeof o->gptr / sizeof o->gptr[0], "nvn_refl.gptr must hold DMSH_GPTR_MAX sources");
+                _Static_assert(DMSH_GPTR_MAX <= UINT8_MAX, "nvn_refl.gptr_cap must hold DMSH_GPTR_MAX sources");
                 id sources = b[@"pointers"];
-                if (sources && (![sources isKindOfClass:[NSArray class]] || [sources count] > DMSH_GPTR_MAX || o->ngptr)) FAIL("B binding %s: invalid or duplicate raw pointer sources", nm.UTF8String);
-                for (id e in sources) {
-                    if (![e isKindOfClass:[NSArray class]] || [e count] != 2 || ![e[0] isKindOfClass:[NSNumber class]] || ![e[1] isKindOfClass:[NSNumber class]]) FAIL("B binding %s: a raw pointer source is not [slot, byte]", nm.UTF8String);
-                    int sreg = [e[0] intValue], soff = [e[1] intValue];
-                    if (sreg < 0 || sreg >= 16 || soff < 0 || soff > 0xfff8) FAIL("B binding %s: raw pointer slot %d byte %d out of range", nm.UTF8String, sreg, soff);
-                    o->gptr[o->ngptr].reg = (uint8_t)sreg; o->gptr[o->ngptr].off = (uint16_t)soff; o->ngptr++;
+                if (sources && (![sources isKindOfClass:[NSArray class]] || [sources count] > DMSH_GPTR_MAX || o->ngptr || o->gptr)) FAIL("B binding %s: invalid or duplicate raw pointer sources", nm.UTF8String);
+                NSUInteger scnt = sources ? [sources count] : 0;
+                if (scnt) {
+                    o->gptr = calloc(scnt, sizeof *o->gptr);
+                    if (!o->gptr) FAIL("out of memory");
+                    o->gptr_cap = (uint8_t)scnt;
+                    for (id e in sources) {
+                        if (![e isKindOfClass:[NSArray class]] || [e count] != 2 || ![e[0] isKindOfClass:[NSNumber class]] || ![e[1] isKindOfClass:[NSNumber class]]) FAIL("B binding %s: a raw pointer source is not [slot, byte]", nm.UTF8String);
+                        int sreg = [e[0] intValue], soff = [e[1] intValue];
+                        if (sreg < 0 || sreg >= 16 || soff < 0 || soff > 0xfff8 || o->ngptr >= o->gptr_cap) FAIL("B binding %s: raw pointer slot %d byte %d out of range", nm.UTF8String, sreg, soff);
+                        o->gptr[o->ngptr].reg = (uint8_t)sreg; o->gptr[o->ngptr].off = (uint16_t)soff; o->ngptr++;
+                    }
                 }
             }
             else if ([k isEqualToString:@DMSH_KIND_RT_SCENE]) r->kind = NVN_RB_RT_SCENE;
@@ -144,6 +156,7 @@ int nvn_refl_from_json(NSDictionary *j, nvn_refl *o, char *err, int errlen) {
             else if ([k isEqualToString:@DMSH_KIND_RT_INSTANCE_SBT]) r->kind = NVN_RB_RT_INSTANCE_SBT;
             else if ([k isEqualToString:@DMSH_KIND_RT_BANK0]) r->kind = NVN_RB_RT_BANK0;
             else if ([k isEqualToString:@DMSH_KIND_RT_BANK3]) r->kind = NVN_RB_RT_BANK3;
+            else if ([k isEqualToString:@DMSH_KIND_RT_VFT]) r->kind = NVN_RB_RT_VFT;
             else if ([k isEqualToString:@DMSH_KIND_GMEM_LOG]) { r->kind = NVN_RB_GMEML; r->rw = 1; }
             else if ([k isEqualToString:@DMSH_KIND_C1]) r->kind = NVN_RB_C1;
             else if ([k isEqualToString:@DMSH_KIND_CBSIZE]) r->kind = NVN_RB_CBSIZE;
@@ -171,7 +184,7 @@ int nvn_refl_from_json(NSDictionary *j, nvn_refl *o, char *err, int errlen) {
             if (bb) { int bit = [bb intValue]; if (bit < 0 || bit >= DMSH_BORDER_SAMPLERS || (r->kind != NVN_RB_SAMP && r->kind != NVN_RB_SAMPT && r->kind != NVN_RB_SAMPU && r->kind != NVN_RB_SAMPI) || r->n)
                     FAIL("B binding %s: border colour twin %d of a binding that is not one sampler", nm.UTF8String, bit);
                 r->bw = (uint8_t)(bit + 1); }
-            if ((r->kind == NVN_RB_CBUF || r->kind == NVN_RB_SAMP || r->kind == NVN_RB_SAMPT || r->kind == NVN_RB_TEX || r->kind == NVN_RB_IMG || r->kind == NVN_RB_TBUF || r->kind == NVN_RB_SBUFP || r->kind == NVN_RB_UBOP || r->kind == NVN_RB_SBUFU || r->kind == NVN_RB_TEXU || r->kind == NVN_RB_SAMPU || r->kind == NVN_RB_SAMPI || r->kind == NVN_RB_IMGU || r->kind == NVN_RB_TBUFU || r->kind == NVN_RB_TEXH || r->kind == NVN_RB_SAMPH) && reg < 0)
+            if ((r->kind == NVN_RB_CBUF || r->kind == NVN_RB_SAMP || r->kind == NVN_RB_SAMPT || r->kind == NVN_RB_TEX || r->kind == NVN_RB_IMG || r->kind == NVN_RB_TBUF || r->kind == NVN_RB_SBUFP || r->kind == NVN_RB_UBOP || r->kind == NVN_RB_SBUFU || r->kind == NVN_RB_TEXU || r->kind == NVN_RB_SAMPU || r->kind == NVN_RB_SAMPI || r->kind == NVN_RB_IMGU || r->kind == NVN_RB_TBUFU || r->kind == NVN_RB_TEXH || r->kind == NVN_RB_SAMPH || r->kind == NVN_RB_TEXMETA) && reg < 0)
                 FAIL("B binding %s has no resolved slot number", [b[@"msl_name"] UTF8String]);
             o->nb++;
         }
@@ -244,41 +257,107 @@ int nvn_refl_from_json(NSDictionary *j, nvn_refl *o, char *err, int errlen) {
             o->early_z = [ra[@"early_z"] intValue] != 0;
             o->writes_depth = [ra[@"writes_depth"] intValue] != 0;
             o->pos_far = [ra[@"far"] intValue] != 0;
+            o->fs_tri = (uint8_t)[ra[@"fs_tri"] unsignedIntValue];
+            NSArray *fzu = ra[@"fs_tri_z_ubo"];
+            if ([fzu isKindOfClass:[NSArray class]] && fzu.count == 4 &&
+                [fzu[0] isKindOfClass:[NSNumber class]] && [fzu[1] isKindOfClass:[NSNumber class]] &&
+                [fzu[2] isKindOfClass:[NSNumber class]] && [fzu[3] isKindOfClass:[NSNumber class]]) {
+                int sl = [fzu[0] intValue], off = [fzu[1] intValue], zr = [fzu[3] intValue] != 0;
+                float w = [fzu[2] floatValue];
+                if (sl >= 0 && sl <= 15 && off >= 0 && off <= 65532 && !(off & 3) && isfinite(w) && w > 0.0f) {
+                    o->fs_tri_z_ubo = (uint8_t)(1u | (zr ? 2u : 0u));
+                    o->fs_tri_z_slot = (uint8_t)sl;
+                    o->fs_tri_z_off = (uint16_t)off;
+                    o->fs_tri_z_w = w;
+                }
+            }
+            NSDictionary *pej = ra[@"pos_expr"];
+            if ([pej isKindOfClass:[NSDictionary class]]) {
+                id at = pej[@"attr"]; NSArray *ops = pej[@"ops"];
+                int attr = [at isKindOfClass:[NSNumber class]] ? [at intValue] : -1;
+                if (attr >= 0 && attr < 16 && [ops isKindOfClass:[NSArray class]] && ops.count == 4) {
+                    nvn_pos_expr *pe = calloc(1, sizeof *pe);
+                    int ok = pe != NULL;
+                    if (ok) {
+                        pe->attr = (uint8_t)attr;
+                        pe->z_remap = [pej[@"z_remap"] intValue] != 0;
+                        for (int c = 0; c < 4 && ok; c++) {
+                            NSArray *co = ops[c];
+                            if (![co isKindOfClass:[NSArray class]] || co.count < 1 || co.count > NVN_PE_MAX_OPS) { ok = 0; break; }
+                            int sp = 0;
+                            for (NSUInteger k = 0; k < co.count && ok; k++) {
+                                NSArray *ins = co[k];
+                                if (![ins isKindOfClass:[NSArray class]] || ins.count < 1 || ![ins[0] isKindOfClass:[NSString class]]) { ok = 0; break; }
+                                NSString *tag = ins[0];
+                                nvn_pe_op *op = &pe->ops[c][k];
+                                if ([tag isEqualToString:@"c"] && ins.count == 2 && [ins[1] isKindOfClass:[NSNumber class]]) {
+                                    op->op = NVN_PE_CONST; op->val = [ins[1] floatValue]; sp++;
+                                } else if ([tag isEqualToString:@"a"] && ins.count == 2 && [ins[1] isKindOfClass:[NSNumber class]]) {
+                                    int cmp = [ins[1] intValue];
+                                    if (cmp < 0 || cmp > 3) { ok = 0; break; }
+                                    op->op = NVN_PE_ATTR; op->reg = (uint8_t)cmp; sp++;
+                                } else if ([tag isEqualToString:@"u"] && ins.count == 3 && [ins[1] isKindOfClass:[NSNumber class]] && [ins[2] isKindOfClass:[NSNumber class]]) {
+                                    int sl = [ins[1] intValue], off = [ins[2] intValue];
+                                    if (sl < 0 || sl > 15 || off < 0 || off > 65532 || (off & 3)) { ok = 0; break; }
+                                    op->op = NVN_PE_UBO; op->reg = (uint8_t)sl; op->off = (uint16_t)off; sp++;
+                                } else if ([tag isEqualToString:@"n"] && ins.count == 1 && sp >= 1) {
+                                    op->op = NVN_PE_NEG;
+                                } else if (([tag isEqualToString:@"+"] || [tag isEqualToString:@"-"] || [tag isEqualToString:@"*"]) && ins.count == 1 && sp >= 2) {
+                                    op->op = [tag isEqualToString:@"+"] ? NVN_PE_ADD : [tag isEqualToString:@"-"] ? NVN_PE_SUB : NVN_PE_MUL; sp--;
+                                } else if ([tag isEqualToString:@"f"] && ins.count == 1 && sp >= 3) {
+                                    op->op = NVN_PE_FMA; sp -= 2;
+                                } else { ok = 0; break; }
+                                if (sp < 1 || sp > 8) ok = 0;
+                            }
+                            if (sp != 1) ok = 0;
+                            pe->nops[c] = (uint8_t)co.count;
+                        }
+                    }
+                    if (ok) { o->pos_expr = pe; o->pos_expr_owned = 1; }
+                    else free(pe);
+                }
+            }
             for (NSNumber *c in ra[@"colors"]) if (c.intValue >= 0 && c.intValue < 8) o->color_mask |= (uint8_t)(1u << c.intValue);
             o->color_known = [ra[@"colors"] isKindOfClass:[NSArray class]];
             if ([ra[@"float_colors"] isKindOfClass:[NSNumber class]]) { o->fcols = (uint8_t)[ra[@"float_colors"] unsignedIntValue]; o->fcols_known = 1;
                 o->ucols = (uint8_t)[ra[@"uint_colors"] unsignedIntValue]; o->scols = (uint8_t)[ra[@"sint_colors"] unsignedIntValue]; }
             if ([ra[@"omap"] isKindOfClass:[NSNumber class]]) { o->omap = (uint32_t)[ra[@"omap"] unsignedLongLongValue]; o->omap_known = 1; }
         }
-        memset(o->uv_attr, -1, sizeof o->uv_attr); memset(o->uv_aff_attr, -1, sizeof o->uv_aff_attr);
         NSDictionary *ua = [ra isKindOfClass:[NSDictionary class]] ? ra[@"uv_affine"] : nil;
-        if ([ua isKindOfClass:[NSDictionary class]]) for (NSString *k in ua) { int l = k.intValue; NSDictionary *e = ua[k]; int a = [e[@"attr"] intValue];
+        NSDictionary *uv = [ra isKindOfClass:[NSDictionary class]] ? ra[@"uv_from_attr"] : nil;
+        NSArray *scr = [ra isKindOfClass:[NSDictionary class]] ? ra[@"screen"] : nil;
+        if ([scr isKindOfClass:[NSArray class]]) for (NSNumber *k in scr) if (k.intValue >= 0 && k.intValue < 32) o->scr_locn |= 1u << k.intValue;
+        NSDictionary *fe = j[@"fetch"];
+        int need_bf = ([ua isKindOfClass:[NSDictionary class]] && ua.count) || ([uv isKindOfClass:[NSDictionary class]] && uv.count) || [fe isKindOfClass:[NSDictionary class]];
+        if (need_bf) {
+            o->bf = calloc(1, sizeof *o->bf);
+            if (!o->bf) FAIL("out of memory");
+            o->bf_owned = 1;
+            memset(o->bf->uv_attr, -1, sizeof o->bf->uv_attr); memset(o->bf->uv_aff_attr, -1, sizeof o->bf->uv_aff_attr);
+        }
+        if (o->bf && [ua isKindOfClass:[NSDictionary class]] && ua.count) for (NSString *k in ua) { int l = k.intValue; NSDictionary *e = ua[k]; int a = [e[@"attr"] intValue];
             if (l < 0 || l >= 32 || a < 0 || a >= 16) continue;
             NSArray *refs[4] = {e[@"sx"], e[@"ox"], e[@"sy"], e[@"oy"]}; int ok = 1;
             for (int q = 0; q < 4; q++) { NSArray *r = refs[q]; if (![r isKindOfClass:[NSArray class]] || r.count != 3) { ok = 0; break; }
                 int sl = [r[0] intValue], vec = [r[1] intValue], cmp = [r[2] intValue]; if (sl < 0 || sl > 15 || vec < 0 || vec > 4095 || cmp < 0 || cmp > 3) { ok = 0; break; }
-                o->uv_aff[l][q] = (uint32_t)(sl << 16 | vec << 2 | cmp); }
-            if (ok) o->uv_aff_attr[l] = (int8_t)a; }
-        NSDictionary *uv = [ra isKindOfClass:[NSDictionary class]] ? ra[@"uv_from_attr"] : nil;
-        if ([uv isKindOfClass:[NSDictionary class]]) for (NSString *k in uv) { int l = k.intValue, a = [uv[k] intValue]; if (l >= 0 && l < 32 && a >= 0 && a < 16) o->uv_attr[l] = (int8_t)a; }
-        NSArray *scr = [ra isKindOfClass:[NSDictionary class]] ? ra[@"screen"] : nil;
-        if ([scr isKindOfClass:[NSArray class]]) for (NSNumber *k in scr) if (k.intValue >= 0 && k.intValue < 32) o->scr_locn |= 1u << k.intValue;
-        NSDictionary *fe = j[@"fetch"];
-        if ([fe isKindOfClass:[NSDictionary class]]) {
+                o->bf->uv_aff[l][q] = (uint32_t)(sl << 16 | vec << 2 | cmp); }
+            if (ok) o->bf->uv_aff_attr[l] = (int8_t)a; }
+        if (o->bf && [uv isKindOfClass:[NSDictionary class]] && uv.count) for (NSString *k in uv) { int l = k.intValue, a = [uv[k] intValue]; if (l >= 0 && l < 32 && a >= 0 && a < 16) o->bf->uv_attr[l] = (int8_t)a; }
+        if (o->bf && [fe isKindOfClass:[NSDictionary class]]) {
             for (NSDictionary *c in fe[@"calls"]) { int i = [c[@"fc"] intValue], r = [c[@"tex_reg"] intValue], l = [c[@"varying_locn"] intValue]; NSArray *fp = c[@"frag_pos"];
                 if ([fp isKindOfClass:[NSArray class]]) {   // a pixel-position sample: two uniform references, no interpolated output
                     if (fp.count != 2 || i >= 32) FAIL("fetch call %d: frag_pos is not two uniform references", i);
                     for (int q = 0; q < 2; q++) { NSArray *x = fp[q]; int sl = [x isKindOfClass:[NSArray class]] && x.count == 3 ? [x[0] intValue] : -1, vec = sl >= 0 ? [x[1] intValue] : -1, cmp = sl >= 0 ? [x[2] intValue] : -1;
                         if (sl < 0 || sl > 15 || vec < 0 || vec > 4095 || cmp < 0 || cmp > 3) FAIL("fetch call %d: frag_pos uniform reference out of range", i);
-                        o->fc_scale[i][q] = (uint32_t)(sl << 16 | vec << 2 | cmp); }
+                        o->bf->fc_scale[i][q] = (uint32_t)(sl << 16 | vec << 2 | cmp); }
                     o->fc_fpos |= 1u << i; l = 0xff; }
                 else if ([c[@"tiled"] intValue]) { if (i >= 32) FAIL("fetch call %d out of range", i); o->fc_tiled |= 1u << i; l = 0xfe; }
                 else if (l < 0 || l >= 32) l = -1;
                 if (i != o->nfc || i >= 32 || r < 0 || r >= 256 || l < 0) FAIL("fetch call table not contiguous or out of range (entry %d)", i);
                 if ([c[@"proj"] intValue]) o->fc_proj |= 1u << i;
-                o->fc_reg[o->nfc] = (uint8_t)r; o->fc_locn[o->nfc] = (uint8_t)l; o->nfc++; }
-            for (NSNumber *r in fe[@"mixed_regs"]) if (r.intValue >= 0 && r.intValue < 256) o->fc_mixed[r.intValue >> 6] |= 1ull << (r.intValue & 63);
-            for (NSDictionary *u in fe[@"outputs"]) { if (o->nfo >= 8) FAIL("more than 8 fetch outputs"); o->fo_color[o->nfo++] = (uint8_t)[u[@"color"] intValue]; }
+                o->bf->fc_reg[o->nfc] = (uint8_t)r; o->bf->fc_locn[o->nfc] = (uint8_t)l; o->nfc++; }
+            for (NSNumber *r in fe[@"mixed_regs"]) if (r.intValue >= 0 && r.intValue < 256) o->bf->fc_mixed[r.intValue >> 6] |= 1ull << (r.intValue & 63);
+            for (NSDictionary *u in fe[@"outputs"]) { if (o->nfo >= 8) FAIL("more than 8 fetch outputs"); o->bf->fo_color[o->nfo++] = (uint8_t)[u[@"color"] intValue]; }
         }
         NSArray *tg = j[@"threadgroup_size"];
         if ([tg isKindOfClass:[NSArray class]] && tg.count == 3) for (int i = 0; i < 3; i++) o->tg[i] = (uint16_t)[tg[i] intValue];

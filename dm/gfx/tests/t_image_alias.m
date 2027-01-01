@@ -131,25 +131,101 @@ static void depth_planes(pool_t *pool) {
 }
 static void separate_storage(pool_t *pool, id<MTLHeap> original) {
     pool_t other_pool=*pool; other_pool.mem+=14<<20; other_pool.size=2<<20;
-    pool_t cpu_pool=*pool; cpu_pool.flags=NVN_MEMORY_POOL_FLAGS_CPU_CACHED|NVN_MEMORY_POOL_FLAGS_GPU_CACHED|NVN_MEMORY_POOL_FLAGS_COMPRESSIBLE;
-    tex_t t[8];
+    pool_t cpu_pool=*pool; cpu_pool.flags=NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED|NVN_MEMORY_POOL_FLAGS_GPU_CACHED|NVN_MEMORY_POOL_FLAGS_COMPRESSIBLE;
+    pool_t cpu_init_pool=*pool; cpu_init_pool.flags=NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED|NVN_MEMORY_POOL_FLAGS_GPU_CACHED|NVN_MEMORY_POOL_FLAGS_COMPRESSIBLE;
+    cpu_init_pool.mem+=13<<20; cpu_init_pool.size=1<<20;
+    memset(cpu_init_pool.mem, 0x5a, 64*64*4);
+    tex_t t[12];
     for (int i=0;i<8;i++) {
         t[i]=image(i<2?&other_pool:i<4?&cpu_pool:pool,994000+i,(i%2+1)*64,64);
         if (i>=4) { t[i].off=8<<20; t[i].mem=pool->mem+t[i].off; }
         if (i>=6) t[i].d.format=NVN_FORMAT_R32UI;
         nvn_tex_layout(&t[i].d,&t[i].L); mtl_tex_init(&t[i]);
     }
+    for (int i=8;i<10;i++) {
+        t[i]=image(&cpu_init_pool,994000+i,(i%2+1)*64,64);
+        nvn_tex_layout(&t[i].d,&t[i].L); mtl_tex_init(&t[i]);
+    }
+    // Uncompressed IMAGE-only (without COMPRESSIBLE) and multi-mip resolution families
+    for (int i=10;i<12;i++) {
+        t[i]=image(&cpu_pool,994000+i,(i%2+1)*64,64);
+        t[i].off=1<<20; t[i].mem=cpu_pool.mem+t[i].off;
+        t[i].d.flags=NVN_TEXTURE_FLAGS_IMAGE; t[i].d.levels=4;
+        nvn_tex_layout(&t[i].d,&t[i].L); mtl_tex_init(&t[i]);
+    }
     id<MTLTexture> p=tex_mtl(&t[0]), o=tex_mtl(&t[4]), f=tex_mtl(&t[6]);
+    id<MTLTexture> c0=tex_mtl(&t[2]), c1=tex_mtl(&t[3]);
+    id<MTLTexture> ci0=tex_mtl(&t[8]), ci1=tex_mtl(&t[9]);
+    id<MTLTexture> mm0=tex_mtl(&t[10]), mm1=tex_mtl(&t[11]);
     CHECK(p.heap && p.heap!=original,"another physical pool gets a separate heap");
     CHECK(o.heap && o.heap!=original && o.heap!=p.heap,"another offset gets a separate heap");
     CHECK(f.heap && f.heap!=o.heap && f.heap!=original,"another format cannot join an existing heap");
     CHECK(f.heap==tex_mtl(&t[7]).heap,"integer images reuse backing when Metal hides atomic usage");
     CHECK(tex_atomic_capable(f) && tex_atomic_capable(tex_mtl(&t[7])),"integer aliases retain shader-atomic capability");
-    CHECK(!tex_mtl(&t[2]).heap && !tex_mtl(&t[3]).heap,"CPU-visible resolution families retain their original backing");
-    pixels(p,0x18273645); pixels(o,0x29384756); pixels(f,0x3a495867);
+    CHECK(c0.heap && c0.heap==c1.heap && c0.heap!=original && c0.heap!=p.heap,"zeroed CPU-visible resolution families share a placement heap");
+    CHECK(!ci0.heap && !ci1.heap,"CPU-visible resolution families with non-zero initial storage keep tex_init_fill");
+    CHECK(mm0.heap && mm0.heap==mm1.heap && !mm0.allowGPUOptimizedContents && !mm1.allowGPUOptimizedContents,"IMAGE-only multi-mip resolution families share an uncompressed placement heap");
+    pixels(p,0x18273645); pixels(o,0x29384756); pixels(f,0x3a495867); pixels(c0,0x4b5a6978); pixels(c1,0x5c6b7a89); pixels(mm0,0x6d7c8b9a);
     atomic_pixel(f,0x3a495867);
-    for (int i=0;i<8;i++) mtl_tex_release(&t[i]);
-    mtl_alias_drop_pool(&other_pool); mtl_alias_drop_pool(&cpu_pool);
+    for (int i=0;i<12;i++) mtl_tex_release(&t[i]);
+    memset(cpu_init_pool.mem, 0, 64*64*4);
+    mtl_alias_drop_pool(&other_pool); mtl_alias_drop_pool(&cpu_pool); mtl_alias_drop_pool(&cpu_init_pool);
+}
+// IMAGE-only (no COMPRESSIBLE) resolution families in CPU-visible (CPU_UNCACHED) pools share one placement heap; single-description
+// CPU-visible IMAGE textures stay on their ordinary path and keep tex_init_fill; block-compressed IMAGE textures stay out of g_image_desc.
+static void cpu_visible_image_only_families(void) {
+    void *mem=NULL; posix_memalign(&mem,16384,8<<20); memset(mem,0,8<<20);
+    pool_t pool={.magic=MAGIC('P','O','O','L'), .flags=NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED|NVN_MEMORY_POOL_FLAGS_GPU_CACHED, .mem=mem, .size=8<<20};
+    mtl_pool_add(pool.mem, pool.size);
+    tex_t fam[4];
+    for (int i=0;i<4;i++) {
+        fam[i]=image(&pool,997000+i,64+i*32,64+i*16);
+        fam[i].d.flags=NVN_TEXTURE_FLAGS_IMAGE;   // IMAGE alone, no COMPRESSIBLE
+        nvn_tex_layout(&fam[i].d,&fam[i].L);
+        mtl_tex_init(&fam[i]);
+    }
+    id<MTLTexture> m0=tex_mtl(&fam[0]);
+    CHECK(m0.heap!=nil && fam_owner(m0,NULL)!=nil,"CPU-visible IMAGE-only resolution family gets a placement heap");
+    for (int i=1;i<4;i++) {
+        id<MTLTexture> mi=tex_mtl(&fam[i]);
+        CHECK(mi.heap==m0.heap && mi.width==64u+i*32 && mi.height==64u+i*16,"every IMAGE-only sibling joins the shared family heap with its own dimensions");
+    }
+    pixels(m0,0x13572468); pixels(tex_mtl(&fam[3]),0x24681357);
+
+    // A single-description IMAGE texture in a CPU_UNCACHED pool keeps its ordinary allocation and initial CPU content (tex_init_fill).
+    tex_t single=image(&pool,997010,16,16);
+    single.off=2<<20; single.mem=(uint8_t *)pool.mem+single.off;
+    single.d.flags=NVN_TEXTURE_FLAGS_IMAGE;
+    nvn_tex_layout(&single.d,&single.L);
+    memset(single.mem,0x5a,single.L.size);
+    mtl_tex_init(&single);
+    id<MTLTexture> ms=tex_mtl(&single);
+    CHECK(ms && !fam_owner(ms,NULL),"single-description CPU-visible IMAGE texture stays out of family heaps");
+    id<MTLBuffer> srb=read_image(ms); uint8_t *sp=srb.contents; int filled=1;
+    for (NSUInteger i=0;i<srb.length;i++) filled &= sp[i]==0x5a;
+    CHECK(filled,"single-description CPU-visible IMAGE texture keeps initial CPU content (tex_init_fill)");
+
+    // Block-compressed IMAGE textures (e.g. Pokopia BC1/BC7 icons) are excluded from family_shape and g_image_desc.
+    tex_t bc[2];
+    for (int i=0;i<2;i++) {
+        bc[i]=image(&pool,997020+i,64u<<i,64);
+        bc[i].off=4<<20; bc[i].mem=(uint8_t *)pool.mem+bc[i].off;
+        bc[i].d.format=NVN_FORMAT_RGBA_DXT1;
+        bc[i].d.flags=NVN_TEXTURE_FLAGS_IMAGE;
+        nvn_tex_layout(&bc[i].d,&bc[i].L);
+        mtl_tex_init(&bc[i]);
+    }
+    os_unfair_lock_lock(&g_smu);
+    int bc_tracked = nvn_hm_get(&g_image_desc, &bc[0].serial) != NULL || nvn_hm_get(&g_image_desc, &bc[1].serial) != NULL;
+    os_unfair_lock_unlock(&g_smu);
+    CHECK(!bc_tracked,"block-compressed IMAGE textures are excluded from g_image_desc");
+    id<MTLTexture> mb0=tex_mtl(&bc[0]), mb1=tex_mtl(&bc[1]);
+    CHECK(!fam_owner(mb0,NULL) && !fam_owner(mb1,NULL),"block-compressed IMAGE textures do not join resolution family heaps");
+
+    for (int i=0;i<4;i++) mtl_tex_release(&fam[i]);
+    mtl_tex_release(&single);
+    mtl_tex_release(&bc[0]); mtl_tex_release(&bc[1]);
+    mtl_alias_drop_pool(&pool); mtl_pool_del(pool.mem); free(mem);
 }
 // Two families whose offsets lie in one 64 KB cell of the sharing table's index (alias_index): the owner lookup reads that cell and takes only the entries at its own offset
 static void same_cell(pool_t *pool) {
@@ -576,6 +652,7 @@ int main(void) { @autoreleasepool {
     CHECK(delta<max_size.size+(12<<20),"allocation is bounded by one image plus upload/readback scratch");
     pixels(big,0x55667788); pixels(tex_mtl(&a[63]),0xa1b2c3d4); pixels(small,0x76543210);
     separate_storage(&pool,small.heap);
+    cpu_visible_image_only_families();
     same_cell(&pool);
     fragment_copy(small,0x76543210);
     indirect_pixels(small,0x76543210);   // writes to other pools, offsets and formats left it intact
@@ -599,6 +676,21 @@ int main(void) { @autoreleasepool {
     id<MTLTexture> dz0=tex_mtl(&dz[0]), dz2=tex_mtl(&dz[2]);
     CHECK(dz0.heap!=nil && dz0.heap==dz2.heap,"depth sizes without the image flag share one allocation");
     CHECK(dz0.width==1882 && dz2.width==1920,"each depth size keeps its own dimensions");
+    CHECK(res_bytes(dz0)==0 && res_bytes(dz2)==0,"res_bytes returns 0 for heap-placed textures so residency accounting does not double-count the heap");
+    // tex_upgrade on a family member migrates the whole family to a superset-usage heap instead of splitting out standalone allocations
+    tex_t up[2]; for (int i=0;i<2;i++) { up[i]=image(&pool,992100+i,256+i*64,256); up[i].off=13<<20; up[i].mem=pool.mem+up[i].off; up[i].d.format=NVN_FORMAT_R32F;
+        up[i].d.flags=NVN_TEXTURE_FLAGS_COMPRESSIBLE; nvn_tex_layout(&up[i].d,&up[i].L); mtl_tex_init(&up[i]); }
+    id<MTLTexture> u0=tex_mtl(&up[0]), u1=tex_mtl(&up[1]);
+    CHECK(u0.heap!=nil && u0.heap==u1.heap,"R32F family members start on the same heap");
+    id<MTLTexture> u0_up=tex_upgrade(&up[0], u0, MTLTextureUsageShaderWrite, u0.pixelFormat);
+    id<MTLTexture> u1_after=tex_mtl(&up[1]);
+    CHECK(u0_up.heap!=nil && u0_up.heap==u1_after.heap,"tex_upgrade migrates the whole family together onto one heap");
+    CHECK((u0_up.usage & MTLTextureUsageShaderWrite)!=0,"upgraded family member carries the requested usage");
+    // A new sibling created with a subset of the migrated heap's usage reuses the same heap
+    tex_t up2=image(&pool,992102,288,256); up2.off=13<<20; up2.mem=pool.mem+up2.off; up2.d.format=NVN_FORMAT_R32F;
+    up2.d.flags=NVN_TEXTURE_FLAGS_COMPRESSIBLE; nvn_tex_layout(&up2.d,&up2.L); mtl_tex_init(&up2);
+    CHECK(tex_mtl(&up2).heap==u0_up.heap,"a later sibling with subset usage reuses the migrated family heap");
+    for (int i=0;i<2;i++) mtl_tex_release(&up[i]); mtl_tex_release(&up2); u0=nil; u1=nil; u0_up=nil; u1_after=nil;
     tex_t lin=image(&pool,992010,128,64); lin.off=14<<20; lin.mem=pool.mem+lin.off; lin.d.flags|=NVN_TEXTURE_FLAGS_LINEAR; mtl_tex_init(&lin);
     tex_t lin2=lin; lin2.serial=992011; lin2.d.width=256; mtl_tex_init(&lin2);
     CHECK(!tex_mtl(&lin).heap,"linear images stay outside physical image sharing");
@@ -611,7 +703,7 @@ int main(void) { @autoreleasepool {
     mtl_sub_begin(); mtl_sub_commit(); mtl_drain();
     // GPU completion publishes the fence before its feedback handler drains deferred objects.
     dispatch_sync(g_feedback_q, ^{}); defer_drain(); res_commit();
-    CHECK(g_image_desc.n==0,"finalization releases every recorded description");
+    CHECK(g_image_desc.n==0 && g_image_desc_pool.n==0 && g_image_desc_loc.n==0,"finalization releases every recorded description and index bucket");
     }
     res_commit();   // apply descriptor retirements queued while the fixture's autorelease pool drained
     if (sw_on(rh_mode())) {   // the heap waits, resident, for the next texture it fits (rh_wait)

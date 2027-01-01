@@ -91,6 +91,15 @@ int main(void) { @autoreleasepool {
     }
     EXPECT("bundle: this GPU's archive", 1, [NSFileManager.defaultManager fileExistsAtPath:[bundle stringByAppendingFormat:@"/%@.mtl4a", gpu]]);
     NSData *archiveBytes = [NSData dataWithContentsOfFile:[bundle stringByAppendingFormat:@"/%@.mtl4a", gpu]];
+    // Verify pso_offline.py actually trimmed metal-tt's archive on macOS (detects layout drift in future toolchains).
+    {
+        NSString *untrimmed = [root stringByAppendingPathComponent:@"bundle_untrimmed"];
+        int urc = sh([NSString stringWithFormat:@"DM_PSO_ARCH_TRIM=0 python3 %@ --platform macos --gpu %@ --msl %@ --pairs %@/shader_pairs.tsv --shader-map %@/shader_map.tsv --out %@ --work %@/work > %@/pso_offline_untrimmed.log 2>&1",
+                      tool, gpu, msl, tables, tables, untrimmed, root, root]);
+        NSData *untrimmedBytes = !urc ? [NSData dataWithContentsOfFile:[untrimmed stringByAppendingFormat:@"/%@.mtl4a", gpu]] : nil;
+        EXPECT("bundle trim: trimmed offline archive is strictly smaller than DM_PSO_ARCH_TRIM=0", 1,
+               urc == 0 && untrimmedBytes.length > archiveBytes.length);
+    }
     EXPECT("archive guard: real offline archive accepted", 1, arch_file_ok([bundle stringByAppendingFormat:@"/%@.mtl4a", gpu]));
     // what the open reads first (arch_open): the records outside __TEXT (__AIR_DATA) and the libraries (__TEXT,__metallib), not the GPU code
     @autoreleasepool {
@@ -604,7 +613,7 @@ int main(void) { @autoreleasepool {
         id<MTLLibrary> vl = lib_from_file([msl stringByAppendingPathComponent:@"v1_bp.metallib"], NULL), fl = lib_from_file([msl stringByAppendingPathComponent:@"f1_b.metallib"], NULL);
         MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
         d.vertexFunction = fn4_note([vl newFunctionWithName:@"main0"], vl, @"main0", nil); d.fragmentFunction = fn4_note([fl newFunctionWithName:@"main0"], fl, @"main0", nil);
-        d.vertexDescriptor = [MTLVertexDescriptor vertexDescriptor]; d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        d.vertexDescriptor = [MTLVertexDescriptor vertexDescriptor]; d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm; d.label = PSO_PULL;
         uint64_t built0 = g_pb_built, arch0 = g_pb_archived; int new0 = g_arch_new; NSError *err = nil;
         EXPECT("covered draw: a pipeline", 1, pso_build(d, 0, &err) != nil);
         EXPECT("covered draw: its base from the bundle", arch0 + 1, g_pb_archived);

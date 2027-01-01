@@ -850,6 +850,71 @@ int main(void) {
             free(bmem);
             CHECK("wt 1024 teardown released all RW aliases", atomic_load_explicit(&g_wt_alias_va, memory_order_acquire) == 0);
         }
+
+        // Standalone multi-layer colour clear in a non-layered pass mirrors every cleared layer/plane to guest storage:
+        // covers 2D arrays (clear-only without an extra Load+Store pass, normal pass, and duplicate colour slots) and 3D depth planes.
+        {
+            setup(&f, 7110, CACHED, NVN_FORMAT_RGBA8, 0);
+            tex_t arr = texture_at(&f, 7111, 0x40000, 16, NVN_FORMAT_RGBA8, 0);
+            arr.d.target = NVN_TEXTURE_TARGET_2D_ARRAY; arr.d.depth = 4;
+            nvn_tex_layout(&arr.d, &arr.L); mtl_tex_init(&arr);
+
+            // 1. 2D array clear-only (rp_flush) over layers 1..3: mirrors all 3 layers without opening a redundant empty pass.
+            mtl_sub_begin();
+            state_reset(); memset(&R, 0, sizeof R);
+            uint64_t enc0 = g_cm_enc;
+            R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &arr; R.rt.has_cview[0] = 1;
+            R.rt.cview[0] = (view_t){.set_layers = 1, .min_layer = 1, .nlayers = 3};
+            R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(1.0, 0.0, 0.0, 1.0);
+            rp_flush();
+            CHECK("standalone multi-layer clear_only skips redundant Load+Store pass and queues 3-layer mirror",
+                  g_cm_enc == enc0 + 1 && g_nrtmd == 1 && g_rtmd[0].slice == 1 && g_rtmd[0].n == 3);
+            finish();
+            uint8_t lin[16 * 16 * 4];
+            const uint8_t zero[4] = {0, 0, 0, 0}, red[4] = {255, 0, 0, 255}, green[4] = {0, 255, 0, 255}, blue[4] = {0, 0, 255, 255};
+            int ok_arr = !nvn_deswizzle(&arr.d, 0, 0, arr.mem, lin, 16 * 4) && !memcmp(lin, zero, 4);
+            for (unsigned l = 1; l < 4; l++)
+                ok_arr &= !nvn_deswizzle(&arr.d, 0, l, arr.mem, lin, 16 * 4) && !memcmp(lin, red, 4);
+            CHECK("2D array standalone clear_only mirrors layers 1..3 and leaves layer 0 untouched", ok_arr);
+
+            // 2. Duplicate colour slots (c0 = c1) on a normal non-layered pass: mirrors all 3 cleared layers.
+            mtl_sub_begin();
+            state_reset(); memset(&R, 0, sizeof R);
+            R.has_rt = 1; R.rt.n = 2; R.rt.color[0] = &arr; R.rt.color[1] = &arr;
+            R.rt.has_cview[0] = 1; R.rt.cview[0] = (view_t){.set_layers = 1, .min_layer = 1, .nlayers = 3};
+            R.rt.has_cview[1] = 1; R.rt.cview[1] = R.rt.cview[0];
+            R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0.0, 1.0, 0.0, 1.0);
+            CHECK("duplicate-slot multi-layer pass opens", rp_begin() != nil);
+            rp_end();
+            finish();
+            int ok_dup = !nvn_deswizzle(&arr.d, 0, 0, arr.mem, lin, 16 * 4) && !memcmp(lin, zero, 4);
+            for (unsigned l = 1; l < 4; l++)
+                ok_dup &= !nvn_deswizzle(&arr.d, 0, l, arr.mem, lin, 16 * 4) && !memcmp(lin, green, 4);
+            CHECK("duplicate-slot standalone multi-layer clear mirrors layers 1..3 to guest storage", ok_dup);
+
+            // 3. 3D texture standalone multi-plane clear (planes 1..3 of depth 4).
+            tex_t t3d = texture_at(&f, 7112, 0x80000, 16, NVN_FORMAT_RGBA8, 0);
+            t3d.d.target = NVN_TEXTURE_TARGET_3D; t3d.d.depth = 4;
+            nvn_tex_layout(&t3d.d, &t3d.L); mtl_tex_init(&t3d);
+            mtl_sub_begin();
+            state_reset(); memset(&R, 0, sizeof R);
+            R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &t3d; R.rt.has_cview[0] = 1;
+            R.rt.cview[0] = (view_t){.set_layers = 1, .min_layer = 1, .nlayers = 3};
+            R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0.0, 0.0, 1.0, 1.0);
+            CHECK("3D multi-plane pass opens", rp_begin() != nil);
+            rp_end();
+            finish();
+            uint8_t *lin3 = malloc(16 * 16 * 4 * 4);
+            int ok_3d = !nvn_deswizzle(&t3d.d, 0, 0, t3d.mem, lin3, 16 * 4);
+            ok_3d &= !memcmp(lin3, zero, 4);
+            for (unsigned z = 1; z < 4; z++)
+                ok_3d &= !memcmp(lin3 + (size_t)z * 16 * 16 * 4, blue, 4);
+            free(lin3);
+            CHECK("3D standalone multi-plane clear mirrors depth planes 1..3 and leaves plane 0 untouched", ok_3d);
+
+            mtl_tex_release(&t3d); mtl_tex_release(&arr);
+            teardown(&f);
+        }
     }
     printf("t_cpu_storage: %d checks, %d failed\n", checks, failed);
     return failed != 0;

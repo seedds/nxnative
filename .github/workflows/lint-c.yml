@@ -7,11 +7,11 @@ name: lint-c
 
 on:
   pull_request:
-    paths: ['dm/host/**', 'dm/gfx/**.[chm]', 'dm/gfx/**.mm', 'dm/gfx/**.cpp', 'dm/gfx/**/Makefile', .clang-tidy, dm/tools/lint_c.py,
+    paths: ['dm/host/**', 'dm/gfx/**.[chm]', 'dm/gfx/**.mm', 'dm/gfx/**.cpp', 'dm/gfx/**.inc', 'dm/gfx/**/Makefile', .clang-tidy, dm/tools/lint_c.py,
             dm/tools/lint_c_baseline.tsv, dm/tools/gen_arm32_bridges.py, .github/workflows/lint-c.yml]
   push:
     branches: [main]
-    paths: ['dm/host/**', 'dm/gfx/**.[chm]', 'dm/gfx/**.mm', 'dm/gfx/**.cpp', 'dm/gfx/**/Makefile', .clang-tidy, dm/tools/lint_c.py,
+    paths: ['dm/host/**', 'dm/gfx/**.[chm]', 'dm/gfx/**.mm', 'dm/gfx/**.cpp', 'dm/gfx/**.inc', 'dm/gfx/**/Makefile', .clang-tidy, dm/tools/lint_c.py,
             dm/tools/lint_c_baseline.tsv, dm/tools/gen_arm32_bridges.py, .github/workflows/lint-c.yml]
   workflow_dispatch:
 

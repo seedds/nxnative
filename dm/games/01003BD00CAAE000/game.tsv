@@ -1,0 +1,28 @@
+# Wolfenstein: Youngblood 1.6 (Switch v393216), id Tech 6, Nintendo SDK 8.2.0, NVN.
+title_id	01003BD00CAAE000
+program_id	01003BD00CAAE000
+name	Wolfenstein: Youngblood
+ipa	WolfensteinYoungblood.ipa
+app_category	public.app-category.games
+
+build	v393216	1.6	main=3a04994c1f53710a7672c64132e3438a	sdk=3ae34e689d7a35f13cbf42bfd672af8b
+package	v393216
+shader_versions	v393216
+
+modules	main sdk
+romfs_marker	base/gameresources.texdb
+zip_store	.bin:.bk2:.cache:.pack:.pages:.resources:.texdb:.metallib
+
+# The NPDM declares 12 MiB of system resource (virtual address memory).
+# Startup maps a 4.66 GiB StandardAllocator address region at alias +0.06 GiB (capped on unentitled iOS).
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0xc00000
+
+# Match the game's near = 0 depth mode when building pipeline bases offline.
+depth_mode	zero
+game_args	+set r_swapInterval 1 +set com_adaptiveTickMaxHz 90
+shader_groups	/base/=base /virtualtextures/=virtualtextures
+shader_note	Wolfenstein: Youngblood shaders

@@ -1,0 +1,41 @@
+# Indiana Jones and the Great Circle (Switch 2): base v0 (1.0.3), SDK 21.4.2 (Ounce), NVN2; MachineGames Motor (id Tech 7+) engine with Wwise, Havok, DLSS, and NVN2 ray tracing. See README.md
+
+# ---- Identity ----
+title_id	0400C11023B5A000
+program_id	0400C11023B5A000
+
+# ---- App ----
+name	Indiana Jones and the Great Circle
+ipa	IndianaJonesAndTheGreatCircle.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v0	1.0.3	main=b86cc11594f7ba607260c3b487ac0faa	sdk=daa31832ca979cdfbe07b3b09488d8e0
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# not loaded, main takes nothing from them the host does not supply: subsdk0 (NintendoSDK_Raytracing), subsdk1 (C / libc), subsdk2 (NintendoSDK_DLSS)
+modules	main sdk
+romfs_marker	base/gameresources_kiwi_20.streamdb
+zip_store	.bin:.bk2:.pack:.resources:.streamdb:.metallib
+
+# ---- Memory ----
+# the NPDM declares 16 MB of system resource (virtual address memory) and main never sets a heap:
+# a 5 GB block with a 4.375 GB alias region (Mac uses the Switch 2 128 GB virtual reservation)
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+# the sdk is built for the Switch 2 (spec: Ounce): its 9 GB pool
+app_pool	0x240000000
+# the NPDM declares 16 MB of system resource
+sys_resource	0x1000000
+
+# ---- Shader split ----
+# IDCL v13 .resources / .pack archives holding NVN2 ordinary and ray-tracing shaders
+shader_groups	/base/=base
+shader_note	Indiana Jones and the Great Circle shaders
+
+# ---- Graphics ----
+# the game calls nvnDeviceSetDepthMode with near = 0
+depth_mode	zero

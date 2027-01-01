@@ -1,0 +1,43 @@
+# Grindstone (Switch, base v0 + update 1.1.35 = v1638400)
+# Unity 2021.3.8f1 IL2CPP with FMOD, Nintendo SDK 14.3.0 and NVN.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	0100538012496000
+program_id	0100538012496000
+
+# ---- App ----
+name	Grindstone
+ipa	Grindstone.ipa
+app_category	public.app-category.puzzle-games
+
+# ---- Versions ----
+build	v1638400	1.1.35	main=98af8ffc78db349dfc84aaa377726766	subsdk0=c781dd63daf0ddcdb9975da50a198f93	sdk=2aef2cffb104ee7c9e212fd2f4c731e9
+package	v1638400
+shader_versions	v1638400
+
+# ---- Files ----
+# Load order from the imports. subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/Music_Bank.assets.bank
+zip_store	.assets:.bank:.dat:.mp4:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource (virtual address memory).
+# Without stdalloc_cap, StandardAllocator::Initialize (main+0xa11840) reserves 3.14 GiB (mapping ~446 MiB by Level 1),
+# which alongside Unity's own virtual allocations (main+0x13ef4e8) reaches alias +5.44 GiB, past unentitled iOS's 4.375 GiB.
+# Capping StandardAllocator to 1 GiB keeps the hardware app pool while leaving >1 GiB of alias headroom.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+stdalloc_cap	0x40000000
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	Grindstone shaders
+
+# ---- Graphics ----
+# The game sets NVN near = 0. Build offline pipeline bases for that mode.
+depth_mode	zero

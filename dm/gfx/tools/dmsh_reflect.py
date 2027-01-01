@@ -3,7 +3,9 @@
 # the pool arrays it rewrites, pool_arrays), the driver segment words it reads (drv_reads) and those the replay does not fill (unfillable), and a pixel shader's raster facts
 # (raster_facts). Functions of the MSL text and the library ABI (dmsh_abi.py) only, with no build state, so tests import them. Part of the translation chain (dmsh_chain.FILES)
 # and of every shader's cache key (dmsh_build.py CODE_FP): what they find goes into the shader's library and its reflection json.
-import re
+import bisect
+import itertools
+import math, re, struct
 import dmsh_abi as abi, dmsh_fetch, dmsh_geometry
 
 # The NVN driver's constant segments have one layout in every game, which dm/gfx/nvn/dmsh_abi.h holds for the host and this build (through dmsh_abi.py); nvn_mtl.m fills them the same way at run time.
@@ -53,7 +55,412 @@ def far_plane(body):
     if re.fullmatch(r'_\d+', v): return len(re.findall(r'(?<![\w.])%s\s*=[^=]' % re.escape(v), body)) == 1
     return re.fullmatch(r'-?\d+\.\d*(?:e[+-]?\d+)?', v) is not None
 
-def raster_facts(stage, src):
+_U32_MASK = (1 << 32) - 1
+_I32_SIGN = 1 << 31
+def _f32(x):
+    v = float(x)
+    try: return struct.unpack('<f', struct.pack('<f', v))[0]
+    except OverflowError: return math.copysign(math.inf, v)
+def _f2i(x): return struct.unpack('<i', struct.pack('<f', _f32(x)))[0]
+def _i2f(x): return struct.unpack('<f', struct.pack('<I', int(x) & _U32_MASK))[0]
+def _i32(x):
+    x = int(x) & _U32_MASK
+    return x - (1 << 32) if x & _I32_SIGN else x
+def _u32(x): return int(x) & _U32_MASK
+
+def _eval_fs_expr(expr, env, vid, c1=b''):
+    expr = expr.strip()
+    if expr in env: return env[expr]
+    if expr == 'gl_VertexIndex': return ('u', _u32(vid))
+    if expr == '(*spvDescriptorSet0.vp_c0)._m0[100].x': return ('f', 0.0)   # baseVertex (0 when draw first == 0)
+    if c1 and expr.startswith('(*spvDescriptorSet0.vp_c1)._m0['):
+        rest = expr[len('(*spvDescriptorSet0.vp_c1)._m0['):]
+        d, end1 = 1, -1
+        for idx, ch in enumerate(rest):
+            if ch == '[': d += 1
+            elif ch == ']':
+                d -= 1
+                if d == 0: end1 = idx; break
+        if end1 > 0:
+            v_expr, tail = rest[:end1], rest[end1 + 1:]
+            c_val = None
+            if len(tail) == 2 and tail[0] == '.' and tail[1] in 'xyzw':
+                c_val = ('i', 'xyzw'.index(tail[1]))
+            elif tail.startswith('[') and tail.endswith(']'):
+                c_val = _eval_fs_expr(tail[1:-1], env, vid, c1)
+            v_val = _eval_fs_expr(v_expr, env, vid, c1)
+            if v_val and c_val and v_val[0] != 'f' and c_val[0] != 'f':
+                vec, comp = int(v_val[1]), int(c_val[1])
+                if 0 <= comp <= 3 and vec >= 0:
+                    off = vec * 16 + comp * 4
+                    if off + 4 <= len(c1): return ('f', struct.unpack_from('<f', c1, off)[0])
+        return None
+    if re.fullmatch(r'-?\d+\.\d*(?:e[+-]?\d+)?', expr): return ('f', _f32(float(expr)))
+    if re.fullmatch(r'-?\d+u?', expr):
+        return ('u', _u32(int(expr[:-1]))) if expr.endswith('u') else ('i', _i32(int(expr)))
+    if expr.startswith('(') and expr.endswith(')'):
+        d = 0
+        for c in expr[:-1]:
+            if c == '(': d += 1
+            elif c == ')': d -= 1
+            if d == 0: break
+        else:
+            return _eval_fs_expr(expr[1:-1], env, vid, c1)
+    if expr.startswith('~'):
+        r = _eval_fs_expr(expr[1:], env, vid, c1)
+        if not r or r[0] == 'f': return None
+        return (r[0], _i32(~r[1]) if r[0] == 'i' else _u32(~r[1]))
+    if expr.startswith('-'):
+        r = _eval_fs_expr(expr[1:], env, vid, c1)
+        if not r: return None
+        return ('f', _f32(-r[1])) if r[0] == 'f' else (r[0], _i32(-r[1]) if r[0] == 'i' else _u32(-r[1]))
+    m = re.fullmatch(r'(as_type<float>|as_type<int>|as_type<uint>|float|int|uint)\((.*)\)', expr)
+    if m:
+        fn, inner = m.group(1), m.group(2)
+        d = 0
+        for c in inner:
+            if c == '(': d += 1
+            elif c == ')': d -= 1
+            if d < 0: break
+        else:
+            if d == 0:
+                r = _eval_fs_expr(inner, env, vid, c1)
+                if not r: return None
+                t, v = r
+                if fn == 'as_type<float>': return ('f', _i2f(v) if t != 'f' else v)
+                if fn == 'as_type<int>': return ('i', _f2i(v) if t == 'f' else _i32(v))
+                if fn == 'as_type<uint>': return ('u', _u32(_f2i(v)) if t == 'f' else _u32(v))
+                if fn == 'float': return ('f', _f32(v))
+                if fn == 'int': return ('i', _i32(int(v))) if math.isfinite(v) else None
+                if fn == 'uint': return ('u', _u32(int(v))) if math.isfinite(v) else None
+    if expr.startswith('fma(') and expr.endswith(')'):
+        args, cur, d = [], [], 0
+        for c in expr[4:-1]:
+            if c == ',' and d == 0: args.append(''.join(cur)); cur = []
+            else:
+                if c == '(': d += 1
+                elif c == ')': d -= 1
+                cur.append(c)
+        args.append(''.join(cur))
+        if len(args) == 3:
+            rs = [_eval_fs_expr(a, env, vid, c1) for a in args]
+            if all(rs): return ('f', _f32(rs[0][1] * rs[1][1] + rs[2][1]))
+    for ops in (('|',), ('^',), ('&',), ('<<', '>>'), ('+', '-'), ('*', '/')):
+        d = 0
+        for i in range(len(expr) - 1, 0, -1):
+            c = expr[i]
+            if c == ')': d += 1
+            elif c == '(': d -= 1
+            elif d == 0:
+                for op in ops:
+                    if expr[i:i + len(op)] == op and expr[i - 1] == ' ' and i + len(op) < len(expr) and expr[i + len(op)] == ' ':
+                        L = _eval_fs_expr(expr[:i], env, vid, c1)
+                        R = _eval_fs_expr(expr[i + len(op):], env, vid, c1)
+                        if not L or not R: return None
+                        t = 'f' if L[0] == 'f' or R[0] == 'f' else L[0]
+                        a, b = L[1], R[1]
+                        if op == '+': return (t, _f32(a + b) if t == 'f' else (_i32(a + b) if t == 'i' else _u32(a + b)))
+                        if op == '-': return (t, _f32(a - b) if t == 'f' else (_i32(a - b) if t == 'i' else _u32(a - b)))
+                        if op == '*': return (t, _f32(a * b) if t == 'f' else (_i32(a * b) if t == 'i' else _u32(a * b)))
+                        if op == '/':
+                            if b == 0: return None
+                            return (t, _f32(a / b) if t == 'f' else (_i32(int(a / b)) if t == 'i' else _u32(a // b)))
+                        if t == 'f': return None
+                        if op == '&': return (t, _i32(a & b) if t == 'i' else _u32(a & b))
+                        if op == '|': return (t, _i32(a | b) if t == 'i' else _u32(a | b))
+                        if op == '^': return (t, _i32(a ^ b) if t == 'i' else _u32(a ^ b))
+                        if op == '<<': return (t, _i32(a << (b & 31)) if t == 'i' else _u32(a << (b & 31)))
+                        if op == '>>': return (t, _i32(a >> (b & 31)) if t == 'i' else _u32(_u32(a) >> (b & 31)))
+    return None
+
+def fullscreen_tri_info(src, c1=b''):
+    """Whether a vertex shader's main0 deterministically produces a single clip-space triangle covering [-1, 1]^2 from gl_VertexIndex 0..2 (with baseVertex = 0, optional shader-owned c1
+    constant-table lookups, and optional single-UBO float for gl_Position.z; no attributes or branches affecting gl_Position, and no clip distances). Returns (bits, z_ubo) where bits is
+    the fs_tri bitmask (bit 0 = proven, bit 1 = CCW in NDC, bit 2 = 0 <= z/w <= 1 for GL main0, bit 3 = 0 <= z/w <= 1 for main0_z) and z_ubo is [slot, off, w, z_remap] or None."""
+    if '[[vertex_id]]' not in src or 'clip_distance' in src or 'ClipDistance' in src: return 0, None
+    m = re.search(r'\bvertex\s+\w+\s+main0\s*\(.*?\)\s*\{', src, re.S)
+    if not m: return 0, None
+    i, d = m.end(), 1
+    while i < len(src) and d > 0:
+        if src[i] == '{': d += 1
+        elif src[i] == '}': d -= 1
+        i += 1
+    body = src[m.end():i - 1]
+    if body.count('return ') != 1: return 0, None
+    pts, z_gl, z_zero, z_modes = [], True, True, []
+    for vid in (0, 1, 2):
+        env = {'out.gl_Position.x': ('f', 0.0), 'out.gl_Position.y': ('f', 0.0), 'out.gl_Position.z': ('f', 0.0), 'out.gl_Position.w': ('f', 1.0)}
+        ubo_env = {}
+        z_raw, z_ubo_vid, z_remap_vid, depth = 0.0, None, False, 0
+        for line in body.splitlines():
+            s = line.strip()
+            ob, cb = s.count('{'), s.count('}')
+            if depth > 0 or ob or cb:
+                for am in re.finditer(r'(\w+(?:\.\w+)*)\s*(?:[+\-*/&|^]|<<|>>)?=', s):
+                    env.pop(am.group(1), None); ubo_env.pop(am.group(1), None)
+                    if am.group(1) == 'out.gl_Position.z': z_ubo_vid = None
+                depth += ob - cb
+                continue
+            if not s.endswith(';'): continue
+            s = s[:-1].strip()
+            if s == 'out.gl_Position.z = fma(out.gl_Position.z, 0.5, out.gl_Position.w * 0.5)':
+                r = env.get('out.gl_Position.z')
+                if r is not None:
+                    z_raw = r[1]
+                    env['out.gl_Position.z'] = ('f', _f32(z_raw * 0.5 + env['out.gl_Position.w'][1] * 0.5))
+                    z_ubo_vid = None; z_remap_vid = False
+                elif z_ubo_vid is not None:
+                    z_remap_vid = True
+                else:
+                    return 0, None
+                continue
+            am = re.match(r'(?:(?:const\s+)?(?:float|int|uint)\s+)?(out\.gl_Position\.[xyzw]|_\w+)\s*=\s*(.+)', s)
+            if not am:
+                if 'out.gl_Position' in s and '=' in s and not s.startswith('main0_out'): return 0, None
+                continue
+            lhs, rhs = am.group(1), am.group(2).strip()
+            val = _eval_fs_expr(rhs, env, vid, c1)
+            if val is not None:
+                env[lhs] = val; ubo_env.pop(lhs, None)
+                if lhs == 'out.gl_Position.z': z_raw = val[1]; z_ubo_vid = None; z_remap_vid = False
+                continue
+            u = ubo_env.get(rhs)
+            if u is None:
+                um = _POS_UBO_RE.fullmatch(rhs)
+                if um:
+                    bank, vec = int(um.group(1)), int(um.group(2))
+                    comp = 'xyzw'.index(um.group(3)) if um.group(3) else int(um.group(4))
+                    off = vec * 16 + comp * 4
+                    if 3 <= bank <= 18 and 0 <= off <= 65532: u = (bank - 3, off)
+            if u is not None:
+                env.pop(lhs, None)
+                if lhs == 'out.gl_Position.z': z_ubo_vid = u; z_raw = None; z_remap_vid = False
+                elif not lhs.startswith('out.gl_Position'): ubo_env[lhs] = u
+                else: return 0, None
+            else:
+                if lhs.startswith('out.gl_Position'): return 0, None
+                env.pop(lhs, None); ubo_env.pop(lhs, None)
+        px, py, pz, pw = env.get('out.gl_Position.x'), env.get('out.gl_Position.y'), env.get('out.gl_Position.z'), env.get('out.gl_Position.w')
+        if not (px and py and pw) or not all(math.isfinite(v) for v in (px[1], py[1], pw[1])) or pw[1] <= 0.0: return 0, None
+        w = pw[1]
+        x, y = px[1] / w, py[1] / w
+        if not (math.isfinite(x) and math.isfinite(y)): return 0, None
+        pts.append((x, y))
+        if pz is not None and z_raw is not None:
+            if not (math.isfinite(pz[1]) and math.isfinite(z_raw)): return 0, None
+            if not (0.0 <= pz[1] / w <= 1.0): z_gl = False
+            if not (0.0 <= z_raw / w <= 1.0): z_zero = False
+            z_modes.append(('const',))
+        elif z_ubo_vid is not None:
+            z_gl = False; z_zero = False
+            z_modes.append(('ubo', z_ubo_vid[0], z_ubo_vid[1], w, int(z_remap_vid)))
+        else:
+            return 0, None
+    (x0, y0), (x1, y1), (x2, y2) = pts
+    area2 = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)
+    if not math.isfinite(area2) or abs(area2) < 8.0 - 1e-4: return 0, None
+    sgn = 1.0 if area2 > 0 else -1.0
+    for cx, cy in ((-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)):
+        if min(((x1 - x0) * (cy - y0) - (y1 - y0) * (cx - x0)) * sgn,
+               ((x2 - x1) * (cy - y1) - (y2 - y1) * (cx - x1)) * sgn,
+               ((x0 - x2) * (cy - y2) - (y0 - y2) * (cx - x2)) * sgn) < -1e-5:
+            return 0, None
+    if all(zm == ('const',) for zm in z_modes):
+        z_ubo = None
+    elif z_modes[0][0] == 'ubo' and z_modes[0] == z_modes[1] == z_modes[2]:
+        z_ubo = [z_modes[0][1], z_modes[0][2], z_modes[0][3], z_modes[0][4]]
+    else:
+        return 0, None
+    return (1 | (2 if area2 > 0 else 0) | (4 if z_gl else 0) | (8 if z_zero else 0)), z_ubo
+
+def fullscreen_tri(src, c1=b''):
+    return fullscreen_tri_info(src, c1)[0]
+
+_POS_FLOAT_RE = re.compile(r'-?\d+\.\d*(?:e[+-]?\d+)?f?')
+_POS_ATTR_RE = re.compile(r'in\.(\w+)(?:\.([xyzw]))?')
+_POS_UBO_RE = re.compile(r'\(\*spvDescriptorSet0\.vp_c(\d+)\)\._m0\[(\d+)\](?:\.([xyzw])|\[([0-3])\])')
+
+def _parse_pos_expr(expr, env, attrs):
+    expr = expr.strip()
+    if expr in env: return env[expr]
+    if _POS_FLOAT_RE.fullmatch(expr): return ('const', _f32(float(expr.rstrip('f'))))
+    m = _POS_ATTR_RE.fullmatch(expr)
+    if m and m.group(1) in attrs:
+        loc, ty = attrs[m.group(1)]
+        if m.group(2) is not None: return ('attr', loc, 'xyzw'.index(m.group(2)))
+        if ty == 'float': return ('attr', loc, 0)
+        return None
+    m = _POS_UBO_RE.fullmatch(expr)
+    if m:
+        bank, vec = int(m.group(1)), int(m.group(2))
+        comp = 'xyzw'.index(m.group(3)) if m.group(3) else int(m.group(4))
+        off = vec * 16 + comp * 4
+        if 3 <= bank <= 18 and 0 <= off <= 65532: return ('ubo', bank - 3, off)
+        return None
+    if expr.startswith('(') and expr.endswith(')'):
+        d = 0
+        for c in expr[:-1]:
+            if c == '(': d += 1
+            elif c == ')': d -= 1
+            if d == 0: break
+        else:
+            return _parse_pos_expr(expr[1:-1], env, attrs)
+    for ops in (('+', '-'), ('*',)):
+        d = 0
+        for i in range(len(expr) - 1, 0, -1):
+            c = expr[i]
+            if c == ')': d += 1
+            elif c == '(': d -= 1
+            elif d == 0 and expr[i] in ops and expr[i - 1] == ' ' and i + 1 < len(expr) and expr[i + 1] == ' ':
+                L = _parse_pos_expr(expr[:i], env, attrs)
+                R = _parse_pos_expr(expr[i + 1:], env, attrs)
+                if not L or not R: return None
+                op = expr[i]
+                if L[0] == 'const' and R[0] == 'const':
+                    return ('const', _f32(L[1] + R[1] if op == '+' else L[1] - R[1] if op == '-' else L[1] * R[1]))
+                if op == '+' and L == ('const', 0.0): return R
+                if op in ('+', '-') and R == ('const', 0.0): return L
+                if op == '*' and L == ('const', 1.0): return R
+                if op == '*' and R == ('const', 1.0): return L
+                return (op, L, R)
+    if expr.startswith('-'):
+        inner = _parse_pos_expr(expr[1:], env, attrs)
+        if not inner: return None
+        if inner[0] == 'const': return ('const', _f32(-inner[1]))
+        if inner[0] == 'neg': return inner[1]
+        return ('neg', inner)
+    if expr.startswith('fma(') and expr.endswith(')'):
+        args, cur, d = [], [], 0
+        for c in expr[4:-1]:
+            if c == ',' and d == 0: args.append(''.join(cur)); cur = []
+            else:
+                if c == '(': d += 1
+                elif c == ')': d -= 1
+                cur.append(c)
+        args.append(''.join(cur))
+        if len(args) == 3:
+            rs = [_parse_pos_expr(a, env, attrs) for a in args]
+            if all(rs):
+                if all(r[0] == 'const' for r in rs): return ('const', _f32(rs[0][1] * rs[1][1] + rs[2][1]))
+                return ('fma', rs[0], rs[1], rs[2])
+    return None
+
+def _pos_expr_attrs(node, out):
+    if node[0] == 'attr': out.add(node[1])
+    elif node[0] == 'neg': _pos_expr_attrs(node[1], out)
+    elif node[0] in ('+', '-', '*'): _pos_expr_attrs(node[1], out); _pos_expr_attrs(node[2], out)
+    elif node[0] == 'fma': _pos_expr_attrs(node[1], out); _pos_expr_attrs(node[2], out); _pos_expr_attrs(node[3], out)
+
+def _compile_pos_rpn(node, ops, depth):
+    if len(ops) >= 16: return None
+    tag = node[0]
+    if tag == 'const':
+        if depth + 1 > 8 or not math.isfinite(node[1]): return None
+        ops.append(['c', node[1]]); return depth + 1
+    if tag == 'attr':
+        if depth + 1 > 8: return None
+        ops.append(['a', node[2]]); return depth + 1
+    if tag == 'ubo':
+        if depth + 1 > 8: return None
+        ops.append(['u', node[1], node[2]]); return depth + 1
+    if tag == 'neg':
+        d = _compile_pos_rpn(node[1], ops, depth)
+        if d is None or len(ops) >= 16: return None
+        ops.append(['n']); return d
+    if tag in ('+', '-', '*'):
+        d = _compile_pos_rpn(node[1], ops, depth)
+        if d is None: return None
+        d = _compile_pos_rpn(node[2], ops, d)
+        if d is None or len(ops) >= 16: return None
+        ops.append([tag]); return d - 1
+    if tag == 'fma':
+        d = _compile_pos_rpn(node[1], ops, depth)
+        if d is None: return None
+        d = _compile_pos_rpn(node[2], ops, d)
+        if d is None: return None
+        d = _compile_pos_rpn(node[3], ops, d)
+        if d is None or len(ops) >= 16: return None
+        ops.append(['f']); return d - 2
+    return None
+
+def pos_expr(src):
+    """Compact symbolic RPN for gl_Position.{x,y,z,w} when a vertex shader's main0 computes clip position purely from one float stage_in attribute, constants, and vertex UBOs
+    (no branches affecting gl_Position, no clip distances). Used by nvn_mtl.m pass_first_draw_cover_mask to prove fullscreen coverage for stage-in/indexed post-processing passes
+    (e.g. Unreal Engine's FScreenRectangleVertexShader / FScreenPassVS)."""
+    if 'clip_distance' in src or 'ClipDistance' in src: return None
+    m = re.search(r'\bvertex\s+\w+\s+main0\s*\(.*?\)\s*\{', src, re.S)
+    if not m: return None
+    i, d = m.end(), 1
+    while i < len(src) and d > 0:
+        if src[i] == '{': d += 1
+        elif src[i] == '}': d -= 1
+        i += 1
+    body = src[m.end():i - 1]
+    if not body.rstrip().endswith('return out;'): return None
+    lines = [l.strip() for l in body.splitlines() if l.strip()]
+    if not lines or any('return ' in l and l != 'return out;' for l in lines): return None
+    attrs = {am.group(2): (int(am.group(3)), am.group(1)) for am in attributes(src) if am.group(1).startswith('float') and int(am.group(3)) < 16}
+    if not attrs: return None
+    env = {'out.gl_Position.x': ('const', 0.0), 'out.gl_Position.y': ('const', 0.0), 'out.gl_Position.z': ('const', 0.0), 'out.gl_Position.w': ('const', 1.0)}
+    z_remap, depth, blk_z_remap = 0, 0, 0
+    ret_snaps = []
+    Z_REMAP_STMT = 'out.gl_Position.z = fma(out.gl_Position.z, 0.5, out.gl_Position.w * 0.5);'
+    for idx, s in enumerate(lines):
+        ob, cb = s.count('{'), s.count('}')
+        if depth > 0 or ob or cb:
+            if s == Z_REMAP_STMT:
+                # Inside a branch, allow the canonical z_remap only once and immediately before `return out;` so it cannot fall through or apply twice.
+                if z_remap or idx + 1 >= len(lines) or lines[idx + 1] != 'return out;': return None
+                blk_z_remap = 1
+                continue
+            if s == 'return out;':
+                snap = (env.get('out.gl_Position.x'), env.get('out.gl_Position.y'), env.get('out.gl_Position.z'), env.get('out.gl_Position.w'), 1 if (z_remap or blk_z_remap) else 0)
+                if not all(snap[:4]): return None
+                ret_snaps.append(snap)
+                blk_z_remap = 0
+                continue
+            if 'out.gl_Position' in s and '=' in s: return None
+            for am in re.finditer(r'(\w+(?:\.\w+)*)\s*(?:[+\-*/&|^]|<<|>>)?=', s): env.pop(am.group(1), None)
+            depth += ob - cb
+            if depth == 0: blk_z_remap = 0
+            continue
+        if s == 'return out;':
+            snap = (env.get('out.gl_Position.x'), env.get('out.gl_Position.y'), env.get('out.gl_Position.z'), env.get('out.gl_Position.w'), z_remap)
+            if not all(snap[:4]): return None
+            ret_snaps.append(snap)
+            continue
+        if not s.endswith(';'): continue
+        s = s[:-1].strip()
+        if s == Z_REMAP_STMT[:-1]:
+            z_remap = 1
+            continue
+        am = re.match(r'(?:(?:const\s+)?float\s+)?(out\.gl_Position\.[xyzw]|_\w+)\s*=\s*(.+)', s)
+        if not am:
+            if 'out.gl_Position' in s and '=' in s and not s.startswith('main0_out'): return None
+            continue
+        lhs, rhs = am.group(1), am.group(2)
+        node = _parse_pos_expr(rhs, env, attrs)
+        if node is None:
+            if lhs.startswith('out.gl_Position'): return None
+            env.pop(lhs, None)
+        else:
+            env[lhs] = node
+            if lhs == 'out.gl_Position.z': z_remap = 0
+    if not ret_snaps or any(snap != ret_snaps[0] for snap in ret_snaps[1:]): return None
+    comps = list(ret_snaps[0][:4])
+    z_remap = ret_snaps[0][4]
+    used_attrs = set()
+    for node in comps: _pos_expr_attrs(node, used_attrs)
+    if len(used_attrs) != 1: return None
+    attr_loc = next(iter(used_attrs))
+    compiled = []
+    for node in comps:
+        ops = []
+        if _compile_pos_rpn(node, ops, 0) != 1: return None
+        compiled.append(ops)
+    return {'attr': attr_loc, 'z_remap': z_remap, 'ops': compiled}
+
+def raster_facts(stage, src, c1=b''):
     """Static facts needed for the runtime proof that the load can be skipped (full-coverage first draw) (nvn_mtl.m first_draw_covers):
         Vertex: whether position x / y / z are taken unchanged from the .x / .y / .z of one and the same vertex attribute (w is the constant 1 or the same attribute's .w), with no branches and no clip distances in the main function - if so, pos_attr = attribute slot;
         Fragment: whether it may discard (discard_fragment), whether it writes sample_mask, and which color indices it writes. Anything unrecognized is treated as "unprovable" (pos_attr = -1 / discard = 1).
@@ -72,6 +479,12 @@ def raster_facts(stage, src):
                    for k, p in (('float_colors', ('float', 'half')), ('uint_colors', ('uint',)), ('sint_colors', ('int',)))}}
     if stage != 'vs': return {}
     scr: dict[str, object] = {'screen': dmsh_fetch.screen_varyings(src)}   # clip → screen varyings (dmsh_fetch.py): the vertex side of a projective sample's tile read
+    ft, ft_z_ubo = fullscreen_tri_info(src, c1)
+    if ft:
+        scr['fs_tri'] = ft
+        if ft_z_ubo is not None: scr['fs_tri_z_ubo'] = ft_z_ubo
+    pe = pos_expr(src)
+    if pe: scr['pos_expr'] = pe
     body = re.search(r'\bvertex\s+\w+\s+\w+\s*\(.*?\)\s*\{(.*)\}\s*$', src, re.S)   # the main function is the last function in the file
     if body and far_plane(body.group(1)): scr['far'] = 1
     if not body or re.search(r'\b(if|for|while|switch|do)\b|clip_distance|ClipDistance', body.group(1)): return {'pos_attr': -1, **scr}
@@ -282,6 +695,21 @@ def _buffer_pool_operation(src, start, base, index, row_fetch=False):
     return end, out
 
 
+_NEXT_CHAR = re.compile(r'\s*(.)')
+_OPEN_BRACKET = re.compile(r'\s*\[')
+
+
+def _member_prefix(code, at):
+    """Where the `a.b.` before code[at] begins: what re.search(r'([\\w.]+)\\.$', code[:at]) found, without scanning
+    the whole prefix for each use (quadratic on large ray-tracing MSL); at when there is none."""
+    if at < 2 or code[at - 1] != '.':
+        return at
+    start = at - 1
+    while start and (code[start - 1] == '.' or code[start - 1] == '_' or code[start - 1].isalnum()):
+        start -= 1
+    return start if start < at - 1 else at
+
+
 def _callable_pool_arrays(src, pools):
     """Convert named constant-array-reference parameters to the existing pool ABI.
 
@@ -316,12 +744,12 @@ def _callable_pool_arrays(src, pools):
     for match in re.finditer(r'\b(\w+)\s*\(', code):
         if match.group(1) in ('if', 'for', 'while', 'switch', 'sizeof', 'alignof'): continue
         end = closing(match.end() - 1, '(', ')')
-        following = re.match(r'\s*(.)', code[end + 1:])
+        following = _NEXT_CHAR.match(code, end + 1)
         definition = following is not None and following.group(1) == '{'
         args = arguments(match.end(), end, types=definition)
         call = {'name': match.group(1), 'args': args}
         if definition and following is not None:
-            call['body'] = end + following.end()
+            call['body'] = following.end() - 1
             call['body_end'] = closing(call['body'], '{', '}')
             call['pools'] = {}
             definitions.setdefault(call['name'], []).append(call)
@@ -363,29 +791,40 @@ def _callable_pool_arrays(src, pools):
                 allowed.append((start, end))
 
     for name, (_, _, marked) in pools.items():
+        # The ranges allowed so far, sorted, with the furthest end up to each start; this name's own uses add ranges in order
+        ranges = sorted(allowed)
+        starts = [a for a, _ in ranges]
+        reach = list(itertools.accumulate((b for _, b in ranges), max))
+        own = -1
         for match in re.finditer(r'\b' + re.escape(name) + r'\b', code):
-            if any(a <= match.start() < b for a, b in allowed): continue
-            prefix = re.search(r'([\w.]+)\.$', code[:match.start()])
-            start = prefix.start() if prefix else match.start()
+            at = match.start()
+            i = bisect.bisect_right(starts, at) - 1
+            if at < own or i >= 0 and reach[i] > at: continue
+            start = _member_prefix(code, at)
             end = match.end()
-            bracket = re.match(r'\s*\[', code[end:])
+            bracket = _OPEN_BRACKET.match(code, end)
             if not bracket or not source_pool(start, end, name):
                 raise ValueError(f'{name}: unsupported callable pool use or alias')
-            if code[:start].rstrip().endswith('&'):
+            before = start
+            while before and code[before - 1].isspace(): before -= 1
+            if before and code[before - 1] == '&':
                 raise ValueError(f'{name}: taking a pool element address is unsupported')
-            left = end + bracket.end() - 1
+            left = bracket.end() - 1
             right = closing(left, '[', ']')
             base = src[start:end]
             index = f'min(uint({src[left + 1:right]}), {base}->n)'
             use = f'dm_pool_mark({base}, {index})' if marked else index
             edits.append((start, right + 1, f'(&{base}->e[0])[{use}]'))
             allowed.append((start, right + 1))
+            own = max(own, right + 1)
 
     edits.sort()
     if any(a[1] > b[0] for a, b in zip(edits, edits[1:])):
         raise ValueError('pool callable: overlapping uses are unsupported')
-    for start, end, replacement in reversed(edits): src = src[:start] + replacement + src[end:]
-    return src
+    pieces, at = [], 0
+    for start, end, replacement in edits:
+        pieces += (src[at:start], replacement); at = end
+    return ''.join(pieces) + src[at:]
 
 BUFFER_POOL_READ = """template<typename P> static inline __attribute__((always_inline)) auto dm_buffer_read(constant P* p, uint i, uint c)
 {
@@ -440,6 +879,293 @@ ROW_POOL_READ = """template<typename P> static inline __attribute__((always_inli
 
 """
 
+ROW_POOL_READ_NOINLINE = ROW_POOL_READ.replace(
+    'static inline __attribute__((always_inline)) auto dm_pool_read_1d(',
+    'static __attribute__((noinline)) auto dm_pool_read_1d(',
+    1,
+)
+
+_ROW_POOL_READ_HOIST_TMPL = """struct dm_r1d_slot {{ uint i; uint lead; uint kind; }};
+template<typename P> static inline __attribute__((always_inline)) dm_r1d_slot dm_r1d_resolve(constant P* p, uint i)
+{{
+    constant auto* b = p->buffers;
+    uint lead = reinterpret_cast<constant uint*>(reinterpret_cast<constant uchar*>(b) + b->bias)[i];
+    if (lead != uint(-1)) return {{dm_pool_mark(b, i), lead, 0u}};
+    constant auto* ub = p->ubuffers;
+    lead = reinterpret_cast<constant uint*>(reinterpret_cast<constant uchar*>(ub) + ub->bias)[i];
+    if (lead != uint(-1)) return {{dm_pool_mark(ub, i), lead, 1u}};
+    constant auto* sb = p->sbuffers;
+    lead = reinterpret_cast<constant uint*>(reinterpret_cast<constant uchar*>(sb) + sb->bias)[i];
+    if (lead != uint(-1)) return {{dm_pool_mark(sb, i), lead, 2u}};
+    return {{dm_pool_mark(p->rows, i), 0u, 3u}};
+}}
+template<typename P> static inline __attribute__((always_inline)) auto dm_r1d_read(constant P* p, dm_r1d_slot s, uint2 xy, uint lod)
+{{
+    constant auto* r = p->rows;
+    using R = decltype((&r->e[0])[0].read(xy, lod));
+    if (s.kind == 0u) {{
+        uint c = xy.x | (xy.y << 14);
+        return as_type<R>((&p->buffers->e[0])[s.i].read(c <= uint(-1) - s.lead ? c + s.lead : uint(-1)));
+    }}
+    if (s.kind == 1u) {{
+        uint c = xy.x | (xy.y << 14);
+        return as_type<R>((&p->ubuffers->e[0])[s.i].read(c <= uint(-1) - s.lead ? c + s.lead : uint(-1)));
+    }}
+    if (s.kind == 2u) {{
+        uint c = xy.x | (xy.y << 14);
+        return as_type<R>((&p->sbuffers->e[0])[s.i].read(c <= uint(-1) - s.lead ? c + s.lead : uint(-1)));
+    }}
+    return (&r->e[0])[s.i].read(xy, lod);
+}}
+template<typename P> {cold_attr} auto dm_r1d_read_cold(constant P* p, dm_r1d_slot s, uint2 xy, uint lod)
+{{
+    return dm_r1d_read(p, s, xy, lod);
+}}
+template<typename P> static inline __attribute__((always_inline)) auto dm_r1d_read_buf(constant P* p, dm_r1d_slot s, uint2 xy)
+{{
+    using R = decltype((&p->rows->e[0])[0].read(xy, 0u));
+    uint c = xy.x | (xy.y << 14);
+    return as_type<R>((&p->buffers->e[0])[s.i].read(c <= uint(-1) - s.lead ? c + s.lead : uint(-1)));
+}}
+
+"""
+
+ROW_POOL_READ_HOIST = _ROW_POOL_READ_HOIST_TMPL.format(cold_attr='static __attribute__((noinline))')
+ROW_POOL_READ_HOIST_INLINE = _ROW_POOL_READ_HOIST_TMPL.format(cold_attr='static inline __attribute__((always_inline))')
+
+_R1D_COMMENT = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"', re.S)
+_R1D_DO = re.compile(r'\bdo\s*\{')
+_R1D_NESTED_LOOP = re.compile(r'\b(?:for|while|do)\b')
+_R1D_JUMP = re.compile(r'\b(?:break|return|continue|goto)\b')
+_R1D_CALL = re.compile(r'\bdm_pool_read_1d\s*\(')
+_R1D_WRITE = re.compile(
+    r'\b(?:const\s+)?(?:u?int|u?short|u?char|u?long|bool|float|half|int[234]|uint[234]|float[234]|half[234])\s+([A-Za-z_]\w*)\s*='
+    r'|\b([A-Za-z_]\w*)(?:\s*\[[^\]]*\]|\.[xyzwrgba]+)*\s*(?:<<|>>|[-+*/%&|^])?=(?!=)'
+    r'|(?:\+\+|--)\s*([A-Za-z_]\w*)'
+    r'|\b([A-Za-z_]\w*)\s*(?:\+\+|--)'
+    r'|&\s*([A-Za-z_]\w*)'
+)
+_R1D_LOCAL_DECL = re.compile(r'^(?:u?int)\s+(_\d+)\s*=\s*([^;]+);$')
+_R1D_PURE_CALLS = {'as_type', 'int', 'uint', 'min', 'max', 'clamp', 'extract_bits'}
+_R1D_NOINLINE_THRESHOLD = 16
+
+
+def _r1d_strip_helpers(src):
+    for h in (POOL_MARK, BUFFER_POOL_READ, ROW_POOL_READ, ROW_POOL_READ_NOINLINE,
+              ROW_POOL_READ_HOIST, ROW_POOL_READ_HOIST_INLINE):
+        src = src.replace(h, '')
+    return src
+
+
+def _r1d_split_args(text, open_paren):
+    """Split balanced call arguments starting at open_paren '(' -> (close_paren, [(start, end), ...]) or (None, None)."""
+    depth, i, n = 1, open_paren + 1, len(text)
+    args, start = [], open_paren + 1
+    while i < n and depth:
+        c = text[i]
+        if c in '([{': depth += 1
+        elif c in ')]}':
+            depth -= 1
+            if depth == 0:
+                args.append((start, i))
+                return i, args
+        elif c == ',' and depth == 1:
+            args.append((start, i))
+            start = i + 1
+        i += 1
+    return None, None
+
+
+def _r1d_ids(expr):
+    """Identifiers in expr that name variables (excluding member names after '.' or '->' and type names in as_type<T>)."""
+    cleaned = re.sub(r'\bas_type\s*<\s*\w+\s*>', 'as_type', expr)
+    return {m.group(1) for m in re.finditer(r'(?<![.\w])(?<!->)([A-Za-z_]\w*)\b', cleaned)
+            if not m.group(1)[0].isdigit() and m.group(1) not in _R1D_PURE_CALLS}
+
+
+def _r1d_pure_scalar(rhs):
+    """True when rhs is a pure scalar integer expression safe to hoist before a loop."""
+    if any(ch in rhs for ch in ('[', '*', '.', '=')) or '->' in rhs or '++' in rhs or '--' in rhs:
+        return False
+    cleaned = re.sub(r'\bas_type\s*<\s*(?:u?int|u?short|u?char|u?long|bool|float|half)\s*>', 'as_type', rhs)
+    for m in re.finditer(r'\b([A-Za-z_]\w*)\s*\(', cleaned):
+        if m.group(1) not in _R1D_PURE_CALLS:
+            return False
+    return True
+
+
+def _r1d_expand_idx(expr, limit_pos, local_defs):
+    cur = expr
+    for _ in range(16):
+        changed = False
+        def repl(im):
+            nonlocal changed
+            v = im.group(0)
+            info = local_defs.get(v)
+            if info and info[0] <= limit_pos:
+                changed = True
+                return f'({info[1]})'
+            return v
+        nxt = re.sub(r'\b_\d+\b', repl, cur)
+        cur = nxt
+        if not changed: break
+    return cur
+
+
+def _r1d_rewrite_loop(src, loop_start, brace_open, brace_close, loop_end, body_src, calls, matched, fn_name, drop_lod=False):
+    out, pos = [], 0
+    for idx, sk in matched:
+        cs, ce, pool_arg, _, xy_arg, lod_arg = calls[idx]
+        out.append(body_src[pos:cs])
+        if drop_lod:
+            out.append(f'{fn_name}({pool_arg}, _dm_r1d_{sk}, {xy_arg})')
+        else:
+            out.append(f'{fn_name}({pool_arg}, _dm_r1d_{sk}, {xy_arg}, {lod_arg})')
+        pos = ce
+    out.append(body_src[pos:])
+    return src[loop_start:brace_open + 1] + ''.join(out) + src[brace_close:loop_end]
+
+
+def hoist_pool_read_1d(src, stage='cs'):
+    """Hoist loop-invariant dm_pool_read_1d(pool, idx, ...) slot resolutions out of innermost `do { ... } while (...);` loops.
+
+    Each inlined dm_pool_read_1d loads three pool pointers, up to three bias words, and executes up to four dm_pool_mark calls
+    and four texture reads. In hot loops that fetch many elements from 1-2 loop-invariant texture handles (e.g. UE4 GI
+    ray-triangle loops: 10 reads/iter from 2 handles), resolving `dm_r1d_slot` once before `do` removes bias loads and
+    dm_pool_mark from every iteration, and unswitching `kind == 0u` removes the per-read 4-way branch and keeps the
+    cold fallback out of line. When many non-hoisted dm_pool_read_1d calls remain outside loops, marking dm_pool_read_1d
+    noinline (except on mesh stages) prevents code bloat.
+    """
+    if 'dm_pool_read_1d(' not in src or ROW_POOL_READ not in src:
+        return src
+    code = _R1D_COMMENT.sub(lambda m: re.sub(r'[^\n]', ' ', m[0]), src)
+    candidates = []
+    hoisted_any = False
+    for m in _R1D_DO.finditer(code):
+        brace_open = m.end() - 1
+        depth, i, n = 1, brace_open + 1, len(code)
+        while i < n and depth:
+            c = code[i]
+            if c == '{': depth += 1
+            elif c == '}': depth -= 1
+            i += 1
+        if depth: continue
+        brace_close = i - 1
+        wm = re.match(r'\s*while\s*\(', code[brace_close + 1:])
+        if not wm: continue
+        w_close, _ = _r1d_split_args(code, brace_close + 1 + wm.end() - 1)
+        if w_close is None: continue
+        sm = re.match(r'\s*;', code[w_close + 1:])
+        if not sm: continue
+        loop_start, loop_end = m.start(), w_close + 1 + sm.end()
+        body_code = code[brace_open + 1:brace_close]
+        body_src = src[brace_open + 1:brace_close]
+        if _R1D_NESTED_LOOP.search(body_code):
+            continue
+        calls = []
+        for cm in _R1D_CALL.finditer(body_code):
+            c_close, args = _r1d_split_args(body_code, cm.end() - 1)
+            if c_close is None or args is None or len(args) != 4: continue
+            calls.append((cm.start(), c_close + 1, *(body_src[a:b].strip() for a, b in args)))
+        if len(calls) < 2:
+            continue
+        # Count every variable write inside the loop body.
+        write_counts = {}
+        for wm2 in _R1D_WRITE.finditer(body_code):
+            v = next(g for g in wm2.groups() if g)
+            write_counts[v] = write_counts.get(v, 0) + 1
+        written_vars = set(write_counts)
+        # Walk top-level statements and brace depth inside body_code to find single-assignment local defs and first jump.
+        local_defs = {}
+        call_depths = {}
+        call_idx = 0
+        first_jump = len(body_code)
+        jm = _R1D_JUMP.search(body_code)
+        if jm: first_jump = jm.start()
+        bdepth, st_start = 0, 0
+        for pos, ch in enumerate(body_code):
+            while call_idx < len(calls) and calls[call_idx][0] == pos:
+                call_depths[call_idx] = bdepth
+                call_idx += 1
+            if ch == '{':
+                bdepth += 1
+            elif ch == '}':
+                bdepth -= 1
+                if bdepth == 0: st_start = pos + 1
+            elif ch == ';' and bdepth == 0:
+                stmt = body_code[st_start:pos + 1].strip()
+                dm = _R1D_LOCAL_DECL.fullmatch(stmt)
+                if dm and write_counts.get(dm[1], 0) == 1 and _r1d_pure_scalar(dm[2]):
+                    local_defs[dm[1]] = (pos + 1, dm[2].strip())
+                st_start = pos + 1
+        slots, slot_map, call_slots = [], {}, []
+        for idx, (cs, ce, pool_arg, idx_arg, xy_arg, lod_arg) in enumerate(calls):
+            if _r1d_ids(pool_arg) & written_vars:
+                call_slots.append(None)
+                continue
+            canon = _r1d_expand_idx(idx_arg, cs, local_defs)
+            if _r1d_ids(canon) & written_vars:
+                call_slots.append(None)
+                continue
+            # Ensure canon contains no memory dereferences beyond `<pool>->n`.
+            canon_check = canon.replace(f'{pool_arg}->n', '0u')
+            if not _r1d_pure_scalar(canon_check):
+                call_slots.append(None)
+                continue
+            key = (pool_arg, re.sub(r'\s+', ' ', canon))
+            uncond = call_depths.get(idx, 1) == 0 and cs < first_jump
+            if uncond and key not in slot_map:
+                slot_map[key] = len(slots)
+                slots.append(key)
+            call_slots.append(key)
+        matched = [(idx, slot_map[k]) for idx, k in enumerate(call_slots) if k in slot_map]
+        if len(matched) < 2:
+            continue
+        hoisted_any = True
+        candidates.append((loop_start, brace_open, brace_close, loop_end, body_src, calls, slots, matched))
+    # Duplicating the loop body into fast+cold paths wins on shaders with 1-3 hoisted loops (e.g. a single hot
+    # ray-triangle loop), but shaders with 4+ unrolled loops inside a large outer loop pay heavy code-size and
+    # noinline-call bloat; keep dm_r1d_slot hoisting there while emitting a single compact dm_r1d_read loop.
+    allow_unswitch = len(candidates) <= 3
+    edits = []
+    for loop_start, brace_open, brace_close, loop_end, body_src, calls, slots, matched in candidates:
+        im_indent = re.match(r'[ \t]*', src[src.rfind('\n', 0, loop_start) + 1:loop_start])
+        indent = im_indent.group(0) if im_indent else ''
+        prelude = ''.join(
+            f'{indent}    dm_r1d_slot _dm_r1d_{sk} = dm_r1d_resolve({p_arg}, {c_idx});\n'
+            for sk, (p_arg, c_idx) in enumerate(slots)
+        )
+        if allow_unswitch and len(slots) <= 4 and len(matched) >= 4:
+            cond = ' && '.join(f'_dm_r1d_{sk}.kind == 0u' for sk in range(len(slots)))
+            fast = _r1d_rewrite_loop(src, loop_start, brace_open, brace_close, loop_end, body_src, calls, matched, 'dm_r1d_read_buf', drop_lod=True)
+            cold = _r1d_rewrite_loop(src, loop_start, brace_open, brace_close, loop_end, body_src, calls, matched, 'dm_r1d_read_cold', drop_lod=False)
+            rep = (
+                f'{{\n{prelude}'
+                f'{indent}    if ({cond})\n{indent}    {{\n{indent}        {fast}\n{indent}    }}\n'
+                f'{indent}    else\n{indent}    {{\n{indent}        {cold}\n{indent}    }}\n'
+                f'{indent}}}'
+            )
+        else:
+            single = _r1d_rewrite_loop(src, loop_start, brace_open, brace_close, loop_end, body_src, calls, matched, 'dm_r1d_read', drop_lod=False)
+            rep = f'{{\n{prelude}{indent}    {single}\n{indent}}}'
+        edits.append((loop_start, loop_end, rep))
+    if edits:
+        pieces, pos = [], 0
+        for a, b, rep in edits:
+            pieces.append(src[pos:a])
+            pieces.append(rep)
+            pos = b
+        pieces.append(src[pos:])
+        src = ''.join(pieces)
+    if hoisted_any:
+        hoist_defs = ROW_POOL_READ_HOIST_INLINE if stage == 'ms' else ROW_POOL_READ_HOIST
+        src = src.replace(ROW_POOL_READ, ROW_POOL_READ + hoist_defs, 1)
+    # Count remaining non-hoisted dm_pool_read_1d calls (excluding the definition itself).
+    remaining = src.count('dm_pool_read_1d(') - 1
+    if remaining >= _R1D_NOINLINE_THRESHOLD and stage != 'ms':
+        src = src.replace(ROW_POOL_READ, ROW_POOL_READ_NOINLINE, 1)
+    return src
+
 _DISCARD = re.compile(r'\bdiscard_fragment\b')
 _POOL_WRITES = re.compile(r'\[\[\s*depth\(|\[\[\s*sample_mask\s*\]\]|\[\[\s*stencil\s*\]\]|'
                           r'\.write\(|\bdm_buffer_write\b|\batomic_\w+_explicit\b|\.atomic_\w+\(|^\s*device\s', re.M)
@@ -447,11 +1173,19 @@ _ARRAY_DEVICE_ACCESSOR = re.compile(
     r'^ +device T& operator \[\] \(size_t pos\) device\n *\{\n *return elements\[pos\];\n *\}', re.M)
 
 
+def fragment_stores(src):
+    """True when a fragment shader writes memory of its own (an image, a buffer, an atomic) or exports depth, coverage or stencil: what must not happen for a fragment the depth
+    test hides, so such a shader is tested before it runs whenever the game asks for that (dmsh_build.py early_killer). The host's texture read tracking is not counted"""
+    own = _r1d_strip_helpers(src)
+    own = _ARRAY_DEVICE_ACCESSOR.sub('', own)
+    return bool(_POOL_WRITES.search(own) or re.search(r'\bdevice\b', re.sub(r'\bconst\s+device\b', '', own)))
+
+
 def pool_early_variant(src):
     """Return the eligible draw state for a fragment with host texture read tracking."""
     if POOL_MARK not in src or '[[early_fragment_tests]]' in src:
         return None
-    own = src.replace(POOL_MARK, '').replace(BUFFER_POOL_READ, '').replace(ROW_POOL_READ, '')
+    own = _r1d_strip_helpers(src)
     # The template defines this accessor even when no writable device array is instantiated.
     # Leave the remaining device declarations and stores in the proof.
     own, removed = _ARRAY_DEVICE_ACCESSOR.subn('', own)
@@ -586,6 +1320,7 @@ def reflect(key, stage, msl, res):
                 if any(msl.startswith('.atomic_', pool_index_end(msl, a.end(), nm)) for a in accesses):
                     e.update(atomic=True, rw=True)
         elif nm == abi.TEX_QUERY_MEMBER: e.update(kind=abi.KIND_TEX_QUERY)
+        elif nm.startswith(abi.TEX_META_PREFIX) and nm[len(abi.TEX_META_PREFIX):].isdigit(): e.update(kind=abi.KIND_TEX_META, reg=int(nm[len(abi.TEX_META_PREFIX):]))
         elif nm == 'support_buffer': e.update(kind=abi.KIND_SUPPORT)
         elif c := re.fullmatch(r'[a-z]+_c(\d+)', nm):
             n = int(c.group(1))

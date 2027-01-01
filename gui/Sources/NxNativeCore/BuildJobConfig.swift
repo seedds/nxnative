@@ -55,6 +55,7 @@ public struct BuildJobConfig: Codable, Sendable, Equatable {
     public var program: Int? = nil
     public var language: String = ""
     public var exefsPatchesDir: String = ""
+    /// `--romfs-overlay`: RomFS mod folders, `:`-separated in priority order (the first wins).
     public var romfsOverlayDir: String = ""
 
     // iOS options
@@ -91,6 +92,16 @@ public struct BuildJobConfig: Codable, Sendable, Equatable {
             config.buildRoot = builds
         }
         return config
+    }
+
+    /// Adds RomFS mod folders after those already listed (so with a lower priority), leaving out the ones listed before.
+    public mutating func addRomFSOverlays(_ paths: [String]) {
+        var folders = romfsOverlayDir.trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(separator: ":").map(String.init)
+        for path in paths where !path.isEmpty && !folders.contains(path) {
+            folders.append(path)
+        }
+        romfsOverlayDir = folders.joined(separator: ":")
     }
 
     /// Decodes a saved config, taking the defaults for keys it lacks (a config saved before a field was added).

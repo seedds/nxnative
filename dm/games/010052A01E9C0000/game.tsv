@@ -1,0 +1,36 @@
+# ASTLIBRA Revision GAIDEN 1.0.6 (Switch, update v262144; DxLib, Nintendo SDK 16.2.0, NVN + GLSLC).
+# See README.md for the bring-up and test results.
+
+# ---- Identity ----
+title_id	010052A01E9C0000
+program_id	010052A01E9C0000
+
+# ---- App ----
+name	ASTLIBRA Revision GAIDEN
+ipa	AstlibraRevisionGaiden.ipa
+app_category	public.app-category.role-playing-games
+
+# ---- Versions ----
+build	v262144	1.0.6	main=f68c46270d8adb1673bed03ef9cda4aa	subsdk0=e0d8adcc446cf14d6af1a51193f72e30	sdk=3053b22935e32ddf15ef81997603e5c2
+package	v262144
+shader_versions	v262144
+
+# ---- Files ----
+# load order as on Horizon: main, subsdk*, sdk (subsdk0 = GLSLC)
+modules	main subsdk0 sdk
+romfs_marker	DAT/LOCALIZE_.DAT
+zip_store	.mp4:.ogg:.ogv:.opus:.metallib
+
+# ---- Memory ----
+# The NPDM declares 0 MB of system resource (IsVirtualAddressMemoryEnabled is false);
+# startup requests a 3.14 GB heap (pool − 64 MB) in the 3.25 GB heap region.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Shader split ----
+# All 3,508 shaders are DxLib LZ-compressed GLSL sources embedded in main, compiled offline via subsdk0 (DM_GLSLC_SERVE).
+shader_groups	/=romfs
+shader_note	ASTLIBRA Revision GAIDEN shaders

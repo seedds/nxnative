@@ -1,0 +1,46 @@
+# Chained Beasts (Switch, base v0 + update 1.2.0 = v393216)
+# Unity 6000.3.21f1 IL2CPP with FMOD and UnityTransport, Nintendo SDK 22.2.8 and NVN.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	0100B04026946000
+program_id	0100B04026946000
+
+# ---- App ----
+name	Chained Beasts
+ipa	ChainedBeasts.ipa
+app_category	public.app-category.action-games
+
+# ---- Versions ----
+build	v393216	1.2.0	main=bfbd6b2b5057ddff56775a861d61dc31	subsdk0=f8d104d0506dd81b8ded236fe0f9e9f2	sdk=7c061c742df3aab3f0d5522ea5cb89a2
+package	v393216
+shader_versions	v393216
+
+# ---- Files ----
+# Load order from the imports. subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/aa/Switch/networkprefabs_assets_all.bundle
+zip_store	.assets:.bundle:.dat:.resource:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource (virtual address memory) and main never sets a heap.
+# Compact iOS alias layout (4.375 GiB) peaks at +2.76 GiB in tutorial arena gameplay, leaving 1.62 GiB headroom.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	Chained Beasts shaders
+
+# ---- Graphics ----
+# The game sets NVN near = 0. Build offline pipeline bases for that mode.
+depth_mode	zero
+
+# ---- Frame rate ----
+# Native Switch present interval is 2 (30 fps). The Unity internal-call matcher finds
+# Application.targetFrameRate, QualitySettings.vSyncCount (2 -> 1), and the NVN vblank wait
+# for locked 60 fps at 1.0x game speed.
+fps_target	60

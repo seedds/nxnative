@@ -1774,7 +1774,12 @@ static void vp9_jobq_alloc(VP9Decoder *pbi) {
   const size_t jobq_size = (tile_cols * sb_rows * 2 + sb_rows) * sizeof(Job);
 
   if (jobq_size > row_mt_worker_data->jobq_size) {
-    vpx_free(row_mt_worker_data->jobq_buf);
+    if (row_mt_worker_data->jobq_buf != NULL) {
+      vp9_jobq_deinit(&row_mt_worker_data->jobq);
+      vpx_free(row_mt_worker_data->jobq_buf);
+      row_mt_worker_data->jobq_buf = NULL;
+      row_mt_worker_data->jobq_size = 0;
+    }
     CHECK_MEM_ERROR(&cm->error, row_mt_worker_data->jobq_buf,
                     vpx_calloc(1, jobq_size));
     vp9_jobq_init(&row_mt_worker_data->jobq, row_mt_worker_data->jobq_buf,

@@ -216,6 +216,127 @@ int main(void) {
         CHECK(d.pad_resume == 1 && d.gc_bg_changed == 1 && f.in.kbd_on == 1 && f.in.pad_on == 1 && f.gc_bg_prop == 1, "bg modal close focused resumes both");
     }
 
+    // 5. Focus state across window focus, minimize, in-app modals, and Home quit prompt (front_mac_focus_state)
+    {
+        // Default mode (DM_PAD_BACKGROUND=0, focus_keep=0)
+        sim_front f;
+        sim_init(&f, 0, 1, 0);
+        int focus = front_mac_focus_state(&f.in, 0, 0, 1);
+        CHECK(focus == 1, "default playing is in focus");
+        focus = front_mac_focus_state(&f.in, 0, 1, focus);
+        CHECK(focus == 2, "default quit prompt takes focus");
+        focus = front_mac_focus_state(&f.in, 0, 0, focus);
+        CHECK(focus == 1, "default quit prompt closed with B restores focus");
+
+        // ResignKey closes prompt -> stays out of focus, pads released
+        focus = front_mac_focus_state(&f.in, 0, 1, focus);
+        sim_sync(&f, 0, 0, 0);
+        focus = front_mac_focus_state(&f.in, 0, 0, focus);
+        CHECK(focus == 2 && !f.in.pad_on, "default resign key closes prompt and stays out of focus");
+
+        // Minimize closes prompt -> Background (3); deminiaturize unfocused -> OutOfFocus (2); BecomeKey -> InFocus (1)
+        sim_sync(&f, 1, 0, 0);
+        focus = front_mac_focus_state(&f.in, 0, 1, 1);
+        sim_sync(&f, 0, 1, 0);
+        focus = front_mac_focus_state(&f.in, 0, 0, focus);
+        CHECK(focus == 3 && !f.in.pad_on, "default minimize closes prompt to background");
+        sim_sync(&f, 0, 0, 0);
+        focus = front_mac_focus_state(&f.in, 0, 0, focus);
+        CHECK(focus == 2, "default deminiaturize unfocused is out of focus");
+        sim_sync(&f, 1, 0, 0);
+        focus = front_mac_focus_state(&f.in, 0, 0, focus);
+        CHECK(focus == 1, "default become key restores focus");
+
+        // In-app modal suppresses focus churn while alert owns key; deminiaturizing during modal still leaves Background
+        sim_sync(&f, 1, 0, 1);
+        focus = front_mac_focus_state(&f.in, 0, 0, focus);
+        CHECK(focus == 1, "modal open while focused keeps base focus 1");
+        sim_sync(&f, 0, 0, 1);
+        focus = front_mac_focus_state(&f.in, 0, 0, focus);
+        CHECK(focus == 1, "resign key to in-app modal keeps base focus 1");
+        sim_sync(&f, 0, 0, 0);
+        focus = front_mac_focus_state(&f.in, 0, 0, focus);
+        CHECK(focus == 2, "modal close with another app in front drops to 2");
+        sim_sync(&f, 0, 0, 1);
+        CHECK(front_mac_focus_state(&f.in, 0, 0, 2) == 2, "modal open while already unfocused stays 2");
+        CHECK(front_mac_focus_state(&f.in, 0, 0, 3) == 2, "deminiaturize while modal open leaves background");
+
+        // Prompt open when modal begins: base focus restores to 1 (applet layer holds g_seen=2), then drops to 2 if unfocused on close
+        sim_sync(&f, 1, 0, 0);
+        focus = front_mac_focus_state(&f.in, 0, 1, 1);
+        sim_sync(&f, 1, 0, 1);
+        focus = front_mac_focus_state(&f.in, 0, 0, focus);
+        CHECK(focus == 1 && !f.in.pad_on, "modal begin under prompt restores base focus 1 and releases pads");
+        sim_sync(&f, 0, 0, 1);
+        focus = front_mac_focus_state(&f.in, 0, 0, focus);
+        CHECK(focus == 1, "modal alert resign key preserves base focus 1");
+        sim_sync(&f, 0, 0, 0);
+        focus = front_mac_focus_state(&f.in, 0, 0, focus);
+        CHECK(focus == 2, "default modal end unfocused drops to 2");
+
+        // Background controllers (DM_PAD_BACKGROUND=1, focus_keep=1)
+        sim_init(&f, 1, 1, 0);
+        focus = front_mac_focus_state(&f.in, 1, 1, 1);
+        CHECK(focus == 2, "bg quit prompt takes focus");
+        sim_sync(&f, 0, 0, 0);
+        focus = front_mac_focus_state(&f.in, 1, 0, focus);
+        CHECK(focus == 1 && f.in.pad_on, "bg resign key closes prompt and restores focus while pad stays active");
+
+        // Prompt opened in background: clicking game window keeps focus 2 until prompt closes
+        focus = front_mac_focus_state(&f.in, 1, 1, focus);
+        CHECK(focus == 2, "bg prompt opened in background takes focus");
+        sim_sync(&f, 1, 0, 0);
+        focus = front_mac_focus_state(&f.in, 1, 1, focus);
+        CHECK(focus == 2, "bg become key while prompt open leaves focus with prompt");
+        focus = front_mac_focus_state(&f.in, 1, 0, focus);
+        CHECK(focus == 1, "bg prompt closed with B after become key restores focus");
+
+        // Prompt opened and closed in background
+        sim_sync(&f, 0, 0, 0);
+        focus = front_mac_focus_state(&f.in, 1, 1, focus);
+        CHECK(focus == 2, "bg second background prompt takes focus");
+        focus = front_mac_focus_state(&f.in, 1, 0, focus);
+        CHECK(focus == 1, "bg prompt closed in background restores focus");
+
+        // Prompt open when modal opens, then closes with another app in front -> stays 1
+        sim_sync(&f, 1, 0, 0);
+        focus = front_mac_focus_state(&f.in, 1, 1, focus);
+        sim_sync(&f, 1, 0, 1);
+        focus = front_mac_focus_state(&f.in, 1, 0, focus);
+        CHECK(focus == 1 && !f.in.pad_on, "bg modal begin under prompt restores base focus 1");
+        sim_sync(&f, 0, 0, 1);
+        focus = front_mac_focus_state(&f.in, 1, 0, focus);
+        sim_sync(&f, 0, 0, 0);
+        focus = front_mac_focus_state(&f.in, 1, 0, focus);
+        CHECK(focus == 1 && f.in.pad_on, "bg modal close with another app in front keeps focus 1");
+
+        // Minimize under prompt -> Background (3); deminiaturize unfocused -> InFocus (1)
+        focus = front_mac_focus_state(&f.in, 1, 1, focus);
+        sim_sync(&f, 0, 1, 0);
+        focus = front_mac_focus_state(&f.in, 1, 0, focus);
+        CHECK(focus == 3 && !f.in.pad_on, "bg minimize closes prompt to background");
+        sim_sync(&f, 0, 0, 0);
+        focus = front_mac_focus_state(&f.in, 1, 0, focus);
+        CHECK(focus == 1 && f.in.pad_on, "bg deminiaturize unfocused restores focus 1");
+
+        // Background controllers with DM_FOCUS_KEEP=0 (pad_bg=1, focus_keep=0)
+        sim_init(&f, 1, 1, 0);
+        focus = front_mac_focus_state(&f.in, 0, 1, 1);
+        sim_sync(&f, 0, 0, 0);
+        focus = front_mac_focus_state(&f.in, 0, 0, focus);
+        CHECK(focus == 2 && f.in.pad_on, "bg focus_keep=0 resign key keeps focus 2 while pad stays active");
+        focus = front_mac_focus_state(&f.in, 0, 1, focus);
+        sim_sync(&f, 1, 0, 0);
+        focus = front_mac_focus_state(&f.in, 0, 1, focus);
+        CHECK(focus == 2, "bg focus_keep=0 become key while prompt open leaves focus with prompt");
+        focus = front_mac_focus_state(&f.in, 0, 0, focus);
+        CHECK(focus == 1, "bg focus_keep=0 prompt closed after become key restores focus");
+        sim_sync(&f, 0, 0, 0);
+        focus = front_mac_focus_state(&f.in, 0, 1, 2);
+        focus = front_mac_focus_state(&f.in, 0, 0, focus);
+        CHECK(focus == 2, "bg focus_keep=0 prompt closed in background stays out of focus");
+    }
+
     printf("front input policy: %d checks, %d failed\n", checks, fails);
     return fails != 0;
 }

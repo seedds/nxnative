@@ -87,22 +87,25 @@ def build(gid, patched, control, other_programs=()):
     platform = os.environ.get('SETTINGS_PLATFORM') or 'ios'
     if platform not in ('ios', 'mac'): sys.exit(f'SETTINGS_PLATFORM must be ios or mac: {platform}')
     g = game.load(gid)
-    macros = dict(re.findall(r'^#define (DM_GAME_\w+) (.*)$', game.header_one(g), re.M))   # the host's own defaults, as it is compiled for this game
+    prof = game.resolve_profile(g)   # the host's own validated defaults, directly from game.py (no C-macro round-trip)
     keys = fixups_keys(Path(patched) / 'main.fixups.tsv')
-    mac_mic = platform == 'mac' and nso_syms.audio_input_capable(
+    audio_mic = nso_syms.audio_input_capable(
         p for folder in (patched, *other_programs) for p in Path(folder).glob('*.bin') if not p.name.endswith('.tr.bin'))
     vi_hdr, vi_res = [], []   # read once, when a row asks: main is large
     have = nacp.languages(control)
     langs = [(c, n) for c, n in nacp.LANGUAGES if not have or c in have]   # no list (a dump or a NUP has no control data, none of its packages may): any language may be the game's, as DM_LANG and the NSP script's check take it
 
     def macro(name, n):
-        if name not in macros: sys.exit(f'settings.tsv:{n}: no {name} in the game profile header (game.py header)')
-        return macros[name].strip('"')
+        field = name[len('DM_GAME_'):].lower() if name.startswith('DM_GAME_') else ''
+        val = prof.get(field) if field in prof else None
+        if val is None or isinstance(val, (list, dict)):
+            sys.exit(f'settings.tsv:{n}: no {name} in the resolved game profile (game.py resolve_profile)')
+        return str(val)
 
     def shown(cond, n):
         if '&' in cond: return all(shown(c, n) for c in cond.split('&'))
         if cond == 'always': return True
-        if cond == 'mac-mic': return mac_mic
+        if cond == 'audio-mic': return audio_mic
         if cond == 'vi-hdr':
             if not vi_hdr: vi_hdr.append(nso_syms.imports_prefix((m for folder in (patched, *other_programs) for m in game_modules(folder)), '_ZN2nn2vi21QueryDisplayHdrStatus'))
             return vi_hdr[0]
@@ -176,7 +179,7 @@ def build(gid, patched, control, other_programs=()):
             s.update(on=on_off[0], off=on_off[1], default=on_off[0] if s['default'] == '1' else on_off[1])   # the default as the value the variable takes
         else: sys.exit(f'settings.tsv:{n}: unknown kind {kind}')
         out.append(s)
-    return {'schema': SCHEMA, 'game': g.id, 'settings': out}
+    return {'schema': SCHEMA, 'game': prof['title_id'], 'settings': out}
 
 
 if __name__ == '__main__':

@@ -16,10 +16,9 @@ app_category	public.app-category.role-playing-games
 pad_layout	full
 
 # ---- Presentation ----
-# KTGL updates the game 60 times a second on the main thread and presents the latest update from its render thread with the render mode's interval (2 on the Switch: 30 fps).
-# Rewriter cuts on 1.2.0 main (patches.py) set every mode's interval to 1, as in the engine's own 60 fps modes, so game mode gives 60 fps at the same game speed;
-# one more drops the render thread's forced 30 fps in the opening movie and scenes such as character creation; two more make the frame limiter sleep instead of yield
-# and the render thread wait a frame instead of 16 µs
+# KTGL updates at 60 Hz. Select the matched interval readers' 60 fps path by default.
+# Choosing 30 in the launcher keeps the original render intervals at the same game speed.
+fps_target	60
 
 # ---- Versions ----
 build	v327680	1.2.0	main=89048449ba238c8cf565518b83bf02d3	subsdk0=8d073b25b9abda677e6967cef9ef6070	subsdk1=b9c00c0216af9b5b7f958ddbd25271c8	sdk=b2872a7bcc589969fb7afb8e372414e4

@@ -33,7 +33,7 @@ Update 1.0.2 (v131072) over the base game, SDK 8.2.0. Moon Studios' game (publis
 
 - The RomFS has 181 files, 3.42 GB: `Data/data.unity3d` (one 1.62 GB UnityFS bundle with every scene and asset), 157 `.resource` files of FMOD sound data (1.42 GB), and `StreamingAssets` with the Theater's ten `switchConverted/*.mp4` and two `.wmv` logos no run opened.
 - 11,053 shaders (5,520 vertex, 5,489 pixel, 43 compute, 1 geometry): 11,049 from `data.unity3d` and 4 GLSLC outputs in `main`. All built for the Mac in 3 minutes, none failed.
-- `pso_manifest.tsv` is empty: no run recorded one. The prewarm covers the draws: a run whose pipeline archive is empty compiles its pipelines behind the loading screen.
+- The prewarm list is [`pso_manifest.tsv.gz`](pso_manifest.tsv.gz). Without it, the game's own shader prewarm covers the draws: a run whose pipeline archive is empty compiles its pipelines behind the loading screen.
 
 ## Sound
 

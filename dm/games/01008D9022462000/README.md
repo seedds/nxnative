@@ -27,7 +27,7 @@ Update 1.1.0 (v262144) over the base game, SDK 20.5.29. Evil Empire's game on Un
 - The RomFS has 470 files, 0.77 GB: 369 UnityFS bundles and 74 FMOD banks, with one NRO plugin under `Plugins/` that the NSP script rewrites with the modules. No DLC.
 - 41,640 shaders (18,702 vertex, 18,706 pixel, 4,231 compute, one geometry): 41,629 from `Data/` and 11 GLSLC outputs in `main`. All built for the Mac, none failed, and the build reports nothing lost without failing.
 - The prebuild makes pipeline bases from 18,126 shader pairs on the Mac: 11,118 built, 7,008 left to the draws, none failed.
-- `pso_manifest.tsv` is empty: no run recorded one.
+- The prewarm list is [`pso_manifest.tsv.gz`](pso_manifest.tsv.gz).
 
 ## Sound and movies
 

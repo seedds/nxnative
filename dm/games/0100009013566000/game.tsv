@@ -1,0 +1,30 @@
+# There Is No Game: Wrong Dimension, Switch update 1.0.4 (v262144), Nintendo SDK 10.4.1.
+title_id	0100009013566000
+program_id	0100009013566000
+name	There Is No Game: Wrong Dimension
+ipa	ThereIsNoGameWrongDimension.ipa
+app_category	public.app-category.games
+
+build	v262144	1.0.4	main=683723173138f3408a832ca092f48795	subsdk0=84e50460493a12f26100e5150fbff271	sdk=d9add76fc264863d85fbbd1d70076c76
+package	v262144
+shader_versions	v262144
+
+modules	main subsdk0 sdk
+romfs_marker	Data/data.unity3d
+zip_store	.csv:.dat:.mp4:.resource:.unity3d:.metallib
+
+# Unity's address regions reached +3.27 GiB of the 4.375 GiB alias region at startup.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# Send clicks and taps straight to the puzzles, starting with the language flags.
+op_mode	handheld
+pad_layout	touch
+
+# Match Unity's NVN near plane when preparing pipelines.
+depth_mode	zero
+shader_groups	/Data/=data
+shader_note	There Is No Game: Wrong Dimension shaders

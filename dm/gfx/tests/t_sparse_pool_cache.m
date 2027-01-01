@@ -16,7 +16,7 @@ uint64_t now_ns(void) { return bp_now(); }
 _Static_assert(DMSH_POOL_HEAD == 16, "the reader below takes the table head as 16 bytes");
 static int checks, failed;
 #define CHECK(c, label) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s\n", label); } } while (0)
-static void next_sub(void) { mtl_sub_commit(); mtl_drain(); mtl_sub_begin(); }
+static void next_sub(void) { uint64_t f = mtl_sub_commit(); mtl_drain(); mtl_wait(f, 5000000000ull); defer_drain_wait(); mtl_sub_begin(); }   // what the submission retired is released, also by a completion handler still at it
 // The pixel at (0, 0) of element `slot` of a resource-ID table, read on the GPU; then the next submission
 static uint32_t gpu_read_at(uint64_t table_gpu, unsigned slot) {
     static id<MTLComputePipelineState> ps;
@@ -88,10 +88,10 @@ int main(void) { @autoreleasepool {
     CHECK(nvn_sparse_pool(&virt), "the pool reads through its page table");
     const uint64_t virtual_base = (uint64_t)(uintptr_t)virt.vp->base;
     CHECK(mtl_addr_known(virtual_base, 0x4000), "the new sparse run is immediately visible to a range lookup");
-    pthread_mutex_lock(&g_mu);
+    os_unfair_lock_lock(&g_mu);
     int run_index = pool_peek(virtual_base);
     CHECK(run_index >= 0 && !g_pools[run_index].buf, "mapping and probing the sparse run leave its Metal buffer deferred");
-    pthread_mutex_unlock(&g_mu);
+    os_unfair_lock_unlock(&g_mu);
     void *run_buffer = NULL;
     uint64_t run_offset = UINT64_MAX, run_gpu = 0;
     CHECK(mtl_gpu_addr(virtual_base, 0x4000, &run_buffer, &run_offset, &run_gpu) &&
@@ -345,22 +345,22 @@ int main(void) { @autoreleasepool {
         id<MTLTexture> lt_old = tex_get(lt->serial);
         id<MTLBuffer> b_old = lt_old ? lt_old.buffer : nil;
         CHECK(lt_old && b_old, "sparse linear texture is backed directly by the run buffer");
-        pthread_mutex_lock(&g_res_mu); int old_res = b_old && [g_res_objects containsObject:b_old]; pthread_mutex_unlock(&g_res_mu);
+        os_unfair_lock_lock(&g_res_mu); int old_res = b_old && [g_res_objects containsObject:b_old]; os_unfair_lock_unlock(&g_res_mu);
         CHECK(old_res, "old run buffer is resident");
         // Verify DM_RES_CHECK=1 visits bindless registered views and their backing buffers.
         g_res_check_on = 1;
         treg_res_check();
-        pthread_mutex_lock(&g_res_mu);
+        os_unfair_lock_lock(&g_res_mu);
         NSArray *u_tex = g_res_last_use ? [g_res_last_use objectForKey:lt_old] : nil;
         NSArray *u_buf = g_res_last_use ? [g_res_last_use objectForKey:b_old] : nil;
-        pthread_mutex_unlock(&g_res_mu);
+        os_unfair_lock_unlock(&g_res_mu);
         g_res_check_on = 0;
         CHECK(u_tex && u_buf && [u_buf[0] unsignedLongLongValue] == g_fence + 1, "DM_RES_CHECK tracks bindless linear texture and its backing run buffer");
         uint64_t reup_before = g_pkg_reuploads;
         // Map the adjacent 64 KB run: vrun_set merges [lv, lv+0x10000) and [lv+0x10000, lv+0x20000) into a new Metal buffer.
         CHECK(map(&virt, &phys, lv + 0x10000, 0x70000, 0x10000), "adjacent range mapped to trigger run merge");
         mtl_sub_commit(); mtl_drain();
-        pthread_mutex_lock(&g_res_mu); int kept_res = [g_res_objects containsObject:b_old]; pthread_mutex_unlock(&g_res_mu);
+        os_unfair_lock_lock(&g_res_mu); int kept_res = [g_res_objects containsObject:b_old]; os_unfair_lock_unlock(&g_res_mu);
         CHECK(kept_res, "replaced run buffer stays resident while the linear texture still references it");
         mtl_sub_begin();   // treg_sparse_notes notes the linear texture's serial, not the block-linear one
         os_unfair_lock_lock(&g_rmu);
@@ -376,7 +376,7 @@ int main(void) { @autoreleasepool {
         id<MTLBuffer> b_new = lt_new ? lt_new.buffer : nil;
         CHECK(lt_new && b_new && b_new != b_old, "linear texture switched to the merged run's new Metal buffer");
         next_sub();   // drain retire_resume(b_old)
-        pthread_mutex_lock(&g_res_mu); int old_gone = ![g_res_objects containsObject:b_old]; pthread_mutex_unlock(&g_res_mu);
+        os_unfair_lock_lock(&g_res_mu); int old_gone = ![g_res_objects containsObject:b_old]; os_unfair_lock_unlock(&g_res_mu);
         CHECK(old_gone, "old run buffer leaves residency once the linear texture switches to the new buffer");
         // Unmapping the linear texture's range drops the texture and releases the run buffer.
         CHECK(map(&virt, NULL, lv, 0, 0x10000), "linear texture's range unmapped");
@@ -384,7 +384,7 @@ int main(void) { @autoreleasepool {
         pool_gpu(0, MTLTextureType2D, NVN_DPF_FLOAT, 0, &table);
         CHECK(tex_get(lt->serial) == nil, "unmapping drops the sparse linear texture");
         next_sub();
-        pthread_mutex_lock(&g_res_mu); int new_gone = ![g_res_objects containsObject:b_new]; pthread_mutex_unlock(&g_res_mu);
+        os_unfair_lock_lock(&g_res_mu); int new_gone = ![g_res_objects containsObject:b_new]; os_unfair_lock_unlock(&g_res_mu);
         CHECK(new_gone, "unmapped run buffer leaves residency instead of staying pinned");
         mtl_reg_tex(6, NULL, NULL); mtl_reg_tex(7, NULL, NULL);
         h_nvnTextureFinalize(&ltx); h_nvnTextureFinalize(&bltx);
@@ -408,7 +408,7 @@ int main(void) { @autoreleasepool {
         CHECK(bt_old && tb_old, "clipped buffer texture resolves onto the first run buffer");
         CHECK(map(&virt, &phys, bv + 0x10000, 0x70000, 0x10000), "adjacent range mapped to merge buffer texture's run");
         mtl_sub_commit(); mtl_drain();
-        pthread_mutex_lock(&g_res_mu); int tb_kept = [g_res_objects containsObject:tb_old]; pthread_mutex_unlock(&g_res_mu);
+        os_unfair_lock_lock(&g_res_mu); int tb_kept = [g_res_objects containsObject:tb_old]; os_unfair_lock_unlock(&g_res_mu);
         CHECK(tb_kept, "replaced run buffer stays resident while buffer texture still references it");
         mtl_sub_begin();
         os_unfair_lock_lock(&g_rmu);
@@ -420,17 +420,338 @@ int main(void) { @autoreleasepool {
         id<MTLBuffer> tb_new = bt_new ? bt_new.buffer : nil;
         CHECK(tb_invalid && bt_new && tb_new && tb_new != tb_old, "buffer texture invalidates on run merge and switches to the merged run buffer");
         next_sub();
-        pthread_mutex_lock(&g_res_mu); int tb_old_gone = ![g_res_objects containsObject:tb_old]; pthread_mutex_unlock(&g_res_mu);
+        os_unfair_lock_lock(&g_res_mu); int tb_old_gone = ![g_res_objects containsObject:tb_old]; os_unfair_lock_unlock(&g_res_mu);
         CHECK(tb_old_gone, "buffer texture's old run buffer leaves residency after switch");
         CHECK(map(&virt, NULL, bv, 0, 0x20000), "buffer texture's range unmapped");
         next_sub();
         os_unfair_lock_lock(&g_rmu); void *bv_none = tex_fast(8); os_unfair_lock_unlock(&g_rmu);
         CHECK(bv_none == NULL && tex_get(bt->serial) == nil, "unmapping drops the sparse buffer texture");
         next_sub();
-        pthread_mutex_lock(&g_res_mu); int tb_new_gone = ![g_res_objects containsObject:tb_new]; pthread_mutex_unlock(&g_res_mu);
+        os_unfair_lock_lock(&g_res_mu); int tb_new_gone = ![g_res_objects containsObject:tb_new]; os_unfair_lock_unlock(&g_res_mu);
         CHECK(tb_new_gone, "unmapped buffer texture's run buffer leaves residency");
         mtl_reg_tex(8, NULL, NULL);
         h_nvnTextureFinalize(&btx);
+    }
+
+    // Bindless pool_gpu coherence for sparse-pool writes without MapVirtual:
+    // 1) In-place CPU write to an already-mapped aligned physical page
+    // 2) CPU write synced through nvn_shadow_sync() on a misaligned sparse shadow mapping (and no spurious note on unrelated shadow write)
+    // 3) Intra-submission OP_COPY_B2B into both aligned and shadowed sparse textures
+    // 4) Placement-sparse (pk->ps) bindless rewrites on consecutive frames (< 60 frames apart)
+    {
+        const uint32_t H = 0xff224488, S1 = 0xff119933, S2 = 0xff8833aa, K1 = 0xffccaa11, K2 = 0xff33ddff, P1 = 0xff102030, P2 = 0xff405060, P3 = 0xff708090;
+        // 1) Aligned physical CPU write -> pool_gpu (no tex_fast, no MapVirtual)
+        pool_gpu(0, MTLTextureType2D, NVN_DPF_FLOAT, 0, &table);
+        uint64_t b0 = g_stat_pool_builds;
+        dm_guest_write_prepare(mem + 0x10000, 0x1000);
+        for (unsigned i = 0; i < 0x1000 / 4; i++) ((uint32_t *)(mem + 0x10000))[i] = H;
+        next_sub();
+        pool_gpu(0, MTLTextureType2D, NVN_DPF_FLOAT, 0, &table);
+        CHECK(g_stat_pool_builds == b0, "aligned sparse CPU write patches pool table without full rebuild");
+        CHECK(gpu_read(table, 1) == H, "bindless pool_gpu reads in-place CPU write to aligned sparse page");
+
+        // 2) Misaligned sparse shadow copy: nvn_shadow_sync() -> treg_sparse_notes() on the same submission
+        const uint64_t sv = 0x400000, sv_other = 0x500000;
+        const uint64_t sp_off = 0x91000, sp_other = 0x99000;   // 16 KB spans at 4 KB misaligned physical offsets (disjoint host pages) -> per-run shadow copies
+        dm_guest_write_prepare(mem + sp_off, 0x4000);
+        dm_guest_write_prepare(mem + sp_other, 0x4000);
+        for (unsigned i = 0; i < 0x4000 / 4; i++) {
+            ((uint32_t *)(mem + sp_off))[i] = S1;
+            ((uint32_t *)(mem + sp_other))[i] = 0xdeadbeef;
+        }
+        CHECK(map(&virt, &phys, sv, sp_off, 0x4000), "misaligned shadow texture mapping");
+        CHECK(map(&virt, &phys, sv_other, sp_other, 0x4000), "unrelated misaligned shadow mapping");
+        CHECK(virt.vp && virt.vp->nsh >= 2, "misaligned 16 KB mappings created per-run shadow copies");
+        NVNtexture stx;
+        h_nvnTextureBuilderSetDefaults(&tb);
+        h_nvnTextureBuilderSetTarget(&tb, NVN_TEXTURE_TARGET_2D);
+        h_nvnTextureBuilderSetWidth(&tb, 32); h_nvnTextureBuilderSetHeight(&tb, 32);
+        h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA8);
+        h_nvnTextureBuilderSetFlags(&tb, NVN_TEXTURE_FLAGS_SPARSE);
+        h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&virt, sv);
+        CHECK(h_nvnTextureInitialize(&stx, &tb), "shadow-backed sparse texture initialized");
+        mtl_reg_tex(9, (const tex_t *)&stx, NULL);
+        g_seen_done[0] |= 1u << 9; g_seen_typed[0][0] |= 1u << 9;
+        next_sub();
+        pool_gpu(0, MTLTextureType2D, NVN_DPF_FLOAT, 0, &table);
+        CHECK(gpu_read(table, 9) == S1, "bindless pool_gpu reads initial shadowed sparse texture");
+        // Unrelated shadow write must NOT spuriously note ID 9
+        uint64_t sg_sh0 = atomic_load(&g_ser_gen);
+        dm_guest_write_prepare(mem + sp_other, 0x4000);
+        ((uint32_t *)(mem + sp_other))[0] = 0x12345678;
+        next_sub();
+        CHECK(atomic_load(&g_ser_gen) == sg_sh0, "unrelated shadow copy CPU write notes no sparse texture");
+        // Now write ID 9's physical backing page (no MapVirtual): next submission must sync shadow AND note ID 9
+        dm_guest_write_prepare(mem + sp_off, 0x4000);
+        for (unsigned i = 0; i < 0x4000 / 4; i++) ((uint32_t *)(mem + sp_off))[i] = S2;
+        next_sub();
+        pool_gpu(0, MTLTextureType2D, NVN_DPF_FLOAT, 0, &table);
+        CHECK(gpu_read(table, 9) == S2, "bindless pool_gpu reads nvn_shadow_sync CPU write on first submission");
+
+        // 3) Intra-submission OP_COPY_B2B into aligned (16 KB vm_remapped, ID 11) and shadowed (ID 9) sparse textures
+        const uint64_t av = 0x600000, ap = 0xb0000;   // 16 KB aligned physical mapping -> true vm_remap alias
+        const uint64_t src_k1 = 0xa0000, src_k2 = 0xa4000;
+        dm_guest_write_prepare(mem + ap, 0x4000);
+        dm_guest_write_prepare(mem + src_k1, 0x4000);
+        dm_guest_write_prepare(mem + src_k2, 0x4000);
+        for (unsigned i = 0; i < 0x4000 / 4; i++) ((uint32_t *)(mem + ap))[i] = H;
+        for (unsigned i = 0; i < 0x1000 / 4; i++) {
+            ((uint32_t *)(mem + src_k1))[i] = K1;
+            ((uint32_t *)(mem + src_k2))[i] = K2;
+        }
+        CHECK(map(&virt, &phys, av, ap, 0x4000), "aligned 16 KB sparse texture mapping");
+        NVNtexture atx;
+        h_nvnTextureBuilderSetDefaults(&tb);
+        h_nvnTextureBuilderSetTarget(&tb, NVN_TEXTURE_TARGET_2D);
+        h_nvnTextureBuilderSetWidth(&tb, 32); h_nvnTextureBuilderSetHeight(&tb, 32);
+        h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA8);
+        h_nvnTextureBuilderSetFlags(&tb, NVN_TEXTURE_FLAGS_SPARSE);
+        h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&virt, av);
+        CHECK(h_nvnTextureInitialize(&atx, &tb), "aligned sparse texture initialized");
+        mtl_reg_tex(11, (const tex_t *)&atx, NULL);
+        g_seen_done[0] |= 1u << 11; g_seen_typed[0][0] |= 1u << 11;
+        next_sub();
+        pool_gpu(0, MTLTextureType2D, NVN_DPF_FLOAT, 0, &table);
+        CHECK(gpu_read(table, 11) == H, "bindless pool_gpu reads initial aligned 16 KB sparse texture");
+        uint8_t cmd[72];
+        op_hdr hc = {.op = OP_COPY_B2B, .size = 32}, he = {.op = OP_END, .size = 8};
+        uint64_t s_a = (uint64_t)(uintptr_t)(mem + src_k1), d_a = virtual_base + av, len_a = 0x1000;
+        uint64_t s_s = (uint64_t)(uintptr_t)(mem + src_k2), d_s = virtual_base + sv, len_s = 0x1000;
+        memcpy(cmd, &hc, 8); memcpy(cmd + 8, &s_a, 8); memcpy(cmd + 16, &d_a, 8); memcpy(cmd + 24, &len_a, 8);
+        memcpy(cmd + 32, &hc, 8); memcpy(cmd + 40, &s_s, 8); memcpy(cmd + 48, &d_s, 8); memcpy(cmd + 56, &len_s, 8);
+        memcpy(cmd + 64, &he, 8);
+        mtl_exec(cmd);
+        pool_gpu(0, MTLTextureType2D, NVN_DPF_FLOAT, 0, &table);
+        CHECK(gpu_read(table, 11) == K1, "intra-submission OP_COPY_B2B updates aligned bindless sparse texture");
+        pool_gpu(0, MTLTextureType2D, NVN_DPF_FLOAT, 0, &table);
+        CHECK(gpu_read(table, 9) == K2, "intra-submission OP_COPY_B2B updates shadowed bindless sparse texture");
+        mtl_reg_tex(11, NULL, NULL);
+        h_nvnTextureFinalize(&atx);
+
+        // 4) Placement-sparse (pk->ps) bindless rewrites on consecutive frames (< 60 frames apart)
+        const uint64_t pv = 0x1000000;   // 16 MB offset; 4096x4096 RGBA8 = 64 MB >= SP_MIN -> placement sparse
+        const uint64_t pp = 0xc0000;     // 64 KB aligned physical tile inside 1 MB mem
+        dm_guest_write_prepare(mem + pp, 0x10000);
+        for (unsigned i = 0; i < 0x10000 / 4; i++) ((uint32_t *)(mem + pp))[i] = P1;
+        CHECK(map(&virt, &phys, pv, pp, 0x10000), "placement-sparse tile 0 mapped");
+        NVNtexture ptx;
+        h_nvnTextureBuilderSetDefaults(&tb);
+        h_nvnTextureBuilderSetTarget(&tb, NVN_TEXTURE_TARGET_2D);
+        h_nvnTextureBuilderSetWidth(&tb, 4096); h_nvnTextureBuilderSetHeight(&tb, 4096);
+        h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA8);
+        h_nvnTextureBuilderSetFlags(&tb, NVN_TEXTURE_FLAGS_SPARSE);
+        h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&virt, pv);
+        CHECK(h_nvnTextureInitialize(&ptx, &tb), "placement-sparse 4096x4096 texture initialized");
+        mtl_reg_tex(10, (const tex_t *)&ptx, NULL);
+        g_seen_done[0] |= 1u << 10; g_seen_typed[0][0] |= 1u << 10;
+        next_sub();
+        pool_gpu(0, MTLTextureType2D, NVN_DPF_FLOAT, 0, &table);
+        id p_obj = tex_get(((const tex_t *)&ptx)->serial);
+        CHECK([p_obj isKindOfClass:[NvPkg class]] && ((NvPkg *)p_obj)->ps != nil, "4096x4096 sparse texture uses placement sparse (pk->ps)");
+        CHECK(gpu_read(table, 10) == P1, "bindless placement-sparse texture reads initial tile P1");
+        atomic_fetch_add(&g_cur_frame, 1);
+        dm_guest_write_prepare(mem + pp, 0x10000);
+        for (unsigned i = 0; i < 0x10000 / 4; i++) ((uint32_t *)(mem + pp))[i] = P2;
+        next_sub();
+        pool_gpu(0, MTLTextureType2D, NVN_DPF_FLOAT, 0, &table);
+        CHECK(gpu_read(table, 10) == P2, "bindless placement-sparse texture reads rewrite P2 on next frame");
+        atomic_fetch_add(&g_cur_frame, 1);
+        dm_guest_write_prepare(mem + pp, 0x10000);
+        for (unsigned i = 0; i < 0x10000 / 4; i++) ((uint32_t *)(mem + pp))[i] = P3;
+        next_sub();
+        pool_gpu(0, MTLTextureType2D, NVN_DPF_FLOAT, 0, &table);
+        CHECK(gpu_read(table, 10) == P3, "bindless placement-sparse texture reads second consecutive rewrite P3 (< 60 frames)");
+
+        mtl_reg_tex(9, NULL, NULL); mtl_reg_tex(10, NULL, NULL);
+        h_nvnTextureFinalize(&stx); h_nvnTextureFinalize(&ptx);
+    }
+
+    // Selective sparse img_pool invalidation & clean nvn_sparse_since reuse (T-443):
+    // 1) Unrelated sparse map / physical write skips blanket table->spkg sweep and reuses clean nvn_sparse_since proof.
+    // 2) Overlapping sparse map / physical write invalidates via treg_sparse_notes -> own_note and updates GPU readback.
+    // 3) Mid-submission remap (post-treg_sparse_notes) and note overflow trigger the broad table->spkg fallback.
+    // 4) sp_untracked sparse package stays in table->spkg_fb and still takes the slow path.
+    {
+        const uint32_t C1 = 0xff123456, C2 = 0xff234567, C3 = 0xff345678, C4 = 0xff456789, C5 = 0xff56789a, C6 = 0xff6789ab, C7 = 0xff789abc, C8 = 0xff89abcd;
+        const uint64_t iv1 = 0x700000, iv2 = 0x720000, iv_other = 0x740000;
+        const uint64_t ip1 = 0xd0000, ip2 = 0xd4000, ip3 = 0xd8000, ip4 = 0xdc000, ip_other = 0xe0000;
+        dm_guest_write_prepare(mem + ip1, 0x10000);
+        for (unsigned i = 0; i < 0x1000 / 4; i++) {
+            ((uint32_t *)(mem + ip1))[i] = C1;
+            ((uint32_t *)(mem + ip2))[i] = C2;
+            ((uint32_t *)(mem + ip3))[i] = C4;
+            ((uint32_t *)(mem + ip4))[i] = C7;
+            ((uint32_t *)(mem + ip_other))[i] = C1;
+        }
+        CHECK(map(&virt, &phys, iv1, ip1, 0x4000), "img_pool sparse tex 1 mapped");
+        CHECK(map(&virt, &phys, iv2, ip2, 0x4000), "img_pool sparse tex 2 mapped");
+        NVNtexture itx1, itx2;
+        h_nvnTextureBuilderSetDefaults(&tb);
+        h_nvnTextureBuilderSetTarget(&tb, NVN_TEXTURE_TARGET_2D);
+        h_nvnTextureBuilderSetWidth(&tb, 32); h_nvnTextureBuilderSetHeight(&tb, 32);
+        h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA8);
+        h_nvnTextureBuilderSetFlags(&tb, NVN_TEXTURE_FLAGS_SPARSE);
+        h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&virt, iv1);
+        CHECK(h_nvnTextureInitialize(&itx1, &tb), "img_pool sparse tex 1 initialized");
+        h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&virt, iv2);
+        CHECK(h_nvnTextureInitialize(&itx2, &tb), "img_pool sparse tex 2 initialized");
+        mtl_tex_cpu_written((const tex_t *)&itx1);
+        mtl_tex_cpu_written((const tex_t *)&itx2);
+        mtl_reg_image(12, (const tex_t *)&itx1, NULL);
+        mtl_reg_image(13, (const tex_t *)&itx2, NULL);
+        next_sub();
+
+        nvn_rbind ib = {.kind = NVN_RB_IMGP, .rw = 0, .dtt = MTLTextureType2D, .dpf = NVN_DPF_FLOAT};
+        __unsafe_unretained id<MTLBuffer> itab = nil;
+        os_unfair_lock_lock(&g_rmu);
+        uint64_t igpu = img_pool_gpu(&ib, 0, &itab);
+        os_unfair_lock_unlock(&g_rmu);
+        CHECK(igpu != 0 && itab != nil, "sparse img_pool table built");
+        CHECK(gpu_read_at(igpu, 12) == C1 && gpu_read_at(igpu, 13) == C2, "sparse img_pool reads initial textures");
+
+        // 1a) Unrelated sparse map: selective skip fires (no fallback), table buffer and pixels unchanged.
+        id<MTLBuffer> prev_buf = itab;
+        uint64_t skip0 = g_stat_ipool_spkg_sel_skip, fb0 = g_stat_ipool_spkg_fallback;
+        CHECK(map(&virt, &phys, iv_other, ip_other, 0x1000), "unrelated sparse map");
+        next_sub();
+        os_unfair_lock_lock(&g_rmu);
+        igpu = img_pool_gpu(&ib, 0, &itab);
+        os_unfair_lock_unlock(&g_rmu);
+        CHECK(g_stat_ipool_spkg_sel_skip == skip0 + 1 && g_stat_ipool_spkg_fallback == fb0 && itab == prev_buf,
+              "unrelated sparse map skips blanket table->spkg sweep");
+        CHECK(gpu_read_at(igpu, 12) == C1, "live sparse image untouched after unrelated map");
+
+        // 1b) Unrelated physical write (to itx2, not itx1): treg_sparse_notes reuses clean nvn_sparse_since on itx1,
+        // updates itx1's vseen/wseen without advancing stamp, and patches only itx2 via own_note (no blanket spkg sweep).
+        id h1 = tex_get(((const tex_t *)&itx1)->serial);
+        NvPkg *pk1 = [h1 isKindOfClass:[NvPkg class]] ? (NvPkg *)h1 : nil;
+        CHECK(pk1 != nil && pk1->sparse && !pk1->sp_untracked, "itx1 backed by tracked ordinary sparse NvPkg");
+        uint64_t stamp0 = pk1 ? pk1->stamp : 0;
+        uint64_t reuse0 = g_stat_sparse_clean_reuse;
+        skip0 = g_stat_ipool_spkg_sel_skip; fb0 = g_stat_ipool_spkg_fallback;
+        dm_guest_write_prepare(mem + ip2, 0x1000);
+        for (unsigned i = 0; i < 0x1000 / 4; i++) ((uint32_t *)(mem + ip2))[i] = C3;
+        next_sub();
+        CHECK(g_stat_sparse_clean_reuse > reuse0, "treg_sparse_notes records clean nvn_sparse_since reuse");
+        CHECK(pk1 && pk1->stamp == stamp0 && pk1->vseen == nvn_sparse_gen() && pk1->wseen == nvn_dirty_sparse_writes(),
+              "clean reuse updates pk->vseen/wseen without advancing pk->stamp");
+        os_unfair_lock_lock(&g_rmu);
+        igpu = img_pool_gpu(&ib, 0, &itab);
+        os_unfair_lock_unlock(&g_rmu);
+        CHECK(g_stat_ipool_spkg_sel_skip == skip0 + 1 && g_stat_ipool_spkg_fallback == fb0,
+              "unrelated sparse physical write avoids blanket table->spkg sweep");
+        CHECK(gpu_read_at(igpu, 12) == C1 && gpu_read_at(igpu, 13) == C3,
+              "selective patch keeps unaffected image C1 and updates written image to C3");
+
+        // 2a) Overlapping sparse map on live img_pool texture: invalidates via own_note and reads updated pixels.
+        skip0 = g_stat_ipool_spkg_sel_skip; fb0 = g_stat_ipool_spkg_fallback;
+        CHECK(map(&virt, &phys, iv1, ip3, 0x1000), "overlapping remap on itx1");
+        next_sub();
+        os_unfair_lock_lock(&g_rmu);
+        igpu = img_pool_gpu(&ib, 0, &itab);
+        os_unfair_lock_unlock(&g_rmu);
+        CHECK(g_stat_ipool_spkg_sel_skip == skip0 + 1 && g_stat_ipool_spkg_fallback == fb0,
+              "overlapping sparse map patches selectively via own_note");
+        CHECK(gpu_read_at(igpu, 12) == C4, "overlapping sparse map updates live img_pool pixel to C4");
+
+        // 2b) Overlapping physical write on live img_pool texture: invalidates via own_note and reads updated pixels.
+        skip0 = g_stat_ipool_spkg_sel_skip; fb0 = g_stat_ipool_spkg_fallback;
+        dm_guest_write_prepare(mem + ip3, 0x1000);
+        for (unsigned i = 0; i < 0x1000 / 4; i++) ((uint32_t *)(mem + ip3))[i] = C5;
+        next_sub();
+        os_unfair_lock_lock(&g_rmu);
+        igpu = img_pool_gpu(&ib, 0, &itab);
+        os_unfair_lock_unlock(&g_rmu);
+        CHECK(g_stat_ipool_spkg_sel_skip == skip0 + 1 && g_stat_ipool_spkg_fallback == fb0,
+              "overlapping sparse write patches selectively via own_note");
+        CHECK(gpu_read_at(igpu, 12) == C5, "overlapping sparse physical write updates live img_pool pixel to C5");
+
+        // 3a) Mid-submission physical write (after treg_sparse_notes ran): triggers broad table->spkg fallback and updates pixels in-submission.
+        next_sub();   // fresh submission so pk1 is not already sparse_checked in this submission
+        skip0 = g_stat_ipool_spkg_sel_skip; fb0 = g_stat_ipool_spkg_fallback;
+        dm_guest_write_prepare(mem + ip3, 0x1000);
+        for (unsigned i = 0; i < 0x1000 / 4; i++) ((uint32_t *)(mem + ip3))[i] = C6;
+        os_unfair_lock_lock(&g_rmu);
+        igpu = img_pool_gpu(&ib, 0, &itab);
+        os_unfair_lock_unlock(&g_rmu);
+        CHECK(g_stat_ipool_spkg_fallback == fb0 + 1 && g_stat_ipool_spkg_sel_skip == skip0,
+              "mid-submission sparse write triggers broad table->spkg fallback");
+        CHECK(gpu_read_at(igpu, 12) == C6, "mid-submission write fallback renders updated pixel C6");
+
+        // 3b) Mid-submission remap (after treg_sparse_notes ran): triggers broad table->spkg fallback and renders updated pixel C7.
+        next_sub();
+        skip0 = g_stat_ipool_spkg_sel_skip; fb0 = g_stat_ipool_spkg_fallback;
+        CHECK(map(&virt, &phys, iv1, ip4, 0x1000), "mid-submission remap after treg_sparse_notes");
+        nvn_dirty_touch();   // ensure treg_view_fresh enters tex_by_id -> tex_mtl_resolve during fallback walk
+        os_unfair_lock_lock(&g_rmu);
+        igpu = img_pool_gpu(&ib, 0, &itab);
+        os_unfair_lock_unlock(&g_rmu);
+        CHECK(g_stat_ipool_spkg_fallback == fb0 + 1 && g_stat_ipool_spkg_sel_skip == skip0,
+              "mid-submission remap triggers broad table->spkg fallback");
+        CHECK(gpu_read_at(igpu, 12) == C7, "mid-submission remap fallback renders updated pixel C7");
+
+        // 3c) P1 regression: physical dirty-page log entry drained while pk->wseen == chk_sw (simulating watch_signal
+        // publishing sp_dlog before incrementing g_sparse_writes) must still run nvn_sparse_since and emit own_note.
+        pk1 = (NvPkg *)tex_get(((const tex_t *)&itx1)->serial);
+        CHECK(pk1 != nil, "itx1 NvPkg live before P1 concurrent-write regression");
+        if (pk1) {
+            uint64_t sg_before = atomic_load(&g_ser_gen);
+            dm_guest_write_prepare(mem + ip4, 0x1000);
+            for (unsigned i = 0; i < 0x1000 / 4; i++) ((uint32_t *)(mem + ip4))[i] = C8;
+            pk1->wseen = nvn_dirty_sparse_writes();
+            pk1->vseen = nvn_sparse_gen();
+            next_sub();
+            CHECK(atomic_load(&g_ser_gen) > sg_before, "treg_sparse_notes still emits own_note when dirty log arrives with pk->wseen == chk_sw");
+            os_unfair_lock_lock(&g_rmu);
+            igpu = img_pool_gpu(&ib, 0, &itab);
+            os_unfair_lock_unlock(&g_rmu);
+            CHECK(gpu_read_at(igpu, 12) == C8, "P1 concurrent-write regression renders updated pixel C8");
+        }
+
+        // 3d) Note overflow epoch bump triggers broad table->spkg fallback even when cursors match.
+        CHECK(map(&virt, &phys, iv_other, ip_other, 0x1000), "map before simulated note overflow");
+        next_sub();
+        g_sp_notes_over++;
+        skip0 = g_stat_ipool_spkg_sel_skip; fb0 = g_stat_ipool_spkg_fallback;
+        os_unfair_lock_lock(&g_rmu);
+        igpu = img_pool_gpu(&ib, 0, &itab);
+        os_unfair_lock_unlock(&g_rmu);
+        CHECK(g_stat_ipool_spkg_fallback == fb0 + 1 && g_stat_ipool_spkg_sel_skip == skip0,
+              "sparse note overflow triggers broad table->spkg fallback");
+
+        // 4) sp_untracked sparse package moves cleanly from table->spkg to table->spkg_fb (no obsolete membership)
+        // and still takes the slow path while tracked itx2 stays skipped.
+        pk1 = (NvPkg *)tex_get(((const tex_t *)&itx1)->serial);
+        NvPkg *pk2 = (NvPkg *)tex_get(((const tex_t *)&itx2)->serial);
+        CHECK(pk1 != nil && pk2 != nil, "itx1 and itx2 NvPkg live before sp_untracked check");
+        if (pk1 && pk2) {
+            pk1->sp_untracked = 1;
+            own_note(((const tex_t *)&itx1)->serial);
+            os_unfair_lock_lock(&g_rmu);
+            igpu = img_pool_gpu(&ib, 0, &itab);
+            int in_spkg = 0, in_spkg_fb = 0;
+            for (int t = 0; t < IMG_POOLS; t++) if (g_ipool[t].buf == itab) {
+                for (int k = 0; k < g_ipool[t].spkg.n; k++) if (g_ipool[t].spkg.v[k] == 12) in_spkg = 1;
+                for (int k = 0; k < g_ipool[t].spkg_fb.n; k++) if (g_ipool[t].spkg_fb.v[k] == 12) in_spkg_fb = 1;
+            }
+            os_unfair_lock_unlock(&g_rmu);
+            CHECK(!in_spkg && in_spkg_fb, "incremental reclassification removes ID 12 from table->spkg and moves it to table->spkg_fb");
+            next_sub();   // fresh submission so neither pk1 nor pk2 is sparse_checked yet
+            CHECK(pk1->sub != g_sub_serial && pk2->sub != g_sub_serial, "fresh submission before sp_untracked check");
+            CHECK(map(&virt, &phys, iv_other, ip_other, 0x1000), "unrelated map while sp_untracked is present");
+            nvn_dirty_touch();   // unrelated non-sparse write invalidates treg_view_fresh for sparse entries
+            next_sub();
+            skip0 = g_stat_ipool_spkg_sel_skip; fb0 = g_stat_ipool_spkg_fallback;
+            os_unfair_lock_lock(&g_rmu);
+            igpu = img_pool_gpu(&ib, 0, &itab);
+            os_unfair_lock_unlock(&g_rmu);
+            CHECK(pk1->sub == g_sub_serial, "sp_untracked sparse package still takes slow validation path via table->spkg_fb");
+            CHECK(pk2->sub != g_sub_serial && g_stat_ipool_spkg_sel_skip == skip0 + 1 && g_stat_ipool_spkg_fallback == fb0,
+                  "tracked sparse sibling stays skipped even while sp_untracked entry uses table->spkg_fb");
+        }
+
+        mtl_reg_tex(12, NULL, NULL); mtl_reg_tex(13, NULL, NULL);
+        h_nvnTextureFinalize(&itx1); h_nvnTextureFinalize(&itx2);
     }
 
     h_nvnTextureFinalize(&tx);

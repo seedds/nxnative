@@ -1,9 +1,6 @@
 // Race the first Metal device request with graphics suspend or another classic device request.
 #import <Metal/Metal.h>
-static id<MTLDevice> gated_device(void);
-#define MTLCreateSystemDefaultDevice gated_device
 #include "../nvn/nvn_mtl.m"
-#undef MTLCreateSystemDefaultDevice
 
 module_t *g_mod;
 int g_nmod;
@@ -35,6 +32,7 @@ static void await(dispatch_semaphore_t semaphore, const char *message) {
 int main(void) {
     @autoreleasepool {
         alarm(15);
+        nvn_device_set_factory(gated_device);
         requesting_device = dispatch_semaphore_create(0);
         allow_device = dispatch_semaphore_create(0);
         second_started = dispatch_semaphore_create(0);

@@ -85,7 +85,6 @@ dropped, 268 discarded), while the battle showed none dropped. Not looked into.
 
 - iPhone: the 60 GB address region does not fit the iPhone's alias region. Xenoblade
   Chronicles X shrinks the same reservation with build-bound cuts; this build has none.
-- A `pso_manifest.tsv` has not been recorded.
 - Story past the first battle, saving and reloading.
 - The 6 control sections in `main` the split leaves out.
 - The cutscenes' discarded presents (above).

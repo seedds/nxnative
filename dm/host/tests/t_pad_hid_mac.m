@@ -23,6 +23,7 @@
 @property IOHIDValueCallback valueCallback; @property void *valueContext;
 @property NSString *name; @property NSArray *elements;
 @property IOReturn refuse, refuseGetReport; @property int opened, scheduled;   // refuse: IOHIDDeviceOpen return (0: opens); opened/scheduled: balanced open/close and schedule/unschedule counts
+@property int slot;   // >= 0 overrides global `player` in hidpad_player (0 = use global `player`, slot 1..8 -> player 0..7)
 @end
 @implementation TestDev
 @end
@@ -79,7 +80,7 @@ static IOHIDElementRef test_el_parent(IOHIDElementRef e) { return (__bridge IOHI
 static IOHIDElementType test_el_type(IOHIDElementRef e) { return ((__bridge TestElem *)e).output ? kIOHIDElementTypeOutput : kIOHIDElementTypeInput_Button; }
 static io_service_t test_service(IOHIDDeviceRef device) { return (io_service_t)((__bridge TestDev *)device).entry; }
 static kern_return_t test_entry_id(io_registry_entry_t e, uint64_t *id) { *id = e; return KERN_SUCCESS; }
-static uint8_t outs[64][3]; static int nouts;   // each output report: its id, subcommand and first argument byte
+static uint8_t outs[128][3], out_bytes[128][64]; static CFIndex out_len[128]; static IOHIDDeviceRef out_dev[128]; static int nouts;   // each output report: id/sub/arg0, full bytes, length, device
 static int set_report_delay_us;
 static uint8_t feats[64][PAD_STEAM_LEN]; static int nfeats;   // each feature report (a Steam Controller's commands)
 static CFIndex feat_gets[64]; static int ngets;               // each feature report ID read via IOHIDDeviceGetReport
@@ -100,8 +101,11 @@ static IOReturn test_set_report(IOHIDDeviceRef device, IOHIDReportType t, CFInde
         memset(feats[nfeats], 0, PAD_STEAM_LEN); memcpy(feats[nfeats++], r + 2, PAD_STEAM_BLE_SEG); return kIOReturnSuccess;
     }
     if (t == kIOHIDReportTypeFeature) { assert(rid == 0 && n == PAD_STEAM_LEN && nfeats < 64); memcpy(feats[nfeats++], r, PAD_STEAM_LEN); return kIOReturnSuccess; }
-    assert(t == kIOHIDReportTypeOutput && rid == r[0] && n >= 12 && nouts < 64);
-    outs[nouts][0] = r[0]; outs[nouts][1] = r[10]; outs[nouts][2] = r[11]; nouts++; return kIOReturnSuccess;
+    assert(t == kIOHIDReportTypeOutput && rid == r[0] && n >= 12 && n <= 64 && nouts < 128);
+    outs[nouts][0] = r[0]; outs[nouts][1] = r[10]; outs[nouts][2] = r[11];
+    out_len[nouts] = n; out_dev[nouts] = device;
+    memset(out_bytes[nouts], 0, 64); memcpy(out_bytes[nouts], r, (size_t)n);
+    nouts++; return kIOReturnSuccess;
 }
 static int opens;   // every IOHIDDeviceOpen call, refused or not
 static IOHIDAccessType g_test_access = kIOHIDAccessTypeDenied;
@@ -209,7 +213,7 @@ static void hidpad_motion(hid_pad *d, const float acc[3], const float rot[3], ui
     memcpy(motion_acc, acc, sizeof motion_acc); memcpy(motion_rot, rot, sizeof motion_rot);
 }
 static int player = -1;
-static int hidpad_player(const hid_pad *d) { (void)d; return player; }
+static int hidpad_player(const hid_pad *d) { int s = ((__bridge TestDev *)d->hid).slot; return s > 0 ? s - 1 : player; }
 static void hidpad_models_changed(void) { changes++; hidpad_twins_eval(nil); hidpad_twins_release(); hidpad_twins_take(nil); }   // front_mac.m's pads_changed, without its slots
 
 static IOHIDDeviceRef ref(TestDev *d) { return (__bridge IOHIDDeviceRef)d; }
@@ -426,9 +430,20 @@ static void silent_pro_controller(void) {
     // A gameplay button (A: byte 3 0x08) while GameController stays silent switches to report 0x30 without setting d->twin.
     r[3] = 0x08; push_report(p, r, 49);
     wait_ms(250);
-    assert(attached == a0 + 1 && !hp->twin && hp->virtual_hid && hidpad_pro_active(hp) && hidpad_full(hp));
+    assert(attached == a0 + 1 && !hp->twin && hp->virtual_hid && hidpad_pro_active(hp) && hidpad_full(hp) && hidpad_rumbles(hp));
     assert(hp->silent_profile == (__bridge CFTypeRef)c && hidpad_gc_unread(c) && !hp->observing && p.callback && !p.valueCallback);
-    assert(nouts == out0 + 2);   // factory + user SPI stick calibration reads
+    // Vibration enable (0x48 0x01, 64 bytes over USB) goes first, followed after HIDPAD_NIN_STEP_NS by factory + user SPI stick calibration reads.
+    assert(nouts == out0 + 3 && outs[out0][0] == 0x01 && outs[out0][1] == JC1_SUB_VIBRATION && outs[out0][2] == 1 && out_len[out0] == 64 && out_dev[out0] == ref(p));
+    assert(outs[out0 + 1][0] == 0x01 && outs[out0 + 1][1] == JC1_SUB_SPI_READ && outs[out0 + 2][0] == 0x01 && outs[out0 + 2][1] == JC1_SUB_SPI_READ);
+    // HD rumble reaches the active silent Pro Controller over USB (64-byte report 0x10) and stops cleanly with canonical neutral bytes.
+    player = 0; dm_haptic_state sp_vib = {0, 1, {{0.7f, 160, 0.4f, 320}, {0}}}; dm_hidpad_rumble(&sp_vib);
+    int ro0 = nouts; hidpad_rumble_tick();
+    assert(nouts == ro0 + 1 && outs[ro0][0] == 0x10 && out_len[ro0] == 64 && out_dev[ro0] == ref(p));
+    assert(memcmp(out_bytes[ro0] + 2, jc1_neutral_rumble, 4) != 0 && !memcmp(out_bytes[ro0] + 6, jc1_neutral_rumble, 4));
+    sp_vib.motor[0] = (dm_vibration){0}; dm_hidpad_rumble(&sp_vib);
+    for (int i = 0; i < 5; i++) hidpad_rumble_tick();
+    assert(nouts == ro0 + 5 && !memcmp(out_bytes[ro0 + 4] + 2, jc1_neutral_rumble, 8));
+    player = -1; hidpad_rumble_clear_all();
     int out1 = nouts; hp->nin = PAD_NIN_PROTOCOL; hidpad_lights(hp, 0); assert(nouts == out1);   // silent Pro does not send LED subcommands
     push_report(p, r, 49);
     assert(hp->pro_m == DM_BTN_A);
@@ -466,13 +481,24 @@ static void silent_pro_controller(void) {
     assert(attached == a0 && !find(p) && !p.opened && !p.scheduled && !p.callback && !p.valueCallback);
     hidpad_gc_disconnected(c2); [g_gc removeAllObjects];
 
-    // A stale/silent second Bluetooth 057e:2009 entry (#2237) does not block silent-profile fallback for the live pad.
+    // A stale/silent second Bluetooth 057e:2009 entry (#2237) does not block silent-profile fallback for the live pad, which uses 49-byte Bluetooth reports.
     TestDev *live = pro(0x69aabbcc, 406, @"Bluetooth"), *ghost = pro(0, 407, @"Bluetooth");
     TestGC *gc_bt = controller(@"Pro Controller", 1); gc_bt.productCategory = @"Switch Pro Controller";
     hidpad_found(NULL, kIOReturnSuccess, NULL, ref(live));
     hidpad_found(NULL, kIOReturnSuccess, NULL, ref(ghost));
+    int bt_out0 = nouts;
     r[3] = 0x08; push_report(live, r, 49); wait_ms(250);
-    assert(attached == a0 + 1 && find(live)->virtual_hid && hidpad_gc_unread(gc_bt) && !find(ghost)->virtual_hid);
+    assert(attached == a0 + 1 && find(live)->virtual_hid && hidpad_rumbles(find(live)) && hidpad_gc_unread(gc_bt) && !find(ghost)->virtual_hid);
+    assert(outs[bt_out0][0] == 0x01 && outs[bt_out0][1] == JC1_SUB_VIBRATION && outs[bt_out0][2] == 1 && out_len[bt_out0] == JC1_REPORT_LEN && out_dev[bt_out0] == ref(live));
+    player = 0; dm_haptic_state bt_vib = {0, 1, {{0.6f, 160, 0, 320}, {0}}}; dm_hidpad_rumble(&bt_vib);
+    int bt_r0 = nouts; hidpad_rumble_tick();
+    assert(nouts == bt_r0 + 1 && outs[bt_r0][0] == 0x10 && out_len[bt_r0] == JC1_REPORT_LEN && out_dev[bt_r0] == ref(live));
+    // Exit handler silences any actively buzzing pad immediately.
+    hidpad_rumble_exit();
+    assert(nouts == bt_r0 + 2 && outs[bt_r0 + 1][0] == 0x10 && out_len[bt_r0 + 1] == JC1_REPORT_LEN && !memcmp(out_bytes[bt_r0 + 1] + 2, jc1_neutral_rumble, 8));
+    assert(find(live)->rumble_off == 0);
+    hidpad_rumble_exit(); assert(nouts == bt_r0 + 2);   // already silent: no extra report
+    player = -1; hidpad_rumble_clear_all();
     hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(live));
     hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(ghost));
     hidpad_gc_disconnected(gc_bt); [g_gc removeAllObjects];
@@ -893,8 +919,10 @@ int main(void) { @autoreleasepool {
     assert(twins() == 0 && !hidpad_gc_unread(gc));
     hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(bt)); hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(ghost)); hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(bt2));
     assert(!g_hidpads && !g_hidpads_gc);
-    // issue #1218: two Pro Controllers over USB that GameController lists as one; both stream, so both are read here, and the second only once it sends
+    // issue #1218 / #4681: two Pro Controllers over USB that GameController lists as one; both stream, so both are read here with independent HD rumble
+    nouts = 0;
     TestDev *u1 = pro(0x01100000, 21, @"USB"), *u2 = pro(0x01200000, 22, @"USB");
+    u1.slot = 1; u2.slot = 2;   // player 0 and player 1
     hidpad_found(NULL, kIOReturnSuccess, NULL, ref(u1)); hidpad_found(NULL, kIOReturnSuccess, NULL, ref(u2));
     report(u1);
     g_twins_due = 1; hidpad_models_changed(); g_twins_due = 0;
@@ -902,15 +930,39 @@ int main(void) { @autoreleasepool {
     report(u2);
     g_twins_due = 1; hidpad_models_changed(); g_twins_due = 0;
     assert(twins() == 2 && attached == 2 && hidpad_gc_unread(gc) && g_hidpads->hid == ref(u2));   // by USB location: u1 taken first, so u2 is at the head
+    assert(hidpad_rumbles(find(u1)) && hidpad_rumbles(find(u2)));
+    // Each twin receives 64-byte 0x48 0x01 vibration enable immediately, then SPI calibration reads after HIDPAD_NIN_STEP_NS.
+    assert(nouts == 2 && outs[0][0] == 0x01 && outs[0][1] == JC1_SUB_VIBRATION && outs[0][2] == 1 && out_len[0] == 64 && out_dev[0] == ref(u1));
+    assert(outs[1][0] == 0x01 && outs[1][1] == JC1_SUB_VIBRATION && outs[1][2] == 1 && out_len[1] == 64 && out_dev[1] == ref(u2));
+    wait_ms(10);   // fires the 2 ms (HIDPAD_NIN_STEP_NS) calibration timers: 2 SPI reads per twin
+    assert(nouts == 6 && outs[2][1] == JC1_SUB_SPI_READ && outs[3][1] == JC1_SUB_SPI_READ && outs[4][1] == JC1_SUB_SPI_READ && outs[5][1] == JC1_SUB_SPI_READ);
+    // Per-pad HD rumble: player 0 drives only u1, player 1 drives only u2, both on 64-byte USB report 0x10.
+    dm_haptic_state p0_vib = {0, 1, {{0.8f, 160, 0, 320}, {0}}}; dm_hidpad_rumble(&p0_vib);
+    int r0 = nouts; hidpad_rumble_tick();
+    assert(nouts == r0 + 1 && outs[r0][0] == 0x10 && out_len[r0] == 64 && out_dev[r0] == ref(u1) && memcmp(out_bytes[r0] + 2, jc1_neutral_rumble, 4) != 0 && !memcmp(out_bytes[r0] + 6, jc1_neutral_rumble, 4));
+    dm_haptic_state p1_vib = {1, 1, {{0}, {0.5f, 160, 0.9f, 320}}}; dm_hidpad_rumble(&p1_vib);
+    p0_vib.motor[0] = (dm_vibration){0}; dm_hidpad_rumble(&p0_vib);
+    int r1 = nouts; hidpad_rumble_tick();
+    // u2 is at head of g_hidpads (player 1, right motor active), u1 is second (player 0, peak held one tick then silent).
+    assert(nouts == r1 + 2 && out_dev[r1] == ref(u2) && out_dev[r1 + 1] == ref(u1));
+    assert(outs[r1][0] == 0x10 && out_len[r1] == 64 && !memcmp(out_bytes[r1] + 2, jc1_neutral_rumble, 4) && memcmp(out_bytes[r1] + 6, jc1_neutral_rumble, 4) != 0);
+    // Release back to GameController while buzzing: hidpad_keep_gc sends a canonical neutral stop report before clearing twin state.
     report(u1); report(u2);
-    // one falls silent (no removal): at the next change it is not counted, so both go back to GameController
+    // one falls silent (no removal): at the next change it is not counted, so both go back to GameController and receive neutral silence
+    int rel0 = nouts;
     tick += PRO_SILENT_NS; report(u2);
     hidpad_models_changed();
-    assert(twins() == 0 && attached == 0 && !hidpad_gc_unread(gc));
+    assert(twins() == 0 && attached == 0 && !hidpad_gc_unread(gc) && !hidpad_rumbles(find(u1)) && !hidpad_rumbles(find(u2)));
+    assert(nouts == rel0 + 2 && outs[rel0][0] == 0x10 && out_len[rel0] == 64 && !memcmp(out_bytes[rel0] + 2, jc1_neutral_rumble, 8));
+    assert(outs[rel0 + 1][0] == 0x10 && out_len[rel0 + 1] == 64 && !memcmp(out_bytes[rel0 + 1] + 2, jc1_neutral_rumble, 8));
+    hidpad_rumble_clear_all();
+    // Re-taking and removing before HIDPAD_NIN_STEP_NS cancels the delayed calibration ask cleanly.
     report(u1); g_twins_due = 1; hidpad_models_changed(); g_twins_due = 0;   // it streams again: read here again
     assert(twins() == 2 && attached == 2);
     hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(u1));
     assert(twins() == 0 && attached == 0);                              // one left: back to GameController
+    int after_rem = nouts;
+    wait_ms(10); assert(nouts == after_rem);                            // delayed calibration ask skipped after release/removal
     hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(u2));
     assert(!g_hidpads && !g_hidpads_gc);
     // PR #989: a Pro Controller clone of another vendor (a PowerA NANO: HID vendor and product 0), which GameController does not list

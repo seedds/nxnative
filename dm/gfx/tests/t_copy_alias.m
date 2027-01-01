@@ -115,7 +115,51 @@ static void shader_alias(void) {
     }
     atomic_fetch_sub(&g_big_n, 1); res_remove(a); res_remove(b); res_remove(io); res_remove(seed); a = b = nil; munmap(mem, pg);
 }
+// Fills with a value whose four bytes differ, which Metal's byte fill cannot write (mtl_sub_fill: nvnCommandBufferClearBuffer, a shader's hoisted first store). Several values in one
+// submission, with the GPU held until the last is encoded, each leave their own bytes; and a game that changes the value from fill to fill keeps nothing of the earlier ones allocated.
+static void settle(void) {
+    mtl_drain();
+    for (int i = 0; i < 400; i++) { @autoreleasepool {
+        defer_drain(); res_commit();
+        pthread_mutex_lock(&g_deferred_mu); unsigned long n = g_deferred.count; pthread_mutex_unlock(&g_deferred_mu);
+        if (!n) return;
+    } usleep(5000); }
+}
+static void fill_values(void) {
+    enum { KB = 1 << 10, LEN = 1 << 20, FRAMES = 256 };
+    uint8_t *mem = mmap(NULL, LEN, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0), *want = malloc(LEN);
+    CHECK(mem != MAP_FAILED && want, "fill test storage allocated"); if (mem == MAP_FAILED || !want) abort();
+    mtl_pool_add(mem, LEN); memset(mem, 0xee, LEN); memset(want, 0xee, LEN);
+    // Below, at and above the 64 KB one copy covers; the last ones overwrite parts of the first, and the first value comes back after others
+    const struct { uint32_t off, n, value; } f[] = {
+        {0, 200 * KB, 0x3f800000}, {256 * KB, 4, 0x01020304}, {256 * KB + 4, 4, 0x05060708}, {256 * KB + 64, 256, 0x01020304}, {320 * KB, 64 * KB, 0xbf800000},
+        {448 * KB, 64 * KB + 4, 0x7f7fffff}, {576 * KB, 64, 0x6d6d6d6d}, {640 * KB, 300 * KB, 0x3f800000}, {100 * KB, 12, 0xdeadbeef}, {640 * KB + 60 * KB, 8 * KB, 0x12345678} };
+    id<MTLSharedEvent> gate = [g_dev newSharedEvent]; if (!gate) abort();
+    rec_drain(); [g_q4 waitForEvent:gate value:1];
+    @autoreleasepool {
+        mtl_sub_begin();
+        for (unsigned i = 0; i < sizeof f / sizeof *f; i++) { mtl_sub_fill((uint64_t)mem + f[i].off, f[i].n, f[i].value); memset_pattern4(want + f[i].off, &f[i].value, f[i].n); }
+        uint64_t fence = mtl_sub_commit(); gate.signaledValue = 1;
+        CHECK(mtl_wait(fence, 5000000000ull) && !mtl_last_commit_error(), "the fills complete");
+    }
+    bytes(mem, want, LEN, "fills with several values in one submission each write their own");
+    // Two values a frame, taking turns: nothing may stay behind once the frames are done
+    for (int round = 0; round < 2; round++) {   // the first round lets the frame arena and the allocators settle
+        settle();
+        uint64_t gpu0 = g_dev.currentAllocatedSize; unsigned long set0 = (unsigned long)g_res.allocationCount;
+        for (int i = 0; i < FRAMES; i++) { @autoreleasepool {
+            mtl_sub_begin();
+            mtl_sub_fill((uint64_t)mem, 64, 0x3f800000); mtl_sub_fill((uint64_t)mem + 128 * KB, 128 * KB, 0xbf800000);
+            finish();
+        } }
+        settle();
+        long grown = (long)((int64_t)g_dev.currentAllocatedSize - (int64_t)gpu0) / KB, more = (long)g_res.allocationCount - (long)set0;
+        printf("%d fills with alternating values: GPU allocated %+ld KB, residency set %+ld allocations\n", 2 * FRAMES, grown, more);
+        if (round) { CHECK(grown < 4 * KB, "alternating fill values leave no GPU memory allocated"); CHECK(more < 8, "alternating fill values leave nothing in the residency set"); }
+    }
+    mtl_pool_del(mem); defer_drain(); munmap(mem, LEN); free(want);
+}
 int main(void) { @autoreleasepool {
-    mtl_init(); separate_buffers(); sparse_copies(); shader_alias();
+    mtl_init(); separate_buffers(); sparse_copies(); shader_alias(); fill_values();
     printf("t_copy_alias: %d checks, %d failed\n", checks, failed); return failed != 0;
 } }

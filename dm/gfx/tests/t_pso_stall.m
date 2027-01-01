@@ -306,7 +306,7 @@ int main(void) { @autoreleasepool {
     MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
     id<MTLLibrary> vl6 = lib_from_file([msl stringByAppendingPathComponent:@"v1_bp.metallib"], nil), fl6 = lib_from_file([msl stringByAppendingPathComponent:@"f4_b.metallib"], nil);
     pd.vertexFunction = [vl6 newFunctionWithName:@"main0"]; pd.fragmentFunction = [fl6 newFunctionWithName:@"main0"];
-    pd.vertexDescriptor = [MTLVertexDescriptor vertexDescriptor]; pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    pd.vertexDescriptor = [MTLVertexDescriptor vertexDescriptor]; pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm; pd.label = PSO_PULL;
     fn4_note(pd.vertexFunction, vl6, @"main0", nil); fn4_note(pd.fragmentFunction, fl6, @"main0", nil);
     // Record a prior archive miss before prepare_prebuild runs, proving arch_adopt_prebuilt clears g_pbase_miss
     EXPECT("adopt: misses before prepare_prebuild", 1, pso_build_ex(pd, FN_OFF_BORDER, nil, 0) == nil);

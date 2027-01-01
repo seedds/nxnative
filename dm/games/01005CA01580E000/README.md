@@ -2,7 +2,7 @@
 
 Update 1.0.2 (`v65536`) over the base game, SDK 13.3.2. Atlus GFD / Needle on NVN, with CRI middleware. Modules `main`, `subsdk0` (NintendoSDK_movie) and `sdk`.
 
-**Current:** update 1.0.2 runs at 60 fps through the opening casino on Mac with the complete shader library. The existing unsigned 1.0.2 IPA predates the 60 fps setting. iOS and later battles have not been tested.
+**Current:** update 1.0.2 runs at 60 fps through the opening casino on Mac and on an M5 iPad Pro (Asian edition, NX2Apple shell). The existing unsigned 1.0.2 IPA predates the 60 fps setting. Later battles remain untested.
 
 The base game (1.0.0, `v0`) is also playable: on 2026-11-12 a self-contained Mac app was built from `P5R [01005ca01580e000].nsp`, the only NSP, through a profile derived from this one (which registers 1.0.2 alone). Boot, the Thieves Guild network prompt, the opening movie, the title screen, the main menu, the load screen's existing saves, New Game with English voices and the opening casino cutscene rendered at 30 fps with no red line; movement in the casino was not exercised. Its 30,646 shader keys match 1.0.2's, and its shaders were compiled for the Mac with Xcode 27.3's Metal (`--allow-other-metal`, not the chain's tested 27.2).
 
@@ -33,7 +33,7 @@ In 1.0.2, the XML reader at `main+0x10a3a50` dispatches `fps` to `main+0x10a41b0
 - `CPK/ALL_USEU.CPK` contains 94,631 files, 74,521 CRILAYLA-compressed; `CPK/PATCH1.CPK` contains one USM movie. The host reads the archives through the game's own CRI file system.
 - The available release supports English, French, German, Spanish and Italian language codes. The build defaults to American English.
 - The profile registers the merged update. Fixed addresses in this note refer to `main` build `d4b150b29a931cd381e2a30318fc299f`.
-- The Asian title `01004B10157F2000` v65536 (1.0.2) has the same `main` build but ships `CPK/ALL_ASIA.CPK` instead of `CPK/ALL_USEU.CPK`, and packs from a profile derived under its own title ID, whose marker is taken from its own RomFS ([the finding](../../../docs/reference/packing.md#another-editions-files-lack-the-profiles-romfs-marker)). Its Mac app packed and passed its codesign check; its gameplay and iOS are not tested.
+- The Asian title `01004B10157F2000` v65536 (1.0.2) has the same `main` build but ships `CPK/ALL_ASIA.CPK` instead of `CPK/ALL_USEU.CPK`, and packs from a profile derived under its own title ID, whose marker is taken from its own RomFS ([the finding](../../../docs/reference/packing.md#another-editions-files-lack-the-profiles-romfs-marker)). Its Mac app packed and passed its codesign check. The iPad gameplay check is below.
 
 ## Shaders
 
@@ -49,6 +49,8 @@ On 2026-10-25, update 1.0.2 was tested on an M4 Pro Mac with Metal API validatio
 
 On 2026-12-03, US 1.0.2 ran at 1920×1080 on an Apple M6 Mac mini (macOS 27.2.1, Xcode 27.2), with all 30,646 shader keys rebuilt for Mac on chain `76c93812c3a8`. With the same host and shader libraries, 300-frame title-screen samples went from p50 33.34 ms and p95 33.83 ms with stock RomFS to p50 16.66 ms and p95 17.02 ms with the packed default. Standing gameplay in the opening casino ran at 60.0 fps (p50 16.66 ms and p95 17.07 ms in a 300-frame sample). The native timing probe changed from 30 fps and divisor 2 to 60 fps and divisor 1. The two opening movies played at about 30 source pictures per second in both runs. Both runs reached the 3D casino without a red line.
 
+On 2026-12-29 and 2026-12-30, Asian 1.0.2 ran on an M5 iPad Pro in the NX2Apple shell with prewarmed shaders, docked mode and frame generation off. Two runs per configuration followed the same route through the first two casino jumps. The title screen and casino ran at 30.0 fps (interval 2) with the original image and 60.0 fps (interval 1) with this profile's XML supplied through `DM_ROMFS_OVERLAY`. Over the same minute of movement, camera control and a jump in each run, pooled frame times went from p50 33.35 ms and p95 34.39 ms to p50 16.67 ms and p95 17.60 ms, with no dropped frames in those windows. The opening movie still delivered about 30 pictures per second.
+
 Build with `scripts/build_ipa_from_nsp.py` pointed at the NSP folder and the local keys file. The unsigned iOS output is `Persona5Royal.ipa`. For Mac testing build with `--platform mac` and use the command the script prints. It selects `extract/v65536/RomFS.defaults.img` when the packer supplied the boot config. See the [control-file recipe](../../../docs/agents/05-debugging.md) for `DM_CTL`.
 
 Choose offline mode at the network prompt, then New Game and English voices. Advance the opening dialogue; Plus shows and confirms movie skipping. In the casino, the left stick moves, the right stick controls the camera, and A jumps at marked platform edges.
@@ -61,10 +63,11 @@ Choose offline mode at the network prompt, then New Game and English voices. Adv
 
 - [Texture clears with partial channel masks or regions](../../../docs/reference/rendering.md#texture-clears-with-partial-channel-masks-or-regions): a load/store draw applies the requested write mask and rectangle.
 - [Another edition's files lack the profile's RomFS marker](../../../docs/reference/packing.md#another-editions-files-lack-the-profiles-romfs-marker): the Asian title's derived profile takes its marker from its own RomFS, and its extraction is reused.
+- [Another edition misses the profile's native RomFS defaults](../../../docs/reference/packing.md#another-edition-misses-the-profiles-native-romfs-defaults): the Asian 1.0.2 image has `app_config/region_asia.txt` and `fiber_version.txt` but no boot config; the packer now falls back to the matched profile's directory for `romfs_defaults/` and `*_defaults.tsv`.
 
 ## Open
 
 - Test the 60 fps setting at runtime on the 1.0.0 base game.
 - Test battles, later story scenes and save/load over a longer playthrough.
 - `SetRenderEnableConditional` still reports that the host draws unconditionally. No visual failure was identified in the tested opening; conditional rendering remains unvalidated.
-- Device validation remains for the user after sideloading.
+- Test a newly packed standalone IPA on device. The iPad check used the shell's RomFS overlay.

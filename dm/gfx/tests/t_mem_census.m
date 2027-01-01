@@ -71,13 +71,13 @@ int main(void) { @autoreleasepool {
     na_fill.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 512, .height = 512, .depth = 1, .levels = 1, .samples = 1};
     nvn_tex_layout(&na_fill.d, &na_fill.L); mtl_tex_init(&na_fill);
 
-    // 2. CPU-visible packaged: two distinct textures over the same 1 MB guest range (guest storage must deduplicate to 1.0 MB)
+    // 2. CPU-visible packaged: two distinct textures over the same 1 MB guest range (non-sRGB-twin formats so g_pkg_share keeps two Metal copies while guest storage deduplicates to 1.0 MB)
     tex_t cv_pkg1 = {.magic = MAGIC('T','E','X',0), .has_layout = 1, .serial = 96003, .pool = &cv_pool, .mem = (uint8_t *)cv_mem, .off = 0};
     cv_pkg1.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 512, .height = 512, .depth = 1, .levels = 1, .samples = 1};
     nvn_tex_layout(&cv_pkg1.d, &cv_pkg1.L); mtl_tex_init(&cv_pkg1);
 
     tex_t cv_pkg2 = {.magic = MAGIC('T','E','X',0), .has_layout = 1, .serial = 96004, .pool = &cv_pool, .mem = (uint8_t *)cv_mem, .off = 0};
-    cv_pkg2.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8_SRGB, .width = 512, .height = 512, .depth = 1, .levels = 1, .samples = 1};
+    cv_pkg2.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8UI, .width = 512, .height = 512, .depth = 1, .levels = 1, .samples = 1};
     nvn_tex_layout(&cv_pkg2.d, &cv_pkg2.L); mtl_tex_init(&cv_pkg2);
 
     // 3. Single-stored GPU-only D24S8 depth-stencil target in CPU_NO_ACCESS (1024x1024 -> 4 MB guest, >4 MB Metal D32F_S8 in a recycled heap)
@@ -273,20 +273,20 @@ int main(void) { @autoreleasepool {
     mtl_pool_add_flags(p_gm, 12 << 20, NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED);
     mtl_pool_add_flags(p_nr, 4 << 20, NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_GPU_CACHED);
     {
-        pthread_mutex_lock(&g_mu);
+        os_unfair_lock_lock(&g_mu);
         int idir = pool_held_base((uint64_t)(uintptr_t)p_dir, 1), igm = pool_held_base((uint64_t)(uintptr_t)p_gm, 1), inr = pool_held_base((uint64_t)(uintptr_t)p_nr, 1);
         int all_lazy = idir >= 0 && !g_pools[idir].buf && igm >= 0 && !g_pools[igm].buf && inr >= 0 && !g_pools[inr].buf;
-        pthread_mutex_unlock(&g_mu);
+        os_unfair_lock_unlock(&g_mu);
         CHECK(all_lazy, "ordinary pools defer zero-copy MTLBuffer allocation until first residency");
     }
     CHECK(mtl_addr((uint64_t)(uintptr_t)p_dir, 4096, &mb, &mo), "direct pool wires on mtl_addr");
     mtl_pool_addressed(p_gm, 12 << 20);
     CHECK(gmem_map() != nil, "gmem_map wires addressed pool without direct lookup");
     {
-        pthread_mutex_lock(&g_mu);
+        os_unfair_lock_lock(&g_mu);
         int inr = pool_held_base((uint64_t)(uintptr_t)p_nr, 1);
         int nr_lazy = inr >= 0 && !g_pools[inr].buf && !g_pools[inr].res;
-        pthread_mutex_unlock(&g_mu);
+        os_unfair_lock_unlock(&g_mu);
         CHECK(nr_lazy, "non-resident ordinary pool stays unmaterialized after gmem_map");
     }
 

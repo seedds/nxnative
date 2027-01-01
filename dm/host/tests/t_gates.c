@@ -12,6 +12,7 @@ uint64_t unimpl_stubs[MAX_STUB];
 void *hlecount_wrap(const char *kind, const char *name, void *fn) { (void)kind; (void)name; return fn; }
 uint64_t guest_ticks(void) { return 123456789; }
 void guest_clock_read_wait(void) {}
+void dm_clock_poll(uint64_t site, const uint64_t *regs) { (void)site; (void)regs; }
 void guest_applet_wait(void) {}
 static uint64_t entered, spun_ret, spun_orig;
 static unsigned enters, leaves;

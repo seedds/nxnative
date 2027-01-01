@@ -16,7 +16,7 @@ Over 3,600 frames standing at the station, frame time was 16.67 ms at the median
 
 ## Shaders
 
-The Mac build compiled all 4,062 distinct shaders. The split found 3,890 in `shaders.rpf`, 170 embedded in `main` and two in `d11extra/langselect.pkdounce`. The 29 control sections reported by the raw scan were all recovered by the RAGE reader. The pipeline prewarm seed list is empty.
+The Mac build compiled all 4,062 distinct shaders. The split found 3,890 in `shaders.rpf`, 170 embedded in `main` and two in `d11extra/langselect.pkdounce`. The 29 control sections reported by the raw scan were all recovered by the RAGE reader. The prewarm list is [`pso_manifest.tsv.gz`](pso_manifest.tsv.gz).
 
 ## Builds
 

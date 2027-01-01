@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # Per-frame attachment bandwidth budget table (target 120 fps, ≤ 20 GB/s → ≤ 170 MB per frame): from one frame of the DM_NVN_PASSDUMP data stream, list load / store MB per pass,
 # sorted by their sum in descending order. Load is counted from P rows with load (clear / dontcare not counted); store is counted from the P rows' attachments, minus those the Z rows judge dontcare (store lookahead).
-# Combined depth-stencil formats (fmt 260 = Depth32Float_Stencil8) are split as depth 4 + stencil 1 bytes: d rows record the depth plane, s rows (stencil-only attachment) record the stencil plane.
+# A combined Depth32Float_Stencil8 attachment (fmt 260) has a 4-byte depth row and a 1-byte stencil row.
 # Texture sampling reads (supplementary column, rough estimate):
-#   fullscreen-class passes (draw vertex count ≤ 6 and ≤ 3 draws; draw count from the d rows of PASSDUMP_ALL, or else the number of fragment program binding rows): for each sampled bound view, min(whole bound view bytes, target pixel count × bytes per texel);
+#   fullscreen-class passes (draw vertex count ≤ 6 and ≤ 3 draws; count d rows per pass, falling back to fragment bindings or the first draw): for each sampled bound view, min(whole bound view bytes, target pixel count × bytes per texel);
 #   geometry-class passes: target pixel count × number of texture slots declared by the fragment shaders in the pass (take the max) × average bytes per texel of the sampled textures (about one sample per pixel per slot; material textures have mips).
 #   Texture format and size come from the B row of each descriptor in the same frame and pass (the same serial can bind views of different levels / layers); 4 bytes if not found; slot counts come from the B library reflection json.
 # Usage: tbdr_budget.py <log containing PASSDUMP> [frame number (default: first frame)] [budget MB=170] [--tsv=path of the full table]
@@ -17,7 +17,7 @@ TSV = next((a[6:] for a in sys.argv[1:] if a.startswith('--tsv=')), None)
 args = [a for a in sys.argv[1:] if not a.startswith('--tsv=')]
 log = args[0]; FR = args[1] if len(args) > 1 else None; BUDGET = float(args[2]) if len(args) > 2 else 170
 P = collections.OrderedDict(); dead = set(); shader = collections.defaultdict(collections.Counter)
-texinfo = collections.defaultdict(dict); sampled = collections.defaultdict(set); tgt = {}; maxvc = collections.defaultdict(int); ndraw = collections.defaultdict(int); fskeys = collections.defaultdict(set); fused = set(); att_desc = collections.defaultdict(list)
+texinfo = collections.defaultdict(dict); sampled = collections.defaultdict(set); tgt = {}; maxvc = collections.Counter(); ndraw = collections.Counter(); fskeys = collections.defaultdict(set); fused = set(); att_desc = collections.defaultdict(list)
 DM_ROOT = os.environ.get('DM_ROOT') or os.path.expanduser('~/dm-work')   # Workspace root (game files, build outputs and run artifacts are all under it)
 LIB = shader_lib.view(os.path.join(DM_ROOT, f'build/cache/metal_shader_cache/b-{dmsh_chain.version()}'))
 def tex_slots(key):
@@ -38,41 +38,57 @@ for l in open(log, errors='replace'):
     f, k, p, r = m.groups()
     if FR is None: FR = f
     if f != FR: continue
-    p = int(p); e = P.setdefault(p, {'att': [], 'load': 0, 'store': 0})
+    p = int(p)
+    # State changes and lookahead can name the previous or next pass without opening one.
+    # KEYDUMP can start at a fragment binding or draw, after the attachment rows.
+    fragment = k == 'K' and r.startswith('st1 ')
+    if k in ('P', 'D', 'd') or fragment:
+        P.setdefault(p, [])
     if k == 'P':
         a = parse_p_body(r)
         if not a: continue
-        slot, ser, fmt, w, h, lv, sl, act = a
-        b = att_bytes(w, h, lv, fmt)
-        if fmt == 260: b = b // 5 * (4 if slot == 'd' else 1)
-        e['att'].append((slot, ser, lv, sl, b, act))
+        slot, ser, fmt, _w, _h, lv, sl, act, samples, area = a
+        if slot == 'ds': slot = 'd'   # Retain the old budget for logs without a separate stencil action.
+        b = att_bytes(area, fmt, samples, slot)
+        P[p].append((slot, ser, lv, sl, b, act))
         att_desc[p].append(r)
-        tgt.setdefault(p, max(w >> lv, 1) * max(h >> lv, 1))
+        tgt.setdefault(p, area[0] * area[1])
     elif k == 'B':
-        b = re.match(r'st\d+ (?:tex|tbuf) reg\d+ tid=(\d+) real ser=(\d+) fmt=(\d+) (\d+)x(\d+)x(\d+)', r)
+        b = re.match(r'st[0-4] (?:tex|tbuf) reg\d+ tid=(\d+) real ser=(\d+) fmt=(\d+) (\d+)x(\d+)x(\d+)', r)
         if b:
             tid, ser, fmt, w, h, dd = map(int, b.groups())
             texinfo[p].setdefault(ser, set()).add((tid, fmt, w, h, dd))
     elif k == 'R':
-        rr = re.match(r'st\d+ ser=(\d+)', r)
+        rr = re.match(r'st[0-4] ser=(\d+)', r)
         if rr: sampled[p].add(int(rr.group(1)))
     elif k == 'Z':
         z = re.match(r'(c|d|s) ser=(\d+) lv(\d+) sl(\d+) (dontcare|store)', r)
         if z and z.group(5) == 'dontcare': dead.add((p, z.group(1), int(z.group(2)), int(z.group(3)), int(z.group(4))))
     elif k == 'F' and 'merge with the next pass' in r: fused.add(p)
-    elif k == 'K' and ' st1 ' in f' {r} ':
+    elif fragment:
         key = r.split('key=')[1].split()[0].replace('_b', ''); shader[p][nm.get(key, key[:8])] += 1; fskeys[p].add(key)
     elif k in ('D', 'd'):   # d rows (PASSDUMP_ALL) are one per draw, so draws can be counted; D rows only have the first of each pass
         v = re.search(r'vc=(\d+)', r)
-        if v: maxvc[p] = max(maxvc[p], int(v.group(1)))
+        maxvc[p] = max(maxvc[p], int(v.group(1)) if v else 0)
         if k == 'd': ndraw[p] += 1
-ALLD = any(ndraw.values())   # classify by draw count when per-draw rows exist, otherwise by the number of fragment program binding rows (when only the first is recorded, many small quads are misclassified as fullscreen class)
+
+
+def draw_count(p):
+    # A selective KEYDUMP can produce d rows in just one pass of an otherwise coarse dump.
+    if ndraw[p]: return ndraw[p], 'PASSDUMP_ALL'
+    if shader[p]: return sum(shader[p].values()), 'shader_bindings'
+    if p in maxvc: return 1, 'first_draw'
+    return 0, 'clear_only'
+
+
+counts = {p: draw_count(p) for p in P}
+coarse = any(source in ('shader_bindings', 'first_draw') for _, source in counts.values())
 rows = []
-for p, e in P.items():
-    ld = sum(b for *_, b, act in e['att'] if act == 'load')
-    st = sum(b for slot, ser, lv, sl, b, act in e['att'] if (p, slot[0], ser, lv, sl) not in dead)
+for p, attachments in P.items():
+    ld = sum(b for *_, b, act in attachments if act == 'load')
+    st = sum(b for slot, ser, lv, sl, b, act in attachments if (p, slot[0], ser, lv, sl) not in dead)
     px = tgt.get(p, 0); tx = 0
-    nd = ndraw[p] if ALLD else sum(shader[p].values())
+    nd, _ = counts[p]
     if maxvc[p] <= 6 and nd <= 3:   # fullscreen class (draw vertices ≤ 6 and ≤ 3 draws; many small quads such as UI count as geometry class)
         for ser in sampled[p]:
             for tid, f, w, h, dd in texinfo[p].get(ser, {(-1, None, 0, 0, 1)}):
@@ -80,9 +96,9 @@ for p, e in P.items():
     elif sampled[p]:    # geometry class
         bp = [TBPP.get(v[1], 4) for s_ in sampled[p] for v in texinfo[p].get(s_, ())] or [4]
         tx = px * max([tex_slots(k_) for k_ in fskeys[p]] or [4]) * (sum(bp) / len(bp))
-    rows.append((ld + st + tx, ld, st, tx, p, ' '.join(f'{slot}:{ser}' + (f'/lv{lv}' if lv else '') for slot, ser, lv, sl, b, act in e['att']), ', '.join(shader[p])[:40]))
+    rows.append((ld + st + tx, ld, st, tx, p, ' '.join(f'{slot}:{ser}' + (f'/lv{lv}' if lv else '') for slot, ser, lv, sl, b, act in attachments), ', '.join(shader[p])[:40]))
 tl = sum(r[1] for r in rows) / 1e6; ts = sum(r[2] for r in rows) / 1e6; tt = sum(r[3] for r in rows) / 1e6
-print(f'frame {FR}: {len(rows)} passes; attachments load {tl:.1f} + store {ts:.1f} = {tl + ts:.1f} MB (budget {BUDGET:.0f}, over by {tl + ts - BUDGET:+.1f}); texture sampling (rough estimate{"" if ALLD else ", no per-draw rows, coarse classification"}) {tt:.1f} MB; total bandwidth {tl + ts + tt:.1f} MB')
+print(f'frame {FR}: {len(rows)} passes; attachments load {tl:.1f} + store {ts:.1f} = {tl + ts:.1f} MB (budget {BUDGET:.0f}, over by {tl + ts - BUDGET:+.1f}); texture sampling (rough estimate{", some draw counts are estimates" if coarse else ""}) {tt:.1f} MB; total bandwidth {tl + ts + tt:.1f} MB')
 print('total MB | att. load | att. store | tex. sampling | pass | attachments | main fragment shaders')
 acc = 0
 for t, ld, st, tx, p, att, sh in sorted(rows, reverse=True)[:25]:
@@ -93,8 +109,7 @@ if TSV:
         wr = csv.writer(out, delimiter='\t')
         wr.writerow(['frame', 'render_order', 'pass', 'draws', 'draw_source', 'sampling_model', 'target_pixels', 'load_bytes', 'store_bytes', 'texture_est_bytes', 'total_est_bytes', 'unknown_textures', 'unknown_formats', 'texture_views', 'sampled_serials', 'fragment_keys', 'fragment_names', 'attachments', 'attachment_details', 'note'])
         for order, (total, ld, st, tx, p, att, _) in enumerate(rows):
-            nd = ndraw[p] if ALLD else sum(shader[p].values())
-            source = 'PASSDUMP_ALL' if ndraw[p] else 'clear_only' if not maxvc[p] else 'shader_bindings'
+            nd, source = counts[p]
             model = 'small_draw' if maxvc[p] <= 6 and nd <= 3 else 'geometry'
             views = [v for s_ in sampled[p] for v in texinfo[p].get(s_, ())]
             wr.writerow([FR, order, p, nd, source, model, tgt.get(p, 0), int(ld), int(st), int(tx), int(total),

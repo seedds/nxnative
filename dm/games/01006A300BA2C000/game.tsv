@@ -1,0 +1,36 @@
+# Umineko When They Cry Saku: Symphony of Catbox and Dreams 1.0.3 (Switch, v196608), Entergram's shin::ADV engine, NintendoSDK_movie, Nintendo SDK 9.3.1, NVN.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	01006A300BA2C000
+program_id	01006A300BA2C000
+
+# ---- App ----
+name	Umineko When They Cry Saku: Symphony of Catbox and Dreams
+ipa	UminekoWhenTheyCrySaku.ipa
+app_category	public.app-category.adventure-games
+
+# ---- Versions ----
+build	v196608	1.0.3	main=7616f8963daccd70e20ff3904e13367f	subsdk0=5a7ada8dd7447c10aa244944f64d0aff	sdk=ad3fdfbd62a5f4b082d385ffe420d440
+package	v196608
+shader_versions	v196608
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie 9.3.1 (H.264 / AAC opening movie); RomFS holds ROM2 archives (data.rom, patch.rom) and copyright.bmp.
+modules	main subsdk0 sdk
+romfs_marker	data.rom
+zip_store	.rom:.metallib
+
+# ---- Memory ----
+# main.npdm declares 0 MiB of system resource (IsVirtualAddressMemoryEnabled is false).
+# nninitStartup sets a 3.14 GiB heap inside the 3.25 GiB heap region.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Shader split ----
+# All 60 shaders (11 vertex, 49 pixel) are GLSLC compiler outputs embedded in main.
+shader_groups	/=romfs
+shader_note	Umineko When They Cry Saku shaders

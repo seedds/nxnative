@@ -187,7 +187,7 @@ int main(void) { @autoreleasepool {
     k.blend[0] = (blend_st){.src_rgb=NVN_BLEND_FUNC_SRC1_COLOR, .dst_rgb=NVN_BLEND_FUNC_ONE, .src_a=NVN_BLEND_FUNC_ONE, .dst_a=NVN_BLEND_FUNC_ZERO, .eq_rgb=1, .eq_a=1};
     fs->rf.color_mask = 1; fs->rf.color_known = 0;
     CHECK(pso_desc(&k, vs, fs, nil, 0).colorAttachments[0].sourceRGBBlendFactor == bfac(k.blend[0].src_rgb), "unknown output map is preserved");
-    CHECK(!pso4_on() || g_pb_spec >= 5, "all four factors and the dual-source pipeline exercised Metal 4 specialization");
+    CHECK(!pso4_on() || (pso_whole_on() ? (g_pb_built >= 5 && g_pb_spec >= 1) : g_pb_spec >= 5), "non-MRT dual-source built on Metal 4 and SRC1+MRT exercised Metal 4 base specialization");
     printf("missing secondary blend source: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 } }

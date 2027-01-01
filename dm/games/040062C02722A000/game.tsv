@@ -1,0 +1,37 @@
+# Super Meat Boy 3D (Switch 2, base v0, display version 1.5.3)
+# Unreal Engine 5.6.1, FMOD 2.03.09, Bink 2, DLSS, NintendoSDK_movie, SDK 20.5.21 (Ounce), NVN2. Format: see dm/games/README.md.
+
+# ---- Identity ----
+title_id	040062C02722A000
+program_id	040062C02722A000
+
+# ---- App ----
+name	Super Meat Boy 3D
+ipa	SuperMeatBoy3D.ipa
+app_category	public.app-category.action-games
+
+# ---- Versions ----
+build	v0	1.5.3	main=b7b8fddd3e84d572b299db392959f0cc	subsdk0=6f2f30e1495bfd3a4211131835e07ff4	sdk=17352c51577c1179f59981b7824a027b
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# The host supplies DLSS (subsdk1) via MetalFX and CUDA (subsdk2); subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	SMB/Content/Paks/SMB-Switch2.pak
+zip_store	.bank:.bk2:.pak:.ttf:.ucas:.utoc:.metallib
+
+# ---- Memory ----
+# The NPDM declares 20 MiB of system resource. Unreal's 62 GiB engine reservation and
+# FMallocBinned3 are handled by the shared Unreal matchers; alias usage reached +2.26 GB.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x1400000
+
+# ---- Graphics ----
+# The game selects near-zero depth through nvnDeviceSetDepthMode at boot.
+depth_mode	zero
+shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
+shader_note	Super Meat Boy 3D shaders

@@ -19,7 +19,7 @@ No code of the game is cut and no frame-rate key is set: the game asks for prese
 
 - RomFS: 2,219 files, 4.24 GB. 1,755 UnityFS `.bundle` files hold 4.13 GB, mostly under `Data/StreamingAssets/aa/Switch/`; the rest are conversation, string-table and game-data bundles.
 - 7,260 shaders: 3,599 vertex, 3,603 pixel, 56 compute and 2 geometry, split from `Data/` and from the Unity player's GLSLC outputs in `main`. All built for the Mac with no failure; no run met a shader missing from the map.
-- The Mac pipeline archive is 80.6 MB. The prewarm seed (`pso_manifest.tsv`) is empty.
+- The Mac pipeline archive is 80.6 MB. The prewarm list is [`pso_manifest.tsv.gz`](pso_manifest.tsv.gz).
 
 ## On the Mac
 
@@ -36,5 +36,4 @@ No code of the game is cut and no frame-rate key is set: the game asks for prese
 
 - iPhone: no IPA built.
 - The agent's test covered the title, new-game flow, opening book and stone interaction; the player's wider test found no flaw, but save reload and the other languages were not separately checked.
-- The prewarm list is empty.
 - The address-region headroom above.

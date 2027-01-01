@@ -257,6 +257,18 @@ class GlslSources(unittest.TestCase):
             self.assertEqual(pg.gl_name_count(b'\0glShaderSource\0' + managed, {'eglCreateWindowSurface'}), 2)
             self.assertEqual(pg.gl_name_count(managed, set()), 0)
 
+    def test_survey_names_the_unity_version(self):   # a Unity 6 game's survey named none, though it says to check the version against those shader_split.py reads (GitHub issue #4181: a Unity game with no version line)
+        def versions(text):
+            with tempfile.TemporaryDirectory() as d:
+                (Path(d) / 'main').write_bytes(b'NSO0'); (Path(d) / 'romfs_manifest.tsv').write_text('# Empty RomFS\n')
+                with mock.patch.object(pg, 'nso', return_value=(text, '', [0, 0, 0], 0)), mock.patch.object(pg.nso_syms, 'dynsyms', return_value=[]):
+                    return pg.facts_of(Path(d), Path(d) / 'romfs_manifest.tsv')['unity']
+        for v in ('5.5.0p1', '5.6.4p2', '2021.3.16f1', '6000.0.58f2', '6000.3.13f1', '2017.1.2p4', '2022.3.62f12', '6000.4.0b10'):
+            self.assertEqual(versions(b'\0Unity ' + v.encode() + b' (0123abcd)\0'), {v})
+        self.assertEqual(versions(b'\x002019.4.39f1\x006000.0.67f1\0'), {'2019.4.39f1', '6000.0.67f1'})
+        for near in ('16000.0.1f1', '1.6000.0.1f1', '15.5.0p1', '5.4.0f1', '6000.0', '6000.0.58', '2021.3.f1', '1.2.3f1', '3000.0.1f1', '6000.0.1f1.2', '6000.0.1f12.3'):
+            self.assertEqual(versions(b'\0' + near.encode() + b'\0'), set(), near)
+
     def test_language_preamble_is_not_a_shader(self):
         self.assertEqual(pg.glsl_sources(b'#version 450 core\n#define float4 vec4\n\0void main() {}\0'), 0)
 
@@ -274,10 +286,17 @@ class GlslSources(unittest.TestCase):
             root = Path(d); (root / 'shaders').mkdir()
             (root / 'shaders/sprite.vert').write_bytes(b'#version 450\n\tvoid main() {}\r\n')
             (root / 'shaders/sprite.FRAG').write_bytes('// café\nvoid main() {}\n'.encode())
+            (root / 'shaders/basic.vs').write_bytes(b'#version 430\nin vec3 Position;\nvoid main() {}\n')
+            (root / 'shaders/bloom.FS').write_bytes(b'#version 430\nout vec4 OutColor;\n')
+            (root / 'shaders/fs_court.glsl').write_bytes(b'#version 450\r\nout vec4 color;\r\nvoid main() {}\r\n')
+            (root / 'shaders/vs_sprite.GLSL').write_bytes(b'in vec2 pos;\nvoid main() {}\n')
+            (root / 'shaders/notes.vs').write_bytes(b'not a shader file\n')
+            (root / 'shaders/helper.glsl').write_bytes(b'float helper(float x) { return x; }\n')
+            (root / 'shaders/binary.glsl').write_bytes(b'\x00#version 450\nvoid main() {}\n')
             (root / 'shaders/sprite.txt').write_bytes(b'void main() {}\n')   # not a shader file by its name
             (root / 'shaders/cipher.vert').write_bytes(hashlib.sha256(b'ciphertext').digest() * 128)   # Skyward Sword HD's Dummy.vert: encrypted, read only on a cache miss
             (root / 'shaders/empty.frag').write_bytes(b'')
-            self.assertEqual(pg.romfs_glsl_files(root), 2)
+            self.assertEqual(pg.romfs_glsl_files(root), 6)
 
     def test_glsl_in_lua_without_version_header(self):
         with tempfile.TemporaryDirectory() as d:
@@ -441,6 +460,20 @@ class Switch2(unittest.TestCase):
                 facts = pg.facts_of(root, manifest)
             self.assertTrue(facts['ounce'])
             self.assertEqual(pg.guess(facts, hooks=set())['app_pool'][0], '0x240000000')
+
+    def test_sdk_major_zero_and_unknown(self):   # ARMS 1.0.0 ships nnSdk-0_12_17; 0 must not collide with unknown (None)
+        for sdk_img, want in ((b'NintendoSDK_nnSdk-0_12_17-Release\0', 0), (b'', None)):
+            with tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                (root / 'main').write_bytes(b'NSO0')
+                (root / 'sdk').write_bytes(b'NSO0')
+                manifest = root / 'romfs_manifest.tsv'
+                manifest.write_text('# Empty RomFS\n')
+                imgs = {'main': b'', 'sdk': sdk_img}
+                with (mock.patch.object(pg, 'nso', side_effect=lambda p, imgs=imgs: (imgs[Path(p).name], '', [0, 0, 0], 0)),
+                      mock.patch.object(pg.nso_syms, 'dynsyms', return_value=[])):
+                    facts = pg.facts_of(root, manifest)
+                self.assertEqual(facts['sdk'], want)
 
 
 
@@ -714,6 +747,7 @@ class DecoderSources(unittest.TestCase):
         ue3 = Ue3OodlePackages.pkg([(b'\x8c\x0a' + b'x' * 10, 0x40)], wide=False)
         dcx_krak = b'DCX\0' + bytes(0x24) + b'KRAK' + bytes(0x20)
         dcx_dflt = b'DCX\0' + bytes(0x24) + b'DFLT' + bytes(0x20)
+        oodle_zip = struct.pack('<4sHHHHHIIIHH', b'PK\x03\x04', 10, 0, 15, 0, 0, 0, 4, 8, 5, 0) + b'a.ext' + b'\x8c\x0a\x00\x00'
         cases = (
             ('trinity', {'arc/data.trpfs': b'ONEPACK\0' + bytes(16)}, 'oodle_packs', 'Trinity pack'),
             ('pkz-oodle', {'data/a.pkz': self._pkz(b'OodleKraken\0')}, 'oodle_packs', 'PlatinumGames PKZ'),
@@ -722,6 +756,7 @@ class DecoderSources(unittest.TestCase):
             ('frostbite', {'Data/layout.toc': bytes.fromhex('00d1ce01') + bytes(16)}, 'oodle_packs', 'Frostbite'),
             ('drp-oodle', {'data/a.drp': b'YS\x0e\x7f' + bytes(16)}, 'oodle_packs', 'Bandai Namco DRP'),
             ('dcx-oodle', {'shader/allshader.shaderbdlebnd.dcx': dcx_krak}, 'oodle_packs', 'FromSoftware DCX'),
+            ('oodle-zip', {'engine/shaders.pak': oodle_zip}, 'oodle_packs', 'Oodle-compressed ZIP'),
             ('ue-v4-legacy', {'Paks/game.pak': self._ue_v4_pak()}, 'ue_legacy', 'Unreal pak'),
         )
         for label, files, key, snippet in cases:

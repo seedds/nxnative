@@ -29,9 +29,9 @@ static pool_snap *snap2d(void) {
     return NULL;
 }
 static int in_res_objects(id o) {
-    pthread_mutex_lock(&g_res_mu);
+    os_unfair_lock_lock(&g_res_mu);
     int ok = [g_res_objects containsObject:o];
-    pthread_mutex_unlock(&g_res_mu);
+    os_unfair_lock_unlock(&g_res_mu);
     return ok;
 }
 static void read_mark(int i) {
@@ -159,7 +159,7 @@ int main(void) { @autoreleasepool {
     mtl_sub_begin();
     CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "drain submission completed");
     for (int i = 0; i < 1000 && atomic_load(&g_seg_inflight); i++) usleep(1000);
-    defer_drain(); res_commit();
+    defer_drain_wait(); res_commit();
     CHECK(!weak_rt20 || !in_res_objects(weak_rt20), "retired placed texture t20 has left residency");
     (void)rt20_heap;
 
@@ -173,7 +173,7 @@ int main(void) { @autoreleasepool {
 
     // Same submission S2, now validated in S2: an unpatchable change + POOL_SUB_MS is allowed to stand for the remainder of S2
     mtl_reg_tex(21, (const tex_t *)&t21, NULL);
-    pthread_mutex_lock(&g_smu); own_epoch(); pthread_mutex_unlock(&g_smu);
+    os_unfair_lock_lock(&g_smu); own_epoch(); os_unfair_lock_unlock(&g_smu);
     g_walk_ms = POOL_SUB_MS;
     os_unfair_lock_lock(&g_rmu); pool_gpu(0, MTLTextureType2D, NVN_DPF_FLOAT, 0, &tmp); os_unfair_lock_unlock(&g_rmu);
     CHECK(tmp == b_s2, "within the same validated submission, POOL_SUB_MS still lets the table stand");
@@ -243,11 +243,11 @@ int main(void) { @autoreleasepool {
     h_nvnTextureFinalize(&t31);
     id<MTLTexture> mt31 = tex_mtl_(&snap31, NULL);
     CHECK(mt31 != nil && [tex_get(s31) isKindOfClass:[NvPkg class]] && ((NvPkg *)tex_get(s31))->pool == &pd_pool, "finalized t31 materialized as NvPkg ghost recording pool D");
-    { pthread_mutex_lock(&g_smu);
+    { os_unfair_lock_lock(&g_smu);
       uint64_t pkey = (uint64_t)(uintptr_t)&pd_pool;
       nvn_hmap *pm = nvn_hm_del(&g_pkg_share, &pkey);
       if (pm) { for (uint32_t i = 0; i < pm->cap; i++) if (pm->vals[i]) CFRelease(pm->vals[i]); free(pm->keys); free(pm->vals); free(pm); }
-      pthread_mutex_unlock(&g_smu); }
+      os_unfair_lock_unlock(&g_smu); }
     CHECK(tex_get(s31) != nil, "t31 NvPkg ghost remains live after g_pkg_share drop");
     CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "pool D pre-finalize submission completed");
     mt30 = nil; mt30b = nil; mt31 = nil;
@@ -257,7 +257,7 @@ int main(void) { @autoreleasepool {
     CHECK(g_treg[30].gone && !g_treg[30].view, "pool D finalize marks registered slot 30 gone and drops its view");
     CHECK(!tex_get(s30), "pool D finalize evicts alias-evicted registered ghost s30");
     CHECK(!tex_get(s31), "pool D finalize evicts standalone NvPkg ghost s31");
-    { char why[256] = {0}; pthread_mutex_lock(&g_smu); int ok = own_check_locked(why, sizeof why); pthread_mutex_unlock(&g_smu);
+    { char why[256] = {0}; os_unfair_lock_lock(&g_smu); int ok = own_check_locked(why, sizeof why); os_unfair_lock_unlock(&g_smu);
       CHECK(ok, why[0] ? why : "own_check_locked holds after pool D finalize"); }
 
     // 5. htab_gpu rejects g_treg[tid].gone even when g_treg[tid].view is non-NULL
@@ -303,6 +303,60 @@ int main(void) { @autoreleasepool {
     b_chk_e[10] = saved10;
     g_res_check_on = 0;
     CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "pool_snap_res_check submission completed");
+
+    // 7. Per-pool finalize indexes (g_treg_pool, g_vc_pool, g_image_desc_pool): finalizing one pool drops only that pool's entries, and reviving a gone descriptor with identical data re-links it for a later finalize
+    {
+        uint8_t *me = mmap(NULL, LEN, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0); if (me == MAP_FAILED) abort();
+        pool_t pe = {0};
+        pool_builder_t pbe = {.mem = me, .size = LEN, .flags = NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+        CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&pe, (const NVNmemoryPoolBuilder *)&pbe), "pool E initialized");
+        NVNtextureBuilder itb = rtb;
+        h_nvnTextureBuilderSetDepth(&itb, 1);
+        NVNtexture te = {0}, ta_img = {0};
+        h_nvnTextureBuilderSetStorage(&itb, (NVNmemoryPool *)&pe, 0);
+        CHECK(h_nvnTextureInitialize(&te, &itb), "compressible te initialized on pool E");
+        h_nvnTextureBuilderSetStorage(&itb, (NVNmemoryPool *)&pb, 524288);
+        CHECK(h_nvnTextureInitialize(&ta_img, &itb), "compressible ta_img initialized on pool B");
+        tex_t snap_te = *(const tex_t *)&te;
+        tex_t snap_tb = *(const tex_t *)&ta_img;
+        mtl_reg_tex(40, &snap_te, NULL);
+        mtl_reg_tex(41, &snap_tb, NULL);
+        mtl_sub_begin();
+        id<MTLTexture> mte = tex_mtl_(&snap_te, NULL);
+        id<MTLTexture> mtb = tex_mtl_(&snap_tb, NULL);
+        CHECK(mte != nil && mtb != nil, "pool E and pool B textures materialized");
+        vc_key vk = {.pf = (uint32_t)mte.pixelFormat, .nl = 1, .ns = 1, .tt = (uint8_t)MTLTextureType2D, .sw = {4, 5, 6, 7}};
+        os_unfair_lock_lock(&g_rmu);
+        vc_put(mte, &pe, &vk, mte);
+        vc_put(mtb, &pb, &vk, mtb);
+        os_unfair_lock_unlock(&g_rmu);
+        CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "pool E/B pre-finalize submission completed");
+        uint64_t ke = vc_addr(mte), kb = vc_addr(mtb);
+        mte = nil; mtb = nil;
+        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&pe);
+        os_unfair_lock_lock(&g_rmu);
+        CHECK(g_treg[40].gone && !g_treg[40].in_pool, "pool E finalize marks slot 40 gone and unlinks it from g_treg_pool");
+        CHECK(!g_treg[41].gone && g_treg[41].in_pool, "pool E finalize leaves pool B slot 41 live and linked");
+        CHECK(!nvn_hm_get(&g_vc, &ke) && nvn_hm_get(&g_vc, &kb) != NULL, "vc_drop_pool drops pool E views without disturbing pool B views");
+        os_unfair_lock_unlock(&g_rmu);
+        os_unfair_lock_lock(&g_smu);
+        CHECK(!nvn_hm_get(&g_image_desc, &snap_te.serial) && nvn_hm_get(&g_image_desc, &snap_tb.serial) != NULL, "image_desc_drop_pool drops pool E descriptions without disturbing pool B");
+        char why[256] = {0};
+        CHECK(own_check_locked(why, sizeof why), why[0] ? why : "own_check_locked holds after pool E finalize");
+        os_unfair_lock_unlock(&g_smu);
+        // Revive slot 40 with identical descriptor (same && was_gone): must re-link into g_treg_pool so a subsequent finalize marks it gone again
+        mtl_reg_tex(40, &snap_te, NULL);
+        os_unfair_lock_lock(&g_rmu);
+        CHECK(!g_treg[40].gone && g_treg[40].in_pool, "identical re-registration after pool finalize revives and re-links slot 40");
+        os_unfair_lock_unlock(&g_rmu);
+        mtl_alias_drop_pool(&pe);
+        os_unfair_lock_lock(&g_rmu);
+        CHECK(g_treg[40].gone && !g_treg[40].in_pool, "second pool finalize reaches revived slot 40 via g_treg_pool");
+        os_unfair_lock_unlock(&g_rmu);
+        mtl_reg_tex(40, NULL, NULL); mtl_reg_tex(41, NULL, NULL);
+        h_nvnTextureFinalize(&te); h_nvnTextureFinalize(&ta_img);
+        munmap(me, LEN);
+    }
 
     // Cleanup
     mtl_reg_tex(10, NULL, NULL); mtl_reg_tex(11, NULL, NULL); mtl_reg_tex(20, NULL, NULL); mtl_reg_tex(21, NULL, NULL); mtl_reg_tex(30, NULL, NULL);

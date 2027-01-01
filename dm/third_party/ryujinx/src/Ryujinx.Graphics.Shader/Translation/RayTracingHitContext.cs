@@ -19,7 +19,7 @@ namespace Ryujinx.Graphics.Shader.Translation
         private const ulong InverseIndexAddress = 0x180 + 12;
         private const ulong InverseMatrixAddress = 0x180 + 16;
         private const int InstanceRecordBytes = 64;
-        private const int HitIdWord = 5, HitInverseMatrixWord = 9;
+        private const int HitIdWord = 5, HitInverseMatrixWord = 9, HitObjectToWorldWord = 22;
 
         public readonly record struct ClosestEntrySeed(int RootLowSlot, int RootHighSlot, int InstanceIndexSlot);
         public sealed record FunctionCfg(int Id, BasicBlock[] Blocks);
@@ -38,6 +38,7 @@ namespace Ryujinx.Graphics.Shader.Translation
 
         private sealed class Graph
         {
+            public readonly BasicBlock[] Blocks;
             public readonly List<(BasicBlock Block, LinkedListNode<INode> Node)> Nodes = new();
             public readonly Dictionary<Operand, INode> Definitions = new();
             public readonly Dictionary<int, Operand> Imports = new();
@@ -48,6 +49,7 @@ namespace Ryujinx.Graphics.Shader.Translation
             public Graph(BasicBlock[] blocks, int stateMemory, int faultMemory)
             {
                 if (blocks == null || blocks.Length == 0) throw Unsupported("missing SSA CFG");
+                Blocks = blocks;
                 HashSet<INode> owned = new();
                 bool prefix = true;
                 foreach (BasicBlock block in blocks)
@@ -90,17 +92,25 @@ namespace Ryujinx.Graphics.Shader.Translation
                     // retain all real stores and runtime fault/exit guards.
                     if (faultMemory >= 0 && block.GetLastOp() is Operation { Inst: Instruction.Return, SourcesCount: 0, DestsCount: 0 })
                     {
-                        List<INode> flushes = new();
+                        List<(INode Node, int Slot, Operand Value)> flushes = new();
                         var prior = block.Operations.Last.Previous;
                         while (prior?.Value is Operation { Inst: Instruction.Store, StorageKind: StorageKind.LocalMemory } store &&
-                               TryStateSlot(store, stateMemory, out _))
+                               TryStateSlot(store, stateMemory, out int fslot))
                         {
-                            flushes.Add(prior.Value); prior = prior.Previous;
+                            flushes.Add((prior.Value, fslot, store.GetSource(2))); prior = prior.Previous;
                         }
                         if (prior?.Value is Operation { Inst: Instruction.Store, StorageKind: StorageKind.LocalMemory, SourcesCount: 3 } fault &&
                             IsConstant(fault.GetSource(0), faultMemory) && IsConstant(fault.GetSource(1), 0) &&
                             fault.GetSource(2).Type == OperandType.Constant && fault.GetSource(2).Value != 0)
-                            _terminalFaultFlushes.UnionWith(flushes);
+                        {
+                            foreach (var f in flushes) _terminalFaultFlushes.Add(f.Node);
+                        }
+                        else if (flushes.Any(f => f.Slot == 21 && TryEvalConst(f.Value, out int action) && action == -7))
+                        {
+                            // Terminal RayGen completion (R21 = -7): the driver returns immediately
+                            // and never reads any other architectural register slot after this return.
+                            foreach (var f in flushes) if (f.Slot != 21) _terminalFaultFlushes.Add(f.Node);
+                        }
                     }
                 }
                 foreach (var (_, node) in Nodes)
@@ -179,6 +189,20 @@ namespace Ryujinx.Graphics.Shader.Translation
         private static Operand[] Sources(INode node) => Enumerable.Range(0, node.SourcesCount).Select(node.GetSource).ToArray();
         private static Operand[] Dests(INode node) => Enumerable.Range(0, node.DestsCount).Select(node.GetDest).Where(x => x != null).ToArray();
         private static bool IsConstant(Operand operand, int value) => operand.Type == OperandType.Constant && operand.Value == value;
+        private static bool TryEvalConst(Operand operand, out int value, int depth = 0)
+        {
+            value = 0;
+            if (depth > 8 || operand == null) return false;
+            if (operand.Type == OperandType.Constant) { value = operand.Value; return true; }
+            if (operand.Type == OperandType.LocalVariable && operand.AsgOp is Operation op)
+            {
+                if (op.Inst == Instruction.Copy) return TryEvalConst(op.GetSource(0), out value, depth + 1);
+                if (op.Inst == Instruction.Add && TryEvalConst(op.GetSource(0), out int a, depth + 1) && TryEvalConst(op.GetSource(1), out int b, depth + 1)) { value = unchecked(a + b); return true; }
+                if (op.Inst == Instruction.Multiply && TryEvalConst(op.GetSource(0), out int ma, depth + 1) && TryEvalConst(op.GetSource(1), out int mb, depth + 1)) { value = unchecked(ma * mb); return true; }
+                if (op.Inst == Instruction.BitwiseOr && TryEvalConst(op.GetSource(0), out int oa, depth + 1) && TryEvalConst(op.GetSource(1), out int ob, depth + 1)) { value = oa | ob; return true; }
+            }
+            return false;
+        }
         private static bool IsObservable(INode node) => node.DestsCount == 0 || node is Operation op &&
             (op.Inst & Instruction.Mask) is Instruction.Branch or Instruction.BranchIfTrue or Instruction.BranchIfFalse or
             Instruction.Return or Instruction.Discard or Instruction.Call or Instruction.ImageAtomic or
@@ -209,9 +233,28 @@ namespace Ryujinx.Graphics.Shader.Translation
         {
             private readonly Dictionary<(ExprKind, uint, string), int> _intern = new();
             private readonly Dictionary<Operand, int> _memo = new(), _ids = new();
+            private readonly Dictionary<Operand, Operand> _aliases = new();
             private readonly HashSet<Operand> _busy = new();
             private readonly List<Expr> _expressions = new();
             public Expr this[int index] => _expressions[index];
+            public void AddAlias(Operand loadDest, Operand storedValue) => _aliases[loadDest] = storedValue;
+            public (int Base, uint Offset) SplitBaseOffset(int exprId)
+            {
+                Expr expr = this[exprId];
+                if (expr.Kind == ExprKind.Add)
+                {
+                    uint constant = 0;
+                    List<int> rest = new();
+                    foreach (int term in expr.Args)
+                    {
+                        if (ConstantValue(term) is uint c) constant = unchecked(constant + c);
+                        else rest.Add(term);
+                    }
+                    int b = rest.Count == 0 ? Constant(0) : rest.Count == 1 ? rest[0] : Intern(ExprKind.Add, 0, rest.ToArray());
+                    return (b, constant);
+                }
+                return (exprId, 0);
+            }
             private int Id(Operand value)
             {
                 if (!_ids.TryGetValue(value, out int id)) _ids.Add(value, id = _ids.Count);
@@ -287,7 +330,8 @@ namespace Ryujinx.Graphics.Shader.Translation
                 if (_memo.TryGetValue(value, out int cached)) return cached;
                 if (!_busy.Add(value)) return Intern(ExprKind.Cycle, (uint)Id(value));
                 int result;
-                if (value.Type == OperandType.Constant) result = Constant(unchecked((uint)value.Value));
+                if (_aliases.TryGetValue(value, out Operand aliased)) result = Get(aliased);
+                else if (value.Type == OperandType.Constant) result = Constant(unchecked((uint)value.Value));
                 else if (value.AsgOp is PhiNode phi)
                 {
                     int[] sources = Sources(phi).Select(Get).ToArray();
@@ -365,6 +409,8 @@ namespace Ryujinx.Graphics.Shader.Translation
             private readonly Dictionary<int, List<(int High, Wide Value)>> _byLow = new();
             private readonly Dictionary<int, Operation> _deltas = new();
             private readonly HashSet<int> _seedCarries = new();
+            private readonly Dictionary<INode, (int MemId, int AddrExpr)> _sharedSpillStores = new();
+            private readonly Dictionary<INode, (int MemId, int AddrExpr, BasicBlock StoreBlock, Operand Value)> _sharedSpillLoads = new();
             private readonly Operand _rootLow, _rootHigh;
             private readonly int _instance;
             private bool _changed;
@@ -380,8 +426,83 @@ namespace Ryujinx.Graphics.Shader.Translation
                     !graph.Imports.TryGetValue(seed.InstanceIndexSlot, out Operand instance) ||
                     new[] { seed.RootLowSlot, seed.RootHighSlot, seed.InstanceIndexSlot }.Distinct().Count() != 3)
                     throw Unsupported("missing or aliased closest entry seeds");
+                IndexSharedSpills();
                 _instance = _expressions.Get(instance);
                 Put(_expressions.Get(_rootLow), _expressions.Get(_rootHigh), new Wide(1, 0, null, 0, 0));
+            }
+            // NVIDIA's compiler can spill R18/R19/R40 to thread-private shared memory
+            // (STS/LDS at [base + constOffset]). When a function has no workgroup
+            // barrier and all shared stores target distinct constant offsets from one
+            // base expression, forward each unique slot store to matching loads.
+            private static (Operand Base, uint Offset) SplitSharedWordAddr(Operand addr)
+            {
+                // InstEmitMemory lowers STS/LDS [base + imm] to word index:
+                // ShiftRightU32(Add(base, imm), 2) or ShiftRightU32(base, 2).
+                if (addr.AsgOp is Operation { Inst: Instruction.Copy } cp) return SplitSharedWordAddr(cp.GetSource(0));
+                if (addr.AsgOp is Operation { Inst: Instruction.ShiftRightU32 } shr &&
+                    shr.GetSource(1).Type == OperandType.Constant && shr.GetSource(1).Value == 2)
+                {
+                    Operand byteAddr = shr.GetSource(0);
+                    if (byteAddr.AsgOp is Operation { Inst: Instruction.Add } add)
+                    {
+                        if (add.GetSource(1).Type == OperandType.Constant)
+                            return (add.GetSource(0), unchecked((uint)add.GetSource(1).Value));
+                        if (add.GetSource(0).Type == OperandType.Constant)
+                            return (add.GetSource(1), unchecked((uint)add.GetSource(0).Value));
+                    }
+                    return (byteAddr, 0);
+                }
+                return (addr, 0);
+            }
+            private void IndexSharedSpills()
+            {
+                if (_graph.Nodes.Any(x => x.Node.Value is Operation { Inst: Instruction.Barrier })) return;
+                Dictionary<(int MemId, int BaseExpr, uint Off), (BasicBlock Block, Operation Store, int BaseId)> stores = new();
+                Dictionary<int, int> baseByMem = new();
+                foreach (var (block, node) in _graph.Nodes)
+                {
+                    if (node.Value is not Operation { StorageKind: StorageKind.SharedMemory } op) continue;
+                    if (op.Inst == Instruction.Store)
+                    {
+                        if (op.SourcesCount != 3 || op.GetSource(0).Type != OperandType.Constant) return;
+                        int memId = op.GetSource(0).Value;
+                        var (baseOp, off) = SplitSharedWordAddr(op.GetSource(1));
+                        int baseExpr = _expressions.Get(baseOp);
+                        if (off == 0)
+                        {
+                            var split = _expressions.SplitBaseOffset(baseExpr);
+                            baseExpr = split.Base; off = split.Offset;
+                        }
+                        if (baseByMem.TryGetValue(memId, out int existingBase) && existingBase != baseExpr) return;
+                        baseByMem[memId] = baseExpr;
+                        if (!stores.TryAdd((memId, baseExpr, off), (block, op, baseExpr))) return;
+                    }
+                    else if (op.Inst != Instruction.Load) return;
+                }
+                if (stores.Count == 0) return;
+                foreach (var ((memId, baseExpr, off), (_, store, _)) in stores)
+                    _sharedSpillStores[store] = (memId, (int)off);
+                foreach (var (_, node) in _graph.Nodes)
+                {
+                    if (node.Value is Operation { Inst: Instruction.Load, StorageKind: StorageKind.SharedMemory } load &&
+                        load.SourcesCount == 2 && load.GetSource(0).Type == OperandType.Constant && load.Dest != null)
+                    {
+                        int memId = load.GetSource(0).Value;
+                        var (baseOp, off) = SplitSharedWordAddr(load.GetSource(1));
+                        int baseExpr = _expressions.Get(baseOp);
+                        if (off == 0)
+                        {
+                            var split = _expressions.SplitBaseOffset(baseExpr);
+                            baseExpr = split.Base; off = split.Offset;
+                        }
+                        if (stores.TryGetValue((memId, baseExpr, off), out var entry))
+                        {
+                            Operand stored = entry.Store.GetSource(2);
+                            _expressions.AddAlias(load.Dest, stored);
+                            _sharedSpillLoads[load] = (memId, (int)off, entry.Block, stored);
+                        }
+                    }
+                }
             }
             private void Put(int low, int high, Wide value)
             {
@@ -466,18 +587,223 @@ namespace Ryujinx.Graphics.Shader.Translation
                 {
                     if (node.Value is not Operation { Inst: Instruction.Load, StorageKind: StorageKind.GlobalMemory } load || Address(load) is not Wide address) continue;
                     if (address is { Root: 1, Instance: InstanceRecordBytes, Delta: null, Constant: InstanceIdAddress }) Replacements.Add(load, HitIdWord);
+                    else if (address is { Root: 1, Instance: InstanceRecordBytes, Delta: null } &&
+                        address.Constant >= InverseMatrixAddress && address.Constant < InverseMatrixAddress + 48 && (address.Constant & 3) == 0)
+                        Replacements.Add(load, HitObjectToWorldWord + (int)((address.Constant - InverseMatrixAddress) / 4));
                     else if (address is { Root: 1, Instance: InstanceRecordBytes, DeltaScale: InstanceRecordBytes } && address.Delta != null &&
                         address.Constant >= InverseMatrixAddress && address.Constant < InverseMatrixAddress + 48 && (address.Constant & 3) == 0)
                         Replacements.Add(load, HitInverseMatrixWord + (int)((address.Constant - InverseMatrixAddress) / 4));
                 }
+                // Canonicalize a branch condition operand to (exprId, inverted).
+                // Also unwraps DeferredAmpereWrites guard-flag phis: Phi(C ? nonZero : 0) != 0 <=> C.
+                Dictionary<Operand, (int CondExpr, Operand WhenTrue, Operand WhenFalse)> diamondPhis = new();
+                (int ExprId, bool Inverted) CanonicalCond(Operand cond)
+                {
+                    bool inv = false;
+                    for (int d = 0; d < 12; d++)
+                    {
+                        if (cond.AsgOp is Operation { Inst: Instruction.Copy } cp) { cond = cp.GetSource(0); continue; }
+                        if (cond.AsgOp is Operation { Inst: Instruction.BitwiseNot or Instruction.LogicalNot } bn) { cond = bn.GetSource(0); inv = !inv; continue; }
+                        if (cond.AsgOp is Operation { Inst: Instruction.CompareNotEqual } ne && ne.GetSource(1).Type == OperandType.Constant && ne.GetSource(1).Value == 0)
+                        { cond = ne.GetSource(0); continue; }
+                        if (cond.AsgOp is Operation { Inst: Instruction.CompareEqual } eq && eq.GetSource(1).Type == OperandType.Constant && eq.GetSource(1).Value == 0)
+                        { cond = eq.GetSource(0); inv = !inv; continue; }
+                        if (cond.AsgOp is Operation { Inst: Instruction.ConditionalSelect } sel &&
+                            sel.GetSource(1).Type == OperandType.Constant && sel.GetSource(2).Type == OperandType.Constant &&
+                            (sel.GetSource(1).Value == 0) != (sel.GetSource(2).Value == 0))
+                        {
+                            if (sel.GetSource(1).Value == 0) inv = !inv;
+                            cond = sel.GetSource(0);
+                            continue;
+                        }
+                        if (diamondPhis.TryGetValue(cond, out var gphi) &&
+                            gphi.WhenTrue.Type == OperandType.Constant && gphi.WhenFalse.Type == OperandType.Constant &&
+                            (gphi.WhenTrue.Value == 0) != (gphi.WhenFalse.Value == 0))
+                        {
+                            if (gphi.WhenTrue.Value == 0) inv = !inv;
+                            return (gphi.CondExpr, inv);
+                        }
+                        break;
+                    }
+                    return (_expressions.Get(cond), inv);
+                }
+                // Identify single-predicate 1-arm and 2-arm diamond phis and
+                // dominator-propagated branch facts so a predicated instruction
+                // guarded by P sees only its P-true arm instead of a dead entry
+                // register on the !P arm.
+                Dictionary<BasicBlock, Dictionary<int, bool>> blockFacts = new();
+                BasicBlock[] blocks = _graph.Blocks;
+                // Compute immediate dominators via iterative intersection (blocks in RPO).
+                Dictionary<BasicBlock, int> blkPos = new();
+                for (int i = 0; i < blocks.Length; i++) blkPos[blocks[i]] = i;
+                int[] idom = new int[blocks.Length];
+                Array.Fill(idom, -1);
+                if (blocks.Length > 0) idom[0] = 0;
+                int Intersect(int a, int b)
+                {
+                    while (a != b)
+                    {
+                        while (a > b) a = idom[a];
+                        while (b > a) b = idom[b];
+                    }
+                    return a;
+                }
+                bool domChanged = true;
+                while (domChanged)
+                {
+                    domChanged = false;
+                    for (int i = 1; i < blocks.Length; i++)
+                    {
+                        int newIdom = -1;
+                        foreach (BasicBlock p in blocks[i].Predecessors)
+                        {
+                            if (!blkPos.TryGetValue(p, out int pi) || idom[pi] == -1) continue;
+                            newIdom = newIdom == -1 ? pi : Intersect(pi, newIdom);
+                        }
+                        if (newIdom != -1 && idom[i] != newIdom) { idom[i] = newIdom; domChanged = true; }
+                    }
+                }
+                // Detect 1-arm and 2-arm single-predicate diamonds first so
+                // CanonicalCond can unwrap guard-flag phis emitted by DeferAmpereWrites.
+                bool Dominates(BasicBlock a, BasicBlock b)
+                {
+                    if (a == b) return true;
+                    if (!blkPos.TryGetValue(a, out int ai) || !blkPos.TryGetValue(b, out int bi2)) return false;
+                    int cur = bi2;
+                    while (cur >= 0 && cur != ai)
+                    {
+                        if (idom[cur] == cur) return false;
+                        cur = idom[cur];
+                    }
+                    return cur == ai;
+                }
+                foreach (BasicBlock block in blocks)
+                {
+                    if (block.Predecessors.Count != 2) continue;
+                    int bi = blkPos[block];
+                    int hi = idom[bi];
+                    if (hi < 0 || hi == bi) continue;
+                    BasicBlock header = blocks[hi];
+                    if (header.GetLastOp() is not Operation hbr ||
+                        hbr.Inst is not (Instruction.BranchIfTrue or Instruction.BranchIfFalse) ||
+                        hbr.SourcesCount != 1 || header.Branch == null || header.Next == null || header.Branch == header.Next) continue;
+                    BasicBlock ChildOfHeader(BasicBlock p)
+                    {
+                        if (p == header) return header;
+                        if (!blkPos.TryGetValue(p, out int cur) || idom[cur] < 0) return null;
+                        while (cur != hi && idom[cur] != hi && idom[cur] >= 0 && idom[cur] != cur) cur = idom[cur];
+                        return idom[cur] == hi ? blocks[cur] : null;
+                    }
+                    BasicBlock p0 = block.Predecessors[0], p1 = block.Predecessors[1];
+                    BasicBlock c0 = ChildOfHeader(p0), c1 = ChildOfHeader(p1);
+                    if (c0 == null || c1 == null || c0 == c1) continue;
+                    bool? p0Taken = c0 == header.Branch ? true : c0 == header.Next ? false :
+                                    c0 == header ? (c1 == header.Next ? true : c1 == header.Branch ? false : (bool?)null) : null;
+                    bool? p1Taken = c1 == header.Branch ? true : c1 == header.Next ? false :
+                                    c1 == header ? (c0 == header.Next ? true : c0 == header.Branch ? false : (bool?)null) : null;
+                    if (!p0Taken.HasValue || !p1Taken.HasValue || p0Taken.Value == p1Taken.Value) continue;
+                    bool EdgeExclusive(BasicBlock p, BasicBlock c) => c == header || (c.Predecessors.Count == 1 && c.Predecessors[0] == header);
+                    if (!EdgeExclusive(p0, c0) || !EdgeExclusive(p1, c1)) continue;
+                    var (cExpr, cInv) = CanonicalCond(hbr.GetSource(0));
+                    bool p0WhenTrue = (hbr.Inst == Instruction.BranchIfTrue) == p0Taken.Value;
+                    if (cInv) p0WhenTrue = !p0WhenTrue;
+                    foreach (INode item in block.Operations)
+                    {
+                        if (item is not PhiNode phi) break;
+                        if (phi.SourcesCount == 2 && phi.Dest != null)
+                        {
+                            BasicBlock b0 = phi.GetBlock(0), b1 = phi.GetBlock(1);
+                            Operand v0 = null, v1 = null;
+                            if (b0 == p0 || (Dominates(b0, p0) && !Dominates(b0, p1))) { v0 = phi.GetSource(0); v1 = phi.GetSource(1); }
+                            else if (b1 == p0 || (Dominates(b1, p0) && !Dominates(b1, p1))) { v0 = phi.GetSource(1); v1 = phi.GetSource(0); }
+                            else if (b0 == p1 || (Dominates(b0, p1) && !Dominates(b0, p0))) { v1 = phi.GetSource(0); v0 = phi.GetSource(1); }
+                            else if (b1 == p1 || (Dominates(b1, p1) && !Dominates(b1, p0))) { v1 = phi.GetSource(1); v0 = phi.GetSource(0); }
+                            if (v0 != null && v1 != null)
+                                diamondPhis[phi.Dest] = p0WhenTrue ? (cExpr, v0, v1) : (cExpr, v1, v0);
+                        }
+                    }
+                }
+                // Propagate dominating branch facts down the dominator tree.
+                Dictionary<int, bool> GetBlockFacts(int idx)
+                {
+                    if (blockFacts.TryGetValue(blocks[idx], out var cached)) return cached;
+                    Dictionary<int, bool> facts = idx > 0 && idom[idx] >= 0 && idom[idx] != idx
+                        ? new(GetBlockFacts(idom[idx]))
+                        : new();
+                    BasicBlock b = blocks[idx];
+                    if (b.Predecessors.Count == 1)
+                    {
+                        BasicBlock pred = b.Predecessors[0];
+                        if (pred.GetLastOp() is Operation br &&
+                            br.Inst is Instruction.BranchIfTrue or Instruction.BranchIfFalse &&
+                            br.SourcesCount == 1)
+                        {
+                            bool isBranchTaken = pred.Branch == b && pred.Next != b;
+                            bool isFallthrough = pred.Next == b && pred.Branch != b;
+                            if (isBranchTaken || isFallthrough)
+                            {
+                                bool truth = br.Inst == Instruction.BranchIfTrue ? isBranchTaken : isFallthrough;
+                                var (cExpr, cInv) = CanonicalCond(br.GetSource(0));
+                                facts[cExpr] = cInv ? !truth : truth;
+                            }
+                        }
+                    }
+                    blockFacts[b] = facts;
+                    return facts;
+                }
+                for (int i = 0; i < blocks.Length; i++) GetBlockFacts(i);
+                Operand ResolveWithFacts(BasicBlock block, Operand value, int extraCond = -1, bool extraTruth = false)
+                {
+                    blockFacts.TryGetValue(block, out var facts);
+                    if ((facts == null || facts.Count == 0) && extraCond < 0) return value;
+                    for (int depth = 0; depth < 8 && diamondPhis.TryGetValue(value, out var dp); depth++)
+                    {
+                        bool truth;
+                        if (dp.CondExpr == extraCond) truth = extraTruth;
+                        else if (facts != null && facts.TryGetValue(dp.CondExpr, out bool bt)) truth = bt;
+                        else break;
+                        value = truth ? dp.WhenTrue : dp.WhenFalse;
+                    }
+                    return value;
+                }
+                Operand ResolveInBlock(BasicBlock block, Operand value) => ResolveWithFacts(block, value);
                 HashSet<Operand> taint = new() { _rootLow, _rootHigh };
                 bool changed;
                 do
                 {
                     changed = false;
-                    foreach (var (_, node) in _graph.Nodes)
+                    foreach (var (block, node) in _graph.Nodes)
                     {
-                        if (Replacements.ContainsKey(node.Value) || !Sources(node.Value).Any(taint.Contains)) continue;
+                        if (Replacements.ContainsKey(node.Value)) continue;
+                        bool tainted = false;
+                        if (_sharedSpillLoads.TryGetValue(node.Value, out var spillLoad))
+                        {
+                            tainted = taint.Contains(ResolveInBlock(spillLoad.StoreBlock, spillLoad.Value));
+                        }
+                        else if (node.Value is PhiNode phi)
+                        {
+                            if (phi.Dest != null && diamondPhis.TryGetValue(phi.Dest, out var dp))
+                            {
+                                Operand rt = ResolveWithFacts(block, dp.WhenTrue, dp.CondExpr, true);
+                                Operand rf = ResolveWithFacts(block, dp.WhenFalse, dp.CondExpr, false);
+                                tainted = taint.Contains(rt) || taint.Contains(rf);
+                            }
+                            else
+                            {
+                                for (int i = 0; i < phi.SourcesCount; i++)
+                                {
+                                    if (taint.Contains(ResolveInBlock(phi.GetBlock(i), phi.GetSource(i)))) { tainted = true; break; }
+                                }
+                            }
+                        }
+                        else
+                        {
+                            foreach (Operand src in Sources(node.Value))
+                            {
+                                if (taint.Contains(ResolveInBlock(block, src))) { tainted = true; break; }
+                            }
+                        }
+                        if (!tainted) continue;
                         foreach (Operand dest in Dests(node.Value)) changed |= taint.Add(dest);
                     }
                 } while (changed);
@@ -495,11 +821,33 @@ namespace Ryujinx.Graphics.Shader.Translation
                         Kept.Add(store);
                     }
                 }
+                // Drop dead shared-memory register spills of AS-derived values once all
+                // real loads using them have been replaced by HitMemory reads.
+                foreach (var (storeNode, (memId, addrExpr)) in _sharedSpillStores)
+                {
+                    Operation st = (Operation)storeNode;
+                    if (taint.Contains(st.GetSource(2))) Deleted.Add(storeNode);
+                }
                 HashSet<Operand> needed = _graph.Needed(Deleted, Replacements.Keys.ToHashSet());
-                foreach (var (_, node) in _graph.Nodes)
+                foreach (var (storeNode, (memId, addrExpr)) in _sharedSpillStores)
+                {
+                    if (!Deleted.Contains(storeNode)) continue;
+                    // If any needed load still reads this shared spill slot, do not delete the store!
+                    if (_sharedSpillLoads.Any(kv => kv.Value.MemId == memId && kv.Value.AddrExpr == addrExpr &&
+                                                    Dests(kv.Key).Any(needed.Contains)))
+                    {
+                        Deleted.Remove(storeNode);
+                    }
+                }
+                needed = _graph.Needed(Deleted, Replacements.Keys.ToHashSet());
+                foreach (var (block, node) in _graph.Nodes)
                 {
                     INode value = node.Value;
-                    if (Replacements.ContainsKey(value) || Deleted.Contains(value) || Kept.Contains(value) || !Sources(value).Any(taint.Contains)) continue;
+                    if (Replacements.ContainsKey(value) || Deleted.Contains(value) || Kept.Contains(value)) continue;
+                    bool tainted = _sharedSpillLoads.TryGetValue(value, out var sl)
+                        ? taint.Contains(sl.Value)
+                        : Sources(value).Any(s => taint.Contains(ResolveInBlock(block, s)));
+                    if (!tainted) continue;
                     if (IsObservable(value) || value is Operation { Inst: Instruction.Load } load &&
                         IsGlobal(load.StorageKind) && Dests(value).Any(needed.Contains))
                         throw Unsupported("unrecognized AS-derived observable operation");

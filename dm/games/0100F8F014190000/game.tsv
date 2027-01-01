@@ -1,0 +1,51 @@
+# Game profile of Darksiders III (Switch, update v65536 = 1.0.1). Plays on the Mac
+# Format: see dm/games/README.md
+# Gunfire Games' Unreal Engine 4 (PhysX, Oodle, Hydra5 NRO) on NVN, SDK 11.4.0. Modules main + subsdk0 (NintendoSDK_movie) + sdk + runtime NRO (nro/hydra5-NX64.nro).
+# RomFS: 14 files, 6.68 GB: Darksiders3/Content/Paks/pakchunk0-Switch.pak (3.45 GB) + pakchunk1-Switch.pak (3.09 GB), 3 intro/logo .mp4 movies, nro/hydra5-NX64.nro + .nrr/hydra5-NX64.nrr.
+
+# ---- Identity ----
+title_id	0100F8F014190000
+program_id	0100F8F014190000
+
+# ---- App ----
+# Game name: only a label for profile listings and the Mac window title; the iOS app name is the game name in the base NSP, and the bundle ID comes from the base game title ID
+name	Darksiders III
+ipa	DarksidersIii.ipa
+app_category	public.app-category.action-games
+# A 3D action-adventure game: left stick moves Fury, right stick turns the camera
+pad_layout	full
+
+# ---- Versions ----
+build	v65536	1.0.1	main=af7114f019ce6e1d4767a06cbad3bb2a	subsdk0=535249a546887cac875a099e9c8ef367	sdk=b39add63421be525d352e576dab438d3
+package	v65536
+shader_versions	v65536
+
+# ---- Files ----
+# load order as on Horizon: main, subsdk*, sdk (subsdk0 = NintendoSDK_movie); nro/hydra5-NX64.nro is loaded at run time through nn::ro
+modules	main subsdk0 sdk
+romfs_marker	Darksiders3/Content/Paks/pakchunk0-Switch.pak
+zip_store	.mp4:.nro:.pak:.ttf:.metallib
+
+# ---- Memory ----
+# The NPDM declares 80 MiB of system resource (virtual address memory). In the 5 GiB guest block, nninitStartup takes a 0.01 GiB heap,
+# the engine-wide Unreal region gate fits the 62 GiB engine region into the 4.38 GiB alias region, and FMallocBinned3 uses a host malloc zone.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x5000000
+
+# ---- Graphics ----
+# nvnDeviceSetDepthMode(NVN_DEPTH_MODE_NEAR_IS_ZERO) at boot; offline pipeline bases use main0_z.
+depth_mode	zero
+
+# ---- Presentation ----
+# DefaultDeviceProfiles.ini sets t.MaxFPS=0 and rhi.SyncInterval=2 (30 fps on Switch).
+# Use Unreal's own frame-rate and sync-interval controls (ue_cvar.py / ue_fixed_rate.py), found structurally on main, to run cleanly at 60 fps.
+fps_target	60
+
+# ---- Shader split ----
+# The two version-2 shader code archives in pakchunk0-Switch.pak (Oodle-compressed pak entries holding LZ4-compressed LSLG shaders):
+# ShaderArchive-Global-GLSL_SWITCH.ushaderbytecode (1,447 shaders) and ShaderArchive-Darksiders3-GLSL_SWITCH.ushaderbytecode (26,409 shaders).
+shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
+shader_note	Darksiders III shaders

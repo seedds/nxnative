@@ -23,7 +23,7 @@
 // frame for two, so a shorter time showed some frames for one (30.4 fps); 30 writes the game's own 33.333 ms
 // Also: a frame time in ticks as a uint32 (scale / frame rate: 19,200,000 for the Switch's 19.2 MHz system tick), a frame step in seconds as a float (1 / frame rate), and a mode
 // switch an engine reads before it takes those fields at all (written 1 at any target)
-enum { FPS_F32, VSYNCS_I32, MS_F32, FPS_I32, TICKS_U32, SECS_F32, MODE_U32, FPS_F64, VSYNCS_DEFAULT2_I32, SINGLE_VBLANK_SECS_F32, VSYNCS_U8, FPS_MODE_U8 };
+enum { FPS_F32, VSYNCS_I32, MS_F32, FPS_I32, TICKS_U32, SECS_F32, MODE_U32, FPS_F64, VSYNCS_DEFAULT2_I32, SINGLE_VBLANK_SECS_F32, VSYNCS_U8, FPS_MODE_U8, FPS_MODE_I32, DRAGON_FPS_MODE_U32, CAP_SECS_F32 };
 #define MS_MARGIN 0.5f
 static float ms_want(int fps) { return 1000.0f / (float)fps - (fps == 60 ? MS_MARGIN : 0); }
 typedef struct { const char *what; uint64_t ptr_off; uint32_t field; uint8_t kind, copies; uint32_t scale; uint32_t flag; } lock_t;   // flag: byte offset << 8 | bit mask the object must have set for the write (0: none)
@@ -248,12 +248,43 @@ static void fb_find_inline_reg(const module_t *m, uint64_t size) {
         LOG("main: Frostbite frame regulator at [main+%#llx]+0x8 (set at main+%#llx)", (unsigned long long)found, (unsigned long long)site);
     }
 }
+// Some Frostbite builds register SimulationTimeSettings by calling an out-of-line TypeInfo constructor: adrp/add x1 = record, x0 = type info (either
+// directly by adrp/add or copied by mov x0, xT from an earlier adrp/add), then bl. Verify the initialized type info's first word points to the record.
+static void fb_find_ctor_ti(const module_t *m, uint64_t size, uint64_t rec) {
+    const uint32_t *t = (const uint32_t *)m->base;
+    uint64_t nw = m->text_end / 4, base = (uint64_t)(uintptr_t)m->base, found = 0;
+    for (uint64_t i = 0; i + 3 < nw; i++) {
+        if (fb_pair(t, i, 1) != (int64_t)rec) continue;
+        uint64_t j = i + 2;
+        while (j < nw && j < i + 8 && (t[j] & 0xfc000000u) != 0x94000000u) j++;   // bl
+        if (j >= nw || j >= i + 8) continue;
+        uint64_t lo = i >= 6 ? i - 6 : 0;
+        int64_t ti = -1;
+        for (uint64_t k = j; k-- > lo; ) {
+            if (k + 1 < j && (ti = fb_pair(t, k, 0)) >= 0) break;
+            if ((t[k] & 0xffe0ffffu) == 0xaa0003e0u) {   // mov x0, xT
+                int xt = (int)((t[k] >> 16) & 31);
+                if (xt != 31) {
+                    for (uint64_t p = k; p-- > lo; )
+                        if (p + 1 < k && (ti = fb_pair(t, p, xt)) >= 0) break;
+                }
+                break;
+            }
+        }
+        if (!fb_data_slot(m, ti, size) || *(const uint64_t *)(m->base + ti) != base + rec) continue;
+        if (found && found != (uint64_t)ti) return;
+        found = (uint64_t)ti;
+    }
+    if (found) fb.ti = found;
+}
 static void fb_find(void) {
     module_t *m = NULL; for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main")) m = &g_mod[i];
     if (!m || m->native_fps_blocked || !m->text_end || !m->ro_off || m->ro_off >= m->size) return;
     static const char cls[] = "SimulationTimeSettings";
     uint8_t *base = m->base, *ro = base + m->ro_off; uint64_t size = m->back_off ? m->back_off : m->size;
-    if (!memmem(ro, (size_t)(size - m->ro_off), "\0SimulationTimeSettings\0", sizeof cls + 1)) return;   // not Frostbite
+    // The name is in the file's read-only data. A front-patch module's .bss follows the file image and can be gigabytes: reading an untouched page of it makes the page resident
+    uint64_t end = m->file_image_len > m->ro_off && m->file_image_len < size ? m->file_image_len : size;
+    if (!memmem(ro, (size_t)(end - m->ro_off), "\0SimulationTimeSettings\0", sizeof cls + 1)) return;   // not Frostbite
     uint64_t rec = fb_find_rec(base, m->ro_off, size, cls, "ForceSimRate", &fb.off_rate, "MaxSimFps", &fb.off_max);
     if (!rec) { LOG("[RED] main: Frostbite's %s found, but not its ForceSimRate and MaxSimFps fields; leaving the simulation rate", cls); return; }
     const uint32_t *t = (const uint32_t *)base; uint64_t nw = m->text_end / 4;
@@ -263,6 +294,7 @@ static void fb_find(void) {
         int xt = (int)((st >> 5) & 31);
         for (uint64_t k = i >= 6 ? i - 6 : 0; k < i; k++) { int64_t ti = fb_pair(t, k, xt); if (ti > 0) fb.ti = (uint64_t)ti; }
     }
+    if (!fb.ti) fb_find_ctor_ti(m, size, rec);
     for (uint64_t i = 8; fb.ti && i + 12 < nw && fb.ncache < 8; i++) {   // the readers: adrp / add x1 = type info, adrp / add x2 = cache word, near each other before a bl
         if (fb_pair(t, i, 1) != (int64_t)fb.ti) continue;
         for (uint64_t k = i - 8; k < i + 10; k++) {
@@ -331,6 +363,16 @@ static int target_row(const module_t *m, lock_t *out) {
     uint64_t mode = m->fps_mode_u8;
     if (mode && mode >= m->data_off && mode < m->guest_size && mode <= UINT32_MAX) {
         *out = (lock_t){ "Katana MaxFPSType", 0, (uint32_t)mode, FPS_MODE_U8, 1 };
+        return 1;
+    }
+    uint64_t mode32 = m->fps_mode_i32;
+    if (mode32 && mode32 >= m->data_off && mode32 <= m->guest_size - 4 && !(mode32 & 3) && mode32 <= UINT32_MAX) {
+        *out = (lock_t){ "Katana FPS mode", 0, (uint32_t)mode32, FPS_MODE_I32, 1 };
+        return 1;
+    }
+    uint64_t dmode = m->dragon_fps_mode;
+    if (dmode && dmode >= m->data_off && dmode <= m->guest_size - 4 && !(dmode & 3) && dmode <= UINT32_MAX) {
+        *out = (lock_t){ "Dragon Engine FPS mode", 0, (uint32_t)dmode, DRAGON_FPS_MODE_U32, 1 };
         return 1;
     }
     if (!m->fps_target_ptr) return 0;
@@ -431,7 +473,7 @@ static void fromsoft_flipper_tick(int target, const char *src) {
 }
 
 // The running main's engine limiters, found once: by the first present (dm_fps_lock_tick) or by the graphics layer's present cap, which may ask first (dm_fps_lock_engine, from the acquire)
-static lock_t ue[4], target_lock, monolith_lock, unity_tfr, unity_nvn[2], fb_reg_lock, nlg_lock, criterion[5]; static const lock_t *rows[MAX_LOCKS]; static int nrow, nier, ue_missing, startup_interval; static uint8_t *base; static uint32_t display; static uint64_t low_rate_flag;
+static lock_t ue[4], target_lock, monolith_lock, unity_tfr, unity_nvn[2], fb_reg_lock, nlg_lock, criterion[5], cry[2]; static const lock_t *rows[MAX_LOCKS]; static int nrow, nier, ue_missing, startup_interval; static uint8_t *base; static uint32_t display; static uint64_t low_rate_flag;
 static pthread_once_t g_found = PTHREAD_ONCE_INIT;
 static void lock_find(void) {
     for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main")) {
@@ -460,6 +502,14 @@ static void lock_find(void) {
         if (m->nlg_limit_ms && (m->nlg_limit_ms & 3) == 0 && m->nlg_limit_ms >= m->ro_off && m->nlg_limit_ms + 4 <= m->data_off) {
             nlg_lock = (lock_t){ "NLG frame limiter target", 0, (uint32_t)m->nlg_limit_ms, MS_F32, 1 };
             rows[nrow++] = &nlg_lock; base = m->base;
+        }
+        if (m->cry_maxfps && (m->cry_maxfps & 3) == 0 && m->cry_maxfps >= m->data_off && m->cry_maxfps + 4 <= m->guest_size && m->cry_maxfps <= UINT32_MAX) {
+            cry[0] = (lock_t){ "CryEngine sys_MaxFPS", 0, (uint32_t)m->cry_maxfps, FPS_I32, 1, 0 };
+            rows[nrow++] = &cry[0]; base = m->base;
+        }
+        if (m->cry_render_period && (m->cry_render_period & 3) == 0 && m->cry_render_period >= m->data_off && m->cry_render_period + 4 <= m->guest_size && m->cry_render_period <= UINT32_MAX) {
+            cry[1] = (lock_t){ "CryEngine render period", 0, (uint32_t)m->cry_render_period, CAP_SECS_F32, 1, 0 };
+            rows[nrow++] = &cry[1]; base = m->base;
         }
         if (m->criterion_mode_off && m->criterion_step_ptr && m->criterion_ticks_off &&
             m->criterion_mode_off >= m->data_off && m->criterion_mode_off + 4 <= m->guest_size &&
@@ -612,6 +662,24 @@ void dm_fps_lock_tick(void) {
             if (nlog[r] < 8) { nlog[r]++; LOG("main: %s %u → %u (%d fps; %s)", L->what, cur, want, target, src); }
             continue;
         }
+        if (L->kind == FPS_MODE_I32) {
+            uint64_t a = obj + L->field;
+            uint32_t cur, want = target >= 120 ? 3 : target >= 60 ? 2 : 1;
+            if (!rd(a, &cur, sizeof cur) || cur == want || cur > 8) continue;
+            uint32_t *p = (uint32_t *)(uintptr_t)a;
+            dm_guest_write_prepare(p, sizeof *p); __atomic_store_n(p, want, __ATOMIC_RELAXED);
+            if (nlog[r] < 8) { nlog[r]++; LOG("main: %s %u → %u (%d fps; %s)", L->what, cur, want, target, src); }
+            continue;
+        }
+        if (L->kind == DRAGON_FPS_MODE_U32) {
+            uint64_t a = obj + L->field;
+            uint32_t cur, want = target >= 120 ? 1 : target >= 60 ? 3 : 4;
+            if (!rd(a, &cur, sizeof cur) || cur == want || cur < 1 || cur > 4) continue;
+            uint32_t *p = (uint32_t *)(uintptr_t)a;
+            dm_guest_write_prepare(p, sizeof *p); __atomic_store_n(p, want, __ATOMIC_RELAXED);
+            if (nlog[r] < 8) { nlog[r]++; LOG("main: %s %u → %u (%d fps; %s)", L->what, cur, want, target, src); }
+            continue;
+        }
         if (L->kind == FPS_F64) {
             for (int c = 0; c < L->copies; c++) {
                 uint64_t a = obj + L->field + 8 * (uint64_t)c; double cur, want = target;
@@ -630,12 +698,16 @@ void dm_fps_lock_tick(void) {
                 int ms = L->kind == MS_F32; float f, w = ms ? ms_want(target) : (float)target; memcpy(&f, &cur, sizeof f); memcpy(&want, &w, sizeof want);
                 if (cur == want || !(ms ? f >= 8 && f <= 100 : f >= 10 && f <= 120)) continue;   // already set, or not set yet (RE Engine: 6000 at boot; Unreal: 0 = no limit until the config sets it)
                 snprintf(was, sizeof was, ms ? "%.3f ms" : "%g", f);
-            } else if (L->kind == SECS_F32 || L->kind == SINGLE_VBLANK_SECS_F32) {
+            } else if (L->kind == SECS_F32 || L->kind == SINGLE_VBLANK_SECS_F32 || L->kind == CAP_SECS_F32) {
                 // A verified fresh-stamp wait already waits once. At one vblank
                 // per frame, the elapsed-time test can only reject an early wake.
-                float f, w = L->kind == SINGLE_VBLANK_SECS_F32 && target >= 60 ? 0.0f : 1.0f / (float)target;
+                // CAP_SECS_F32 only lowers an active render-thread period below the
+                // target (leaving stock values like 22 ms untouched at 30 fps).
+                float f, w = L->kind == SINGLE_VBLANK_SECS_F32 && target >= 60 ? 0.0f
+                           : L->kind == CAP_SECS_F32 ? ms_want(target) * 1e-3f
+                           : 1.0f / (float)target;
                 memcpy(&f, &cur, sizeof f); memcpy(&want, &w, sizeof want);
-                if (cur == want || !(f >= 1.0f / 120 && f <= 0.1f)) continue;   // not set yet (0 before the game's first frame)
+                if (cur == want || !(f >= 1.0f / 120 && f <= 0.1f) || (L->kind == CAP_SECS_F32 && f <= w)) continue;   // not set yet (0 before the game's first frame), or already <= cap
                 snprintf(was, sizeof was, "%.5f s", f);
             } else if (L->kind == TICKS_U32) {
                 want = L->scale / (uint32_t)target;
@@ -656,7 +728,7 @@ void dm_fps_lock_tick(void) {
             dm_guest_write_prepare(p, sizeof *p); __atomic_store_n(p, want, __ATOMIC_RELAXED);
             if (nlog[r] < 8) { nlog[r]++; char now[24];
                 if (L->kind == MS_F32) snprintf(now, sizeof now, "%.3f ms (%d fps)", ms_want(target), target);
-                else if (L->kind == SECS_F32 || L->kind == SINGLE_VBLANK_SECS_F32) {
+                else if (L->kind == SECS_F32 || L->kind == SINGLE_VBLANK_SECS_F32 || L->kind == CAP_SECS_F32) {
                     float secs; memcpy(&secs, &want, sizeof secs);
                     if (secs == 0) snprintf(now, sizeof now, "one vblank (%d fps)", target);
                     else snprintf(now, sizeof now, "%.5f s (%d fps)", secs, target);

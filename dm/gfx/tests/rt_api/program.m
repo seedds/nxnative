@@ -41,11 +41,20 @@ static id<MTLComputePipelineState> cps_new(id<MTLFunction> fn, NSError **error) 
     pipeline_calls++; if (pipeline_failure) return nil;
     return [g_dev newComputePipelineStateWithFunction:fn error:error];
 }
+static id<MTLComputePipelineState> cps_new_rt_vft(NvShader *shader, NSString *name, NSArray *visNames, NSIndexSet *want,
+                                                  NSMutableArray *binsCache, id<MTLComputePipelineState> __strong *baseCpsIO,
+                                                  id<MTLVisibleFunctionTable> __strong *outVft, NSError **error) {
+    (void)name; (void)visNames; (void)want; (void)binsCache; (void)baseCpsIO; if (outVft) *outVft = nil;
+    return cps_new(shader->fn, error);
+}
 static void res_add(id<MTLResource> object) { CHECK(object != nil); resident_buffers++; }
 uint64_t nvn_new_serial(void) { return ++next_serial; }
 static void prog_serial_put(uint64_t serial, NvProg *object) { CHECK(serial != 0 && object != nil); publications++; serials[@(serial)] = object; }
 static NvProg *serial_get(uint64_t serial) { return serials[@(serial)]; }
 static int mtl_addr_known(uint64_t a, uint64_t n) { (void)a; (void)n; return 1; }
+static int mtl_gpu_addr(uint64_t a, uint64_t n, void **b, uint64_t *off, uint64_t *gpu) {
+    (void)n; if (b) *b = NULL; if (off) *off = 0; if (gpu) *gpu = a; return 1;
+}
 #define DMSH_CHAIN "synthetic-catalog"
 #define DM_GAME_SHADER_KEY_SKIP_LEN 0
 #define DM_GAME_SHADER_KEY_SKIP_OFF 0
@@ -80,7 +89,7 @@ static void unchanged_failure(NVNshaderData *modules, int count, uint32_t trace,
 }
 static void invalid_inputs(void) {
     unchanged_failure(NULL,3,1,0,0); unchanged_failure(inputs,0,1,0,0); unchanged_failure(inputs,-1,1,0,0);
-    unchanged_failure(inputs,3,2,0,0); unchanged_failure(inputs,3,1,1,0); unchanged_failure(inputs,3,1,0,1);
+    unchanged_failure(inputs,3,2,0,0); unchanged_failure(inputs,3,1,32,0); unchanged_failure(inputs,3,1,0,1);
     NVNshaderData bad[3]; memcpy(bad,inputs,sizeof bad); bad[0].control=(void *)1; unchanged_failure(bad,3,1,0,0);
     memcpy(bad,inputs,sizeof bad); bad[0].data=1; unchanged_failure(bad,3,1,0,0);
     uint8_t *control = controls[0].mutableBytes; uint8_t stage = control[0x56]; control[0x56]=5;

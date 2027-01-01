@@ -60,6 +60,11 @@ static const ndve_layer k_ndve_l[] = {
     {NK_D32, NT_S32, NT_C64, -1, 5}, {NK_C64, NT_C64, NT_D64, -1, 6}, {NK_C64, NT_D64, NT_C64, -1, 7}, {NK_U64, NT_C64, NT_B32, NT_S32, 8}, {NK_C32, NT_B32, NT_E32, -1, 9},
     {NK_U32, NT_E32, NT_A, NT_S16, 10}, {NK_C16, NT_A, NT_X0, -1, 11}, {NK_OUT, NT_X0, -1, -1, 12}};
 enum { NDVE_NL = sizeof k_ndve_l / sizeof k_ndve_l[0] };
+// Winograd F(2x2, 3x3) kernels for the eight 3x3 U-Net layers (A4_hybrid, DM_NDVE_WINO=1 default; 0 = stock)
+enum { NWK_XFORM, NWK_IN, NWK_W16, NWK_W32, NWK_W64, NWK_OUT, NWK_N };
+static const char *k_ndve_wkern[NWK_N] = {"wino_xform", "win_2f", "w_s16_2f", "w_s32_2f", "w_s64_1f", "wout_2f"};
+typedef struct { uint32_t K, N; } ndve_wino_xargs;
+static uint32_t g_ndve_woff[NDVE_L], g_ndve_wbytes;
 // Each network dispatch's weights and biases (storage buffer registers 2 / 3), bytes from the start of the model's table: by the model's layout (ndve_model) over the
 // layers, as Ocarina of Time, Tears of the Kingdom and Metroid Prime 4 bind them (dm/gfx/tests/test_ndve_engine.py). [model][the layer - 1]
 static uint32_t g_ndve_w[NDVE_NM][NDVE_L], g_ndve_b[NDVE_NM][NDVE_L];
@@ -76,9 +81,11 @@ static int ndve_offsets(int m) {
 }
 static struct {
     _Atomic int state;   // 0 not started, 1 building (background), 2 ready, -1 failed
-    id<MTLComputePipelineState> ps[NK_N];
-    id<MTLBuffer> t[NT_N], args, luma;
+    id<MTLComputePipelineState> ps[NK_N], wps[NWK_N];
+    id<MTLBuffer> t[NT_N], args, wargs, wino_w, luma;
     id<MTL4ArgumentTable> at;
+    uint64_t wino_w0, wino_wgpu, wino_pgen, wino_sgen, wino_fence, wino_hash;
+    int wino_valid, wino_model, wino_hash_valid;
     int pos;             // the network's dispatches taken so far in the sequence (0 = none taken); 13 = vid_seq5's resampler next
     int model;           // active model index while pos > 0
     int off;             // permanently off after a deviation in the middle of a sequence
@@ -92,6 +99,7 @@ static struct {
     uint64_t chk_net, chk_rs;   // frames compared
 } g_nd;
 static int ndve_mode(void) { static int m = -1; if (m < 0) m = sw_mode("DM_NDVE_ENGINE", 1); return m; }   // on by default; 0 off, ab (DM_AB phases)
+static int ndve_wino_mode(void) { static int m = -1; if (m < 0) m = sw_mode("DM_NDVE_WINO", 1); return m; }   // A4_hybrid Winograd F(2x2,3x3) on by default; 0 stock, ab (DM_AB phases)
 // DM_NDVE_ENGINE=check: the game's dispatches run, and the engine computes the same frame beside them into images of its own, compared with the game's (logged every 300 frames)
 static int ndve_check(void) { static int c = -1; if (c < 0) { const char *e = getenv("DM_NDVE_ENGINE"); c = e && !strcmp(e, "check"); if (c) MLOG("DM_NDVE_ENGINE=check: the game's movie network runs, and the host's beside it, compared"); } return c; }
 static int ndve_index(NvShader *cs, int m, int from) { for (int i = from; i < k_ndve_m[m].n; i++) if (!strncmp(cs->key, k_ndve_m[m].keys[i], 16)) return i; return -1; }
@@ -107,6 +115,21 @@ static void ndve_build(void) {
             g_nd.ps[k] = f ? dev_cps(f, &e) : nil;
             if (!g_nd.ps[k]) { MLOG("[RED] NDVE engine: no pipeline for %s; the game's network runs", k_ndve_kern[k]); g_nd.state = -1; return; }
         }
+        for (int k = 0; k < NWK_N; k++) {
+            id<MTLFunction> f = [lib newFunctionWithName:@(k_ndve_wkern[k])];
+            g_nd.wps[k] = f ? dev_cps(f, &e) : nil;
+            if (!g_nd.wps[k]) { MLOG("[RED] NDVE engine: no pipeline for %s; the game's network runs", k_ndve_wkern[k]); g_nd.state = -1; return; }
+        }
+        uint32_t woff = 0;
+        for (int i = 0; i < NDVE_L; i++) g_ndve_woff[i] = UINT32_MAX;
+        for (int i = 0; i < NDVE_NL; i++) {
+            const ndve_layer *L = &k_ndve_l[i];
+            if (L->layer < 1) continue;
+            const int *sh = k_ndve_shape[L->k];
+            if (sh[0] == 9) { g_ndve_woff[L->layer - 1] = woff; woff += (uint32_t)(16 * sh[1] * sh[2] * 2); }
+        }
+        g_ndve_wbytes = woff;
+        g_nd.wino_w = [g_dev newBufferWithLength:g_ndve_wbytes options:MTLResourceStorageModePrivate]; res_add(g_nd.wino_w);
         id<MTLCommandBuffer> cb = [[g_dev newCommandQueue] commandBuffer]; id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
         for (int i = 0; i < NT_N; i++) {   // private, zeroed once: the borders stay zero (the kernels write interiors only)
             size_t n = (size_t)(k_ndve_t[i][0] + 2) * (k_ndve_t[i][1] + 2 + 16) * k_ndve_t[i][2] * 2;
@@ -117,6 +140,7 @@ static void ndve_build(void) {
         for (int i = 0; i < NT_N; i++) res_add(g_nd.t[i]);
         g_nd.luma = [g_dev newBufferWithLength:1920 * 1080 * 2 options:MTLResourceStorageModePrivate]; res_add(g_nd.luma);
         g_nd.args = [g_dev newBufferWithLength:256 * NDVE_NL options:MTLResourceStorageModeShared]; res_add(g_nd.args);
+        g_nd.wargs = [g_dev newBufferWithLength:256 * (NDVE_NL + 3) options:MTLResourceStorageModeShared]; res_add(g_nd.wargs);
         for (int i = 0; i < NDVE_NL; i++) {
             const ndve_layer *L = &k_ndve_l[i]; const int *T = k_ndve_t[L->in >= 0 ? L->in : NT_X0]; ndve_args a = {960, 540, 0, 0};
             if (L->k != NK_PACK) {
@@ -125,12 +149,21 @@ static void ndve_build(void) {
                 a.tiles_x = a.W / 8; a.tiles_y = (a.H + k_ndve_ry[L->k] - 1) / k_ndve_ry[L->k];
             }
             memcpy((uint8_t *)g_nd.args.contents + 256 * i, &a, sizeof a);
+            if (k_ndve_shape[L->k][0] == 9) {
+                const uint32_t rt = (L->k == NK_C64) ? 1u : 2u, th = 4u * rt;
+                ndve_args wa = {(uint32_t)T[0], (uint32_t)T[1], ((uint32_t)T[0] + 31u) / 32u, ((uint32_t)T[1] + th - 1u) / th};
+                memcpy((uint8_t *)g_nd.wargs.contents + 256 * i, &wa, sizeof wa);
+            }
         }
+        static const ndve_wino_xargs k_xargs[3] = {{16, 16}, {32, 32}, {64, 64}};
+        for (int i = 0; i < 3; i++) memcpy((uint8_t *)g_nd.wargs.contents + 256 * (NDVE_NL + i), &k_xargs[i], sizeof k_xargs[i]);
         MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new]; ad.maxBufferBindCount = 6; ad.maxTextureBindCount = 3;
         g_nd.at = rec_table([g_dev newArgumentTableWithDescriptor:ad error:&e]);
         if (!g_nd.at) { MLOG("[RED] NDVE engine: no argument table; the game's network runs"); g_nd.state = -1; return; }
         g_nd.state = 2;
-        MLOG("NDVE engine ready: nn::ndve's movie networks (vid_seq5, rouleau_resource-legacy, RouleauForCinematics-vid_seq_2) run as the host's kernels (DM_NDVE_ENGINE=0 runs the game's)");
+        const int wm = ndve_wino_mode();
+        MLOG("NDVE engine ready: nn::ndve's movie networks (vid_seq5, rouleau_resource-legacy, RouleauForCinematics-vid_seq_2) run as the host's kernels (DM_NDVE_ENGINE=0 runs the game's; DM_NDVE_WINO=%s)",
+             wm == 0 ? "0" : wm == 1 ? "1" : "ab");
     } });
 }
 static int ndve_fail(NvShader *cs, const char *why) {
@@ -153,31 +186,101 @@ static id<MTLTexture> ndve_tex_id(NvShader *cs, int kind, int reg, int *id_out) 
     return nil;
 }
 static id<MTLTexture> ndve_tex(NvShader *cs, int kind, int reg) { return ndve_tex_id(cs, kind, reg, NULL); }
-// The network: 13 kernels in one compute encoder, ordered by barriers; input = the picture the last layer reads, output = the image it writes
-static void ndve_encode(id<MTLTexture> rgba, id<MTLTexture> out, uint64_t wgpu, int m) {
-    rp_end(); if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
+// Fast 64-sample fingerprint of a CPU-accessible weight table (detects in-place CPU overwrites of w0 without changing pool/address)
+static uint64_t ndve_weight_hash(const uint8_t *p, uint32_t bytes) {
+    uint64_t h = 14695981039346656037ull ^ bytes;
+    if (bytes < 8) return h;
+    const uint32_t span = bytes - 8;
+    for (uint32_t i = 0; i < 64; i++) {
+        uint64_t v = 0; memcpy(&v, p + (uint64_t)span * i / 63u, sizeof v);
+        h = (h ^ v) * 1099511628211ull;
+    }
+    return h;
+}
+// The network: stock 13 kernels or A4_hybrid Winograd 12 kernels (DM_NDVE_WINO=1) in one compute encoder, ordered by barriers; input = the picture the last layer reads, output = the image it writes
+static void ndve_encode(id<MTLTexture> rgba, id<MTLTexture> out, void *wb, uint64_t wo, uint64_t wgpu, int m, int wino) {
+    rp_end(); enc_close_blit();
     id<MTL4ComputeCommandEncoder> ce = (id<MTL4ComputeCommandEncoder>)enc_c_begin();   // waits for the work before it (queue barrier)
     [ce setArgumentTable:g_nd.at];
     id<MTL4ArgumentTable> at = g_nd.at;
-    for (int i = 0; i < NDVE_NL; i++) {
-        const ndve_layer *L = &k_ndve_l[i];
-        if (i) [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:resource_vis()];
-        [ce setComputePipelineState:g_nd.ps[L->k]];
-        at_addr(at, g_nd.args.gpuAddress + 256 * i, 4, "NDVE network table slot", 0);
-        const ndve_args *a = (const ndve_args *)((uint8_t *)g_nd.args.contents + 256 * i);
-        if (L->k == NK_PACK) {
-            [at setTexture:rgba.gpuResourceID atIndex:0]; at_addr(at, g_nd.t[L->out].gpuAddress, 1, "NDVE network table slot", 0);
-            [ce dispatchThreadgroups:MTLSizeMake((960 + 31) / 32, (540 + 3) / 4, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
-            continue;
+    if (wino) {
+        const uint64_t fcur = atomic_load_explicit(&g_fence, memory_order_relaxed);
+        const uint64_t pgen = pool_gen_cur(), sgen = nvn_sparse_gen_fast();
+        const ndve_model *M = &k_ndve_m[m];
+        const int sub_dirty = pend_hits(g_nd.w0, M->wbytes) || g_sbw_over || sbw_hits(g_nd.w0, g_nd.w0 + M->wbytes);
+        const int prev_dirty = g_nd.wino_valid && gw_fence_since(g_nd.w0, g_nd.w0 + M->wbytes, g_nd.wino_fence) > g_nd.wino_fence;
+        const int live_gpu = sub_dirty || gw_live(g_nd.w0, g_nd.w0 + M->wbytes);
+        id<MTLBuffer> wbuf = (__bridge id<MTLBuffer>)wb;
+        const int cpu_ok = !live_gpu && wbuf && wbuf.storageMode != MTLStorageModePrivate && wbuf.contents && wo + M->wbytes <= wbuf.length;
+        const uint64_t whash = cpu_ok ? ndve_weight_hash((const uint8_t *)wbuf.contents + wo, M->wbytes) : 0;
+        if (!g_nd.wino_valid || g_nd.wino_w0 != g_nd.w0 || g_nd.wino_wgpu != wgpu || g_nd.wino_model != m ||
+            g_nd.wino_pgen != pgen || g_nd.wino_sgen != sgen || sub_dirty || prev_dirty ||
+            (cpu_ok && (!g_nd.wino_hash_valid || g_nd.wino_hash != whash))) {
+            [ce setComputePipelineState:g_nd.wps[NWK_XFORM]];
+            for (int i = 0; i < NDVE_NL; i++) {
+                const ndve_layer *L = &k_ndve_l[i];
+                if (L->layer < 1 || g_ndve_woff[L->layer - 1] == UINT32_MAX) continue;
+                const int *sh = k_ndve_shape[L->k];
+                const int xslot = sh[1] == 16 ? 0 : sh[1] == 32 ? 1 : 2;
+                at_addr(at, wgpu + g_ndve_w[m][L->layer - 1], 0, "NDVE wino xform table slot", 0);
+                at_addr(at, g_nd.wino_w.gpuAddress + g_ndve_woff[L->layer - 1], 1, "NDVE wino xform table slot", 0);
+                at_addr(at, g_nd.wargs.gpuAddress + 256 * (NDVE_NL + xslot), 2, "NDVE wino xform table slot", 0);
+                enc_c_dispatch(ce, MTLSizeMake(((uint32_t)(sh[1] * sh[2]) + 63u) / 64u, 1, 1), MTLSizeMake(64, 1, 1));
+            }
+            [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:resource_vis()];
+            g_nd.wino_valid = 1; g_nd.wino_w0 = g_nd.w0; g_nd.wino_wgpu = wgpu; g_nd.wino_model = m;
+            g_nd.wino_pgen = pgen; g_nd.wino_sgen = sgen; g_nd.wino_fence = fcur;
+            g_nd.wino_hash = whash; g_nd.wino_hash_valid = cpu_ok;
         }
-        at_addr(at, g_nd.t[L->in].gpuAddress, 0, "NDVE network table slot", 0);
-        if (L->out >= 0) at_addr(at, g_nd.t[L->out].gpuAddress, 1, "NDVE network table slot", 0);
-        at_addr(at, wgpu + g_ndve_w[m][L->layer - 1], 2, "NDVE network table slot", 0); at_addr(at, wgpu + g_ndve_b[m][L->layer - 1], 3, "NDVE network table slot", 0);
-        if (L->skip >= 0) at_addr(at, g_nd.t[L->skip].gpuAddress, 5, "NDVE network table slot", 0);
-        if (L->k == NK_OUT) { [at setTexture:rgba.gpuResourceID atIndex:0]; [at setTexture:out.gpuResourceID atIndex:1]; }
-        const int staged = L->k == NK_C16 || L->k == NK_C32 || L->k == NK_C64;   // conv3s_*: a threadgroup = 32 x RY outputs
-        uint32_t groups = staged ? (a->W + 31) / 32 * a->tiles_y : (a->tiles_x * a->tiles_y + 3) / 4;
-        [ce dispatchThreadgroups:MTLSizeMake(groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        for (int i = 1; i < NDVE_NL; i++) {
+            const ndve_layer *L = &k_ndve_l[i];
+            if (i > 1) [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:resource_vis()];
+            if (k_ndve_shape[L->k][0] == 9) {
+                const int wk = L->layer == 1 ? NWK_IN : L->k == NK_C16 ? NWK_W16 : L->k == NK_C32 ? NWK_W32 : L->k == NK_C64 ? NWK_W64 : NWK_OUT;
+                [ce setComputePipelineState:g_nd.wps[wk]];
+                if (L->layer != 1) at_addr(at, g_nd.t[L->in].gpuAddress, 0, "NDVE network table slot", 0);
+                if (L->out >= 0) at_addr(at, g_nd.t[L->out].gpuAddress, 1, "NDVE network table slot", 0);
+                at_addr(at, g_nd.wino_w.gpuAddress + g_ndve_woff[L->layer - 1], 2, "NDVE network table slot", 0);
+                at_addr(at, wgpu + g_ndve_b[m][L->layer - 1], 3, "NDVE network table slot", 0);
+                at_addr(at, g_nd.wargs.gpuAddress + 256 * i, 4, "NDVE network table slot", 0);
+                if (L->layer == 1) [at setTexture:rgba.gpuResourceID atIndex:0];
+                else if (L->k == NK_OUT) { [at setTexture:rgba.gpuResourceID atIndex:0]; [at setTexture:out.gpuResourceID atIndex:1]; }
+                const ndve_args *wa = (const ndve_args *)((uint8_t *)g_nd.wargs.contents + 256 * i);
+                enc_c_dispatch(ce, MTLSizeMake(wa->tiles_x * wa->tiles_y, 1, 1), MTLSizeMake(128, 1, 1));
+            } else {
+                [ce setComputePipelineState:g_nd.ps[L->k]];
+                at_addr(at, g_nd.args.gpuAddress + 256 * i, 4, "NDVE network table slot", 0);
+                const ndve_args *a = (const ndve_args *)((uint8_t *)g_nd.args.contents + 256 * i);
+                at_addr(at, g_nd.t[L->in].gpuAddress, 0, "NDVE network table slot", 0);
+                if (L->out >= 0) at_addr(at, g_nd.t[L->out].gpuAddress, 1, "NDVE network table slot", 0);
+                at_addr(at, wgpu + g_ndve_w[m][L->layer - 1], 2, "NDVE network table slot", 0);
+                at_addr(at, wgpu + g_ndve_b[m][L->layer - 1], 3, "NDVE network table slot", 0);
+                if (L->skip >= 0) at_addr(at, g_nd.t[L->skip].gpuAddress, 5, "NDVE network table slot", 0);
+                uint32_t groups = (a->tiles_x * a->tiles_y + 3) / 4;
+                enc_c_dispatch(ce, MTLSizeMake(groups, 1, 1), MTLSizeMake(128, 1, 1));
+            }
+        }
+    } else {
+        for (int i = 0; i < NDVE_NL; i++) {
+            const ndve_layer *L = &k_ndve_l[i];
+            if (i) [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:resource_vis()];
+            [ce setComputePipelineState:g_nd.ps[L->k]];
+            at_addr(at, g_nd.args.gpuAddress + 256 * i, 4, "NDVE network table slot", 0);
+            const ndve_args *a = (const ndve_args *)((uint8_t *)g_nd.args.contents + 256 * i);
+            if (L->k == NK_PACK) {
+                [at setTexture:rgba.gpuResourceID atIndex:0]; at_addr(at, g_nd.t[L->out].gpuAddress, 1, "NDVE network table slot", 0);
+                enc_c_dispatch(ce, MTLSizeMake((960 + 31) / 32, (540 + 3) / 4, 1), MTLSizeMake(32, 4, 1));
+                continue;
+            }
+            at_addr(at, g_nd.t[L->in].gpuAddress, 0, "NDVE network table slot", 0);
+            if (L->out >= 0) at_addr(at, g_nd.t[L->out].gpuAddress, 1, "NDVE network table slot", 0);
+            at_addr(at, wgpu + g_ndve_w[m][L->layer - 1], 2, "NDVE network table slot", 0); at_addr(at, wgpu + g_ndve_b[m][L->layer - 1], 3, "NDVE network table slot", 0);
+            if (L->skip >= 0) at_addr(at, g_nd.t[L->skip].gpuAddress, 5, "NDVE network table slot", 0);
+            if (L->k == NK_OUT) { [at setTexture:rgba.gpuResourceID atIndex:0]; [at setTexture:out.gpuResourceID atIndex:1]; }
+            const int staged = L->k == NK_C16 || L->k == NK_C32 || L->k == NK_C64;   // conv3s_*: a threadgroup = 32 x RY outputs
+            uint32_t groups = staged ? (a->W + 31) / 32 * a->tiles_y : (a->tiles_x * a->tiles_y + 3) / 4;
+            enc_c_dispatch(ce, MTLSizeMake(groups, 1, 1), MTLSizeMake(128, 1, 1));
+        }
     }
     [ce barrierAfterStages:MTLStageDispatch | MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];   // what follows waits for the image
     enc_c_end(ce);
@@ -194,17 +297,17 @@ static int ndve_resample(NvShader *cs, id<MTLTexture> into) {
         return 0;
     }
     __strong id<MTLBuffer> cb = nil; size_t co = arena_alloc(256, &cb); memcpy((uint8_t *)cb.contents + co, S.push[1], 96);
-    rp_end(); if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
+    rp_end(); enc_close_blit();
     id<MTL4ComputeCommandEncoder> ce = (id<MTL4ComputeCommandEncoder>)enc_c_begin();
     id<MTL4ArgumentTable> at = g_nd.at; [ce setArgumentTable:at];
     [ce setComputePipelineState:g_nd.ps[NK_LUMA]]; [at setTexture:pic.gpuResourceID atIndex:0]; at_addr(at, g_nd.luma.gpuAddress, 1, "NDVE resampler table slot", 0);
-    [ce dispatchThreadgroups:MTLSizeMake(60, 135, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+    enc_c_dispatch(ce, MTLSizeMake(60, 135, 1), MTLSizeMake(32, 8, 1));
     [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:resource_vis()];
     [ce setComputePipelineState:g_nd.ps[NK_RS]];
     at_addr(at, g_nd.luma.gpuAddress, 0, "NDVE resampler table slot", 0); at_addr(at, g_nd.wrs, 2, "NDVE resampler table slot", 0); at_addr(at, cb.gpuAddress + co, 3, "NDVE resampler table slot", 0);
     if (into) g_nd.game_rs = out;
     [at setTexture:pic.gpuResourceID atIndex:0]; [at setTexture:dith.gpuResourceID atIndex:1]; [at setTexture:(into ? into : out).gpuResourceID atIndex:2];
-    [ce dispatchThreadgroups:MTLSizeMake(80, 180, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    enc_c_dispatch(ce, MTLSizeMake(80, 180, 1), MTLSizeMake(128, 1, 1));
     [ce barrierAfterStages:MTLStageDispatch beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];
     enc_c_end(ce);
     args_dirty_all();
@@ -220,12 +323,12 @@ static id<MTLTexture> ndve_shadow(id<MTLTexture> like) {
 // cleared on the GPU, then logged on submission completion: texels that differ at all, those that differ by more than 1/255 in a component (red when any), and the largest
 static void ndve_compare(id<MTLTexture> a, id<MTLTexture> b, int slot) {
     if (!g_nd.cnt) { g_nd.cnt = [g_dev newBufferWithLength:32 options:MTLResourceStorageModeShared]; memset(g_nd.cnt.contents, 0, 32); res_add(g_nd.cnt); }
-    rp_end(); if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
+    rp_end(); enc_close_blit();
     id<MTL4ComputeCommandEncoder> ce = (id<MTL4ComputeCommandEncoder>)enc_c_begin();
     id<MTL4ArgumentTable> at = g_nd.at; [ce setArgumentTable:at];
     [ce setComputePipelineState:g_nd.ps[NK_CMP]]; [at setTexture:a.gpuResourceID atIndex:0]; [at setTexture:b.gpuResourceID atIndex:1];
     at_addr(at, g_nd.cnt.gpuAddress + 16 * slot, 1, "NDVE compare table slot", 0);
-    [ce dispatchThreadgroups:MTLSizeMake((a.width + 15) / 16, (a.height + 15) / 16, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+    enc_c_dispatch(ce, MTLSizeMake((a.width + 15) / 16, (a.height + 15) / 16, 1), MTLSizeMake(16, 16, 1));
     uint64_t *n = slot ? &g_nd.chk_rs : &g_nd.chk_net;
     if (++*n % 300 == 0) {
         id<MTLBuffer> snap = [g_dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
@@ -307,9 +410,10 @@ static int ndve_engine_dispatch(NvShader *cs, int mi) {
     if (rgba_id != g_nd.pic) return ndve_fail(cs, "the picture added to the network's output is not the one its first layer read");
     if (!mtl_gpu_addr(g_nd.w0, M->wbytes, &wb, &wo, &wgpu)) return ndve_fail(cs, "the weight table is in no memory pool");
     if (chk && !g_nd.shadow) g_nd.shadow = ndve_shadow(out);
-    ndve_encode(rgba, chk ? g_nd.shadow : out, wgpu, m);
+    const int wino = sw_on(ndve_wino_mode()) != 0;
+    ndve_encode(rgba, chk ? g_nd.shadow : out, wb, wo, wgpu, m, wino);
     if (chk) g_nd.game_out = out;   // compared once the game's last layer has written it: at the resampler, or at the next frame's first layer
     g_nd.pos = M->resampler >= 0 ? 13 : 0;   // the resampler next, or the sequence is over
-    if (!g_nd.frames++) MLOG("NDVE engine: first movie frame of %s by the engine (%llu dispatches skipped)", M->name, (unsigned long long)g_nd.skipped);
+    if (!g_nd.frames++) MLOG("NDVE engine: first movie frame of %s by the engine (%s, %llu dispatches skipped)", M->name, wino ? "winograd" : "stock", (unsigned long long)g_nd.skipped);
     return !chk;
 }

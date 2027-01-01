@@ -159,6 +159,146 @@ static void check(int which) {
     uint8_t object[0x500] = {0};
     float *f = NULL; int32_t *sync = NULL;
     if (which <= 5 && which != 3) g_mod[0].unity_target_fps = 0x4afc868;   // 0 to 5: Unity's targetFrameRate where the rewriter found it (Pokémon Brilliant Diamond 1.3.0); 3: nothing found
+    if (which >= 106) {
+        // 106..111: Dragon Engine uint32 FPS mode enum (1=120, 2=90, 3=60, 4=30 fps, guard 1..4):
+        // 106 = 60 fps (4 -> 3, re-applied if reset to 4); 107 = 30 fps (3 -> 4);
+        // 108 = 120 fps (4 -> 1, follows hold 60 -> 3 and 120 -> 1); 109 = 0 (untouched);
+        // 110 = invalid (0 or 5) untouched; 111 = out-of-range offset ignored.
+        g_mod[0].data_off = 0x6000; g_mod[0].guest_size = len;
+        g_mod[0].dragon_fps_mode = which == 111 ? len : 0x6040;
+        uint32_t *m = (uint32_t *)(base + 0x6040);
+        m[-1] = 0x55555555u; m[1] = 0xaaaaaaaau;
+        *m = which == 107 ? 3u : which == 110 ? 5u : 4u;
+        if (which == 107) setenv("DM_FPS_TARGET", "30", 1);
+        else if (which == 108) setenv("DM_FPS_TARGET", "120", 1);
+        else if (which == 109) setenv("DM_FPS_TARGET", "0", 1);
+        else setenv("DM_FPS_TARGET", "60", 1);
+        assert(dm_fps_lock_engine() == (which != 111));
+        dm_fps_lock_tick(); dm_fps_lock_tick();
+        if (which == 106) {
+            assert(*m == 3u && writes == 1);
+            *m = 4u; dm_fps_lock_tick();
+            assert(*m == 3u && writes == 2);
+        } else if (which == 107) {
+            assert(*m == 4u && writes == 1);
+        } else if (which == 108) {
+            assert(*m == 1u && writes == 1);
+            test_high = 60; dm_fps_lock_tick(); assert(*m == 3u && writes == 2);
+            test_high = 120; dm_fps_lock_tick(); assert(*m == 1u && writes == 3);
+        } else if (which == 109 || which == 111) {
+            assert(*m == 4u && writes == 0);
+        } else {
+            assert(*m == 5u && writes == 0);
+            *m = 0u; dm_fps_lock_tick();
+            assert(*m == 0u && writes == 0);
+        }
+        assert(m[-1] == 0x55555555u && m[1] == 0xaaaaaaaau);
+        munmap(base, len); return;
+    }
+    if (which >= 102) {
+        // 102..105: Frostbite out-of-line TypeInfo constructor registration (adrp/add x1 = rec, x0 = ti, bl):
+        // 102 = mov x0, x20; 103 = direct adrp/add x0, ti; 104 = wrong record pointer in [ti] rejected; 105 = ambiguous two ti rejected.
+        uint32_t *t = (uint32_t *)base;
+        uint8_t inst[64] = {0};
+        frostbite(base, inst);
+        memset(t + 100, 0, 5 * sizeof *t);
+        g_mod[0].data_off = 0x40000;
+        *(uintptr_t *)(base + 0x40000) = (uintptr_t)(base + (which == 104 ? 0x3058 : 0x3008));
+        if (which == 103) {
+            adrp_add(t, 100, 0, 0x40000);
+            adrp_add(t, 102, 1, 0x3008);
+            t[104] = 0x94000000u;   // bl
+        } else {
+            adrp_add(t, 100, 20, 0x40000);
+            adrp_add(t, 102, 1, 0x3008);
+            t[104] = 0xaa1403e0u;   // mov x0, x20
+            t[105] = 0x52801402u;   // mov w2, #0xa0
+            t[106] = 0x94000000u;   // bl
+        }
+        if (which == 105) {
+            *(uintptr_t *)(base + 0x40008) = (uintptr_t)(base + 0x3008);
+            adrp_add(t, 120, 20, 0x40008);
+            adrp_add(t, 122, 1, 0x3008);
+            t[124] = 0xaa1403e0u;   // mov x0, x20
+            t[125] = 0x94000000u;   // bl
+        }
+        *(float *)(inst + 0x34) = 30;
+        *(int32_t *)(inst + 0x38) = 30;
+        setenv("DM_FPS_TARGET", "60", 1);
+        int ok = which == 102 || which == 103;
+        assert(dm_fps_lock_engine() == ok);
+        dm_fps_lock_tick(); dm_fps_lock_tick();
+        assert(*(float *)(inst + 0x34) == (ok ? 60 : 30) && *(int32_t *)(inst + 0x38) == (ok ? 60 : 30));
+        assert(writes == (ok ? 2 : 0));
+        munmap(base, len); return;
+    }
+    if (which >= 96) {
+        // 96..101: Katana int32 FPS table mode enum (1=30, 2=60, 3=120 fps, guard cur <= 8):
+        // 96 = 60 fps (1 -> 2, re-applied if game resets to 1); 97 = 30 fps (2 -> 1);
+        // 98 = 120 fps (2 -> 3, follows hold 60 -> 2 and 120 -> 3); 99 = 0 (untouched);
+        // 100 = invalid (>8) untouched; 101 = out-of-range offset ignored.
+        g_mod[0].data_off = 0x6000; g_mod[0].guest_size = len;
+        g_mod[0].fps_mode_i32 = which == 101 ? len : 0x6020;
+        int32_t *m = (int32_t *)(base + 0x6020);
+        m[-1] = 0x55555555; m[1] = (int32_t)0xaaaaaaaa;
+        *m = which == 96 ? 1 : which == 100 ? 9 : 2;
+        if (which == 97) setenv("DM_FPS_TARGET", "30", 1);
+        else if (which == 98) setenv("DM_FPS_TARGET", "120", 1);
+        else if (which == 99) setenv("DM_FPS_TARGET", "0", 1);
+        else setenv("DM_FPS_TARGET", "60", 1);
+        assert(dm_fps_lock_engine() == (which != 101));
+        dm_fps_lock_tick(); dm_fps_lock_tick();
+        if (which == 96) {
+            assert(*m == 2 && writes == 1);
+            *m = 1; dm_fps_lock_tick();
+            assert(*m == 2 && writes == 2);
+        } else if (which == 97) {
+            assert(*m == 1 && writes == 1);
+        } else if (which == 98) {
+            assert(*m == 3 && writes == 1);
+            test_high = 60; dm_fps_lock_tick(); assert(*m == 2 && writes == 2);
+            test_high = 120; dm_fps_lock_tick(); assert(*m == 3 && writes == 3);
+        } else if (which == 99 || which == 101) {
+            assert(*m == 2 && writes == 0);
+        } else {
+            assert(*m == 9 && writes == 0);
+        }
+        assert(m[-1] == 0x55555555 && m[1] == (int32_t)0xaaaaaaaa);
+        munmap(base, len); return;
+    }
+    if (which >= 91) {
+        // 91..95: CryEngine sys_MaxFPS (int32) + Saber render-thread minimum period (float s, CAP_SECS_F32):
+        // 91 = 60 fps (30 -> 60, 0.022 -> 16.167 ms; re-applies if cutscene resets sys_MaxFPS to 30);
+        // 92 = 30 fps (30 stays 30, 0.022 <= 33.333 ms untouched; 60 -> 30);
+        // 93 = 0 (leaves both untouched); 94 = pre-init (-1 / 0.0) untouched until initialized;
+        // 95 = out-of-range offsets ignored.
+        g_mod[0].data_off = 0x6000; g_mod[0].guest_size = len;
+        g_mod[0].cry_maxfps = which == 95 ? len : 0x6100;
+        g_mod[0].cry_render_period = which == 95 ? len + 4 : 0x6200;
+        int32_t *mx = (int32_t *)(base + 0x6100);
+        float *per = (float *)(base + 0x6200);
+        *mx = which == 94 ? -1 : which == 92 ? 60 : 30;
+        *per = which == 94 ? 0.0f : 0.022f;
+        if (which == 92) setenv("DM_FPS_TARGET", "30", 1);
+        else if (which == 93) setenv("DM_FPS_TARGET", "0", 1);
+        else setenv("DM_FPS_TARGET", "60", 1);
+        assert(dm_fps_lock_engine() == (which != 95));
+        dm_fps_lock_tick(); dm_fps_lock_tick();
+        if (which == 91) {
+            assert(*mx == 60 && fabsf(*per - ms_want(60) * 1e-3f) < 1e-6f && writes == 2);
+            *mx = 30; dm_fps_lock_tick();
+            assert(*mx == 60 && writes == 3);
+        } else if (which == 92) {
+            assert(*mx == 30 && fabsf(*per - 0.022f) < 1e-6f && writes == 1);
+        } else if (which == 93 || which == 95) {
+            assert(*mx == 30 && fabsf(*per - 0.022f) < 1e-6f && writes == 0);
+        } else {
+            assert(*mx == -1 && *per == 0.0f && writes == 0);
+            *mx = 30; *per = 0.022f; dm_fps_lock_tick();
+            assert(*mx == 60 && fabsf(*per - ms_want(60) * 1e-3f) < 1e-6f && writes == 2);
+        }
+        munmap(base, len); return;
+    }
     if (which >= 85) {
         // 85..90: Katana MaxFPSType uint8 enum (0=30, 1=60, 2=120 fps):
         // 85 = 60 fps (0 -> 1, re-applied if game resets to 0); 86 = 30 fps (1 -> 0);
@@ -387,9 +527,9 @@ static void check(int which) {
         *(uintptr_t *)(base + 0x7b32690 + 0x10) = (uintptr_t)(object + 16);
         f = (float *)object; f[0] = f[1] = 30;
         sync = (int32_t *)(object + 16); sync[0] = sync[1] = 2;
-    } else if (which == 14) {   // Frostbite frame regulator found dynamically on any build alongside SimulationTimeSettings
+    } else if (which == 14) {   // Frostbite frame regulator found dynamically on any build alongside SimulationTimeSettings; a front-patch module, the regulator's global in its .bss
         strcpy(g_mod[0].build_id, "0123456789abcdef0123456789abcdef");
-        frostbite(base, object + 0x100);
+        frostbite(base, object + 0x100); g_mod[0].file_image_len = 0x44000;
         *(float *)(object + 0x134) = 30; *(int32_t *)(object + 0x138) = 30;
         frostbite_reg(base, 300, 0xda5d0f8, 1);
         *(uintptr_t *)(base + 0xda5d0f8) = (uintptr_t)object;
@@ -580,9 +720,22 @@ static void check(int which) {
     munmap(base, len);
 }
 
+// The search for Frostbite's class name stays inside a front-patch module's file image: its .bss is not read (here it cannot be)
+static void check_frostbite_bss(void) {
+    size_t len = 0x100000; uint8_t *base = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0); assert(base != MAP_FAILED);
+    assert(!mprotect(base + 0x8000, len - 0x8000, PROT_NONE));
+    g_nmod = 1; strcpy(g_mod[0].name, "main"); g_mod[0].base = base; g_mod[0].size = len;
+    g_mod[0].text_end = 0x1000; g_mod[0].ro_off = 0x4000; g_mod[0].file_image_len = 0x8000;
+    fb_find(); assert(!fb.n);
+    munmap(base, len);
+}
+
 int main(void) {
+    pid_t bss = fork(); assert(bss >= 0);
+    if (!bss) { check_frostbite_bss(); _exit(0); }
+    int bss_status; assert(waitpid(bss, &bss_status, 0) == bss); assert(WIFEXITED(bss_status) && WEXITSTATUS(bss_status) == 0);
     // Each process starts the production one-time initialization with a fresh build and target.
-    for (int i = 0; i < 91; i++) {
+    for (int i = 0; i < 112; i++) {
         pid_t p = fork(); assert(p >= 0);
         if (!p) { check(i); _exit(0); }
         int status; assert(waitpid(p, &status, 0) == p); assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);

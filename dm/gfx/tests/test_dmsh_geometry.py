@@ -495,6 +495,62 @@ class MeshPassthrough(unittest.TestCase):
                 r = subprocess.run(['xcrun', '-sdk', 'macosx', 'metal', '-c', '-fmodules-cache-path=' + d + '/modules', str(Path(d, 'm.metal')), '-o', str(Path(d, 'm.air'))], capture_output=True, text=True)
                 self.assertEqual(r.returncode, 0, r.stderr[-2000:])
 
+    def test_hoists_host_function_constants(self):
+        # Host function constants in VS, GS, or both must be hoisted once to file scope before namespace dm_v,
+        # so Metal exposes plain names (dm_sb_fits, not dm_g::dm_sb_fits) and never fails with duplicate indices.
+        import dmsh_abi, dmsh_rewrite
+        lean, reads = dmsh_geometry.lean(LEAN_KERNEL, 134)
+        fcs = dmsh_rewrite.SB_FITS_FC + dmsh_rewrite.SPARSE_LIVE_FC + dmsh_rewrite.BORDER_LIVE_FC
+        vs_fc = MESH_VS.replace('using namespace metal;\n', 'using namespace metal;\n' + fcs, 1)
+        gs_fc = (MESH_HEAD + '\n' + lean).replace('using namespace metal;\n', 'using namespace metal;\n' + fcs, 1)
+        for label, vsrc, gsrc in (('gs-only', MESH_VS, gs_fc), ('vs+gs', vs_fc, gs_fc)):
+            with self.subTest(label=label):
+                src = dmsh_mesh.compose(vsrc, gsrc, reads)
+                ns_v = src.index('namespace dm_v {')
+                for idx in (dmsh_abi.SB_FITS_FC, dmsh_abi.SPARSE_OFF_FC, dmsh_abi.BORDER_FC):
+                    tag = f'[[function_constant({idx})]]'
+                    self.assertEqual(src.count(tag), 1, f'{tag} must appear once')
+                    self.assertLess(src.index(tag), ns_v, f'{tag} must be hoisted before namespace dm_v')
+                if shutil.which('xcrun') and sys.platform == 'darwin':
+                    with tempfile.TemporaryDirectory() as d:
+                        Path(d, 'm.metal').write_text(src)
+                        r = subprocess.run(['xcrun', '-sdk', 'macosx', 'metal', '-c', '-fmodules-cache-path=' + d + '/modules',
+                                            str(Path(d, 'm.metal')), '-o', str(Path(d, 'm.air'))], capture_output=True, text=True)
+                        self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+        bad_gs = (MESH_HEAD + '\n' + lean).replace('using namespace metal;\n',
+            f'using namespace metal;\nconstant bool dm_sb_fits [[function_constant({dmsh_abi.SB_FITS_FC})]];\n', 1)
+        with self.assertRaisesRegex(ValueError, 'conflicting function_constant'):
+            dmsh_mesh.compose(vs_fc, bad_gs, reads)
+
+    def test_sb_fits_before_lean_and_compose(self):
+        # geometry_finish runs dmsh_rewrite.sb_fits on the full geometry kernel before dmsh_geometry.lean and dmsh_mesh.compose;
+        # verify the wrapped length-table check and dm_sb_fits survive both transforms and compile cleanly.
+        import dmsh_abi, dmsh_rewrite
+        b = dmsh_abi.SBLEN_BANK
+        full_gs = (MESH_HEAD + 'struct _dm_sblen { uint4 _m0[1]; };\n' + LEAN_KERNEL
+                   .replace('device uint* gp_s0 [[id(4)]];',
+                            f'device uint* gp_s0 [[id(4)]];\n    constant _dm_sblen* gp_c{b} [[id(5)]];', 1)
+                   .replace('uint _28 = atomic_fetch_add_explicit((device atomic_uint*)spvDescriptorSet0.gp_s0, 1u, memory_order_relaxed);',
+                            f'if ((uint(0) + (*spvDescriptorSet0.gp_c{b})._m0[0].x) < (*spvDescriptorSet0.gp_c{b})._m0[0].y)\n'
+                            '        atomic_fetch_add_explicit((device atomic_uint*)spvDescriptorSet0.gp_s0, 1u, memory_order_relaxed);', 1))
+        wrapped = dmsh_rewrite.sb_fits(full_gs)
+        self.assertIn(f'[[function_constant({dmsh_abi.SB_FITS_FC})]]', wrapped)
+        self.assertIn('(((dm_sb_fits_mask & 0x1u) != 0u) ||', wrapped)
+        lean, reads = dmsh_geometry.lean(wrapped, 134)
+        self.assertIn(f'[[function_constant({dmsh_abi.SB_FITS_FC})]]', lean)
+        self.assertIn('(((dm_sb_fits_mask & 0x1u) != 0u) ||', lean)
+        composed = dmsh_mesh.compose(MESH_VS, lean, reads)
+        tag = f'[[function_constant({dmsh_abi.SB_FITS_FC})]]'
+        self.assertEqual(composed.count(tag), 1)
+        self.assertLess(composed.index(tag), composed.index('namespace dm_v {'))
+        self.assertIn('(((dm_sb_fits_mask & 0x1u) != 0u) ||', composed)
+        if shutil.which('xcrun') and sys.platform == 'darwin':
+            with tempfile.TemporaryDirectory() as d:
+                Path(d, 'm.metal').write_text(composed)
+                r = subprocess.run(['xcrun', '-sdk', 'macosx', 'metal', '-c', '-fmodules-cache-path=' + d + '/modules',
+                                    str(Path(d, 'm.metal')), '-o', str(Path(d, 'm.air'))], capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+
     def test_large_vertices_take_fewer_triangles(self):
         # Donkey Kong Bananza's vertex output: 24 float4 and the point size, 388 bytes; 32 triangles (37,248 bytes) exceed Metal's 32 KB
         self.assertEqual(dmsh_mesh.out_bytes('struct main0_out\n{\n' + ''.join(f'    float4 m_{i} [[user(locn{i})]];\n' for i in range(23)) +
@@ -693,10 +749,22 @@ MESH_RUN_VS = MESH_VS.replace('out.gl_Position = in.m_0 * spvDescriptorSet0.c[0]
 
 
 def mesh_fixture(out):
+    import dmsh_abi, dmsh_rewrite
     lean, reads = dmsh_geometry.lean(LEAN_KERNEL, 134)
+    # Guard the lean kernel's storage-buffer atomic with a bounded length-table test rewritten by sb_fits
+    # (as Donkey Kong Bananza's terrain culling shader 5d537f7630ec3671), exercising dm_sb_fits + sblen_skip
+    # on both the compute fallback path and the composed mesh pipeline.
+    b = dmsh_abi.SBLEN_BANK
+    lean_sb = (MESH_HEAD + 'struct _dm_sblen { uint4 _m0[1]; };\n' + lean
+               .replace('device uint* gp_s0 [[id(4)]];',
+                        f'device uint* gp_s0 [[id(4)]];\n    constant _dm_sblen* gp_c{b} [[id(5)]];', 1)
+               .replace('uint _28 = atomic_fetch_add_explicit((device atomic_uint*)spvDescriptorSet0.gp_s0, 1u, memory_order_relaxed);',
+                        f'if ((uint(0) + (*spvDescriptorSet0.gp_c{b})._m0[0].x) < (*spvDescriptorSet0.gp_c{b})._m0[0].y)\n'
+                        '        atomic_fetch_add_explicit((device atomic_uint*)spvDescriptorSet0.gp_s0, 1u, memory_order_relaxed);', 1))
+    lean_sb = dmsh_rewrite.sb_fits(lean_sb)
     keep = '\nfragment void depth_keep(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]])\n{\n    if (spvDescriptorSet0.c[0].x > 0.5) discard_fragment();\n}\n'   # a fragment shader with a resource: its uniform discards
-    files = {'vertex': MESH_RUN_VS + '\nfragment void depth_only() {}\n' + keep, 'lean': MESH_HEAD + '\n' + lean,
-             '7e57000000000a00_7e57000000000b00_m3': dmsh_mesh.compose(MESH_RUN_VS, MESH_HEAD + '\n' + lean, reads)}
+    files = {'vertex': MESH_RUN_VS + '\nfragment void depth_only() {}\n' + keep, 'lean': lean_sb,
+             '7e57000000000a00_7e57000000000b00_m3': dmsh_mesh.compose(MESH_RUN_VS, lean_sb, reads)}
     for name, src in files.items():
         path = Path(out, name + '.metal'); path.write_text(src)
         subprocess.run(['xcrun', '-sdk', 'macosx', 'metal', '-c', '-w', '-fmodules-cache-path=' + out + '/modules', str(path), '-o', str(path.with_suffix('.air'))], check=True)

@@ -12,7 +12,7 @@
 // - a read waits for the command buffer that writes its range, not for the rest of the writer's
 //   submission: a write ahead of a parked wait in the same submission is waited for and observed,
 //   even when a later parked node writes the same range and appears earlier in nq_writes.
-#include "game_profile.h"
+#include <game_profile.h>
 #define nvn_game_fps nvn_game_fps_mtl_default
 #include "../nvn/nvn_mtl.m"
 #undef nvn_game_fps
@@ -297,7 +297,7 @@ int main(void) { @autoreleasepool {
     u32_at(OTHER_OFF)[0] = 0;
     g_gate = [g_dev newSharedEvent];
     require(g_gate != nil, "gate event created");
-    pthread_mutex_lock(&g_sub_mu); pthread_mutex_lock(&g_res_mu); [g_q4 waitForEvent:g_gate value:1]; pthread_mutex_unlock(&g_res_mu); pthread_mutex_unlock(&g_sub_mu);
+    pthread_mutex_lock(&g_sub_mu); os_unfair_lock_lock(&g_res_mu); [g_q4 waitForEvent:g_gate value:1]; os_unfair_lock_unlock(&g_res_mu); pthread_mutex_unlock(&g_sub_mu);
     reset_cmd();
     P(nvnCommandBufferBeginRecording)(&cmd);
     P(nvnCommandBufferBindProgram)(&cmd, &prog_copy, NVN_SHADER_STAGE_COMPUTE_BIT);
@@ -339,7 +339,7 @@ int main(void) { @autoreleasepool {
     u32_at(OUT_OFF)[0] = 0;
     g_gate = [g_dev newSharedEvent];
     require(g_gate != nil, "second gate event created");
-    pthread_mutex_lock(&g_sub_mu); pthread_mutex_lock(&g_res_mu); [g_q4 waitForEvent:g_gate value:1]; pthread_mutex_unlock(&g_res_mu); pthread_mutex_unlock(&g_sub_mu);
+    pthread_mutex_lock(&g_sub_mu); os_unfair_lock_lock(&g_res_mu); [g_q4 waitForEvent:g_gate value:1]; os_unfair_lock_unlock(&g_res_mu); pthread_mutex_unlock(&g_sub_mu);
     nvn_queue_test_hold(1);
     reset_cmd();
     P(nvnCommandBufferBeginRecording)(&cmd);

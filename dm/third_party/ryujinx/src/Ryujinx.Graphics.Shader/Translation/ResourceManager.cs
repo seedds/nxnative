@@ -455,6 +455,8 @@ namespace Ryujinx.Graphics.Shader.Translation
         // nxnative: the shader's raw pointer sources (GlobalToStorage.FindPointerSite), by (storage buffer cb slot, cb word, byte offset of the pointer word); the value is the site number
         public readonly Dictionary<(int, int, int), int> PointerSites = new();
 
+        private readonly Dictionary<int, int> _slotTextureQueryBindings = new();
+
         public int GetTextureQueryBinding()
         {
             if (_textureQueryBinding < 0)
@@ -465,6 +467,20 @@ namespace Ryujinx.Graphics.Shader.Translation
             }
 
             return _textureQueryBinding;
+        }
+
+        // nxnative: per-slot descriptor metadata (DMSH_TEX_QUERY_WORDS) for an untyped static TXQ on c[2] slot (combined 0..31, image 32..39, separate 128..255)
+        public int GetSlotTextureQueryBinding(int slot)
+        {
+            if (!_slotTextureQueryBindings.TryGetValue(slot, out int bindingNumber))
+            {
+                SetBindingPair binding = _gpuAccessor.CreateStorageBufferBinding(0);
+                AddNewStorageBuffer(binding.SetIndex, binding.Binding, $"nvn_texq_{slot.ToString(CultureInfo.InvariantCulture)}");
+                bindingNumber = binding.Binding;
+                _slotTextureQueryBindings.Add(slot, bindingNumber);
+            }
+
+            return bindingNumber;
         }
 
         // nxnative: private state array for Ampere TTU inline RayQuery (48 u32 words: inputs, flags, candidate tracking, outputs).
@@ -1028,7 +1044,8 @@ namespace Ryujinx.Graphics.Shader.Translation
                     info.ArrayLength,
                     info.Separate,
                     meta.UsageFlags,
-                    bufferBias?.Invoke(meta) ?? -1));
+                    bufferBias?.Invoke(meta) ?? -1,
+                    accurateType: meta.AccurateType));
             }
 
             if (hasAnyArray && includeArrays)
@@ -1051,7 +1068,8 @@ namespace Ryujinx.Graphics.Shader.Translation
                         info.Separate,
                         meta.UsageFlags,
                         bufferBias?.Invoke(meta) ?? -1,   // nxnative: an array of buffer textures' first entry in the offset table
-                        c2SlotArray?.Invoke(meta) ?? false));
+                        c2SlotArray?.Invoke(meta) ?? false,
+                        meta.AccurateType));
                 }
             }
 

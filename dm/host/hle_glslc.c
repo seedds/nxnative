@@ -73,3 +73,86 @@ HLE_FORCE("glslcCompile", "run-time GLSL compile (the game's own GLSLC compiles 
     if (ok && capture_dir) capture(obj);
     return ok;
 }
+
+static int serve_read_all(int fd, void *p, size_t n) {
+    for (uint8_t *q = p; n; ) { ssize_t k = read(fd, q, n); if (k <= 0) return 0; q += k; n -= (size_t)k; }
+    return 1;
+}
+static void serve_write_all(int fd, const void *p, size_t n) {
+    for (const uint8_t *q = p; n; ) { ssize_t k = write(fd, q, n); if (k <= 0) die("DM_GLSLC_SERVE: answer write failed"); q += k; n -= (size_t)k; }
+}
+static void *serve_alloc(size_t size, size_t align, void *ud) {
+    (void)ud;
+    if (!size) size = align ? align : 1;
+    if (align <= 16) return malloc(size);
+    if (align < sizeof(void *) || (align & (align - 1))) align = sizeof(void *);
+    void *p = NULL;
+    return posix_memalign(&p, align, size) == 0 ? p : NULL;
+}
+static void serve_free(void *ptr, void *ud) { (void)ud; free(ptr); }
+static void *serve_realloc(void *ptr, size_t size, void *ud) { (void)ud; return realloc(ptr, size ? size : 1); }
+
+// DM_GLSLC_SERVE=1 tool mode: compile GLSL sources on stdin with the game's own GLSLC module (subsdk*) and write the resulting GLSLC outputs to stdout, then exit.
+// Request: { u32 stage (NVNshaderStage), u32 src_len } + src_len bytes. Response: { u32 out_len } + out_len bytes (0 on failure).
+void dm_glslc_serve_maybe(void) {
+    if (!getenv("DM_GLSLC_SERVE")) return;
+    typedef void (*set_alloc_fn)(void *(*)(size_t, size_t, void *), void (*)(void *, void *), void *(*)(void *, size_t, void *), void *);
+    typedef uint8_t (*init_fn)(void *);
+    typedef void (*fin_fn)(void *);
+    set_alloc_fn set_alloc = (set_alloc_fn)guest_sym("glslcSetAllocator");
+    init_fn init = (init_fn)guest_sym("glslcInitialize");
+    uint8_t (*compile)(void *) = (uint8_t (*)(void *))guest_sym("glslcCompile");
+    fin_fn fin = (fin_fn)guest_sym("glslcFinalize");
+    if (!set_alloc || !init || !compile || !fin) die("DM_GLSLC_SERVE: GLSLC symbols missing from loaded modules");
+    int out_fd = dup(1);
+    if (out_fd < 0) die("DM_GLSLC_SERVE: dup(1) failed");
+    dup2(2, 1);   // keep any guest stdout output off the binary response pipe
+    set_alloc(serve_alloc, serve_free, serve_realloc, NULL);
+    uint8_t obj[512];
+    memset(obj, 0, sizeof obj);
+    if (!init(obj)) die("DM_GLSLC_SERVE: glslcInitialize failed");
+    char *src = NULL;
+    size_t src_cap = 0;
+    uint64_t n = 0, bad = 0;
+    LOG("DM_GLSLC_SERVE: ready for GLSL compile requests on stdin");
+    for (;;) {
+        uint32_t hdr[2];
+        if (!serve_read_all(0, hdr, sizeof hdr)) break;
+        uint32_t stage = hdr[0], slen = hdr[1];
+        if (stage > 5 || slen > (16u << 20)) die("DM_GLSLC_SERVE: invalid request (stage %u len %u)", stage, slen);
+        if ((size_t)slen + 1 > src_cap) {
+            free(src);
+            src_cap = (size_t)slen + 1;
+            if (!(src = malloc(src_cap))) die("DM_GLSLC_SERVE: source buffer");
+        }
+        if (slen && !serve_read_all(0, src, slen)) die("DM_GLSLC_SERVE: request cut short");
+        src[slen] = '\0';
+        const char *srcs[1] = { src };
+        uint32_t stages[1] = { stage };
+        *(const char *const **)(obj + 0xa8) = srcs;
+        *(const uint32_t **)(obj + 0xb0) = stages;
+        obj[0xb8] = 1;
+        uint32_t out_len = 0;
+        const uint8_t *out = NULL;
+        if (compile(obj)) {
+            const uint8_t *const *res = *(const uint8_t *const *const *)obj;
+            if (res && res[0] && res[1] && res[0][0xc] && !res[0][0xd]) {
+                const uint8_t *cand = res[1];
+                uint32_t clen = *(const uint32_t *)(cand + 0x44);
+                if (*(const uint32_t *)cand == 0x19866891u && clen >= 0x48 && clen <= (64u << 20)) {
+                    out = cand;
+                    out_len = clen;
+                }
+            }
+        }
+        if (!out_len && bad++ < 8) LOG("[RED] DM_GLSLC_SERVE: request %llu (stage %u, %u bytes) failed to compile", (unsigned long long)n, stage, slen);
+        serve_write_all(out_fd, &out_len, sizeof out_len);
+        if (out_len) serve_write_all(out_fd, out, out_len);
+        n++;
+    }
+    fin(obj);
+    free(src);
+    LOG("DM_GLSLC_SERVE: %llu requests, %llu failed", (unsigned long long)n, (unsigned long long)bad);
+    fflush(stderr);
+    _exit(bad ? 1 : 0);
+}

@@ -1,0 +1,39 @@
+# BRIGANDINE ABYSS (Switch 2, base v0, display version 1.0.2)
+# Unreal Engine 5.7.1, Bink 2, Oodle, NintendoSDK_movie, SDK 20.5.28 (Ounce), NVN2. Format: see dm/games/README.md.
+
+# ---- Identity ----
+title_id	040010002804A000
+program_id	040010002804A000
+
+# ---- App ----
+name	BRIGANDINE ABYSS
+ipa	BrigandineAbyss.ipa
+app_category	public.app-category.strategy-games
+
+# ---- Versions ----
+build	v0	1.0.2	main=656811a3bc1bba8e75cbf481369d2959	subsdk0=d7be6831dfca5bd6cc59e3a74f61cef6	sdk=3ff960858cee62133f20c996f0b89f37
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	BrigandineAbyss/Content/Paks/BrigandineAbyss-Switch2.ucas
+zip_store	.bk2:.pak:.ttf:.txt:.ucas:.utoc:.metallib
+
+# ---- Memory ----
+# The NPDM declares 20 MiB of system resource. Unreal's 62 GiB engine reservation and
+# FMallocBinned3 are handled by the shared Unreal matchers; alias usage reached +3.77 GB.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x1400000
+
+# ---- Graphics ----
+# The game selects near-zero depth through nvnDeviceSetDepthMode at boot.
+depth_mode	zero
+# The game caps itself at 30 fps via Unreal's t.MaxFPS; the shared Unreal CVar matcher raises it to 60 fps.
+fps_target	60
+shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
+shader_note	BRIGANDINE ABYSS shaders

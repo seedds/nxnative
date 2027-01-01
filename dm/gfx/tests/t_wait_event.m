@@ -226,7 +226,7 @@ static void event_stale_gpu_reset(void) {
     *source=before; *result=sentinel; P(nvnEventSignal)(&event,NVN_EVENT_SIGNAL_MODE_WRITE,1);
     id<MTLSharedEvent> gate=[g_dev newSharedEvent];
     if (!gate) abort();
-    pthread_mutex_lock(&g_sub_mu); pthread_mutex_lock(&g_res_mu); [g_q4 waitForEvent:gate value:1]; pthread_mutex_unlock(&g_res_mu); pthread_mutex_unlock(&g_sub_mu);
+    pthread_mutex_lock(&g_sub_mu); os_unfair_lock_lock(&g_res_mu); [g_q4 waitForEvent:gate value:1]; os_unfair_lock_unlock(&g_res_mu); pthread_mutex_unlock(&g_sub_mu);
     NVNsync reset,consumed; P(nvnSyncInitialize)(&reset,&device); P(nvnSyncInitialize)(&consumed,&device);
     begin_cmd(0);
     P(nvnCommandBufferSignalEvent)(&commands[0],&event,NVN_EVENT_SIGNAL_MODE_WRITE,NVN_EVENT_SIGNAL_LOCATION_BOTTOM,0,0);
@@ -254,7 +254,7 @@ static void event_queued_write(int mode) {
     *source=before; *result=sentinel; P(nvnEventSignal)(&event,NVN_EVENT_SIGNAL_MODE_WRITE,0);
     id<MTLSharedEvent> gate=[g_dev newSharedEvent];
     if (!gate) abort();
-    pthread_mutex_lock(&g_sub_mu); pthread_mutex_lock(&g_res_mu); [g_q4 waitForEvent:gate value:1]; pthread_mutex_unlock(&g_res_mu); pthread_mutex_unlock(&g_sub_mu);
+    pthread_mutex_lock(&g_sub_mu); os_unfair_lock_lock(&g_res_mu); [g_q4 waitForEvent:gate value:1]; os_unfair_lock_unlock(&g_res_mu); pthread_mutex_unlock(&g_sub_mu);
     NVNsync produced,consumed; P(nvnSyncInitialize)(&produced,&device); P(nvnSyncInitialize)(&consumed,&device);
     begin_cmd(1); uint32_t payload=after;
     P(nvnCommandBufferUpdateUniformBuffer)(&commands[1],source_addr,4,0,4,&payload);
@@ -280,7 +280,7 @@ static void event_queued_write_fence(void) {
     P(nvnQueueFinish)(&queues[0]);   // the consumer queue's last fence is reached: the stale fence would read signalled at once
     id<MTLSharedEvent> gate=[g_dev newSharedEvent];
     if (!gate) abort();
-    pthread_mutex_lock(&g_sub_mu); pthread_mutex_lock(&g_res_mu); [g_q4 waitForEvent:gate value:1]; pthread_mutex_unlock(&g_res_mu); pthread_mutex_unlock(&g_sub_mu);
+    pthread_mutex_lock(&g_sub_mu); os_unfair_lock_lock(&g_res_mu); [g_q4 waitForEvent:gate value:1]; os_unfair_lock_unlock(&g_res_mu); pthread_mutex_unlock(&g_sub_mu);
     NVNsync produced,consumed; P(nvnSyncInitialize)(&produced,&device); P(nvnSyncInitialize)(&consumed,&device);
     begin_cmd(1); uint32_t payload=after;
     P(nvnCommandBufferUpdateUniformBuffer)(&commands[1],source_addr,4,0,4,&payload);
@@ -308,7 +308,7 @@ static void event_signal_no_cut(void) {
     P(nvnEventSignal)(&second,NVN_EVENT_SIGNAL_MODE_WRITE,0);
     id<MTLSharedEvent> gate=[g_dev newSharedEvent];
     if (!gate) abort();
-    pthread_mutex_lock(&g_sub_mu); pthread_mutex_lock(&g_res_mu); [g_q4 waitForEvent:gate value:1]; uint64_t first_fence=mtl_last_fence(); pthread_mutex_unlock(&g_res_mu); pthread_mutex_unlock(&g_sub_mu);
+    pthread_mutex_lock(&g_sub_mu); os_unfair_lock_lock(&g_res_mu); [g_q4 waitForEvent:gate value:1]; uint64_t first_fence=mtl_last_fence(); os_unfair_lock_unlock(&g_res_mu); pthread_mutex_unlock(&g_sub_mu);
     NVNsync produced,consumed; P(nvnSyncInitialize)(&produced,&device); P(nvnSyncInitialize)(&consumed,&device);
     begin_cmd(1); uint32_t payload=after, other=before;
     P(nvnCommandBufferSignalEvent)(&commands[1],&event,NVN_EVENT_SIGNAL_MODE_WRITE,NVN_EVENT_SIGNAL_LOCATION_BOTTOM,0,1);
@@ -330,6 +330,60 @@ static void event_signal_no_cut(void) {
     CHECK(P(nvnEventGetValue)(&event)==1 && P(nvnEventGetValue)(&second)==7,"both events hold their signalled values");
     P(nvnSyncFinalize)(&produced); P(nvnSyncFinalize)(&consumed); P(nvnEventFinalize)(&second);
 }
+// Two GPU signals to the same event in one submission (1 then 7): a parked EQUAL 1 waiter must latch
+// on the first signal during post_run before 7 overwrites the word, even though the publishing fence is
+// not marked done until after post_run returns. Also verify a same-queue predecessor completing in the
+// same post_complete loop does not block latching.
+static void event_double_signal_latch(void) {
+    printf("CASE double GPU signal to same event latches parked equality waiter\n");
+    *source=before; *result=sentinel; P(nvnEventSignal)(&event,NVN_EVENT_SIGNAL_MODE_WRITE,0);
+    NVNsync produced,consumed; P(nvnSyncInitialize)(&produced,&device); P(nvnSyncInitialize)(&consumed,&device);
+    job cj,pj; enqueue(&cj,&queues[0],consumer(NVN_EVENT_WAIT_MODE_EQUAL,1,&consumed,1)); int cr=returned(&cj,250000000ull);
+    CHECK(cr && !landed(&consumed,50000000ull) && *result==sentinel,"consumer parks on EQUAL 1 before producer submits");
+    begin_cmd(1); uint32_t payload=after;
+    P(nvnCommandBufferUpdateUniformBuffer)(&commands[1],source_addr,4,0,4,&payload);
+    P(nvnCommandBufferSignalEvent)(&commands[1],&event,NVN_EVENT_SIGNAL_MODE_WRITE,NVN_EVENT_SIGNAL_LOCATION_BOTTOM,0,1);
+    P(nvnCommandBufferSignalEvent)(&commands[1],&event,NVN_EVENT_SIGNAL_MODE_WRITE,NVN_EVENT_SIGNAL_LOCATION_BOTTOM,0,7);
+    P(nvnCommandBufferFenceSync)(&commands[1],&produced,NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE,0);
+    enqueue(&pj,&queues[1],P(nvnCommandBufferEndRecording)(&commands[1])); int pr=returned(&pj,250000000ull);
+    int pdone=landed(&produced,5000000000ull);
+    int cdone=landed(&consumed,2000000000ull);
+    CHECK(pr && pdone && cdone && *result==after && P(nvnEventGetValue)(&event)==7,
+          "EQUAL 1 waiter latches before same-submission WRITE 7 overwrites event");
+    if(!cdone) { P(nvnEventSignal)(&event,NVN_EVENT_SIGNAL_MODE_WRITE,1); require_returned(&cj,cr); require_returned(&pj,pr); _Exit(2); }
+    require_returned(&cj,cr); require_returned(&pj,pr);
+    P(nvnSyncFinalize)(&produced); P(nvnSyncFinalize)(&consumed);
+
+    printf("CASE same-queue predecessor and double GPU signal complete in one post_complete batch\n");
+    *source=before; *result=sentinel; P(nvnEventSignal)(&event,NVN_EVENT_SIGNAL_MODE_WRITE,1);
+    id<MTLSharedEvent> gate=[g_dev newSharedEvent];
+    if (!gate) abort();
+    pthread_mutex_lock(&g_sub_mu); rec_drain(); [g_q4 waitForEvent:gate value:1]; pthread_mutex_unlock(&g_sub_mu);
+    NVNsync reset,prod2,cons2; P(nvnSyncInitialize)(&reset,&device); P(nvnSyncInitialize)(&prod2,&device); P(nvnSyncInitialize)(&cons2,&device);
+    begin_cmd(1);
+    P(nvnCommandBufferSignalEvent)(&commands[1],&event,NVN_EVENT_SIGNAL_MODE_WRITE,NVN_EVENT_SIGNAL_LOCATION_BOTTOM,0,0);
+    P(nvnCommandBufferFenceSync)(&commands[1],&reset,NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE,0);
+    job rj,cj2,pj2; enqueue(&rj,&queues[1],P(nvnCommandBufferEndRecording)(&commands[1])); int rr=returned(&rj,250000000ull);
+    CHECK(rr && receipt_encoded(&reset,1000000000ull),"predecessor GPU reset encodes while gate holds Q0");
+    enqueue(&cj2,&queues[0],consumer(NVN_EVENT_WAIT_MODE_EQUAL,1,&cons2,1)); int cr2=returned(&cj2,250000000ull);
+    CHECK(cr2 && !receipt_encoded(&cons2,50000000ull),"consumer parks behind predecessor GPU reset");
+    begin_cmd(1);
+    P(nvnCommandBufferUpdateUniformBuffer)(&commands[1],source_addr,4,0,4,&payload);
+    P(nvnCommandBufferSignalEvent)(&commands[1],&event,NVN_EVENT_SIGNAL_MODE_WRITE,NVN_EVENT_SIGNAL_LOCATION_BOTTOM,0,1);
+    P(nvnCommandBufferSignalEvent)(&commands[1],&event,NVN_EVENT_SIGNAL_MODE_WRITE,NVN_EVENT_SIGNAL_LOCATION_BOTTOM,0,7);
+    P(nvnCommandBufferFenceSync)(&commands[1],&prod2,NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE,0);
+    enqueue(&pj2,&queues[1],P(nvnCommandBufferEndRecording)(&commands[1])); int pr2=returned(&pj2,250000000ull);
+    CHECK(pr2 && receipt_encoded(&prod2,1000000000ull),"second producer with WRITE 1 then WRITE 7 encodes behind reset");
+    gate.signaledValue=1;
+    // Wait on prod2 first so fast_wake/post_complete processes reset and prod2 in one loop.
+    int p2done=landed(&prod2,5000000000ull);
+    int c2done=landed(&cons2,2000000000ull);
+    CHECK(p2done && c2done && *result==after && P(nvnEventGetValue)(&event)==7,
+          "EQUAL 1 waiter latches when same-queue predecessor and WRITE 1/7 finish in one batch");
+    if(!c2done) { P(nvnEventSignal)(&event,NVN_EVENT_SIGNAL_MODE_WRITE,1); require_returned(&rj,rr); require_returned(&cj2,cr2); require_returned(&pj2,pr2); _Exit(2); }
+    require_returned(&rj,rr); require_returned(&cj2,cr2); require_returned(&pj2,pr2);
+    P(nvnSyncFinalize)(&reset); P(nvnSyncFinalize)(&prod2); P(nvnSyncFinalize)(&cons2);
+}
 // The submissions of one frame share a command allocator, and one that counts no samples takes no visibility buffer (PR #2090): 24 of them with the GPU held, three times
 // the pool, all encode without a wait for the GPU, which would never return here
 static void frame_shares_allocator(void) {
@@ -338,8 +392,8 @@ static void frame_shares_allocator(void) {
     *source=before; *result=sentinel;
     id<MTLSharedEvent> gate=[g_dev newSharedEvent];
     if (!gate) abort();
-    pthread_mutex_lock(&g_sub_mu); pthread_mutex_lock(&g_res_mu); [g_q4 waitForEvent:gate value:1];
-    uint64_t waits=g_alloc_waits, shares=g_alloc_shares; int pool=g_alloc_n, ring=g_vis_ring_n; pthread_mutex_unlock(&g_res_mu); pthread_mutex_unlock(&g_sub_mu);
+    pthread_mutex_lock(&g_sub_mu); os_unfair_lock_lock(&g_res_mu); [g_q4 waitForEvent:gate value:1];
+    uint64_t waits=g_alloc_waits, shares=g_alloc_shares; int pool=g_alloc_n, ring=g_vis_ring_n; os_unfair_lock_unlock(&g_res_mu); pthread_mutex_unlock(&g_sub_mu);
     static NVNsync fences[N]; static job jobs[N]; int submitted=0, encoded=0;
     for(int i=0;i<N;i++) {
         P(nvnSyncInitialize)(&fences[i],&device); enqueue(&jobs[i],&queues[0],consumer(0,0,&fences[i],0));
@@ -480,10 +534,11 @@ int main(void) { @autoreleasepool {
     event_queued_write(NVN_EVENT_SIGNAL_MODE_ADD);
     event_queued_write_fence();
     event_signal_no_cut();
+    event_mirror_publication();
     frame_shares_allocator();
     vis_ring_grows();
     receipt_tests();
-    event_mirror_publication();
+    event_double_signal_latch();
     pthread_mutex_lock(&jobs_mu); jobs_stop=1; pthread_cond_signal(&jobs_cv); pthread_mutex_unlock(&jobs_mu); pthread_join(worker,NULL);
     printf("wait-event fixture: %d checks, %d failed\n",checks,fails);
     // The process owns the fixture pool until all callbacks have retired.

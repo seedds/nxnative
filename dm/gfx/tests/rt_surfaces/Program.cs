@@ -149,7 +149,10 @@ static class Program
             Check(Translator.CreateRayTracingContext(new Accessor(narrow), options, Manifest(narrow.Length)).Translate().Info.Images.Count == 3,
                 "Formatted R/RG vectors retain the same runtime component-class contract.");
         }
-        foreach (UInt128 unsupported in new[] { Store(0x1a4, mask: 2), Store(0x1a4, opcode: 0xb9d), Store(0x1a4, opcode: 0x99c), Store(0x1a4, opcode: 0xb97) })
+        byte[] bindless = Code(Store(0x1a4, opcode: 0x99c), Move(21, -7), Ret());
+        Check(Translator.CreateRayTracingContext(new Accessor(bindless), options, Manifest(bindless.Length)).Translate().BinaryCode.Length > 0,
+            "Bindless RT formatted stores translate through the bindless image store path.");
+        foreach (UInt128 unsupported in new[] { Store(0x1a4, mask: 2), Store(0x1a4, opcode: 0xb9d), Store(0x1a4, opcode: 0xb97) })
         {
             byte[] bad = Code(unsupported, Move(21, -7), Ret());
             Reject(() => Translator.CreateRayTracingContext(new Accessor(bad), options, Manifest(bad.Length)).Translate(),

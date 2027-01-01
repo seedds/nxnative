@@ -125,6 +125,18 @@ int main(void) { @autoreleasepool {
         check("stored image: 3D texture type", MTLTextureType3D, r.b[1].dtt);
         check("stored image: no atomic flag", 0, r.b[1].atom);
     }
+    {   // per-slot descriptor metadata (nvn_texq_<slot>, DMSH_KIND_TEX_META): valid c[2] slot accepted, out-of-range rejected
+        NSDictionary *ok = @{@"route": @"B", @"bindings": @[
+            @{@"kind": @DMSH_KIND_TEX_META, @"reg": @131, @"arg_id": @0, @"msl_name": @"nvn_texq_131", @"msl_type": @"const device nvn_texq_131*"}]};
+        check("tex_meta: conversion succeeds", 0, nvn_refl_from_json(ok, &r, err, sizeof err));
+        check("tex_meta: kind", NVN_RB_TEXMETA, r.b[0].kind);
+        check("tex_meta: reg", 131, r.b[0].reg);
+        for (NSNumber *badReg in @[@(-1), @(DMSH_SEPTEX_SLOT0 + DMSH_C2_SEP_SLOTS)]) {
+            NSDictionary *bad = @{@"route": @"B", @"bindings": @[
+                @{@"kind": @DMSH_KIND_TEX_META, @"reg": badReg, @"arg_id": @0, @"msl_name": @"nvn_texq_bad", @"msl_type": @"const device nvn_texq_bad*"}]};
+            check("tex_meta: out-of-range slot rejected", 1, nvn_refl_from_json(bad, &r, err, sizeof err) != 0);
+        }
+    }
     {   // readable-tile calls (dmsh_fetch.py): one at an interpolated output, one projective, one at the pixel position times c[6].xy (frag_pos, Splatoon Raiders' ink stamps)
         NSDictionary *j = @{@"route": @"B", @"stage": @"ps", @"bindings": @[], @"fetch": @{@"calls": @[@{@"fc": @0, @"tex_reg": @1, @"varying_locn": @3},
             @{@"fc": @1, @"tex_reg": @2, @"varying_locn": @4, @"proj": @1}, @{@"fc": @2, @"tex_reg": @3, @"frag_pos": @[@[@0, @6, @0], @[@0, @6, @1]]}]}};
@@ -132,12 +144,14 @@ int main(void) { @autoreleasepool {
         check("fetch calls: three", 3, r.nfc);
         check("fetch calls: projective bit", 2, r.fc_proj);
         check("fetch calls: pixel-position bit", 4, r.fc_fpos);
-        check("fetch calls: pixel-position has no interpolated output", 0xff, r.fc_locn[2]);
-        check("fetch calls: x scale c[6].x", 6 << 2, r.fc_scale[2][0]);
-        check("fetch calls: y scale c[6].y", 6 << 2 | 1, r.fc_scale[2][1]);
+        check("fetch calls: pixel-position has no interpolated output", 0xff, r.bf->fc_locn[2]);
+        check("fetch calls: x scale c[6].x", 6 << 2, r.bf->fc_scale[2][0]);
+        check("fetch calls: y scale c[6].y", 6 << 2 | 1, r.bf->fc_scale[2][1]);
+        nvn_refl_free(&r);
         NSDictionary *far = @{@"route": @"B", @"stage": @"ps", @"bindings": @[], @"fetch": @{@"calls": @[@{@"fc": @0, @"tex_reg": @6, @"frag_pos": @[@[@6, @989, @0], @[@6, @989, @1]]}]}};
         check("fetch calls: a vector past c[x][63] converts (Mario Kart World's c6[989])", 0, nvn_refl_from_json(far, &r, err, sizeof err));
-        check("fetch calls: slot 6, vector 989, x", 6 << 16 | 989 << 2, r.fc_scale[0][0]);
+        check("fetch calls: slot 6, vector 989, x", 6 << 16 | 989 << 2, r.bf->fc_scale[0][0]);
+        nvn_refl_free(&r);
         NSDictionary *bad = @{@"route": @"B", @"stage": @"ps", @"bindings": @[], @"fetch": @{@"calls": @[@{@"fc": @0, @"tex_reg": @3, @"frag_pos": @[@[@16, @6, @0], @[@0, @6, @1]]}]}};
         check("fetch calls: a uniform slot out of range is refused", 1, nvn_refl_from_json(bad, &r, err, sizeof err) != 0);
         // Tiled-barrier calls and up to 8 fetch outputs (Xenoblade Chronicles DE's 5-target G-buffer decals)
@@ -146,10 +160,23 @@ int main(void) { @autoreleasepool {
             @"outputs": @[@{@"color": @0}, @{@"color": @1}, @{@"color": @2}, @{@"color": @3}, @{@"color": @4}, @{@"color": @5}, @{@"color": @6}, @{@"color": @7}]}};
         check("fetch calls: tiled + 8 outputs succeeds", 0, nvn_refl_from_json(tiled, &r, err, sizeof err));
         check("fetch calls: tiled bit", 1, r.fc_tiled);
-        check("fetch calls: tiled sentinel locn", 0xfe, r.fc_locn[0]);
+        check("fetch calls: tiled sentinel locn", 0xfe, r.bf->fc_locn[0]);
         check("fetch calls: 8 outputs", 8, r.nfo);
-        check("fetch calls: 5th output color 4", 4, r.fo_color[4]);
-        check("fetch calls: 8th output color 7", 7, r.fo_color[7]);
+        check("fetch calls: 5th output color 4", 4, r.bf->fo_color[4]);
+        check("fetch calls: 8th output color 7", 7, r.bf->fo_color[7]);
+        nvn_refl_free(&r);
+        // Empty uv_affine / uv_from_attr dicts do not allocate bf, and nvn_refl_reset respects exact b_cap / gptr_cap.
+        NSDictionary *compact = @{@"route": @"B", @"stage": @"vs",
+            @"bindings": @[@{@"kind": @"gmem_map", @"arg_id": @0, @"msl_name": @"vp_s0", @"pointers": @[@[@1, @8]]}],
+            @"raster": @{@"uv_affine": @{}, @"uv_from_attr": @{}}};
+        check("compact refl: conversion succeeds", 0, nvn_refl_from_json(compact, &r, err, sizeof err));
+        check("compact refl: exact b_cap", 1, r.b_cap);
+        check("compact refl: exact gptr_cap", 1, r.gptr_cap);
+        check("compact refl: empty uv dicts skip bf alloc", 1, r.bf == NULL);
+        nvn_refl_reset(&r);
+        check("compact refl: reset preserves exact capacities", 1, r.b_cap == 1 && r.gptr_cap == 1 && r.b != NULL && r.gptr != NULL && r.nb == 0 && r.ngptr == 0);
+        nvn_refl_free(&r);
+        check("compact refl: free clears pointers and caps", 1, r.b == NULL && r.b_cap == 0 && r.gptr == NULL && r.gptr_cap == 0);
         NSDictionary *too_many = @{@"route": @"B", @"stage": @"ps", @"bindings": @[], @"fetch": @{
             @"calls": @[],
             @"outputs": @[@{@"color": @0}, @{@"color": @1}, @{@"color": @2}, @{@"color": @3}, @{@"color": @4}, @{@"color": @5}, @{@"color": @6}, @{@"color": @7}, @{@"color": @0}]}};

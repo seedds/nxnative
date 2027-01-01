@@ -315,7 +315,7 @@ class Pack(Base):
         ed_out = self.dump.parent / 'edition_out'
         nup_path = self.dump.parent / 'edition.nup'
         test_nsp_nup.write_nup(nup_path, test_nsp_nup.edition())
-        with nsp.pack_nup.Nup(nup_path) as n:
+        with nsp.pack_nup.Game(nup_path) as n:
             app, base, _, _ = nsp.pack_nup.scan(n)
             nsp.pack_nup.pack_version(n, base, base, app, ed_out, say=lambda s: None)
         (ed_out / 'romfs_programs/0.img.formats').write_text('0 0\n')
@@ -746,24 +746,115 @@ class Survey(Base):
         def counting_pkg_size(f, k):
             queried.append(k)
             return real_pkg_size(f, k)
-        facts = {'mods': {'main': {'kind': 'main', 'bid': '00' * 16, 'sizes': (0, 0, 0), 'bss': 0, 'imports': {'nvnBootstrapLoader'}, 'exports': set()}},
-                 'romfs': {'n': 1, 'bytes': 4, 'tops': collections.Counter(), 'topb': collections.Counter(),
-                           'mags': collections.Counter(), 'magb': collections.Counter(), 'exts': collections.Counter()},
-                 'program': app, 'sysres': 0, 'sdkver': set(), 'comps': set(), 'unity': set(), 'markers': {}, 'glsl_src': 0, 'glslc': 0}
-        with mock.patch.object(nsp, 'package_size', side_effect=counting_pkg_size), \
-             mock.patch.object(nsp, 'check_aarch64'), mock.patch.object(nsp, 'say'), mock.patch.object(nsp, 'PROG', mock.Mock()), \
-             mock.patch.object(nsp.pg, 'facts_of', return_value=facts), mock.patch.object(nsp.pg, 'guess', return_value={'modules': ('main', '')}), \
-             mock.patch.object(nsp, 'run') as run_mock:
-            def fake_run(cmd, log, **kw): log.parent.mkdir(parents=True, exist_ok=True); log.write_text('ok\n')
-            run_mock.side_effect = fake_run
-            nsp.survey(d, app, fam, None, REPO, Path(sys.executable), {})
+        with mock.patch.object(nsp, 'package_size', side_effect=counting_pkg_size): text = survey_text(d, app, fam)
         self.assertEqual(len(queried), 4)   # 1 base + 1 update + 2 DLC rows
-        text = (d / f'{app:016X}_survey/survey.md').read_text()
         self.assertIn('- base: `base` (0.00 GB)', text)
         self.assertIn(f'- update: `{VER}` (v{VER}, 0.00 GB) (used for this survey)', text)
         self.assertIn('- DLC: `romfs` (0 KB, licence only, no content)', text)
         self.assertIn('- DLC: `romfs` (2048 KB)', text)
         self.assertNotIn('- DLC: `romfs` (2048 KB, licence only', text)
+
+
+def survey_text(d, app, fam, *, mags=(), exts=(), imports=('nvnBootstrapLoader',), exports=(), **facts):
+    """survey()'s report for facts given here instead of read from code modules and a RomFS manifest"""
+    F = {'mods': {'main': {'kind': 'main', 'bid': '00' * 16, 'sizes': (0, 0, 0), 'bss': 0, 'imports': set(imports), 'exports': set(exports)}},
+         'romfs': {'n': 1, 'bytes': 4, 'tops': collections.Counter(), 'topb': collections.Counter(), 'mags': collections.Counter(mags), 'magb': collections.Counter(), 'exts': collections.Counter(exts)},
+         'program': app, 'sysres': 0, 'sdkver': set(), 'comps': set(), 'unity': set(), 'markers': {}, 'glsl_src': 0, 'glslc': 0, **facts}
+    def fake_run(cmd, log, **kw): log.parent.mkdir(parents=True, exist_ok=True); log.write_text('ok\n')
+    with mock.patch.object(nsp, 'check_aarch64'), mock.patch.object(nsp, 'say'), mock.patch.object(nsp, 'PROG', mock.Mock()), mock.patch.object(nsp, 'run', side_effect=fake_run), \
+         mock.patch.object(nsp.pg, 'facts_of', return_value=F), mock.patch.object(nsp.pg, 'guess', return_value={'modules': ('main', '')}):
+        nsp.survey(d, app, fam, None, REPO, Path(sys.executable), {})
+    return (d / f'{app:016X}_survey/survey.md').read_text()
+
+
+class SurveyShaderNotes(unittest.TestCase):
+    """What survey.md says about where a game's shaders are: one answer, not "read by the split" and a fallback together (GitHub issues #4179, #4175 and #4177)."""
+    LOCATE, PAK, UNITY = 'need locating only if the split finds none', 'Unreal pak(s): ', 'Unity: the shaders are Shader objects'
+    UNREAL = {'markers': {'Unreal': ['main']}, 'main_markers': {'Unreal'}}
+    IL2CPP = {'markers': {'Unity IL2CPP': ['main'], 'Unity': ['main']}, 'main_markers': {'Unity IL2CPP', 'Unity'}}
+
+    def setUp(self):
+        td = tempfile.TemporaryDirectory(); self.addCleanup(td.cleanup)
+        self.d = Path(td.name).resolve() / 'game'; version(self.d / 'base', tid=0x0400000000000000)
+        self.app, self.fam = nsp.scan_dump(self.d)
+
+    def notes(self, **facts):
+        text = survey_text(self.d, self.app, self.fam, **facts)
+        return text.split('## What it means for a port\n', 1)[1].split('\n## ', 1)[0]
+
+    def unity(self, *versions, **kw):   # the Unity note
+        line, = [l for l in self.notes(unity=set(versions), exts={'.assets': 106}, **self.IL2CPP, **kw).splitlines() if self.UNITY in l]
+        return line
+
+    def test_unreal_paks_are_not_also_to_be_located(self):
+        notes = self.notes(exts={'.pak': 1}, **self.UNREAL)
+        self.assertIn('- 1 ' + self.PAK, notes); self.assertNotIn(self.LOCATE, notes)
+
+    def test_unity_without_bundles_is_not_also_to_be_located(self):
+        for facts in ({'exts': {'.assets': 106}, **self.IL2CPP}, {'mags': {'UnityFS': 13}}):
+            notes = self.notes(**facts)
+            self.assertIn(self.UNITY, notes); self.assertNotIn(self.LOCATE, notes)
+
+    def test_shaders_with_no_known_place_are_to_be_located(self):
+        for facts in ({}, {'exts': {'.pak': 1}},                               # a .pak is Unreal's only with Unreal in main
+                      self.UNREAL,                                             # Unreal with no pak
+                      {'markers': {'Unreal': ['subsdk1']}, 'exts': {'.pak': 1}},
+                      {'markers': {'Unity': ['main']}, 'exts': {'.assets': 1}},   # the name alone, no IL2CPP metadata and no bundle
+                      {'imports': ('nvnBootstrapLoader', 'glslcCompile'), 'exports': ('glslcCompile',), 'glsl_src': 9}):   # compiled at run time: only some of a game's shaders (Three Houses)
+            with self.subTest(facts=facts):
+                notes = self.notes(**facts)
+                self.assertIn(self.LOCATE, notes); self.assertNotIn('must be located first', notes)
+                self.assertNotIn(self.PAK, notes); self.assertNotIn(self.UNITY, notes)
+        self.assertNotIn(self.LOCATE, self.notes(mags={'BNSH': 1}))
+
+    def test_a_unity_version_already_read_is_said_to_be(self):
+        for v, line in (('2018.4.31f1', '2018.4'), ('5.5.0p1', '5.5'), ('2017.1.2p4', '2017.1'), ('6000.0.58f2', '6000.0'), ('2019.2.21f1', '2019.2')):
+            note = self.unity(v)
+            self.assertTrue(note.endswith(f'it has read Unity {line} before'), note); self.assertNotIn('check first', note)
+        self.assertTrue(self.unity('2021.3.16f1', '2021.3.9f1', '6000.3.13f1').endswith('it has read Unity 2021.3, 6000.3 before'))
+
+    def test_a_unity_version_not_read_is_to_be_checked(self):
+        for v in ('2016.1.0f1', '2018.40.1f1', '6000.9.0b1'):   # 2018.40 is not 2018.4
+            note = self.unity(v)
+            self.assertIn(f'it has not read Unity {v} yet (read so far: 5.5, ', note); self.assertIn('check first', note); self.assertNotIn('before', note)
+        self.assertIn('it has not read Unity 6000.9.0b1 yet', self.unity('2019.4.39f1', '6000.9.0b1'))   # one of two is enough
+        self.assertIn('main names no Unity version (read so far: 5.5, ', self.unity())
+
+
+class SurveyUnknownFiles(unittest.TestCase):
+    """survey.md shows the files no known header matches, so that a report on a container without a reader names it (GitHub issues #664, #2185 and #1088)."""
+    HEAD = 'Files with any other header, '
+
+    def survey(self, files):   # {path: (first bytes, size)} in the RomFS → the lines of the table
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td).resolve() / 'game'; version(d / 'base', tid=0x0400000000000000)
+            shutil.rmtree(d / 'base/romfs/dir')
+            for path, (head, size) in files.items():
+                p = d / 'base/romfs' / path; p.parent.mkdir(parents=True, exist_ok=True); p.write_bytes(head)
+                os.truncate(p, size)   # sparse
+            text = survey_text(d, *nsp.scan_dump(d))
+        if self.HEAD not in text: return []
+        return text.split(self.HEAD, 1)[1].split('\n\n')[1].splitlines()
+
+    def test_grouped_by_header_and_extension_largest_first(self):
+        fpd = b'FPD\0\1\0\0\0|`\x7f\xff' + bytes(3) + b'A' + b'not shown'
+        table = self.survey({**{f'obb/{i}.bin': (fpd, (i + 1) << 20) for i in range(3)}, 'obb/x.dat': (fpd, 5 << 20), 'movie/a.cak': (b'CAK', 3)})
+        self.assertEqual(table, ['| files | size | largest file | first 16 bytes | as text |', '|---|---|---|---|---|',
+                                 '| 3 | 6.0 MB | `/obb/2.bin` | `46504400 01000000 7c607fff 00000041` | `FPD............A` |',
+                                 '| 1 | 5.0 MB | `/obb/x.dat` | `46504400 01000000 7c607fff 00000041` | `FPD............A` |',
+                                 '| 1 | 0.0 KB | `/movie/a.cak` | `43414b` | `CAK` |'])
+
+    def test_known_files_are_not_listed(self):
+        self.assertEqual(self.survey({'a.bin': (b'CPK \xff', 64), 'b.arc': (b'SARC', 64), 'c.nrr': (b'NRR0', 64), 'd.vert': (b'#version 330', 64), 'empty': (b'', 0)}), [])
+
+    def test_markdown_metacharacters_in_path_are_sanitized(self):
+        table = self.survey({'odd|name`x.bin': (b'FPD\0', 64)})
+        self.assertEqual(table[2], '| 1 | 0.1 KB | `/odd.name.x.bin` | `46504400 00000000 00000000 00000000` | `FPD.............` |')
+
+    def test_a_long_list_ends_in_one_row(self):
+        table = self.survey({f'{i:02}.bin': (bytes([i + 1]) * 32, (40 - i) << 10) for i in range(18)})
+        self.assertEqual(len(table), 2 + 15 + 1); self.assertIn('`/14.bin`', table[-2])
+        self.assertEqual(table[-1], '| 3 | 72.0 KB | in 3 smaller groups | | |')
 
 
 S1, S2 = 0x0100F00000010000, 0x0400F00000010001   # a Switch 2 Edition: program 0 (Switch 1) and program 1 (Switch 2)

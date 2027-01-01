@@ -96,6 +96,243 @@ namespace Ryujinx.Graphics.Shader.Instructions
         public static bool IsNormalNonZeroConstF32(Operand v) =>
             TryGetConstF32Bits(v, out int bits) && (bits & 0x7f800000) != 0 && (bits & 0x7fffffff) <= 0x7f800000;
 
+        // True when an FP32 value provably cannot be a subnormal (0 < |v| < 2^-126): ±0.0, normals, ±Inf, and NaN all compare identically with or without FTZ.
+        public static bool IsProvablyNonSubnormalF32(Operand v, int depth = 0)
+        {
+            if (v == null || depth > 8)
+            {
+                return false;
+            }
+
+            if (TryGetConstF32Bits(v, out int bits))
+            {
+                return (bits & 0x7f800000) != 0 || (bits & 0x7fffffff) == 0;
+            }
+
+            if (v is { Type: OperandType.LocalVariable, AsgOp: Operation op })
+            {
+                switch (op.Inst)
+                {
+                    case Instruction.Copy:
+                        return IsProvablyNonSubnormalF32(op.GetSource(0), depth + 1);
+
+                    case Instruction.UnpackHalf2x16:
+                    case Instruction.ConvertS32ToFP32:
+                    case Instruction.ConvertU32ToFP32:
+                    case Instruction.FP32 | Instruction.Floor:
+                    case Instruction.FP32 | Instruction.Ceiling:
+                    case Instruction.FP32 | Instruction.Truncate:
+                    case Instruction.FP32 | Instruction.Round:
+                    case Instruction.FP32 | Instruction.SquareRoot:
+                    case Instruction.FP32 | Instruction.ReciprocalSquareRoot:
+                    case Instruction.FP32 | Instruction.LogarithmB2:
+                        return true;
+
+                    case Instruction.FP32 | Instruction.Absolute:
+                    case Instruction.FP32 | Instruction.Negate:
+                        return IsProvablyNonSubnormalF32(op.GetSource(0), depth + 1);
+
+                    case Instruction.FP32 | Instruction.Clamp:
+                    {
+                        Operand lo = op.GetSource(1);
+                        Operand hi = op.GetSource(2);
+                        if (TryGetConstF32Bits(lo, out int loBits) &&
+                            TryGetConstF32Bits(hi, out int hiBits) &&
+                            loBits >= 0x00800000 && loBits <= 0x7f800000 &&
+                            hiBits >= loBits && hiBits <= 0x7f800000)
+                        {
+                            return true;
+                        }
+                        return IsProvablyNonSubnormalF32(op.GetSource(0), depth + 1) &&
+                               IsProvablyNonSubnormalF32(lo, depth + 1) &&
+                               IsProvablyNonSubnormalF32(hi, depth + 1);
+                    }
+
+                    case Instruction.FP32 | Instruction.Minimum:
+                    case Instruction.FP32 | Instruction.Maximum:
+                        return IsProvablyNonSubnormalF32(op.GetSource(0), depth + 1) &&
+                               IsProvablyNonSubnormalF32(op.GetSource(1), depth + 1);
+
+                    case Instruction.FP32 | Instruction.Add:
+                    {
+                        Operand a = op.GetSource(0);
+                        Operand b = op.GetSource(1);
+                        if (IsProvablyNonNegativeF32(a, depth + 1) && TryGetConstF32Bits(b, out int bBits) && bBits >= 0x00800000 && bBits <= 0x7f800000)
+                        {
+                            return true;
+                        }
+                        if (IsProvablyNonNegativeF32(b, depth + 1) && TryGetConstF32Bits(a, out int aBits) && aBits >= 0x00800000 && aBits <= 0x7f800000)
+                        {
+                            return true;
+                        }
+                        return false;
+                    }
+
+                    case Instruction.ConditionalSelect:
+                        if (TryUnwrapFlushDenormal(v, out _))
+                        {
+                            return true;
+                        }
+                        return IsProvablyNonSubnormalF32(op.GetSource(1), depth + 1) &&
+                               IsProvablyNonSubnormalF32(op.GetSource(2), depth + 1);
+                }
+            }
+
+            return false;
+        }
+
+        // True when an FP32 value is provably >= +0.0 (positive sign bit, never -0.0 or negative finite/-Inf; may be NaN).
+        public static bool IsProvablyNonNegativeF32(Operand v, int depth = 0)
+        {
+            if (v == null || depth > 8)
+            {
+                return false;
+            }
+
+            if (TryGetConstF32Bits(v, out int bits))
+            {
+                return bits >= 0 && bits <= 0x7f800000;
+            }
+
+            if (v is { Type: OperandType.LocalVariable, AsgOp: Operation op })
+            {
+                switch (op.Inst)
+                {
+                    case Instruction.Copy:
+                        return IsProvablyNonNegativeF32(op.GetSource(0), depth + 1);
+
+                    case Instruction.FP32 | Instruction.Absolute:
+                    case Instruction.FP32 | Instruction.ExponentB2:
+                    case Instruction.ConvertU32ToFP32:
+                        return true;
+
+                    case Instruction.FP32 | Instruction.SquareRoot:
+                        return CannotBeNegZeroF32(op.GetSource(0), depth + 1);
+
+                    case Instruction.FP32 | Instruction.Add:
+                        return IsProvablyNonNegativeF32(op.GetSource(0), depth + 1) &&
+                               IsProvablyNonNegativeF32(op.GetSource(1), depth + 1);
+
+                    case Instruction.FP32 | Instruction.Multiply:
+                        return IsSameFloatOperand(op.GetSource(0), op.GetSource(1)) ||
+                               (IsProvablyNonNegativeF32(op.GetSource(0), depth + 1) &&
+                                IsProvablyNonNegativeF32(op.GetSource(1), depth + 1));
+
+                    case Instruction.FP32 | Instruction.Clamp:
+                    {
+                        Operand lo = op.GetSource(1);
+                        Operand hi = op.GetSource(2);
+                        if (TryGetConstF32Bits(lo, out int loBits) && loBits > 0 && loBits <= 0x7f800000 &&
+                            TryGetConstF32Bits(hi, out int hiBits) && hiBits >= loBits && hiBits <= 0x7f800000)
+                        {
+                            return true;
+                        }
+                        return IsProvablyNonNegativeF32(op.GetSource(0), depth + 1) &&
+                               IsProvablyNonNegativeF32(lo, depth + 1) &&
+                               IsProvablyNonNegativeF32(hi, depth + 1);
+                    }
+
+                    case Instruction.FP32 | Instruction.Minimum:
+                    case Instruction.FP32 | Instruction.Maximum:
+                        return IsProvablyNonNegativeF32(op.GetSource(0), depth + 1) &&
+                               IsProvablyNonNegativeF32(op.GetSource(1), depth + 1);
+
+                    case Instruction.ConditionalSelect:
+                        return IsProvablyNonNegativeF32(op.GetSource(1), depth + 1) &&
+                               IsProvablyNonNegativeF32(op.GetSource(2), depth + 1);
+                }
+            }
+
+            return false;
+        }
+
+        // True when an FP32 value provably cannot have bit pattern 0x80000000 (-0.0f).
+        // When both operands of FPMinMax satisfy CannotBeNegZeroF32, the (-0.0, +0.0) signed-zero tie-break is unreachable.
+        public static bool CannotBeNegZeroF32(Operand v, int depth = 0)
+        {
+            if (v == null || depth > 8)
+            {
+                return false;
+            }
+
+            if (TryGetConstF32Bits(v, out int bits))
+            {
+                return bits != int.MinValue;
+            }
+
+            if (v is { Type: OperandType.LocalVariable, AsgOp: Operation op })
+            {
+                switch (op.Inst)
+                {
+                    case Instruction.Copy:
+                        return CannotBeNegZeroF32(op.GetSource(0), depth + 1);
+
+                    case Instruction.FP32 | Instruction.Absolute:
+                    case Instruction.FP32 | Instruction.ExponentB2:
+                    case Instruction.FP32 | Instruction.ReciprocalSquareRoot:
+                    case Instruction.ConvertS32ToFP32:
+                    case Instruction.ConvertU32ToFP32:
+                        return true;
+
+                    case Instruction.FP32 | Instruction.SquareRoot:
+                        return CannotBeNegZeroF32(op.GetSource(0), depth + 1);
+
+                    case Instruction.FP32 | Instruction.Add:
+                        return IsProvablyNonNegativeF32(op.GetSource(0), depth + 1) &&
+                               IsProvablyNonNegativeF32(op.GetSource(1), depth + 1);
+
+                    case Instruction.FP32 | Instruction.Multiply:
+                        return IsSameFloatOperand(op.GetSource(0), op.GetSource(1)) ||
+                               (IsProvablyNonNegativeF32(op.GetSource(0), depth + 1) &&
+                                IsProvablyNonNegativeF32(op.GetSource(1), depth + 1));
+
+                    case Instruction.FP32 | Instruction.Clamp:
+                    {
+                        Operand lo = op.GetSource(1);
+                        Operand hi = op.GetSource(2);
+                        if (TryGetConstF32Bits(lo, out int loBits) && loBits > 0 && loBits <= 0x7f800000 &&
+                            TryGetConstF32Bits(hi, out int hiBits) && hiBits >= loBits && hiBits <= 0x7f800000)
+                        {
+                            return true;
+                        }
+                        return CannotBeNegZeroF32(op.GetSource(0), depth + 1) &&
+                               CannotBeNegZeroF32(lo, depth + 1) &&
+                               CannotBeNegZeroF32(hi, depth + 1);
+                    }
+
+                    case Instruction.FP32 | Instruction.Minimum:
+                    case Instruction.FP32 | Instruction.Maximum:
+                        return CannotBeNegZeroF32(op.GetSource(0), depth + 1) &&
+                               CannotBeNegZeroF32(op.GetSource(1), depth + 1);
+
+                    case Instruction.ConditionalSelect:
+                        if (TryUnwrapFlushDenormal(v, out _))
+                        {
+                            return true;
+                        }
+                        // Both-zero-protected FPMaximum(x, +0.0): returns +0.0 for x <= 0 or NaN, and x for x > 0 -> never -0.0.
+                        if (TryGetConstF32Bits(op.GetSource(1), out int zBits) && zBits == 0 &&
+                            op.GetSource(2).AsgOp is Operation maxOp &&
+                            maxOp.Inst == (Instruction.FP32 | Instruction.Maximum) &&
+                            op.GetSource(0).AsgOp is Operation eqOp &&
+                            eqOp.Inst == Instruction.CompareEqual &&
+                            eqOp.GetSource(1).Type == OperandType.Constant && eqOp.GetSource(1).Value == 0 &&
+                            eqOp.GetSource(0).AsgOp is Operation shlOp &&
+                            shlOp.Inst == Instruction.ShiftLeft &&
+                            shlOp.GetSource(1).Type == OperandType.Constant && shlOp.GetSource(1).Value == 1 &&
+                            ((TryGetConstF32Bits(maxOp.GetSource(0), out int m0b) && m0b == 0 && IsSameFloatOperand(shlOp.GetSource(0), maxOp.GetSource(1))) ||
+                             (TryGetConstF32Bits(maxOp.GetSource(1), out int m1b) && m1b == 0 && IsSameFloatOperand(shlOp.GetSource(0), maxOp.GetSource(0)))))
+                        {
+                            return true;
+                        }
+                        return CannotBeNegZeroF32(op.GetSource(1), depth + 1) &&
+                               CannotBeNegZeroF32(op.GetSource(2), depth + 1);
+                }
+            }
+
+            return false;
+        }
+
         private static bool TryUnwrapNeg32(Operand operand, out Operand inner)
         {
             if (operand.AsgOp is Operation op && op.Inst == (Instruction.FP32 | Instruction.Negate))
@@ -111,7 +348,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
         // nxnative: FMNMX and HMNMX2 order -0 below +0 whatever the operand order: min(+0, -0) is -0 and max(+0, -0) is +0. Metal's fmin and fmax may return
         // either zero. Where both operands are zeros, the minimum is their bits ORed (-0 if either is) and the maximum their bits ANDed (+0 unless both are -0).
         // The test is on the bits, so a NaN (never a zero) keeps fmin and fmax's own result and fast math, which assumes no signed zeros, cannot fold it away.
-        // When either operand is a non-zero constant, bothZero is always false and the signed-zero tie-break is omitted; a constant predicate emits only one side.
+        // When either operand is a non-zero constant, or neither operand can be -0.0, the signed-zero tie-break is unreachable and omitted; a constant predicate emits only one side.
         // Identical operands (min/max(x, x) = x) and opposite-sign operands (max(x, -x) = |x|, min(x, -x) = -|x|, which NVIDIA compilers emit for abs(x))
         // satisfy the signed-zero ordering directly and avoid the 7-op tie-break expansion (which in UE4's DiaphragmDOF gather kernels pushed AGX3 / applegpu_g17*
         // and g18p past an LLVM backend encoding failure, issue #4093).
@@ -143,7 +380,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 return context.ConditionalSelect(isMin, context.FPNegate(absVal), absVal);
             }
 
-            if (IsNonZeroConstF32(a) || IsNonZeroConstF32(b))
+            if (IsNonZeroConstF32(a) || IsNonZeroConstF32(b) || (CannotBeNegZeroF32(a) && CannotBeNegZeroF32(b)))
             {
                 if (hasConstPred)
                 {
@@ -174,6 +411,11 @@ namespace Ryujinx.Graphics.Shader.Instructions
             if (v.Type == OperandType.Constant)
             {
                 return float.IsSubnormal(v.AsFloat()) ? ConstF(0) : v;
+            }
+
+            if (IsProvablyNonSubnormalF32(v))
+            {
+                return v;
             }
 
             return context.ConditionalSelect(context.FPCompareLess(context.FPAbsolute(v), ConstF(1.17549435e-38f)), ConstF(0), v);

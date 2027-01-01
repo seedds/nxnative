@@ -324,6 +324,23 @@ class Supervisor(Tree):
         self.assertLess(time.monotonic() - t0, BOUND)
         for w, c in pairs: self.assert_gone(w, c)
 
+    def test_stop_all_does_not_swallow_exceptions(self):
+        # An incompatible group (missing _signal) raises immediately instead of spinning forever on BaseException.
+        bad = NS(done=False, grace=1.0, resume=lambda: None)
+        with self.assertRaises(AttributeError):
+            proc_group.stop_all([bad], signal.SIGTERM)
+        # An ordinary Exception inside the SIGKILL loop also propagates rather than retrying forever.
+        calls = 0
+        def sig_fail(sig):
+            nonlocal calls
+            calls += 1
+            if sig == signal.SIGKILL: raise RuntimeError('kill failed')
+            raise KeyboardInterrupt
+        fail_kill = NS(done=False, grace=1.0, resume=lambda: None, _signal=sig_fail)
+        with self.assertRaisesRegex(RuntimeError, 'kill failed'):
+            proc_group.stop_all([fail_kill], signal.SIGTERM)
+        self.assertEqual(calls, 2)
+
 
 FAKE_REWRITER = '''
 import os, signal, sys, time

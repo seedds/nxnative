@@ -571,13 +571,24 @@ public final class AppState {
     public func clearQueue() { buildQueue.clear() }
     public func clearFinishedBuilds() { finishedBuilds.removeAll() }
 
+    /// Standardized bundle paths of currently running apps (GUI-tracked games plus externally launched bundles).
+    private var allRunningAppPaths: Set<String> {
+        var paths = runningGameIDs
+        for app in NSWorkspace.shared.runningApplications {
+            if let path = app.bundleURL?.standardizedFileURL.path {
+                paths.insert(path)
+            }
+        }
+        return paths
+    }
+
     /// Whether `game` is the app currently rebuilding (including a builder job targeting this app bundle).
     public func isRebuilding(_ game: GameBundle) -> Bool {
-        if currentBuild?.appPath == game.id {
+        if currentBuild?.targetAppPath == game.id {
             return true
         }
         if isBuilding, let outPath = buildDetectedGame?.outPath {
-            return URL(fileURLWithPath: outPath).standardizedFileURL.path == game.id
+            return QueuedBuild.normalizedAppBundlePath(outPath) == game.id
         }
         return false
     }
@@ -613,8 +624,8 @@ public final class AppState {
             skip(job, "Select a valid nxnative repository folder in Settings first.")
             return
         }
-        // a Rebuild replaces its app: never while that game runs
-        if let appPath = job.appPath, runningGameIDs.contains(appPath) {
+        // Never overwrite an app bundle while that game is running (both Rebuild and Builder jobs).
+        if job.targetsRunningApp(runningPaths: allRunningAppPaths) != nil {
             skip(job, "Skipped: the game was running.")
             return
         }
@@ -651,29 +662,39 @@ public final class AppState {
         buildExitStatus = nil
 
         let jobID = job.id
+        // BuildRunner delivers callbacks serially; DispatchQueue.main.async preserves strict FIFO ordering onto @MainActor
+        // so final events and logs are always applied before handleBuildCompletion clears currentBuild.
         let callbacks = BuildRunner.Callbacks(
             onEvent: { [weak self] event in
-                Task { @MainActor in
-                    guard let self, self.currentBuild?.id == jobID else { return }
-                    self.handleBuildEvent(event)
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self, self.currentBuild?.id == jobID else { return }
+                        self.handleBuildEvent(event)
+                    }
                 }
             },
             onStderrLine: { [weak self] line in
-                Task { @MainActor in
-                    guard let self, self.currentBuild?.id == jobID else { return }
-                    self.appendBuildLog(line, isError: line.contains("[RED]") || line.lowercased().contains("error"), isStderr: true)
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self, self.currentBuild?.id == jobID else { return }
+                        self.appendBuildLog(line, isError: line.contains("[RED]") || line.lowercased().contains("error"), isStderr: true)
+                    }
                 }
             },
             onRawStdoutLine: { [weak self] line in
-                Task { @MainActor in
-                    guard let self, self.currentBuild?.id == jobID else { return }
-                    self.appendBuildLog(line, isError: line.hasPrefix("[RED] "), isStderr: false)
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self, self.currentBuild?.id == jobID else { return }
+                        self.appendBuildLog(line, isError: line.hasPrefix("[RED] "), isStderr: false)
+                    }
                 }
             },
             onComplete: { [weak self] status in
-                Task { @MainActor in
-                    guard let self, self.currentBuild?.id == jobID else { return }
-                    self.handleBuildCompletion(status)
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self, self.currentBuild?.id == jobID else { return }
+                        self.handleBuildCompletion(status)
+                    }
                 }
             }
         )
@@ -933,6 +954,13 @@ public final class AppState {
             buildDetectedGame = info
             if let iconPath = info.iconPath, let image = NSImage(contentsOfFile: iconPath) {
                 buildDetectedIcon = image
+            }
+            if isBuilding,
+               let job = currentBuild,
+               let runningPath = job.targetsRunningApp(runningPaths: allRunningAppPaths, detectedOutPath: info.outPath) {
+                let appName = URL(fileURLWithPath: runningPath).lastPathComponent
+                appendBuildLog("[RED] Build cancelled: \(appName) is currently running. Close it before replacing the app.", isError: true, isStderr: false)
+                buildRunner.cancel()
             }
         case .say(let info):
             appendBuildLog(info.message, isError: info.isError, isStderr: false)

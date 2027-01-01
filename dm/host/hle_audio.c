@@ -874,20 +874,24 @@ static void au_stop_at(void *g, void *lr) {   // lr NULL: the stop inside Close,
     pthread_mutex_unlock(&g_aos_lock);
 }
 HLE_FORCE("_ZN2nn5audio12StopAudioOutEPNS0_8AudioOutE", "stop playback", void, h_au_Stop, void *g) { au_stop_at(g, dm_bigstack_caller(__builtin_return_address(0))); }
+// Return the queued buffers (and drop any staged PCM) of an output that may go on playing: its consumer must be out of the queue meanwhile. The AudioUnit keeps running and
+// a callback that comes now plays silence, as it would on the empty queue. Stopping the unit instead would let the silent sink take what the game writes next until the unit
+// called back again. Caller holds g_aos_lock.
+static bool au_flush_locked(aout *a) {
+    if (!queued_pcm_blocks(a)) return false;
+    int backend = a->backend;
+    if (backend == BK_AU) au_quiesce_device(a);
+    if (backend == BK_NULL) null_stop(a);
+    bool flushed = au_release_pending(a);
+    if (backend == BK_AU) atomic_store_explicit(&a->hold_device, 0, memory_order_release);
+    if (backend == BK_NULL) null_start(a);
+    return flushed;
+}
 // audout flushes a started output. Quiesce its consumer before returning descriptors and dropping staged PCM, then resume with the same guest playback state.
 HLE_FORCE("_ZN2nn5audio20FlushAudioOutBuffersEPNS0_8AudioOutE", "flush queued audio while playing", bool, h_au_Flush, void *g) {
     aout *a = ao(g);
     pthread_mutex_lock(&g_aos_lock);
-    bool flushed = false;
-    if (atomic_load_explicit(&a->state, memory_order_acquire) == STATE_STARTED && queued_pcm_blocks(a)) {
-        au_halt(a);
-        if (a->backend == BK_NULL) null_stop(a);
-        flushed = au_release_pending(a);
-        if (!g_paused) {
-            null_start(a);
-            au_request_start(a);
-        }
-    }
+    bool flushed = atomic_load_explicit(&a->state, memory_order_acquire) == STATE_STARTED && au_flush_locked(a);
     pthread_mutex_unlock(&g_aos_lock);
     return flushed;
 }
@@ -1016,8 +1020,8 @@ HLE_FORCE("_ZN2nn5audio25GetReleasedAudioOutBufferEPNS0_8AudioOutE", "get a play
 }
 
 // ---------- Legacy nn::audio::AudioIn (the audin service) ----------
-// Opt-in Mac microphone capture (DM_MIC=1, launcher-granted macOS consent) backed by the shared capture core in audio_input.c.
-// Off, denied, or on iOS: ListAudioIns returns 0 and every open fails without touching the guest object, matching the no-microphone path.
+// Opt-in host microphone capture (DM_MIC=1, launcher-granted OS consent) backed by the shared capture core in audio_input.c.
+// Off or denied: ListAudioIns returns 0 and every open fails without touching the guest object, matching the no-microphone path.
 // The buffer descriptor functions (SetAudioInBufferInfo, GetAudioInBufferDataPointer / Size) run in the sdk on the same 40-byte layout as AudioOutBuffer (aout_buf, hle.h).
 enum { AIN_QMAX = 32, AIN_STREAM_FRAMES = 8192 };
 typedef struct {
@@ -1165,7 +1169,7 @@ static Result ai_open_at(void *g, void *ev, const char *name, const uint8_t *par
     return RES_OK;
 }
 HLE_FORCE("_ZN2nn5audio26InitializeAudioInParameterEPNS0_16AudioInParameterE", "audio input parameter defaults", void, h_ai_InitParam, uint8_t *p) { memset(p, 0, 8); }
-HLE_FORCE("_ZN2nn5audio12ListAudioInsEPNS0_11AudioInInfoEi", "audio input device list; 1 when DM_MIC=1 and macOS granted access, else 0", int, h_ai_List, void *info, int n) {
+HLE_FORCE("_ZN2nn5audio12ListAudioInsEPNS0_11AudioInInfoEi", "audio input device list; 1 when DM_MIC=1 and OS microphone permission is granted, else 0", int, h_ai_List, void *info, int n) {
     if (!info || n <= 0 || !dm_audio_input_available()) return 0;
     dm_audio_input_device_name(info);
     LOG("audio input: ListAudioIns returns 1 virtual device");
@@ -1417,7 +1421,7 @@ HLE_FORCE("_ZN2nn5audio16StopOutputStreamEPNS0_16OutputStreamTypeE", "stop the s
 HLE_FORCE("_ZN2nn5audio17PurgeOutputStreamEPNS0_16OutputStreamTypeE", "drop the frames not yet played", void, h_os_Purge, void *g) {
     ostream *o = os_of(g);
     pthread_mutex_lock(&o->m); os_reclaim(o); pthread_mutex_unlock(&o->m);   // the released queue holds every block from here on, room for the pending ones too
-    pthread_mutex_lock(&g_aos_lock); au_release_pending(ao(o->key)); pthread_mutex_unlock(&g_aos_lock);
+    pthread_mutex_lock(&g_aos_lock); au_flush_locked(ao(o->key)); pthread_mutex_unlock(&g_aos_lock);
     pthread_mutex_lock(&o->m); os_reclaim(o); pthread_mutex_unlock(&o->m);
 }
 HLE_FORCE("_ZN2nn5audio17CloseOutputStreamEPNS0_16OutputStreamTypeE", "close the stream's output", void, h_os_Close, void *g) {
@@ -1559,7 +1563,7 @@ static Result is_open(void *g, void *ev, const char *dev, const void *fmt, int f
         f.format, f.channels, f.rate, frames, ev ? ", event" : "", muted ? ", muted" : "");
     return RES_OK;
 }
-HLE_FORCE("_ZN2nn5audio23ListVirtualInputDevicesEPNS0_15AudioDeviceNameEi", "list the Switch 2's built-in microphone without prompting; the Mac launcher requests permission before play", int, h_is_List, void *names, int n) {
+HLE_FORCE("_ZN2nn5audio23ListVirtualInputDevicesEPNS0_15AudioDeviceNameEi", "list the Switch 2's built-in microphone without prompting; packed launchers request permission before play", int, h_is_List, void *names, int n) {
     if (!names || n <= 0) return 0;
     in_devname(names);
     static _Atomic int once;

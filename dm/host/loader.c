@@ -235,13 +235,13 @@ int dm_sdk_modules(module_t **out, int max) {
 
 // SDK major version, from the version string the SDK's libraries keep in the SDK modules' read-only data ("NintendoSDK_nnSdk-10_4_0"; SDK 12 spells it NintendoSdk_;
 // Switch 2 SDKs name a variant first: "NintendoSdk_nnSdk-Generic_20_5_19", Donkey Kong Bananza).
-// Behaviour that follows the SDK version is decided by it (the NVN API version, the shared-font layout), not by the game profile. 0 = no SDK module or no version string
+// Behaviour that follows the SDK version is decided by it (the NVN API version, the shared-font layout), not by the game profile. -1 = no SDK module or no version string (0 is a valid pre-1.0 SDK, e.g. nnSdk-0_12_17)
 int dm_sdk_major(void) {
-    static int major = -1;
-    if (major >= 0) return major;
-    major = 0;
+    static int probed = 0, major = -1;
+    if (probed) return major;
+    probed = 1;
     module_t *ms[16]; int nms = dm_sdk_modules(ms, 16);
-    for (int i = 0; i < nms && !major; i++) {
+    for (int i = 0; i < nms && major < 0; i++) {
         size_t lim = ms[i]->is_arm32 ? ms[i]->size : ms[i]->key_page_off;
         const char *b = (const char *)ms[i]->base + ms[i]->ro_off, *e = (const char *)ms[i]->base + lim;   // read-only data, data and bss
         for (const char *p = b; (p = memmem(p, (size_t)(e - p), "_nnSdk-", 7)); p += 7) {
@@ -252,7 +252,7 @@ int dm_sdk_major(void) {
             if (v < e && *v >= '0' && *v <= '9') { major = atoi(v); LOG("sdk: NintendoSDK nnSdk-%.20s (major %d, in %s)", p + 7, major, ms[i]->name); break; }
         }
     }
-    if (!major) LOG("[RED] sdk: no SDK version string in the SDK modules; SDK-dependent behaviour takes the newer SDKs' side");
+    if (major < 0) LOG("[RED] sdk: no SDK version string in the SDK modules; SDK-dependent behaviour takes the newer SDKs' side");
     return major;
 }
 
@@ -592,6 +592,8 @@ static void read_layout(module_t *m, const char *dir) {
         else if (!strcmp(key, "FPS_LOW_RATE_FLAG")) m->fps_low_rate_flag = v;
         else if (!strcmp(key, "FPS_INTERVAL_U8")) m->fps_interval_u8 = v;
         else if (!strcmp(key, "FPS_MODE_U8")) m->fps_mode_u8 = v;
+        else if (!strcmp(key, "FPS_MODE_I32")) m->fps_mode_i32 = v;
+        else if (!strcmp(key, "DRAGON_FPS_MODE")) m->dragon_fps_mode = v;
         else if (!strcmp(key, "FROMSOFT_FLIPPER_TABLE")) m->fromsoft_flipper_table = v;
         else if (!strcmp(key, "FROMSOFT_FLIPPER_COUNT")) m->fromsoft_flipper_count = (uint32_t)v;
         else if (!strcmp(key, "NLG_LIMIT_MS")) m->nlg_limit_ms = v;
@@ -601,6 +603,8 @@ static void read_layout(module_t *m, const char *dir) {
         else if (!strcmp(key, "FPS_STARTUP_INTERVAL")) m->fps_startup_interval = v;
         else if (!strcmp(key, "FPS_CUT_MODE")) m->fps_cut_mode = v;
         else if (!strcmp(key, "LIQUID_RENDER_PERIOD")) m->liquid_render_period = v;
+        else if (!strcmp(key, "CRY_MAXFPS")) m->cry_maxfps = v;
+        else if (!strcmp(key, "CRY_RENDER_PERIOD")) m->cry_render_period = v;
         else if (!strcmp(key, "MONOLITH_INTERVAL")) m->monolith_interval = v;
         else if (!strcmp(key, "ALIAS_CUT")) {
             char ob[40], nb[40]; size_t n;

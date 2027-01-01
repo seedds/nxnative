@@ -20,6 +20,8 @@ class InvalidModule(ValueError):
 
 class RelocationKind(IntEnum):
     LOGICAL_ID_MOV = -56
+    RODATA_LO32 = 56
+    RODATA_HI32 = 57
 
 
 @dataclass(frozen=True)
@@ -120,10 +122,17 @@ class PlannedRelocation:
 
 
 @dataclass(frozen=True)
+class PlannedRodataRelocation:
+    relocation: Relocation
+    high: bool
+
+
+@dataclass(frozen=True)
 class LinkPlan:
     fingerprint: bytes
     regions: tuple[LinkedRegion, ...]
     relocations: tuple[PlannedRelocation, ...]
+    rodata_relocations: tuple[PlannedRodataRelocation, ...] = ()
 
 
 def _require(condition: bool, message: str) -> None:
@@ -416,7 +425,7 @@ def make_link_plan(module: Module, logical_ids: Sequence[int], *,
     # it must not be treated as callable machine code.
     _require(module.module_fields == (0, 3, 7), 'unsupported executable module fields')
     _require(all(r.selector == -1 for r in module.regions), 'unsupported internal region selector')
-    _require(all(e.kind in (0, 7, 8) for e in module.entries), 'unsupported executable entry kind')
+    _require(all(e.kind in (0, 5, 7, 8) for e in module.entries), 'unsupported executable entry kind')
     _require(all(r.kind == 3 for r in module.resources), 'unsupported executable resource kind')
     _require(all(len(r.data) <= r.size for r in module.resources), 'resource initializer exceeds extent')
     _require(len({r.name for r in module.resources}) == len(module.resources), 'duplicate resource symbols')
@@ -433,15 +442,29 @@ def make_link_plan(module: Module, logical_ids: Sequence[int], *,
             linked.append(LinkedRegion(ids[ri], ei, ri, module.regions[ri]))
         cursor += count
     plans = []
+    rodata_plans = []
     sites = set()
+    reg_end = max(r.offset + r.size for r in module.regions)
     for r in module.relocations:
-        _require(r.kind == RelocationKind.LOGICAL_ID_MOV, f'unsupported executable relocation kind {r.kind}')
-        _require(r.addend == 0 and r.tail == 0, 'unsupported logical MOV addend or trailing field')
-        _require(r.template < (1 << 32) and r.template & 0xfff in (0x802, 0x882),
-                 'unsupported logical MOV template')
-        source = struct.unpack_from('<Q', module.code, r.instruction_offset)[0]
-        _require(source == r.template, 'logical MOV template disagrees with original instruction')
-        _require(r.instruction_offset not in sites, 'duplicate relocation instruction')
-        sites.add(r.instruction_offset)
-        plans.append(PlannedRelocation(r, ids[r.target]))
-    return LinkPlan(module.fingerprint, tuple(linked), tuple(plans))
+        if r.kind == RelocationKind.LOGICAL_ID_MOV:
+            _require(r.addend == 0 and r.tail == 0, 'unsupported logical MOV addend or trailing field')
+            _require(r.template < (1 << 32) and r.template & 0xfff in (0x802, 0x882),
+                     'unsupported logical MOV template')
+            source = struct.unpack_from('<Q', module.code, r.instruction_offset)[0]
+            _require(source == r.template, 'logical MOV template disagrees with original instruction')
+            _require(r.instruction_offset not in sites, 'duplicate relocation instruction')
+            sites.add(r.instruction_offset)
+            plans.append(PlannedRelocation(r, ids[r.target]))
+        elif r.kind in (RelocationKind.RODATA_LO32, RelocationKind.RODATA_HI32):
+            _require(r.addend == 0 and r.tail == 0, 'unsupported rodata MOV addend or trailing field')
+            _require(reg_end <= r.target < len(module.code), 'code relocation target outside trailing module rodata')
+            _require(r.template < (1 << 32) and r.template & 0xfff in (0x802, 0x882),
+                     'unsupported rodata MOV template')
+            source = struct.unpack_from('<Q', module.code, r.instruction_offset)[0]
+            _require(source == r.template, 'rodata MOV template disagrees with original instruction')
+            _require(r.instruction_offset not in sites, 'duplicate relocation instruction')
+            sites.add(r.instruction_offset)
+            rodata_plans.append(PlannedRodataRelocation(r, r.kind == RelocationKind.RODATA_HI32))
+        else:
+            _require(False, f'unsupported executable relocation kind {r.kind}')
+    return LinkPlan(module.fingerprint, tuple(linked), tuple(plans), tuple(rodata_plans))

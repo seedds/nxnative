@@ -1,0 +1,39 @@
+# Maestro 1.0.4 (Switch, update v262144; Unreal Engine 4.27.2, Nintendo SDK 20.5.15, NVN 55.15).
+# See README.md for the bring-up and test results.
+
+# ---- Identity ----
+title_id	0100E1C0252F8000
+program_id	0100E1C0252F8000
+
+# ---- App ----
+name	Maestro
+ipa	Maestro.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v262144	1.0.4	main=ffeaf498812e22f619d640b7ca16d465	subsdk0=3904a8dee6801472d56bd4921378df27	sdk=190030518b5d64e5d87b84bc54661af9
+package	v262144
+shader_versions	v262144
+
+# ---- Files ----
+# subsdk0 supplies NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Maestro/Content/Paks/pakchunk0-Switch.pak
+zip_store	.pak:.metallib
+
+# ---- Memory ----
+# The NPDM declares 256 MiB of system resource (virtual address memory).
+# The existing Unreal allocator and region matchers fit startup and Masterclass within this alias region.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x10000000
+
+# ---- Shader split ----
+shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
+shader_note	Maestro shaders
+
+# ---- Graphics ----
+# The game sets NVN depth to near zero at startup. Prebuild pipelines with the same mode.
+depth_mode	zero

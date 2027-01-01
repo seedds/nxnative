@@ -111,8 +111,65 @@ class Idcl(unittest.TestCase):
                 self.assertEqual(extra[0], 'unreadable')
                 self.assertIn(error, extra[1])
 
+    def test_v13_header_and_lowercase_and_dxr_types(self):
+        packed = b'\x8c\x06compressed'
+        names = (b'image\0', b'texture\0', b'renderprogresource\0', b'program\0', b'renderprogdxrpipeline\0', b'dxr\0')
+        name_offsets, strings = [], bytearray()
+        for name in names:
+            name_offsets.append(len(strings))
+            strings.extend(name)
+        string_table = struct.pack('<7Q', len(names), *name_offsets) + strings
+        name_refs = struct.pack('<6Q', 0, 1, 2, 3, 4, 5)
+        directory = idcl.V13_HEADER_SIZE
+        string_start = directory + 3 * idcl.ENTRY_SIZE
+        string_end = string_start + len(string_table)
+        deps = bytes(32)
+        ids = string_end + len(deps)
+        extra = bytes(16)
+        dep_idx = bytes(4)
+        refs_end = ids + len(extra) + len(dep_idx) + len(name_refs)
+        data = refs_end + 8
+        blob = bytearray(string_start)
+        struct.pack_into('<4sI', blob, 0, b'IDCL', 13)
+        struct.pack_into('<5I', blob, 0x24, 3, 1, 1, 6, 1)
+        struct.pack_into('<7Q', blob, 0x3c, len(string_table), string_start, string_end, directory, string_end, ids, data)
+        struct.pack_into('<Q', blob, 0x78, refs_end)
+        struct.pack_into('<Q', blob, directory + 0x20, 0)
+        struct.pack_into('<3Q', blob, directory + 0x38, data, 1, 1)
+        struct.pack_into('<Q', blob, directory + idcl.ENTRY_SIZE + 0x20, 2)
+        struct.pack_into('<3Q', blob, directory + idcl.ENTRY_SIZE + 0x38, data + 1, len(packed), len(self.raw))
+        struct.pack_into('<Q', blob, directory + 2 * idcl.ENTRY_SIZE + 0x20, 4)
+        struct.pack_into('<3Q', blob, directory + 2 * idcl.ENTRY_SIZE + 0x38, data + 1 + len(packed), len(self.raw), len(self.raw))
+        contents = bytes(blob) + string_table + deps + extra + dep_idx + name_refs + b'IDCL\0\0\0\0' + b'T' + packed + self.raw
+        self.path.write_bytes(contents)
+        self.assertEqual(idcl.shaders(self.path), [
+            ('program', data + 1, len(packed), len(self.raw)),
+            ('dxr', data + 1 + len(packed), len(self.raw), len(self.raw)),
+        ])
+        self.assertTrue(idcl.needs_oodle(self.path))
+        self.assertEqual(profile_guess.decoder_archives([self.root])['oodle_idcl'], 1)
+        plan, loose = jobs(self.root, self.path)
+        self.assertEqual(loose, [])
+        self.assertEqual(len(plan), 2)
+
+    def test_v13_standard_header_and_empty_archive(self):
+        packed = b'\x8c\x06compressed'
+        contents = archive(packed, len(self.raw), version=13)
+        self.path.write_bytes(contents)
+        self.assertEqual(idcl.shaders(self.path), [('program', len(contents) - len(packed), len(packed), len(self.raw))])
+        self.assertTrue(idcl.needs_oodle(self.path))
+        self.assertEqual(profile_guess.decoder_archives([self.root])['oodle_idcl'], 1)
+
+        empty = bytearray(0x84)
+        empty[:8] = idcl.MAGIC_V13
+        struct.pack_into('<6Q', empty, 0x48, 0x78, 0x80, 0x78, 0x80, 0x80, 0xc0)
+        empty[0x80:] = b'IDCL'
+        self.path.write_bytes(empty)
+        self.assertEqual(idcl.shaders(self.path), [])
+        self.assertEqual(jobs(self.root, self.path), ([], []))
+
     def test_other_version_is_left_to_loose_scan(self):
-        self.path.write_bytes(archive(self.raw, len(self.raw), version=13))
+        self.path.write_bytes(archive(self.raw, len(self.raw), version=14))
         self.assertFalse(idcl.needs_oodle(self.path))
         plan, loose = jobs(self.root, self.path)
         self.assertEqual(plan, [])
@@ -126,3 +183,10 @@ class Idcl(unittest.TestCase):
         self.path.write_bytes(empty)
         self.assertEqual(idcl.shaders(self.path), [])
         self.assertEqual(jobs(self.root, self.path), ([], []))
+
+    def test_reflection_only_member_without_glslc_does_not_abort_batch(self):
+        stub = b'reflection-only permutation stub with no compiled stages'
+        with mock.patch.object(ss, 'open', mock.mock_open(read_data=stub + self.raw)):
+            entries = [('stub', 0, len(stub), len(stub)), ('program', len(stub), len(self.raw), len(self.raw))]
+            found = ss.idcl_shaders('archive.resources', 'base/archive.resources', entries)
+        self.assertEqual(len(found), 2)

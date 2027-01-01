@@ -10,10 +10,12 @@ static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER;
 static int g_host_parked, g_guest_parked, g_stop;
 static mach_port_t g_host_port, g_guest_port;
+static uint64_t g_host_tid;
 
 __attribute__((noinline)) void t_hitch_blocked_helper(void) {
     pthread_mutex_lock(&g_mu);
     g_host_port = pthread_mach_thread_np(pthread_self());
+    assert(pthread_threadid_np(NULL, &g_host_tid) == 0 && g_host_tid != 0);
     g_host_parked = 1;
     pthread_cond_broadcast(&g_cv);
     while (!g_stop) pthread_cond_wait(&g_cv, &g_mu);
@@ -105,10 +107,13 @@ int main(void) {
         if (r.hh[i].port == g_host_port) {
             found_host = 1;
             assert(strcmp(r.hh[i].name, "t-hitch-replay") == 0);
+            assert(r.hh[i].tid == g_host_tid);
             assert(r.hh[i].np >= 2);
-            char line[4096];
+            char line[4096], want_tid[48];
+            snprintf(want_tid, sizeof want_tid, " tid=%llu at:", (unsigned long long)g_host_tid);
             assert(hitch_host_format(&r.hh[i], line, sizeof line) == 1);
             assert(strstr(line, "  host 't-hitch-replay' state ") == line);
+            assert(strstr(line, want_tid) != NULL);
             assert(strstr(line, "t_hitch_blocked_helper") != NULL);
         }
     }
@@ -133,6 +138,13 @@ int main(void) {
     char line[512];
     assert(hitch_host_format(&unnamed, line, sizeof line) == 1);
     assert(strstr(line, "  host 0x5678 state ") == line);
+    assert(strstr(line, " tid=") == NULL);
+    assert(strstr(line, "t_hitch_blocked_helper") != NULL);
+
+    unnamed.tid = 9876543210ull;
+    assert(hitch_host_format(&unnamed, line, sizeof line) == 1);
+    assert(strstr(line, "  host 0x5678 state ") == line);
+    assert(strstr(line, " tid=9876543210 at:") != NULL);
     assert(strstr(line, "t_hitch_blocked_helper") != NULL);
 
     puts("t_hitch_dump: ok");

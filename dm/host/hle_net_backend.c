@@ -1061,6 +1061,12 @@ int dm_net_is_event(int guest) {
     const net_slot *e = &g_net[guest - DM_NET_FD_BASE]; int event = e->used && e->type == NET_EVENT;
     pthread_mutex_unlock(&g_net_lock); return event;
 }
+int dm_net_is_open(int guest) {
+    if (!dm_net_owns(guest)) return 0;
+    dm_host_mutex_lock(&g_net_lock);
+    int used = g_net[guest - DM_NET_FD_BASE].used;
+    pthread_mutex_unlock(&g_net_lock); return used;
+}
 int dm_net_eventfd(uint64_t initial, int flags) {
     int pair[2], one = 1;
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) < 0) return net_error(net_errno(errno));

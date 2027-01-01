@@ -94,6 +94,14 @@ int main(void) {
     }
     Result (*fr_upd)(void *) = hook("_ZN2nn7friends6Friend6UpdateEv");
     if (fr_upd) CHECK(fr_upd(obj) == RES_FAIL, "Friend::Update fails");
+    Result (*prof_img_url)(const void *, char *, int) =
+        hook("_ZNK2nn7friends7Profile18GetProfileImageUrlEPNS0_3UrlENS0_9ImageSizeE");
+    if (prof_img_url) {
+        char url[160];
+        memset(url, 'x', sizeof url);
+        CHECK(prof_img_url(obj, url, 128) == RES_OK && url[0] == '\0', "Profile::GetProfileImageUrl succeeds with empty URL offline");
+        CHECK(prof_img_url(obj, NULL, 128) == RES_OK, "Profile::GetProfileImageUrl tolerates null output");
+    }
     Result (*nq_init_nouid)(void *) = hook("_ZN2nn7friends17NotificationQueue10InitializeEv");
     Result (*nq_clear)(void *) = hook("_ZN2nn7friends17NotificationQueue5ClearEv");
     void (*nq_fini)(void *) = hook("_ZN2nn7friends17NotificationQueue8FinalizeEv");

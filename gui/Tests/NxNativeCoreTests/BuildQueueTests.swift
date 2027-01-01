@@ -141,4 +141,35 @@ final class BuildQueueTests: XCTestCase {
         XCTAssertFalse(queue.enqueue(.fromBuilder(p0Cfg)))
         XCTAssertEqual(queue.pending.count, 3)
     }
+
+    func testRunningAppGuardCoversRebuildExplicitBuilderAndLateDetectedOutput() {
+        let running: Set<String> = ["/Volumes/Two/Apps/Star Fox.app"]
+
+        // 1. In-place Rebuild job matches before start.
+        let r = rebuild("Star Fox")
+        XCTAssertEqual(r.targetAppPath, "/Volumes/Two/Apps/Star Fox.app")
+        XCTAssertEqual(r.targetsRunningApp(runningPaths: running), "/Volumes/Two/Apps/Star Fox.app")
+
+        // 2. Builder job with explicit .app output (even with trailing slash / whitespace / relative segments) matches before start.
+        let explicitBuilder = builder("/Volumes/One/Star Fox.nup", out: " /Volumes/Two/Apps/sub/../Star Fox.app/ ")
+        XCTAssertEqual(explicitBuilder.targetAppPath, "/Volumes/Two/Apps/Star Fox.app")
+        XCTAssertEqual(explicitBuilder.targetsRunningApp(runningPaths: running), "/Volumes/Two/Apps/Star Fox.app")
+
+        // 3. Builder job with directory or blank output has no upfront targetAppPath, but matches once `.game` reports `outPath`.
+        let implicitBuilder = builder("/Volumes/One/Star Fox.nup", out: "/Volumes/Two/Apps")
+        XCTAssertNil(implicitBuilder.targetAppPath)
+        XCTAssertNil(implicitBuilder.targetsRunningApp(runningPaths: running))
+        XCTAssertEqual(
+            implicitBuilder.targetsRunningApp(runningPaths: running, detectedOutPath: "/Volumes/Two/Apps/Star Fox.app"),
+            "/Volumes/Two/Apps/Star Fox.app"
+        )
+        XCTAssertNil(
+            implicitBuilder.targetsRunningApp(runningPaths: running, detectedOutPath: "/Volumes/Two/Apps/Other.app")
+        )
+
+        // 4. iOS builds never conflict with running macOS apps.
+        let iosBuild = builder("/Volumes/One/Star Fox.nup", out: "/Volumes/Two/Apps/Star Fox.app", platform: .ios)
+        XCTAssertNil(iosBuild.targetAppPath)
+        XCTAssertNil(iosBuild.targetsRunningApp(runningPaths: running, detectedOutPath: "/Volumes/Two/Apps/Star Fox.app"))
+    }
 }

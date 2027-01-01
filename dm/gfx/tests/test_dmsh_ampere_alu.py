@@ -2,12 +2,12 @@
 """Ampere ALU instructions through the offline translator (dmsh_xlate, arch sm86), on registers the translator cannot fold, their result stored to shared memory so
 that it is kept: BREV, and HADD2 / HMUL2 with an immediate (test_dmsh_ampere_mem.py's Pokopia class has those two on constants, a negative immediate's sign, F2FP.MERGE_C,
 F2I from a half, UP2UR, MEMBAR and ERRBAR). Needs DMSH_TEST_XLATE (the translator) like the other translator tests."""
-import math, re, shutil, struct, subprocess, sys, tempfile, unittest
+import math, os, re, shutil, struct, subprocess, sys, tempfile, unittest
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_dmsh_ampere_mem import EXIT, GuardedWrites, PixelCovered, Translated, inst
 
-STORE = (0x000fe8000000c800, 0x0000080609008388)   # STS.U32 [R9 * 16 + 8], R6 (Mario Kart World f94552a2a2bff505): the sink, R9 the thread index
+STORE = (0x000fe8000000c800, 0x0000080609007388)   # STS.U32 [R9 * 16 + 8], R6 (unpredicated PT): the sink, R9 the thread index
 
 
 # The 64-bit address of storage buffer 0 in R8:R9, as agl's analysis shaders and Bananza's muck normal pass take theirs
@@ -196,8 +196,11 @@ class HalfFmaAlias(Alu):
                     normal = self.kept(self.R2UR, (hi, lo), srcs=(19, 20, 21))
                     if modifier == 1 << (78 - 64):
                         self.assertNotIn('fma(half(', normal)
-                    else:
+                        self.assertNotIn('fma(as_type<half2>', normal)
+                    elif modifier == 1 << (80 - 64):
                         self.assertIn('fma(half(', normal)
+                    else:
+                        self.assertTrue('fma(as_type<half2>' in normal or 'fma(half2(' in normal, normal)
                     normal_info = self.res
                     mma = self.kept(self.R2UR, (hi, lo | 4), srcs=(19, 20, 21))
                     self.assertEqual(mma, normal)
@@ -267,11 +270,11 @@ class HalfSwizzle(Alu):
     C_H0 = (0x000fe20000000800, 0x20005a0013067a32)    # HMUL2 R6, R19.H0_H0, c[0x0] [0x168].H0_H0
     C_H1 = (0x000fe20000000c00, 0x30005a0013067a32)    # HMUL2 R6, R19.H1_H1, c[0x0] [0x168].H1_H1
     F32 = (0x000fe20000000800, 0x1000001413067232)     # HMUL2 R6, R19.H0_H0, R20.F32
-    LANE = re.compile(r'float2\(as_type<half2>\([^;]*?\)\)\.([xy])')
+    LANE = re.compile(r'as_type<half2>\([^;]*?\)\)?\.(xx|yy|[xy])\b')
 
     def lanes(self, *code, srcs=(19,)):
         msl = self.kept(*code, srcs=srcs)
-        return msl, set(self.LANE.findall(msl))
+        return msl, {m[0] for m in self.LANE.findall(msl)}
 
     def test_constant_low_half_in_both_lanes(self):
         msl, read = self.lanes(self.C_H0)
@@ -414,6 +417,22 @@ class CompareFtz(Alu):
         self.assertIn('isnan(', msl_mov)
         self.assertNotIn('==', msl_mov)
 
+    def test_ftz_cse_deduplicates_same_operand_across_compares(self):
+        # Two FSETP.NEU.FTZ compares of R19 against RZ (writing P0 and P1) share one FTZ flush of R19
+        fsetp_p0 = (self.FSETP[0], 0x000000ff1300720b)                       # P0 = (R19 !=u 0)
+        fsetp_p1 = ((self.FSETP[0] & ~(7 << 17)) | (1 << 17), 0x000000ff1300720b)  # P1 = (R19 !=u 0)
+        fsel_p1 = ((self.FSEL[0] & ~(7 << 23)) | (1 << 23), (self.FSEL[1] & ~(0xff << 16)) | (7 << 16))  # FSEL R7, R19, R20, P1
+        fadd_6_7 = (0x000fe20000000000, 0x0000000706067221)                 # FADD R6, R6, R7
+        msl = self.kept(fsetp_p0, fsetp_p1, self.FSEL, fsel_p1, fadd_6_7, srcs=(19, 20))
+        self.assertEqual(msl.count(self.FLUSH), 1, msl)
+
+    def test_i2f_operand_skips_ftz_flush(self):
+        # I2F.S32 cannot produce a subnormal f32, so FSETP.NEU.FTZ against RZ needs no FLT_MIN flush
+        i2f_s32 = (0x000fe20000201400, 0x0000001300147306)                  # I2F.F32.S32 R20, R19
+        fsetp_r20_rz = (self.FSETP[0], 0x000000ff1400720b)                  # FSETP.NEU.FTZ.AND P0, PT, R20, RZ, PT
+        msl = self.kept(i2f_s32, fsetp_r20_rz, self.FSEL, srcs=(19,))
+        self.assertNotIn(self.FLUSH, msl)
+
 
 class FmnmxConstZero(Alu):
     """FMNMX signed-zero tie-break (<< 1 == 0) is omitted when either operand is a non-zero constant, and kept when both can be zero.
@@ -463,6 +482,18 @@ class FmnmxConstZero(Alu):
         self.assertNotIn('min(', msl)
         self.assertNotIn('max(', msl)
 
+    def test_nonneg_and_i2f_elide_signed_zero_while_sat_and_dynamic_keep_it(self):
+        # I2F.S32 and FADD(|a|, |b|) cannot produce -0.0 -> FMNMX(..., 0.0) elides << 1.
+        i2f_s32 = (0x000fe20000201400, 0x0000001300137306)                  # I2F.F32.S32 R19, R19
+        self.assertNotIn('<< 1', self.kept(i2f_s32, self.FMNMX_RZ, srcs=(19,)))
+        # FADD.SAT produces clamp(x, 0.0, 1.0) which can still return -0.0 when x == -0.0 -> keeps << 1.
+        fadd_sat = (0x000fe20000002000, 0x0000001413137221)                 # FADD.SAT R19, R19, R20 (bit 77 = SAT)
+        self.assertIn('<< 1', self.kept(fadd_sat, self.FMNMX_RZ, srcs=(19, 20)))
+        # Dynamic max/min with RZ still keeps signed-zero tie-break when hi could be -0.0.
+        fmnmx_max_rz = (0x000fe20007800000, 0x000000ff13137209)             # FMNMX R19, R19, RZ, !PT (max(R19, +0.0))
+        fmnmx_min_r20 = (0x000fe20003800000, 0x0000001413137209)            # FMNMX R19, R19, R20, PT (min(..., R20))
+        self.assertIn('<< 1', self.kept(fmnmx_max_rz, fmnmx_min_r20, self.FMNMX_RZ, srcs=(19, 20)))
+
 
 class Vote(Alu):
     """VOTEU (0x886) writes the uniform predicate UPd and leaves the lane predicate of that number alone; VOTE (0x806) writes the lane predicate. nvdisasm reads 0x886 as
@@ -481,7 +512,7 @@ class Vote(Alu):
         self.assertIn('simd_any', msl)
         self.assertNotIn('if (false)', msl)   # an unwritten predicate reads false, so the uniform guard never held
 
-    def test_voteu_leaves_the_lane_predicate(self):   # nothing reads UP0: the guards (the store's !P0 too) read the comparison, not the vote
+    def test_voteu_leaves_the_lane_predicate(self):   # nothing reads UP0: MOV_P0 reads the comparison, not the vote
         self.assertNotIn('simd_any', self.kept(self.FSETP, self.VOTEU, self.MOV_P0, srcs=(6, 19, 20)))
 
     def test_vote_writes_the_lane_predicate(self):
@@ -671,6 +702,63 @@ class Hmnmx2Modifiers(Alu):
         msl = self.kept((self.BASE_HI, self.BASE_LO), srcs=(19, 20))
         self.assertNotIn('isnan(', msl)
         self.assertNotIn('32767', msl)
+        self.assertIn('half2 ', msl)
+        self.assertRegex(msl, r'\bmin\(_\d+, _\d+\)')
+
+    def test_hmnmx2_same_and_opposite_sign_short_circuits(self):
+        same = (self.BASE_HI, (self.BASE_LO & ~(0xff << 32)) | (19 << 32))
+        msl_same = self.kept(same, srcs=(19,))
+        self.assertNotIn('min(', msl_same)
+        self.assertNotIn('max(', msl_same)
+        opp_max = (self.BASE_HI | (1 << 26), same[1] | (1 << 63))            # HMNMX2 R6, R19, -R19, !PT -> abs(half2)
+        msl_opp = self.kept(opp_max, srcs=(19,))
+        self.assertIn('abs(as_type<half2>(', msl_opp)
+        self.assertNotIn('max(', msl_opp)
+        opp_min = (self.BASE_HI, same[1] | (1 << 63))                       # HMNMX2 R6, R19, -R19, PT -> -abs(half2)
+        msl_min = self.kept(opp_min, srcs=(19,))
+        self.assertIn('-abs(as_type<half2>(', msl_min)
+        self.assertNotIn('min(', msl_min)
+
+    @unittest.skipUnless(os.environ.get('DMSH_TEST_GPU') and sys.platform == 'darwin' and shutil.which('xcrun'), 'set DMSH_TEST_GPU=1 on Mac')
+    def test_half2_gpu_relaxed_bit_exact(self):
+        """Native packed half2 HADD2/HMUL2/HFMA2/HMNMX2 (with SAT/RELU/H0_NH1) on GPU via metal_kernel."""
+        import metal_kernel
+
+        def pack_h2(lo, hi):
+            return struct.unpack('<H', struct.pack('<e', lo))[0] | (struct.unpack('<H', struct.pack('<e', hi))[0] << 16)
+
+        ldg = lambda rd, off: (0x000fe2200c1e1900, (off << 40) | (0x3f << 32) | (8 << 24) | (rd << 16) | 0x7981)
+        stg_r6 = (0x000fe2200c101900, 0x0000000608ff7986)                    # STG.E [R8.64], R6
+        hadd2 = (0x000fe20000000000, 0x0000000201067230)                     # HADD2 R6, R1, R2
+        hmul2 = (0x000fe20000000000, 0x0000000201067232)                     # HMUL2 R6, R1, R2
+        hfma2_sat = (0x000fe20000002003, 0x0000000201067231)                 # HFMA2.SAT R6, R1, R2, R3
+        hfma2_relu = (0x000fe20000008003, 0x0000000201067231)                # HFMA2.RELU R6, R1, R2, R3
+        hfma2_nh1 = (0x000fe20000400003, 0x0000000201067231)                 # HFMA2 R6, R1, R2.H0_NH1, R3
+        hmnmx2_min = (0x000fe20003800000, 0x0000000201067240)                # HMNMX2 R6, R1, R2, PT
+        hmnmx2_max = (0x000fe20007800000, 0x0000000201067240)                # HMNMX2 R6, R1, R2, !PT
+
+        def eval_op(op_inst, a, b, c=0):
+            code = (b''.join(inst(*i) for i in (ULDC_SB0, MOV_R8_UR4, MOV_R9_UR5, ldg(1, 4), ldg(2, 8), ldg(3, 12)))
+                    + inst(*waiting(op_inst)) + inst(*waiting(stg_r6)) + inst(*EXIT))
+            msl = self.translate(code, nvn2_cs=[0, 1, 0, 0x20, 0])
+            return metal_kernel.run(msl, 'main0', [0, a, b, c], 1, argument_buffer=True)[0]
+
+        a0, b0, c0 = pack_h2(1.5, -2.25), pack_h2(0.5, 4.0), pack_h2(-0.25, 10.0)
+        self.assertEqual(eval_op(hadd2, a0, b0), pack_h2(2.0, 1.75))
+        self.assertEqual(eval_op(hmul2, a0, b0), pack_h2(0.75, -9.0))
+        self.assertEqual(eval_op(hfma2_sat, a0, b0, c0), pack_h2(0.5, 1.0))
+        self.assertEqual(eval_op(hfma2_sat, 0x7e003c00, pack_h2(2.0, 3.0), pack_h2(0.5, 0.5)) >> 16, 0x0000)   # SAT clamps NaN to +0.0
+        self.assertEqual(eval_op(hfma2_relu, a0, b0, c0), pack_h2(0.5, 1.0))
+        self.assertEqual(eval_op(hfma2_relu, pack_h2(-0.0, 0.0), pack_h2(0.0, -0.0), pack_h2(0.0, -1.0)) >> 16, 0x0000)
+        self.assertGreater((eval_op(hfma2_relu, 0x7e003c00, pack_h2(2.0, 3.0), pack_h2(0.5, 0.5)) >> 16) & 0x7fff, 0x7c00)
+        # H0_NH1: lo = 1.5 * (-4.0) + (-0.25) = -6.25, hi = (-2.25) * 0.5 + 10.0 = 8.875
+        self.assertEqual(eval_op(hfma2_nh1, a0, b0, c0), pack_h2(-6.25, 8.875))
+        self.assertEqual(eval_op(hmnmx2_min, a0, b0), pack_h2(0.5, -2.25))
+        self.assertEqual(eval_op(hmnmx2_max, a0, b0), pack_h2(1.5, 4.0))
+        self.assertEqual(eval_op(hmnmx2_max, 0x7e003c00, pack_h2(2.0, 3.0)), pack_h2(2.0, 3.0))
+        # Signed-zero tie-break: min(+0.0, -0.0) == -0.0, max(+0.0, -0.0) == +0.0
+        self.assertEqual(eval_op(hmnmx2_min, pack_h2(0.0, -0.0), pack_h2(-0.0, 0.0)), 0x80008000)
+        self.assertEqual(eval_op(hmnmx2_max, pack_h2(0.0, -0.0), pack_h2(-0.0, 0.0)), 0x00000000)
 
 
 class Imma(Alu):
@@ -1098,6 +1186,59 @@ class DeferredWrites(Alu):
         msl = self.translate(inst(*GuardedWrites.MOV_R5) + inst(*GuardedWrites.P0) + b''.join(inst(*self.guarded_s2r(r)) for r in regs) + inst(*waiting(STORE)) + inst(*EXIT), shared=0x1000)
         self.assertEqual(msl.count('? 1065353216 : 0;'), 150)   # every deferred register keeps its guard as it was at issue
         self.assertRegex(msl, r'\w+\[int\(\w+\)\] = uint\(')   # and the one the store reads is copied to its register at the wait under that guard
+
+
+class ConstantBranchFold(Alu):
+    """Constant-condition branch folding and unreachable-block pruning (Optimizer.FoldConstantBranches):
+    - Ampere's guard-band cull 0x80d (AGuardCull) sets Pd = false before @Pd EXIT. Previously that leaked an unreachable `if (false) { return out; }` into SPIR-V/MSL,
+      blocking dmsh_fetch.screen_varyings (BOTW Switch 2 decals, Back to the Dawn) and dmsh_reflect.far_plane / raster_facts across thousands of Switch 2 vertex shaders.
+    - Constant-folded taken/untaken conditional branches also prune dead paths and dead PhiNode sources."""
+    SPH_VS = struct.pack('<32I', *([0x000c0481] + [0] * 31))   # SPH v4, VertexB
+    CULL_PT = (0x000fc80003fe0000, 0xc43211110000780d)         # 0x80d PT, 0xc4321111
+    CULL_P0 = (0x000fe20003f06000, 0x800000000000780d)         # 0x80d P0, 0x80000000 (AGuardCull -> P0 = false)
+    EXIT_P0 = (0x000fea0003800000, 0x000000000000094d)         # @P0 EXIT
+    ALD_A0 = (0x001e280000000c00, 0x000080ffff007321)          # ALD.128 R0, [0x80] (in.m_0.xyzw)
+    MOV_R2_R3 = (0x000fe20000000f00, 0x0000000300027202)       # MOV R2, R3 (z = w -> far_plane)
+    FADD_X_W = (0x000fe20000000000, 0x0000000300047221)        # FADD R4, R0, R3
+    FADD_W_NY = (0x000fe20000000000, 0x8000000103057221)       # FADD R5, R3, -R1
+    FMUL_R4_HALF = (0x000fe20000400000, 0x3f00000004047820)    # FMUL R4, R4, 0.5
+    FMUL_R5_HALF = (0x000fe20000400000, 0x3f00000005057820)    # FMUL R5, R5, 0.5
+    MOV_R7_R3 = (0x000fe20000000f00, 0x0000000300077202)       # MOV R7, R3 (screen.w = gl_Position.w)
+    AST_POS = (0x000fe80000000cff, 0x00007000ff007322)         # AST.128 [0x70], R0 (gl_Position)
+    AST_LOC4 = (0x000fe80000000cff, 0x0000c004ff007322)        # AST.128 [0xc0], R4 (user(locn4))
+
+    def test_guard_cull_dead_exit_is_pruned(self):
+        import dmsh_entry, dmsh_fetch, dmsh_reflect
+        ops = (self.ALD_A0, self.CULL_PT, self.CULL_P0, self.EXIT_P0,
+               self.MOV_R2_R3, self.FADD_X_W, self.FADD_W_NY, self.FMUL_R4_HALF, self.FMUL_R5_HALF,
+               self.MOV_R7_R3, self.AST_POS, self.AST_LOC4, EXIT)
+        msl = self.translate(self.SPH_VS + b''.join(inst(*waiting(o)) for o in ops), stage='vs', reduced=True)
+        single, full = dmsh_entry.vs_depth(msl)
+        self.assertNotIn('if (false)', full)
+        self.assertEqual(single.count('return out;'), 1)
+        self.assertEqual(dmsh_fetch.screen_varyings(full), [4])
+        self.assertEqual(dmsh_reflect.raster_facts('vs', single).get('far'), 1)
+
+    @staticmethod
+    def bra(pred, skip_insts):
+        return (0x000fea0003800000, ((skip_insts * 4) << 34) | (pred << 12) | 0x947)
+
+    @staticmethod
+    def mov_r6(imm):
+        return (0x000fe20000000f00, (imm << 32) | 0x00000000ff067802)
+
+    def test_constant_taken_and_untaken_branches_prune_dead_paths_and_phis(self):
+        # ISETP.EQ.U32.AND P0, PT, RZ, RZ, PT (true) and ISETP.NE.U32.AND P0, PT, RZ, RZ, PT (false):
+        # diamond CFG writing 111 vs 222 into R6, then storing R6 to shared memory.
+        p0_true = (0x000fc20003f02070, 0x000000ffff00720c)
+        p0_false = (0x000fc20003f05070, 0x000000ffff00720c)
+        for pred_op, live, dead in ((p0_true, '222u', '111u'), (p0_false, '111u', '222u')):
+            with self.subTest(live=live):
+                msl = self.kept(pred_op, self.bra(0, 2), self.mov_r6(111), self.bra(7, 1), self.mov_r6(222))
+                self.assertNotIn('if (false)', msl)
+                self.assertNotIn('if (true)', msl)
+                self.assertIn(f'] = {live};', msl)
+                self.assertNotIn(dead, msl)
 
 
 if __name__ == '__main__':

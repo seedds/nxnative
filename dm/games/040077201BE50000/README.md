@@ -53,6 +53,7 @@ Moving objects get their ambient light from eight values per object in a storage
 - [`nfp`'s extended application area](../../../docs/reference/services.md#nfps-extended-application-area).
 - [Save data size queries](../../../docs/reference/services.md#save-data-size-queries): NUP lacks `control.nacp`, and `Delivery/data.bin` commits `0x1e00040` bytes against `journal_size - 0x8000` (needs the `512 MB` / `256 MB` no-NACP fallback; [issue #3837](https://github.com/seedds/nxnative/issues/3837)).
 - [`nvnTextureBuilderGetViewOffset`, `nvnTextureViewCompare`, `nvnBlendStateSetAdvancedNormalizedDst`](../../../docs/reference/nvn-objects.md#nvntexturebuildergetviewoffset-nvntextureviewcompare-nvnblendstatesetadvancednormalizeddst).
+- [Pipeline archives are mostly shader bitcode](../../../docs/reference/shaders.md#pipeline-archives-are-mostly-shader-bitcode): resolved. 2 of the 16 files of its Mac app hold a vertex shader that writes the layer, and stayed whole until the trimmer knew the tag of one: 11.07 → 3.67 GB.
 
 ## Open
 
@@ -60,6 +61,6 @@ Moving objects get their ambient light from eight values per object in a storage
 - The 12x12 cube the vertex shader mixes with the probe values holds 4 to 27 with `tex_flush_upload`, and read zeros without it.
 - [The guard band cull's](../../../docs/reference/shaders.md#a-guard-band-cull-in-every-vertex-shader-0x80d) real meaning, and the vertex output at `a[0x5c]` that 4,771 vertex shaders write and the translator drops (probably a shading rate, not checked).
 - `nn::codec VP9: busy (result 3603), a packet refused with 12 pictures waiting for a released buffer` (4 lines at the first movie; since [the decoder has its own thread](../../../docs/reference/movies.md#nncodec-packets-decoded-inside-the-submission) the line also counts the packets still to decode, not seen on this game yet; a red line until [a refusal was known to be no fault](../../../docs/reference/movies.md#the-submission-ready-event-counted-as-packets)); the movies seen play.
-- A `pso_manifest.tsv` has not been recorded. With the archive built for `main0_z`, a 13-minute session by hand in the Mac app (M4 Max, 36 GB) had 7 frames over 100 ms (160-280 ms, each at a scene's first draws with 1 to 7 new pipelines) and none in a row; frame time p95 16.8 ms in races. An earlier session on that Mac, with about 13 GB of other work beside the game, had stretches at 20 fps (GPU 35-50 ms a frame) that this one did not: memory pressure, not the game.
+- Long frames at a scene's first draws. With the archive built for `main0_z` and no prewarm list, a 13-minute session by hand in the Mac app (M4 Max, 36 GB) had 7 frames over 100 ms (160-280 ms, each at a scene's first draws with 1 to 7 new pipelines) and none in a row; frame time p95 16.8 ms in races. An earlier session on that Mac, with about 13 GB of other work beside the game, had stretches at 20 fps (GPU 35-50 ms a frame) that this one did not: memory pressure, not the game.
 - What `nvnTextureViewCompare`'s return value means is taken from its name.
 - City Trial played by hand, Road Trip, online, the base game, iOS: not tested.

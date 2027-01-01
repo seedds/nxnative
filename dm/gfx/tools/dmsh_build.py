@@ -580,8 +580,27 @@ def early_fragment_tests(ctl, code):
     lattice on the Great Sky Island; 1,677 of its 13,646 pixel shaders set it, none writes depth). A shader whose SPH (code, after the 0x30 header) writes depth (word 19 bit 1, OmapDepth)
     is left as it is: tested early, the depth it computes would not be the one tested. NVN2 (Switch 2) keeps the flag at control +0x5b (dmsh_ampere.early_fragment_tests), its
     0x80-byte SPH starting the code as here, with word 19 where Maxwell's has it"""
+    # A shader that can kill pixels (SPH common word 0 bit 15, Ryujinx ShaderHeader.KillsPixels) keeps main0 late; early_killer gives it an early entry for read-only depth
+    return early_flag(ctl, code) and not early_killer(ctl, code)
+
+
+def early_flag(ctl, code):   # the control section's early fragment tests flag, for a pixel shader whose SPH does not write depth (early_fragment_tests)
     flag = dmsh_ampere.early_fragment_tests(ctl) if dmsh_ampere.is_nvn2(ctl) else len(ctl) > 0x718 and ctl[0x718] != 0
-    return flag and len(code) >= 0x50 and not struct.unpack_from('<I', code, 19 * 4)[0] & 2
+    return bool(flag) and len(code) >= 0x50 and not struct.unpack_from('<I', code, 19 * 4)[0] & 2
+
+
+def kills_pixels(code):   # SPH common word 0 bit 15 (Ryujinx ShaderHeader.KillsPixels): the shader may discard
+    return len(code) >= 4 and bool(struct.unpack_from('<I', code, 0)[0] >> 15 & 1)
+
+
+def early_killer(ctl, code):
+    """A pixel shader that sets the early fragment tests flag and may discard. Its main0 stays late: with [[early_fragment_tests]] Apple's GPU writes depth and stencil before
+    the shader runs, so a fragment it then discards still blocks what is drawn behind it and keeps stale tile contents (Fallout 4 0400B7A02454A000: the cut-out parts of the hair
+    cards, drawn with depth write and stencil REPLACE, hid the inner hair layer and faces drawn after them, white streaks along every strand). It gets the early entry main0_early
+    marked early_read_only instead (as pool_early_variant's discarding shaders), which the host takes only for a draw that tests depth without writing it, with stencil off and no
+    occlusion count (nvn_mtl.m pso_early_read_only): there a discard changes no depth or stencil, so testing early gives the console's culling and the prepass's exact depth for an
+    EQUAL pass"""
+    return early_flag(ctl, code) and kills_pixels(code) and bool(ps_omap(code))
 
 def ps_omap(code):
     """A pixel shader's output map: SPH word 18 (Maxwell's 0x50-byte SPH and NVN2's 0x80-byte one alike, at the start of the job's code; Ryujinx ShaderHeader OmapTargets),
@@ -664,6 +683,7 @@ def job_for(key, name, rec, w):
         tf = tf_layout(key, rec[ci:]) if stage in ('vs', 'gs') else None
         if tf: extra['tf'] = tf
     if stage == 'ps' and early_fragment_tests(rec[ci:], code): extra['early_fragment_tests'] = True
+    elif stage == 'ps' and early_killer(rec[ci:], code): extra['early_killer'] = True   # main0 late, main0_early for read-only depth (early_killer)
     if stage in ('hs', 'ds') and (tm := dmsh_tess.control_mode(rec[ci:], stage)) is not None: extra['tess_mode'] = tm   # hull / domain tessellation mode (dmsh_tess.py): the translator answers a fixed default
     cp = os.path.join(w, key + '.bin'); open(cp, 'wb').write(code)
     j = {'key': key, 'stage': stage, 'code': cp, 'tex': {}, 'img': {}, 'attr': {}, 'fout': {}, 'c1': c1.hex(), **extra,
@@ -900,13 +920,16 @@ def geometry_finish(key, w, j, c1):
         dmsh_geometry.flatten_sets(spv)
         r = dmsh_pch.spawn_run([SPIRV_CROSS, *XC, spv], capture_output=True, text=True)
         if r.returncode: return 'geometry MSL failed', r.stderr.strip()[:160], None
+        res = json.load(open(os.path.join(w, k + '.res.json')))
         try:
             selected = dmsh_rewrite.storage_subword_msl(dmsh_atomic.check_msl(r.stdout))
-            selected = dmsh_rewrite.sparse_storage_inline(dmsh_metalwa.apply(dmsh_rewrite.uniform_tests(dmsh_rewrite.select_guards(dmsh_rewrite.const_subgroup_shuffle(dmsh_rewrite.bit0_mask(dmsh_rewrite.precise(selected))))))[0], 'gs')
+            selected = dmsh_rewrite.uniform_tests(dmsh_rewrite.select_guards(dmsh_rewrite.const_subgroup_shuffle(dmsh_rewrite.bit0_mask(dmsh_rewrite.precise(selected)))))
+            if any(b['flags'] & 2 for b in res['sbufs']):
+                selected = dmsh_rewrite.sb_fits(selected)
+            selected = dmsh_rewrite.sparse_storage_inline(dmsh_metalwa.apply(selected)[0], 'gs')
         except ValueError as e: return 'geometry MSL failed', str(e)[:160], None
         plain = dmsh_geometry.topology_pointer(dmsh_reflect.pool_arrays(selected))
         src = dmsh_geometry.capture_input(plain)
-        res = json.load(open(os.path.join(w, k + '.res.json')))
         refl = {'key': key + '_bg' + str(t), 'route': 'B', 'chain': CHAIN, 'dm_ctl': key,
                 'source': f'{loc[key][0]}#{loc[key][1]}', 'pc_paired': pc_of[key], 'stage': 'gs',
                 'entry': 'main0', 'msl_entry_kind': 'kernel', 'threadgroup_size': [32, 1, 1],
@@ -1059,6 +1082,8 @@ def finish(key, w, j, c1):
         src = dmsh_rewrite.raw_cache_by_value(dmsh_rewrite.raw_noinline(src, mesh['kind'] if mesh else j['stage'])); open(msl, 'w').write(src)   # native stages were translated as cs; mesh searches stay inline (see raw_noinline, raw_cache_by_value)
     if 'dmsh_sparse_storage_' in src:
         src = dmsh_rewrite.sparse_storage_inline(src, mesh['kind'] if mesh else j['stage']); open(msl, 'w').write(src)   # let LLVM outline sparse helpers in huge shaders; mesh stays inline (see sparse_storage_inline)
+    if 'dm_pool_read_1d(' in src:
+        src = dmsh_reflect.hoist_pool_read_1d(src, mesh['kind'] if mesh else j['stage']); open(msl, 'w').write(src)   # hoist loop-invariant 1D buffer pool resolutions and unswitch fast buffer path (see hoist_pool_read_1d)
     pad = []
     if j['stage'] == 'vs':   # outputs start as (0,0,0,1) (see vs_init); no point size beside a layer output (see vs_layer); the base instance from Metal (see vs_base_instance)
         src = dmsh_entry.vs_base_instance(dmsh_entry.vs_layer(dmsh_entry.vs_init(src))); open(msl, 'w').write(src)
@@ -1083,8 +1108,11 @@ def finish(key, w, j, c1):
     if j['stage'] == 'ds' and tess and 'unsupported' not in tess:   # the domain is the last stage before the rasterizer: the two depth-convention entry points (see vs_depth)
         capture = dmsh_geometry.capture(src)   # and its capture entry, for a geometry shader after it (nvn_tess.inc, as a vertex shader's for nvn_geometry.inc)
         src, full = dmsh_entry.vs_depth(src); open(msl, 'w').write(full + capture)
+    if j['stage'] == 'ps' and j.get('early_killer') and dmsh_reflect.fragment_stores(src):   # its own memory writes must not run for hidden fragments: tested early as flagged (early_killer)
+        e = dmsh_side.entry(src, 'main0')
+        if e and not e['attr']: src = src[:e['start']] + '[[early_fragment_tests]] ' + src[e['start']:]; open(msl, 'w').write(src); del j['early_killer']; j['early_fragment_tests'] = True
     fu = dmsh_entry.fs_uint(src) if j['stage'] == 'ps' else None   # the typed-output entry point (see fs_uint); the analysis below uses the source with only main0
-    early = j['stage'] == 'ps' and dmsh_reflect.pool_early_variant(src)
+    early = j['stage'] == 'ps' and (dmsh_reflect.pool_early_variant(src) or (j.get('early_killer') and '[[early_fragment_tests]]' not in src and 'read_only'))
     shared = dmsh_side.shared_body(src) if fu or early else None
     early_src = ''
     if shared and early:
@@ -1130,7 +1158,7 @@ def finish(key, w, j, c1):
             'threadgroup_size': j.get('local'), 'c1': c1.hex(), 'notes': res['notes'] + (['not in the answer table, queries use defaults'] if j.get('no_facts') else []), 'drv_reads': dr, 'drv_unfillable': dmsh_reflect.unfillable(dr, mesh['kind'] if mesh else j['stage']),
             'bindings': binds,
             'vertex_inputs': [{'location': int(m.group(3)), 'msl_type': m.group(1)} for m in dmsh_reflect.attributes(src)],
-            'raster': {**dmsh_reflect.raster_facts(j['stage'], src), **({'omap': ps_omap(open(j['code'], 'rb').read())} if j['stage'] == 'ps' else {})}, 'vs_pad': pad, **({'tess': tess} if tess else {})}
+            'raster': {**dmsh_reflect.raster_facts(j['stage'], src, c1), **({'omap': ps_omap(open(j['code'], 'rb').read())} if j['stage'] == 'ps' else {})}, 'vs_pad': pad, **({'tess': tess} if tess else {})}
     refl.update(side)   # the alpha test and logic operation entry points and the readable-tile version (ps_libraries); the pulling and shadow-input libraries (vs_libraries)
     if early_src:
         refl['entry_early'] = 'main0_early'
@@ -1572,7 +1600,7 @@ for e, n in collections.Counter(u for x in ok for u in x['drv_unfillable']).most
 f1 = [b for x in ok for b in x['bindings'] if b.get('fetch1d')]
 print(f'1D integer fetches read as 2D rows of 16384 texels (a texture buffer there is bound as rows, nvn_mtl.m tbuf_as_2d): {len(f1)} bindings in {sum(any(b.get("fetch1d") for b in x["bindings"]) for x in ok)} shaders, '
       f'{sum(1 for b in f1 if b.get("fetch1d_size"))} of them also size-queried')
-SLOTK = {abi.KIND_CBUF, abi.KIND_SAMP, abi.KIND_SAMP_TEX, abi.KIND_TEX, abi.KIND_IMG, abi.KIND_TBUF, abi.KIND_SBUF, abi.KIND_UBO_PTR, abi.KIND_SBUF_UBO, abi.KIND_TEX_UBO, abi.KIND_SAMP_UBO, abi.KIND_SAMP_ID, abi.KIND_IMG_UBO, abi.KIND_TBUF_UBO, abi.KIND_AS}
+SLOTK = {abi.KIND_CBUF, abi.KIND_SAMP, abi.KIND_SAMP_TEX, abi.KIND_TEX, abi.KIND_IMG, abi.KIND_TBUF, abi.KIND_SBUF, abi.KIND_UBO_PTR, abi.KIND_SBUF_UBO, abi.KIND_TEX_UBO, abi.KIND_SAMP_UBO, abi.KIND_SAMP_ID, abi.KIND_IMG_UBO, abi.KIND_TBUF_UBO, abi.KIND_AS, abi.KIND_TEX_META}
 noreg = [x for x in ok if any(b['kind'] in SLOTK and b.get('reg') is None for b in x['bindings'])]
 unk = [x for x in ok if any(b['kind'] == abi.KIND_UNKNOWN for b in x['bindings'])]
 print(f'shaders with a binding whose slot was not decoded {len(noreg)}, with an unrecognized binding kind {len(unk)} (loading them at run time prints [RED] lines)')

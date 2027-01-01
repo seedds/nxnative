@@ -19,11 +19,11 @@ def main(argv=None):
         for line in src:
             p_row = parse_p_line(line)
             if p_row is not None:
-                f, p, slot, s, fmt, w, h, lv, _sl, act = p_row
+                f, p, slot, s, fmt, _w, _h, _lv, _sl, act, samples, area = p_row
                 if FA is None:
                     FA = f
                 if f == FA:
-                    P[p].append((slot, s, fmt, act, att_bytes(w, h, lv, fmt, slot)))
+                    P[p].append((slot, s, fmt, act, att_bytes(area, fmt, samples, slot), area[2]))
                 continue
             d_row = parse_d_line(line)
             if d_row is not None and FA is not None and d_row[0] == FA:
@@ -34,12 +34,14 @@ def main(argv=None):
     tot = cand = 0
     rows = []
     for p, atts in P.items():
-        for slot, s, fmt, act, b in atts:
+        for slot, s, fmt, act, b, layers in atts:
             if act != 'load':
                 continue
             tot += b
             d = D.get(p)
             why = []
+            if layers > 1:
+                why.append('layer coverage unknown')
             if not d:
                 why.append('no draw')
             else:
@@ -50,7 +52,7 @@ def main(argv=None):
                     why.append('scissor not fullscreen')
                 if d['vp'][:2] != (0, 0) or d['vp'][2] < W or d['vp'][3] < H:
                     why.append('viewport not fullscreen')
-                if slot in ('d', 's'):
+                if slot in ('d', 's', 'ds'):
                     why.append('depth load (not judged)')
                 else:
                     i = int(slot[1:])

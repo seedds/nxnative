@@ -379,6 +379,24 @@ static void t_joycon_lifetime(NSSet *localities, GCHapticsLocality left, GCHapti
     assert(pair.haptics.engines.lastObject.testPlayer.levels.lastObject.floatValue == 0.3f);
     send_pair(0, 0);
 }
+// The Mac front end holds the game (window minimized, or its focus pause) while the app may stay the active one: every kind of output stops and stays silent until the game runs again
+static void t_held(const char *output, BOOL (^running)(void), void (^plug)(BOOL)) {
+#define HELD(want, what) do { if (running() != (want)) { fprintf(stderr, "%s: %s\n", output, what); abort(); } advance(0.1); } while (0)
+    plug(YES);
+    send_pair(0.8f, 0.8f); HELD(YES, "the game's rumble plays");
+    dm_haptics_apple_hold(1); HELD(NO, "the window is minimized: the motors stop");
+    send_pair(0.5f, 0.5f); HELD(NO, "a value the game still sends is dropped");
+    plug(NO); plug(YES); send_pair(0.6f, 0.6f); HELD(NO, "a pad that connects meanwhile stays silent");
+    suspend(DM_HAPTICS_INACTIVE, YES); suspend(DM_HAPTICS_INACTIVE, NO);
+    send_pair(0.7f, 0.7f); HELD(NO, "another app in front and back again: the window is still minimized");
+    dm_haptics_apple_hold(0); HELD(NO, "the window is back: no old value is replayed");
+    send_pair(0.8f, 0.8f); HELD(YES, "and the game's next value plays");
+    dm_haptics_apple_hold(1); suspend(DM_HAPTICS_INACTIVE, YES); dm_haptics_apple_hold(0);
+    send_pair(0.8f, 0.8f); HELD(NO, "the window is back, but another app is in front");
+    suspend(DM_HAPTICS_INACTIVE, NO); send_pair(0.8f, 0.8f); HELD(YES, "the app is active again");
+    send_pair(0, 0); plug(NO);
+#undef HELD
+}
 static int made;   // engines the test factories made
 int main(void) { @autoreleasepool {
     queue = dispatch_queue_create("test.rumble", DISPATCH_QUEUE_SERIAL);
@@ -640,7 +658,7 @@ int main(void) { @autoreleasepool {
     assert(pc.haptics.attempts == 1 && pc.haptics.engines[0].testPlayer.levels.lastObject.floatValue == 0.6f);
     send_pair(0, 0); drain();
     dm_haptics_apple_controller(0, nil); drain();
-    // Skips another Nintendo product, a synthetic GameController device, a refused open and a dead entry whose 0x48 enable fails (#2237)
+    // Skips another Nintendo product, a synthetic GameController device, a refused open and a dead entry whose neutral report fails (#2237)
     hid_add_vp(0x057E, 0x2006);
     TestHid *proSynth = hid_add_vp(0x057E, 0x2009); proSynth.synthetic = YES;
     TestHid *proRefused = hid_add_vp(0x057E, 0x2009); proRefused.failOpen = YES;
@@ -650,17 +668,17 @@ int main(void) { @autoreleasepool {
     dm_haptics_apple_controller(0, (id)pc1); drain();
     assert(pro_of(0) == proBt && proBt.opens == 1 && proSynth.opens == 0 && proDead.opens == 1 && proDead.closes == 1);
     assert(channels[0].count == 2 && [channels[0][0] isKindOfClass:DmProChannel.class] && pc1.haptics.attempts == 0);
-    // Connect enables vibration with 49-byte subcommand 0x48 01 over Bluetooth
+    // Connect probes with a neutral rumble report, with no subcommand for macOS to mistake for its calibration reply (#4723)
     assert(proBt.reports.count == 1 && proBt.report.length == JC1_REPORT_LEN);
     b = proBt.report.bytes;
-    assert(b[0] == 0x01 && b[1] == 0x00 && !memcmp(b + 2, jc1_neutral_rumble, 8) && b[10] == JC1_SUB_VIBRATION && b[11] == 0x01);
+    assert(b[0] == 0x10 && b[1] == 0 && !memcmp(b + 2, jc1_neutral_rumble, 8));
     // Second Pro Controller over USB gets its own device and 64-byte reports
     TestHid *proUsb = hid_add_vp(0x057E, 0x2009); proUsb.bluetooth = NO;
     TestController *pc2 = [TestController new]; pc2.haptics = [TestHaptics new]; pc2.productCategory = @"Switch Pro Controller"; pc2.vendorName = @"Pro Controller";
     dm_haptics_apple_controller(1, (id)pc2); drain();
     assert(pro_of(1) == proUsb && pro_of(0) == proBt && proUsb.reports.count == 1 && proUsb.report.length == 64);
     b = proUsb.report.bytes;
-    assert(b[0] == 0x01 && b[10] == JC1_SUB_VIBRATION && b[11] == 0x01);
+    assert(b[0] == 0x10 && b[1] == 0 && !memcmp(b + 2, jc1_neutral_rumble, 8));
     // Stereo L/R and both frequency bands via pad_jc1.h's exact table (including 0.04 -> code 9, and silent non-default frequency -> neutral)
     dm_vibration_update pu[] = {
         {0, 0, {0.04f, 160, 0.5f, 1000}},
@@ -672,21 +690,26 @@ int main(void) { @autoreleasepool {
     uint8_t wantL[4], wantR[4];
     dm_vibration vL = {0.04f, 160, 0.5f, 1000}, vFull = {1, 160, 1, 320};
     jc1_rumble_encode(&vL, wantL); jc1_rumble_encode(&vFull, wantR);
-    assert(proBt.reports.count == 2 && proBt.report.length == JC1_REPORT_LEN);
+    // The first effect enables vibration once, then plays both motors in the next packet.
+    assert(proBt.reports.count == 3 && proBt.reports[1].length == JC1_REPORT_LEN && proBt.report.length == JC1_REPORT_LEN);
+    b = proBt.reports[1].bytes;
+    assert(b[0] == 0x01 && b[1] == 1 && !memcmp(b + 2, jc1_neutral_rumble, 8) && b[10] == JC1_SUB_VIBRATION && b[11] == 0x01);
     b = proBt.report.bytes;
-    assert(b[0] == 0x10 && b[1] == 1 && !memcmp(b + 2, wantL, 4) && !memcmp(b + 6, jc1_neutral_rumble, 4));
+    assert(b[0] == 0x10 && b[1] == 2 && !memcmp(b + 2, wantL, 4) && !memcmp(b + 6, jc1_neutral_rumble, 4));
     assert((b[4] >> 7) == (9 & 1) && b[5] == 0x40 + 9 / 2);   // exact log table code 9 for 0.04
-    assert(proUsb.reports.count == 2 && proUsb.report.length == 64);
+    assert(proUsb.reports.count == 3 && proUsb.reports[1].length == 64 && proUsb.report.length == 64);
+    b = proUsb.reports[1].bytes;
+    assert(b[0] == 0x01 && b[1] == 1 && !memcmp(b + 2, jc1_neutral_rumble, 8) && b[10] == JC1_SUB_VIBRATION && b[11] == 0x01);
     b = proUsb.report.bytes;
-    assert(b[0] == 0x10 && b[1] == 1 && !memcmp(b + 2, jc1_neutral_rumble, 4) && !memcmp(b + 6, wantR, 4));
+    assert(b[0] == 0x10 && b[1] == 2 && !memcmp(b + 2, jc1_neutral_rumble, 4) && !memcmp(b + 6, wantR, 4));
     // Steady state refreshes every 30 ms without extra writes in between
     advance(0.029);
-    assert(proBt.reports.count == 2 && proUsb.reports.count == 2);
-    advance(0.001);
     assert(proBt.reports.count == 3 && proUsb.reports.count == 3);
-    assert(((const uint8_t *)proBt.report.bytes)[1] == 2);
+    advance(0.001);
+    assert(proBt.reports.count == 4 && proUsb.reports.count == 4);
+    assert(((const uint8_t *)proBt.report.bytes)[1] == 3);
     advance(0.030);
-    assert(proBt.reports.count == 4 && ((const uint8_t *)proBt.report.bytes)[1] == 3);
+    assert(proBt.reports.count == 5 && ((const uint8_t *)proBt.report.bytes)[1] == 4);
     // 15 ms pacing with peak-hold: a 5 ms spike (0.8) cleared to silence at 10 ms is not dropped and does not flood Bluetooth
     NSUInteger before = proBt.reports.count;
     advance(0.005); send_pair(0.8f, 0);
@@ -742,6 +765,40 @@ int main(void) { @autoreleasepool {
     dm_haptics_apple_controller(0, nil); dm_haptics_apple_controller(1, nil); drain();
     assert(!pro_of(0) && !pro_of(1) && proBt.closes == 2 && proUsb.closes == 1 && objects == 0);
     assert(proUsb.reports.count == usbBefore + 1 && !memcmp((const uint8_t *)proUsb.report.bytes + 2, jc1_neutral_rumble, 8));
+    // Silent/below-cutoff updates, focus suspend, and disconnect before the first audible effect never send 0x48 or extra neutral reports
+    [registry removeAllObjects];
+    TestHid *proDefer = hid_add_vp(0x057E, 0x2009);
+    TestController *pcDefer = [TestController new]; pcDefer.haptics = [TestHaptics new]; pcDefer.productCategory = @"Switch Pro Controller"; pcDefer.vendorName = @"Pro Controller";
+    dm_haptics_apple_controller(0, (id)pcDefer); drain();
+    assert(pro_of(0) == proDefer && proDefer.reports.count == 1);
+    rumble_min = 0.5f; send_pair(0.4f, 0); rumble_min = 0;   // below DM_RUMBLE_MIN
+    send_pair(0.001f, 0);                                    // below jc1_vibration_on encoding cutoff
+    send_pair(0, 0);
+    suspend(DM_HAPTICS_INACTIVE, YES); drain();
+    suspend(DM_HAPTICS_INACTIVE, NO); drain();
+    dm_haptics_apple_controller(0, nil); drain();
+    assert(!pro_of(0) && proDefer.reports.count == 1 && proDefer.closes == 1 && objects == 0);
+    // If 0x48 enable fails on the first effect, release HID, fall back to Core Haptics, and play that first effect without dropping it
+    TestController *pcFail = [TestController new]; pcFail.haptics = [TestHaptics new]; pcFail.productCategory = @"Switch Pro Controller"; pcFail.vendorName = @"Pro Controller";
+    dm_haptics_apple_controller(0, (id)pcFail); drain();
+    assert(pro_of(0) == proDefer && proDefer.reports.count == 2);
+    proDefer.failReport = YES;
+    send_pair(0.6f, 0);
+    assert(!pro_of(0) && proDefer.closes == 2 && proDefer.reports.count == 2);
+    assert(channels[0].count == 1 && ![channels[0][0] isKindOfClass:DmProChannel.class]);
+    assert(pcFail.haptics.attempts == 1 && pcFail.haptics.engines[0].testPlayer.levels.lastObject.floatValue == 0.6f);
+    send_pair(0, 0);
+    dm_haptics_apple_controller(0, nil); drain();
+    // If 0x48 enable fails and Core Haptics exposes no localities, clear the route
+    proDefer.failReport = NO;
+    TestController *pcNoLoc = [TestController new]; pcNoLoc.haptics = [TestHaptics new]; pcNoLoc.haptics.supportedLocalities = [NSSet set]; pcNoLoc.productCategory = @"Switch Pro Controller"; pcNoLoc.vendorName = @"Pro Controller";
+    dm_haptics_apple_controller(0, (id)pcNoLoc); drain();
+    assert(pro_of(0) == proDefer && (dm_haptics_available() & 1u) == 1u);
+    proDefer.failReport = YES;
+    send_pair(0.6f, 0);
+    assert(!pro_of(0) && channels[0].count == 0 && (dm_haptics_available() & 1u) == 0);
+    dm_haptics_apple_controller(0, nil); drain();
+    assert(proDefer.closes == 3 && objects == 0);
 
     // 8BitDo Ultimate 2 Wireless (2DC8:6012) route: taken only when GameController gives no haptics and a live gamepad interface accepts report 0x05
     [registry removeAllObjects];
@@ -1289,6 +1346,21 @@ int main(void) { @autoreleasepool {
         [registry removeAllObjects];
     }
 
+    {
+        void (^controller)(TestController *, BOOL) = ^(TestController *c, BOOL on) { dm_haptics_apple_controller(0, on ? (id)c : nil); drain(); };
+        TestController *ch = [TestController new], *ds = [TestController new], *sp = [TestController new];
+        ch.haptics = [TestHaptics new];
+        t_held("Core Haptics", ^{ return (BOOL)(ch.haptics.engines.lastObject.testPlayer.levels.lastObject.floatValue > 0); }, ^(BOOL on) { controller(ch, on); });
+        TestHid *dsHid = hid_add(0x05C4), *spHid = hid_add_vp(0x057E, 0x2009);
+        ds.haptics = [TestHaptics new]; ds.productCategory = GCProductCategoryDualShock4;
+        t_held("DualShock 4 report", ^{ const uint8_t *r = dsHid.report.bytes; return (BOOL)(r[6] || r[7]); }, ^(BOOL on) { controller(ds, on); });
+        sp.haptics = [TestHaptics new]; sp.productCategory = @"Switch Pro Controller"; sp.vendorName = @"Pro Controller";
+        t_held("Pro Controller report", ^{ return (BOOL)(memcmp((const uint8_t *)spHid.report.bytes + 2, jc1_neutral_rumble, 8) != 0); }, ^(BOOL on) { controller(sp, on); });
+        t_held("sink (raw HID, Joy-Con, Switch 2)", ^{ return (BOOL)(recordedSink.motor[0].amplitude_low > 0); }, ^(BOOL on) { dm_haptics_apple_set_sink(0, on ? test_sink : NULL); drain(); });
+        assert(objects == 0);
+        [registry removeAllObjects];
+    }
+
     dm_haptics_apple_shutdown();
-    puts("Apple haptics: channels, pulses, idle release, startup handlers, engine replacement, backoff, stale callbacks, plain players, Joy-Con recovery and lifetime, the DualSense's handles, level cutoff, DualShock 4, Pro Controller, 8BitDo, Stadia and Luna report routes passed");
+    puts("Apple haptics: channels, pulses, idle release, startup handlers, engine replacement, backoff, stale callbacks, plain players, Joy-Con recovery and lifetime, the DualSense's handles, level cutoff, DualShock 4, Pro Controller, 8BitDo, Stadia and Luna report routes, the front end's hold passed");
 } }

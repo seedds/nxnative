@@ -28,4 +28,4 @@ The 2.1.0 rewriter log flags `ALLOC_BUCKET` at `main+0x612034` because Unity pas
 
 ## Open
 
-- Clean standalone upstream verification of movement and combat on both registered updates (`v65536` and `v131072`), base-game-only launch, standalone iOS IPA runtime, a full playthrough, and recording `pso_manifest.tsv`.
+- Clean standalone upstream verification of movement and combat on both registered updates (`v65536` and `v131072`), base-game-only launch, standalone iOS IPA runtime, and a full playthrough.

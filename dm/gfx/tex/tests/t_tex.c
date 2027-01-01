@@ -302,7 +302,8 @@ int main(void) {
     printf("P pick (every step-th block, against the whole level)\n");
     for (int sw2 = 0; sw2 < 2; sw2++) {
         static const struct { int target, fmt; uint32_t w, h, depth, levels; unsigned level, layer; uint32_t step; } c[] = {
-            {1, 0x4D, 1048, 1088, 1, 1, 0, 0, 17}, {4, 0x50, 524, 544, 3, 1, 0, 2, 9}, {1, 0x42, 256, 256, 1, 9, 1, 0, 4}, {1, 0x25, 64, 40, 1, 1, 0, 0, 2}, {1, 0x25, 200, 320, 1, 3, 2, 0, 3}, {4, 0x4B, 2448, 3056, 2, 1, 0, 1, 48}};
+            {1, 0x4D, 1048, 1088, 1, 1, 0, 0, 17}, {4, 0x50, 524, 544, 3, 1, 0, 2, 9}, {1, 0x42, 256, 256, 1, 9, 1, 0, 4}, {1, 0x25, 64, 40, 1, 1, 0, 0, 2}, {1, 0x25, 200, 320, 1, 3, 2, 0, 3}, {4, 0x4B, 2448, 3056, 2, 1, 0, 1, 48},
+            {1, 0x01, 530, 18, 1, 1, 0, 0, 1}, {1, 0x0A, 540, 12, 1, 1, 0, 0, 2}};   // covers bpb = 1, 2, 4, 8, 16 and nx > 256 (multi-strip)
         for (unsigned k = 0; k < sizeof c / sizeof c[0]; k++) {
             nvn_texdesc d = {c[k].target, c[k].fmt, 0, 0, c[k].w, c[k].h, c[k].depth, c[k].levels, 0, 0, (uint16_t)sw2};
             nvn_texlayout L; nvn_tex_layout(&d, &L);

@@ -25,7 +25,7 @@ static void settle(void) {   // the released textures' fences pass and the defer
     dispatch_sync(g_feedback_q, ^{}); defer_drain(); mtl_sub_begin();
 }
 static int waits(id<MTLHeap> h) { int w = 0; os_unfair_lock_lock(&g_rh_lk); for (unsigned i = 0; i < g_rh_n; i++) w |= (__bridge id)g_rh[i].heap == h; os_unfair_lock_unlock(&g_rh_lk); return w; }
-static void drop_entry(const tex_t *t) { alias_key k = tex_alias_key(t); pthread_mutex_lock(&g_smu); own_alias_del_locked(&k); pthread_mutex_unlock(&g_smu); }
+static void drop_entry(const tex_t *t) { alias_key k = tex_alias_key(t); os_unfair_lock_lock(&g_smu); own_alias_del_locked(&k); os_unfair_lock_unlock(&g_smu); }
 
 static id<MTLLibrary> g_lib;
 static void classic(void (^f)(id<MTLCommandBuffer>)) {   // on the classic queue, after the submissions so far (their residency changes committed)

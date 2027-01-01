@@ -6,7 +6,7 @@
 // - WaitEvent (in-submit and cross-submission nq_pending_events) suppresses submit-time snapshots so CPU writes before nvnEventSignal are seen;
 // - CPU_NO_ACCESS pools and > SBQ_MAX bindings skip snapshotting;
 // - lossless g_cs_ro growth (>256 serials) and sbq_trim(0) release all idle slabs cleanly.
-#include "game_profile.h"
+#include <game_profile.h>
 #define nvn_game_fps nvn_game_fps_mtl_default
 #include "../nvn/nvn_mtl.m"
 #undef nvn_game_fps
@@ -337,18 +337,19 @@ int main(void) { @autoreleasepool {
     CHECK(u32_at(OUT_OFF)[0] == 0xCAFEBABEu && mtl_last_fence() >= fence6 + 2,
           "cross-submission in-flight GPU write invalidates RO SSBO snapshot");
 
-    // 6b. Unfenced back-to-back compute submits without an explicit barrier must not coalesce into one
-    //     unbarriered compute encoder (#4129): h6a commits first so h6b sees its write across a queue barrier.
+    // 6b. Unfenced submits can share a compute encoder. In that case a Metal barrier must
+    //     order the two dispatches even if the GPU happens to return the right value (#4129).
     u32_at(RO_IN_OFF)[0] = 0x00002222u;
     memset(memory + OUT_OFF, 0, 64);
-    uint64_t fence6b = mtl_last_fence();
+    uint64_t fence6b = mtl_last_fence(), barriers6b = mtl_blit_barriers();
     nvn_queue_test_hold(1);
     P(nvnQueueSubmitCommands)(&queue, 1, &h6a);
     NVNsync s6c; submit_async(h6b, &s6c);
     nvn_queue_test_hold(0);
     wait_sync(&s6c);
-    CHECK(u32_at(OUT_OFF)[0] == 0xCAFEBABEu && mtl_last_fence() >= fence6b + 2,
-          "unfenced back-to-back compute submits commit separately and preserve GPU write-to-read order");
+    uint64_t commits = mtl_last_fence() - fence6b;
+    CHECK(u32_at(OUT_OFF)[0] == 0xCAFEBABEu && (commits >= 2 || (commits == 1 && mtl_blit_barriers() > barriers6b)),
+          "unfenced compute submits preserve write-to-read order across commits or an encoder barrier");
 
     // 7. Same-dispatch writable-slot alias (both sized and size-0) MUST refuse the snapshot.
     //    Warm up prog_alias first.

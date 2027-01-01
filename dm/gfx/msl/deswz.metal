@@ -1,19 +1,25 @@
 // Block-linear textures deswizzled on the GPU (nvn_deswizzle_gpu.m)
 #include <metal_stdlib>
 using namespace metal;
-struct P { ulong src_off, dst_off, base, pitch; uint row_bytes, rows, slices, th, td, gobs_x, gob2; };   // gob2: the Switch 2's order inside a GOB (the texture's captured GOB order)
+struct P { ulong src_off, dst_off, base, pitch, layer_stride, dst_img_stride; uint row_bytes, rows, slices, th, td, gobs_x, gob2, layers; };   // gob2: the Switch 2's order inside a GOB (the texture's captured GOB order); layers > 1 batches 2D-array / cube faces into one dispatch (slices == 1)
 template<bool Sparse>
 static inline void deswz_block(device const uchar *src, device const ulong *pt, device uchar *dst, constant P& p, uint3 id) {
  uint bh = 1u << p.th, bd = 1u << p.td, gobs_x = p.gobs_x, blocks_y = (p.rows + (8u * bh) - 1u) >> (3u + p.th);
- uint tid = id.x & 31u, gob_x = id.x >> 5, gob_y = id.y, z = id.z; uint xseg = p.gob2 ? ((tid >> 4) << 1) | ((tid >> 2) & 1u) : ((tid >> 4) << 1) | ((tid >> 1) & 1u), y = (gob_y << 3) | (p.gob2 ? (((tid >> 3) & 1u) << 2) | (tid & 3u) : (((tid >> 2) & 3u) << 1) | (tid & 1u)), x = (gob_x << 6) | (xseg << 4);
- if (x >= p.row_bytes || y >= p.rows || z >= p.slices) return;
- uint n = min(16u, p.row_bytes - x); ulong block = 512ul * bh * bd; ulong gob_in_block = ((ulong)(z & (bd - 1u)) << p.th) + (gob_y & (bh - 1u)); ulong so = p.src_off + p.base + ((ulong)(z >> p.td) * gobs_x * blocks_y + (gob_y >> p.th) * gobs_x + gob_x) * block + gob_in_block * 512ul + (ulong)tid * 16ul; ulong doff = p.dst_off + ((ulong)z * p.rows + y) * p.pitch + x;
+ uint tid = id.x & 31u, gob_x = id.x >> 5, gob_y = id.y;
+ uint layer = p.layers > 1u ? id.z : 0u;
+ uint z = p.layers > 1u ? 0u : id.z;
+ uint xseg = p.gob2 ? ((tid >> 4) << 1) | ((tid >> 2) & 1u) : ((tid >> 4) << 1) | ((tid >> 1) & 1u), y = (gob_y << 3) | (p.gob2 ? (((tid >> 3) & 1u) << 2) | (tid & 3u) : (((tid >> 2) & 3u) << 1) | (tid & 1u)), x = (gob_x << 6) | (xseg << 4);
+ if (x >= p.row_bytes || y >= p.rows || (p.layers > 1u ? layer >= p.layers : z >= p.slices)) return;
+ uint n = min(16u, p.row_bytes - x); ulong block = 512ul * bh * bd; ulong gob_in_block = ((ulong)(z & (bd - 1u)) << p.th) + (gob_y & (bh - 1u));
+ ulong so = p.src_off + p.base + (ulong)layer * p.layer_stride + ((ulong)(z >> p.td) * gobs_x * blocks_y + (gob_y >> p.th) * gobs_x + gob_x) * block + gob_in_block * 512ul + (ulong)tid * 16ul;
+ ulong doff = p.dst_off + (ulong)layer * p.dst_img_stride + ((ulong)z * p.rows + y) * p.pitch + x;
  if (Sparse) {
   // The host keeps the storage base 16-byte aligned. Each segment is in
   // one guest page, and unmapped pages read as zero.
   ulong a = pt[(so >> 12) - (p.src_off >> 12)];
   if (!a) {
    if (n == 16u && (doff & 15ul) == 0ul) *(device uint4 *)(dst + doff) = uint4(0);
+   else if ((n & 3u) == 0u && (doff & 3ul) == 0ul) { for (uint i = 0; i < n; i += 4u) *(device uint *)(dst + doff + i) = 0u; }
    else for (uint i = 0; i < n; i++) dst[doff + i] = 0;
    return;
   }
@@ -21,6 +27,7 @@ static inline void deswz_block(device const uchar *src, device const ulong *pt, 
   so = 0;
  }
  if (n == 16u && ((so | doff) & 15ul) == 0ul) *(device uint4 *)(dst + doff) = *(device const uint4 *)(src + so);
+ else if ((n & 3u) == 0u && ((so | doff) & 3ul) == 0ul) { for (uint i = 0; i < n; i += 4u) *(device uint *)(dst + doff + i) = *(device const uint *)(src + so + i); }
  else for (uint i = 0; i < n; i++) dst[doff + i] = src[so + i];
 }
 kernel void deswz(device const uchar *src [[buffer(0)]], device uchar *dst [[buffer(1)]], constant P& p [[buffer(2)]], uint3 id [[thread_position_in_grid]]) {

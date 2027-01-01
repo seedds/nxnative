@@ -1,4 +1,4 @@
-// Face buttons and player lights of the shared GameController adapter (pad_apple.h) with fake pads: by position on most pads (by letter with DM_PAD_LETTERS), by label
+// Face buttons, extra inputs and player lights of the shared GameController adapter (pad_apple.h) with fake pads: by position on most pads (by letter with DM_PAD_LETTERS), by label
 // on a Nintendo pad; no physical controller is needed.
 #import "../pad_apple.h"
 #include <assert.h>
@@ -18,6 +18,9 @@
 @interface TestPad : NSObject
 @property TestController *controller;
 @property TestButton *buttonA, *buttonB, *buttonX, *buttonY;
+@property TestButton *leftShoulder, *rightShoulder, *leftTrigger, *rightTrigger, *leftThumbstickButton, *rightThumbstickButton, *buttonMenu, *buttonOptions, *buttonHome;
+@property GCControllerDirectionPad *dpad;
+@property NSDictionary<NSString *, TestButton *> *buttons;
 @end
 @implementation TestPad
 @end
@@ -31,8 +34,63 @@ static uint64_t face(NSString *category, char pressed) {
     return dm_pad_face((GCExtendedGamepad *)(id)g);
 }
 
+static void extras(void) {
+    TestPad *pad = [TestPad new], *other = [TestPad new];
+    GCExtendedGamepad *g = (id)pad, *g2 = (id)other;
+    TestButton *paddle = [TestButton new], *back = [TestButton new], *click = [TestButton new];
+    pad.buttons = @{GCInputXboxPaddleOne: paddle, GCInputBackRightButton(0): paddle, GCInputBackLeftButton(0): back};
+    other.buttons = @{GCInputDualShockTouchpadButton: click};
+    paddle.isPressed = back.isPressed = click.isPressed = YES;
+    pad_map m; pad_map_default(&m);
+    assert(!dm_pad_extra_buttons(g, &m) && !dm_pad_extra_buttons(g2, &m));
+    assert(!pad_map_parse(&m, "A=B,BackR=R,Touchpad=Minus"));
+    assert(dm_pad_extra_buttons(g, &m) == DM_BTN_R);   // an unassigned numbered paddle does not shadow an assigned BackR alias
+    assert(!pad_map_parse(&m, "Paddle1=A,BackL=ZL"));
+    assert((pad_map_apply(&m, DM_BTN_A) | dm_pad_extra_buttons(g, &m)) == (DM_BTN_B | DM_BTN_A | DM_BTN_ZL));   // when both are assigned, Paddle1 wins over BackR
+    assert(dm_pad_extra_buttons(g2, &m) == DM_BTN_MINUS);
+    paddle.isPressed = NO;
+    assert(dm_pad_extra_buttons(g, &m) == DM_BTN_ZL);
+    click.isPressed = back.isPressed = NO;
+    assert(!dm_pad_extra_buttons(g, &m) && !dm_pad_extra_buttons(g2, &m));
+    assert(!pad_map_parse(&m, "Paddle1=none,BackL=Y,Touchpad=Plus"));
+    back.isPressed = click.isPressed = YES;
+    assert(dm_pad_extra_buttons(g, &m) == DM_BTN_Y && dm_pad_extra_buttons(g2, &m) == DM_BTN_PLUS);
+    paddle.isPressed = YES;
+    assert(dm_pad_extra_buttons(g, &m) == (DM_BTN_Y | DM_BTN_R));   // unbinding Paddle1 lets BackR fire again
+    paddle.isPressed = NO;
+    assert(!dm_pad_extra_buttons(nil, &m));
+    pad.buttonA = back;   // one object shared with a regular button must keep only the regular binding
+    assert(!dm_pad_extra_buttons(g, &m) && dm_pad_face(g) == DM_BTN_B);
+    pad.buttonA = nil;
+    assert(!pad_map_parse(&m, "Paddle1=A,Paddle2=B,Paddle3=X,Paddle4=Y,BackL=LS,BackR=RS,BackL2=L,BackR2=R"));
+    // Sparse profiles retain their physical positions; racing-wheel shift paddles (GCInputLeftPaddle / GCInputRightPaddle) are not gamepad back buttons.
+    NSArray *keys = @[GCInputXboxPaddleOne, GCInputXboxPaddleTwo, GCInputXboxPaddleThree, GCInputXboxPaddleFour,
+                      GCInputBackLeftButton(0), GCInputBackRightButton(0), GCInputBackLeftButton(1), GCInputBackRightButton(1)];
+    const uint64_t targets[] = {DM_BTN_A, DM_BTN_B, DM_BTN_X, DM_BTN_Y, DM_BTN_LS, DM_BTN_RS, DM_BTN_L, DM_BTN_R};
+    assert(keys.count == sizeof targets / sizeof *targets);
+    for (NSUInteger i = 0; i < keys.count; i++) {
+        pad.buttons = @{keys[i]: back};
+        assert(dm_pad_extra_buttons(g, &m) == targets[i]);
+    }
+#if TARGET_OS_OSX
+    pad.buttons = @{GCInputLeftPaddle: back, GCInputRightPaddle: back};
+    assert(!dm_pad_extra_buttons(g, &m));
+#endif
+    pad.buttonHome = back;
+    pad.buttons = @{GCInputBackRightButton(1): back};
+    assert(!dm_pad_extra_buttons(g, &m));
+    pad.buttonHome = nil;
+    pad.buttons = @{GCInputButtonShare: back, GCInputBackRightButton(1): back};
+    assert(!dm_pad_extra_buttons(g, &m));
+    pad.buttons = @{GCInputXboxPaddleOne: back, GCInputXboxPaddleFour: back, GCInputBackLeftButton(0): back};
+    assert(dm_pad_extra_buttons(g, &m) == DM_BTN_A);
+    pad.buttons = @{};
+    assert(!dm_pad_extra_buttons(g, &m));
+}
+
 int main(void) { @autoreleasepool {
     unsetenv("DM_PAD_LETTERS"); dm_pad_letters_reset();
+    extras();
     for (NSString *k in @[@"Xbox One", @"DualSense", @"HID"]) {   // by position: buttonA bottom (B), buttonB right (A), buttonX left (Y), buttonY top (X)
         assert(face(k, 'A') == DM_BTN_B); assert(face(k, 'B') == DM_BTN_A); assert(face(k, 'X') == DM_BTN_Y); assert(face(k, 'Y') == DM_BTN_X);
     }

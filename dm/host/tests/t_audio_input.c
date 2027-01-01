@@ -6,7 +6,7 @@
 #include <string.h>
 
 static int device_available = 1, prepare_result, start_result, route_changed, render_failed;
-static unsigned prepares, starts, closes, listens, input_device_changes;
+static unsigned prepares, starts, closes, session_releases, listens, input_device_changes;
 
 void dm_audio_input_platform_listen(void) { listens++; }
 void dm_audio_input_device_changed(void) { input_device_changes++; }
@@ -14,6 +14,7 @@ int dm_audio_input_platform_device_available(void) { return device_available; }
 int dm_audio_input_platform_prepare(void) { prepares++; return device_available ? prepare_result : -1; }
 int dm_audio_input_platform_start(void) { starts++; return start_result; }
 void dm_audio_input_platform_close(void) { closes++; render_failed = 0; }
+void dm_audio_input_platform_session_release(void) { session_releases++; }
 int dm_audio_input_platform_failed(void) { return render_failed; }
 int dm_audio_input_platform_route_changed(void) { return route_changed || render_failed; }
 void dm_audio_input_platform_info(char name[0x100], char uid[0x100], double *sample_rate, int *channels) {
@@ -280,6 +281,75 @@ static void test_muted_stream(void) {
     for (int i = 0; i < INPUT_MAX + 2; i++) dm_audio_input_close(extra[i]);
 }
 
+static void test_suspend_reset_and_session_release(void) {
+    assert(setenv("DM_MIC", "1", 1) == 0);
+    device_available = 1;
+    prepare_result = 0;
+    start_result = 0;
+    route_changed = 0;
+    render_failed = 0;
+
+    // Failed first start releases the platform recording session.
+    unsigned rel0 = session_releases;
+    prepare_result = -1;
+    dm_audio_input_stream *a = dm_audio_input_open(DM_AUDIO_INPUT_PCM16, 1, 48000, 16);
+    dm_audio_input_stream *b = dm_audio_input_open(DM_AUDIO_INPUT_PCM16, 1, 48000, 16);
+    assert(a && b);
+    assert(dm_audio_input_start(a) != 0 && session_releases == rel0 + 1);
+    prepare_result = 0;
+    assert(dm_audio_input_start(a) == 0 && dm_audio_input_state(a) == INPUT_STARTED);
+
+    // Route change reopens capture without releasing the recording session.
+    unsigned st0 = starts, cl0 = closes;
+    rel0 = session_releases;
+    route_changed = 1;
+    dm_audio_input_route_changed();
+    route_changed = 0;
+    assert(closes == cl0 + 1 && starts == st0 + 1 && session_releases == rel0);
+
+    // Suspend closes hardware, preserves stream start intent, and does not release session or reopen on route change.
+    cl0 = closes; st0 = starts;
+    dm_audio_input_suspend(1);
+    assert(closes == cl0 + 1 && dm_audio_input_state(a) == INPUT_STOPPED && session_releases == rel0);
+    route_changed = 1;
+    dm_audio_input_route_changed();
+    route_changed = 0;
+    assert(starts == st0);
+    // Starting another stream while suspended succeeds lazily and starts on resume.
+    assert(dm_audio_input_start(b) == 0 && starts == st0 && dm_audio_input_state(b) == INPUT_STOPPED);
+    dm_audio_input_reset();
+    assert(starts == st0);
+
+    // Resume restarts capture once for both streams.
+    dm_audio_input_suspend(0);
+    assert(starts == st0 + 1 && dm_audio_input_state(a) == INPUT_STARTED && dm_audio_input_state(b) == INPUT_STARTED);
+
+    // Media services reset rebuilds active capture without dropping the recording session.
+    cl0 = closes; st0 = starts;
+    dm_audio_input_reset();
+    assert(closes == cl0 + 1 && starts == st0 + 1 && session_releases == rel0);
+
+    // Retry on repeated suspend(0) recovers from a failed capture (e.g. deferred session activation on foreground).
+    render_failed = 1;
+    assert(dm_audio_input_state(a) == INPUT_STOPPED);
+    dm_audio_input_suspend(0);
+    assert(starts == st0 + 2 && dm_audio_input_state(a) == INPUT_STARTED);
+
+    // Stopping one of two streams keeps capture and session alive; stopping the last closes and releases session.
+    dm_audio_input_stop(a);
+    assert(session_releases == rel0 && dm_audio_input_state(b) == INPUT_STARTED);
+    dm_audio_input_stop(b);
+    assert(session_releases == rel0 + 1 && dm_audio_input_state(b) == INPUT_STOPPED);
+
+    // Reset while stopped does not start capture.
+    st0 = starts;
+    dm_audio_input_reset();
+    assert(starts == st0);
+
+    dm_audio_input_close(a);
+    dm_audio_input_close(b);
+}
+
 int main(void) {
     assert(setenv("DM_MIC", "1", 1) == 0);
     assert(unsetenv("DM_MIC_GAIN") == 0);
@@ -292,6 +362,7 @@ int main(void) {
     test_notify_hook();
     test_watch_and_device_notifications();
     test_muted_stream();
-    puts("audio input queues, rollover, conversion, opt-in, notify, muted and route recovery: PASS");
+    test_suspend_reset_and_session_release();
+    puts("audio input queues, rollover, conversion, opt-in, notify, muted, suspend/reset and route recovery: PASS");
     return 0;
 }

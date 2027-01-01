@@ -1,0 +1,24 @@
+# Space Marshals 3 1.0.0 (Switch), Pixelbite BITE engine on Vulkan 1.2, SDK 13.3.5.
+# Format: see dm/games/README.md
+
+title_id	0100FC10159EC000
+program_id	0100FC10159EC000
+name	Space Marshals 3
+ipa	SpaceMarshals3.ipa
+app_category	public.app-category.games
+
+build	v0	1.0.0	main=0afe1ae664d9afa10a4bbc81f28448d5	sdk=3644a6760469451cabc99f00c540acc2
+package	v0
+shader_versions	v0
+
+# The host answers the Vulkan loader. The Switch Vulkan and OpenGL drivers (subsdk0, subsdk1) stay unloaded.
+modules	main sdk
+romfs_marker	data.bar
+zip_store	.bar:.bmp:.png:.zip:.metallib
+
+# The NPDM declares no system resource. The Mac boot requested a 3.14 GiB heap.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0

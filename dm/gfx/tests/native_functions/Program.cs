@@ -121,9 +121,9 @@ static class Program
             Ssa.Rename(cfg.Blocks);
             TransformContext context = new(helpers, cfg.Blocks, definitions, resources, accessor,
                 TargetApi.Vulkan, TargetLanguage.Spirv, ShaderStage.Compute, true, ref features);
-            Optimizer.RunPass(context, hasGlobalWrite);
+            Optimizer.RunPass(ref context, hasGlobalWrite);
             TransformPasses.RunPass(context);
-            functions[i] = new(cfg.Blocks, $"function{i}", false, 0, 0);
+            functions[i] = new(context.Blocks, $"function{i}", false, 0, 0);
         }
         resources.UnifyArrayTypes(functions);
         StructuredProgramInfo info = StructuredProgram.MakeStructuredProgram(functions, usage, definitions,

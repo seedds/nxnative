@@ -57,7 +57,7 @@ int main(void) { @autoreleasepool {
     // 2. Dispatches into slots of their own, no game barrier: none in game mode, one each in full mode
     { for (int i = 0; i < N; i++) { word[16 * i] = 0; word[16 * i + 1] = (uint32_t)i; }
       begin(); S.cprog = &ps; uint64_t b0 = mtl_blit_barriers(), f0 = g_dbar_free;
-      for (int i = 0; i < N; i++) { S.ssbo[5][0] = (p_bind_buf){.addr=(uint64_t)(mem + 64 * i), .size=64}; dispatch(&one); }
+      for (int i = 0; i < N; i++) { p_bind_buf b = {.stage=5, .index=0, .addr=(uint64_t)(mem + 64 * i), .size=64}; state_bind_ssbo(&b); dispatch(&one); }
       EXPECT("barriers between dispatches the game did not order", game ? 0 : N - 1, mtl_blit_barriers() - b0);
       if (game) EXPECT("counted as none", N, g_dbar_free - f0);
       end("the slots complete"); int ok = 1; for (int i = 0; i < N; i++) ok &= word[16 * i] == (uint32_t)i + 1;
@@ -94,7 +94,7 @@ int main(void) { @autoreleasepool {
     // 6. Rangeless dispatches into slots of their own, with no game barrier, then a dispatch with a range: none between them unless in the full order
     { for (int i = 0; i < 8; i++) { word[16 * i] = 0; word[16 * i + 1] = (uint32_t)i; }
       begin(); S.cprog = &ps; uint64_t b0 = mtl_blit_barriers(), f0 = g_dbar_ufree;
-      for (int i = 0; i < 8; i++) { S.ssbo[5][0] = (p_bind_buf){.addr=(uint64_t)(mem + 64 * i), .size=i < 7 ? 0 : 64}; dispatch(&one); }
+      for (int i = 0; i < 8; i++) { p_bind_buf b = {.stage=5, .index=0, .addr=(uint64_t)(mem + 64 * i), .size=i < 7 ? 0 : 64}; state_bind_ssbo(&b); dispatch(&one); }
       EXPECT("barriers between rangeless dispatches the game did not order", unk ? 0 : 7, mtl_blit_barriers() - b0);
       if (unk) EXPECT("counted as none", 7, g_dbar_ufree - f0);
       end("the rangeless slots complete"); int ok = 1; for (int i = 0; i < 8; i++) ok &= word[16 * i] == (uint32_t)i + 1;

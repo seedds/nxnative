@@ -175,7 +175,8 @@ static void check_sampled_buffer_table(pool_t *pool, size_t offset) {
         "}\n";
     NSError *err = nil; id<MTLLibrary> lib = [g_dev newLibraryWithSource:src options:nil error:&err];
     CHECK(lib != nil, "dm_pool_read_1d shader compiled");
-    id<MTLComputePipelineState> cps = lib ? [g_dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"k"] error:&err] : nil;
+    id<MTLFunction> fn = [lib newFunctionWithName:@"k"];
+    id<MTLComputePipelineState> cps = fn ? [g_dev newComputePipelineStateWithFunction:fn error:&err] : nil;
     CHECK(cps != nil, "dm_pool_read_1d pipeline created");
     if (cps) {
         uint32_t rn = *(const uint32_t *)rows2d.contents, bn = *(const uint32_t *)fbufs.contents, un = *(const uint32_t *)ubufs.contents, sn = *(const uint32_t *)sbufs.contents;

@@ -21,6 +21,7 @@ Nothing beyond the profile the NSP script's survey guessed and the depth mode: n
 - Movies: the Team17 logo and the title screen's animated background are 1920x1080 VP8, decoded by libvpx.
 - A first `--platform mac` build on an M5 (10 cores) takes 45 minutes. The shader stage takes 35 of them: 18,221 Metal compiles, with the rest of the 56,386 shaders' MSL identical to one already compiled. The pipeline prebuild of 27,834 vertex / pixel pairs takes 8.
 - A first `--platform mac-app` build on the same M5 takes 47 minutes: the shader stage 37, the pipeline archive for its GPU 7 (`applegpu_g17g`: 27,091 bases from the 27,834 pairs, 1.0 GB; metal-tt peaked at about 4.9 GB of memory), the Mac host and the app (5.9 GB) the rest.
+- The prewarm list is [`pso_manifest.tsv.gz`](pso_manifest.tsv.gz). A Mac app carries every pair's base in its archive; a run without one (`--platform mac`) builds them at its start.
 
 ## Pipeline archive
 
@@ -55,5 +56,4 @@ Build with `scripts/build_ipa_from_nsp.py <NSP folder> -k <prod.keys> --platform
 
 - `nvnTextureViewCompare` is unimplemented (`[RED]`, 60 to 75 calls in a short run); no visible effect has been found yet.
 - A long play session on this host with audio. No `smoke.tsv` route yet.
-- No prewarm list (`pso_manifest.tsv` is empty). A Mac app carries every pair's base in its archive; a run without one (`--platform mac`) builds them at its start.
 - iOS: no IPA built, untested.

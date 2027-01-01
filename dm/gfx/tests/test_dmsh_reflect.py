@@ -198,6 +198,18 @@ class PoolTable(unittest.TestCase):
         self.assertEqual([(b['kind'], b['rw']) for b in got], [('gmem_map', True), ('gmem_log', True)])
 
 
+class MemberPrefix(unittest.TestCase):
+    def test_matches_the_trailing_member_chain(self):
+        # The `a.b.` before a name, as re.search(r'([\w.]+)\.$', code[:at]) found it
+        import random, re
+        rng = random.Random(7)
+        for _ in range(20000):
+            code = ''.join(rng.choice('ab_9. ([;') for _ in range(rng.randint(0, 12)))
+            m = re.search(r'([\w.]+)\.$', code)
+            self.assertEqual(dmsh_reflect._member_prefix(code, len(code)), m.start() if m else len(code), code)
+        self.assertEqual(dmsh_reflect._member_prefix('x = spvDescriptorSet0.cp_c0', 22), 4)
+
+
 class DriverTableBindings(unittest.TestCase):
     def reflect(self, members):
         source = 'struct spvDescriptorSetBuffer0\n{\n' + ''.join(f'    {t} {n} [[id({i})]];\n' for t, n, i in members) + '};\n'
@@ -353,6 +365,312 @@ class ImagePoolMarks(unittest.TestCase):
         self.assertIn('dm_pool_mark(spvDescriptorSet0.cp_i2d_cb0_40000000,', out)
         self.assertNotIn('dm_pool_mark(spvDescriptorSet0.cp_i2dr_cb0_40000000,', out)
         self.assertNotIn('dm_pool_mark(spvDescriptorSet0.cp_ib_cb0_40000000,', out)
+
+    def test_fullscreen_tri_detects_vertex_id_and_rejects_unsafe_cases(self):
+        # RE Engine baseVertex-subtracting fullscreen triangle: (-1,1), (3,1), (-1,-3) -> CW in NDC, z in [0,1] for both modes.
+        re_vs = (
+            'vertex main0_out main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]], uint gl_VertexIndex [[vertex_id]])\n'
+            '{\n'
+            '    main0_out out = {};\n'
+            '    out.gl_Position.x = 0.0;\n'
+            '    out.gl_Position.y = 0.0;\n'
+            '    out.gl_Position.z = 0.0;\n'
+            '    out.gl_Position.w = 1.0;\n'
+            '    float _36 = as_type<float>(int(gl_VertexIndex));\n'
+            '    int _39 = ~as_type<int>((*spvDescriptorSet0.vp_c0)._m0[100].x);\n'
+            '    int _41 = as_type<int>(_36) + _39;\n'
+            '    int _43 = _41 + 1;\n'
+            '    int _45 = _43 << 1;\n'
+            '    int _47 = _43 & 2;\n'
+            '    int _49 = _45 & 2;\n'
+            '    float _51 = float(uint(_47));\n'
+            '    float _53 = float(uint(_49));\n'
+            '    float _55 = _51 * (-2.0);\n'
+            '    float _57 = _53 * 2.0;\n'
+            '    float _59 = _55 + 1.0;\n'
+            '    float _61 = _57 + (-1.0);\n'
+            '    out.gl_Position.x = _61;\n'
+            '    out.gl_Position.y = _59;\n'
+            '    out.gl_Position.z = fma(out.gl_Position.z, 0.5, out.gl_Position.w * 0.5);\n'
+            '    return out;\n'
+            '}\n'
+        )
+        self.assertEqual(dmsh_reflect.fullscreen_tri(re_vs), 1 | 4 | 8)
+        self.assertEqual(dmsh_reflect.raster_facts('vs', re_vs).get('fs_tri'), 1 | 4 | 8)
+
+        # CCW fullscreen triangle with z = -0.5: valid in GL main0 (maps to 0.25), out of [0,1] in main0_z.
+        ccw_vs = (
+            'vertex main0_out main0(uint gl_VertexIndex [[vertex_id]])\n'
+            '{\n'
+            '    main0_out out = {};\n'
+            '    out.gl_Position.w = 1.0;\n'
+            '    int _1 = int(gl_VertexIndex) << 1;\n'
+            '    int _2 = _1 & 2;\n'
+            '    int _3 = int(gl_VertexIndex) & 2;\n'
+            '    float _4 = float(_2) * 2.0;\n'
+            '    float _5 = float(_3) * 2.0;\n'
+            '    out.gl_Position.x = _4 - 1.0;\n'
+            '    out.gl_Position.y = _5 - 1.0;\n'
+            '    out.gl_Position.z = -0.5;\n'
+            '    out.gl_Position.z = fma(out.gl_Position.z, 0.5, out.gl_Position.w * 0.5);\n'
+            '    return out;\n'
+            '}\n'
+        )
+        self.assertEqual(dmsh_reflect.fullscreen_tri(ccw_vs), 1 | 2 | 4)
+
+        # Uniform-scaled position must be rejected.
+        uniform_vs = re_vs.replace('out.gl_Position.x = _61;', 'out.gl_Position.x = _61 * (*spvDescriptorSet0.vp_c4)._m0[0].x;')
+        self.assertEqual(dmsh_reflect.fullscreen_tri(uniform_vs), 0)
+
+        # Clip distances or branched position writes must be rejected.
+        self.assertEqual(dmsh_reflect.fullscreen_tri(re_vs.replace('out.gl_Position.z = 0.0;', 'out.gl_Position.z = 0.0; // clip_distance')), 0)
+        branch_pos_vs = re_vs.replace('out.gl_Position.x = _61;', 'if (gl_VertexIndex == 0u) { out.gl_Position.x = _61; }')
+        self.assertEqual(dmsh_reflect.fullscreen_tri(branch_pos_vs), 0)
+
+        # Small non-covering triangle must be rejected.
+        small_vs = ccw_vs.replace('float _4 = float(_2) * 2.0;', 'float _4 = float(_2) * 0.5;')
+        self.assertEqual(dmsh_reflect.fullscreen_tri(small_vs), 0)
+
+    def test_fullscreen_tri_bitcasts_constants_with_bit_31_set(self):
+        # as_type<float> of an int/uint whose bit 31 is set (-1.0f is 0xBF800000): _i2f packs the masked pattern as an unsigned 32-bit
+        # integer. struct.pack('<i', 0xBF800000) raised struct.error and stopped the shader build (Apollo Justice: Ace Attorney Trilogy).
+        bitcast_vs = (
+            'vertex main0_out main0(uint gl_VertexIndex [[vertex_id]])\n'
+            '{\n'
+            '    main0_out out = {};\n'
+            '    out.gl_Position.w = 1.0;\n'
+            '    int _1 = int(gl_VertexIndex) << 1;\n'
+            '    int _2 = _1 & 2;\n'
+            '    int _3 = int(gl_VertexIndex) & 2;\n'
+            '    float _4 = float(_2) * 2.0;\n'
+            '    float _5 = float(_3) * 2.0;\n'
+            '    float _6 = as_type<float>(3212836864u);\n'
+            '    float _7 = as_type<float>(-1082130432);\n'
+            '    out.gl_Position.x = _4 + _6;\n'
+            '    out.gl_Position.y = _5 + _7;\n'
+            '    out.gl_Position.z = 0.0;\n'
+            '    return out;\n'
+            '}\n'
+        )
+        self.assertEqual(dmsh_reflect.fullscreen_tri(bitcast_vs), 1 | 2 | 4 | 8)
+
+    def test_fullscreen_tri_rejects_non_finite_and_handles_f32_overflow(self):
+        # NaN / Inf positions must never pass as a fullscreen triangle, and float32 overflow or int(Inf/NaN) must not crash reflection.
+        for expr in (
+            'as_type<float>(2143289344u)',      # +NaN
+            'as_type<float>(4290772992u)',      # -NaN (bit 31 set)
+            'as_type<float>(2139095040u)',      # +Inf
+            '1.0e30 * 1.0e30',                  # float32 overflow -> +Inf
+            'float(int(as_type<float>(2139095040u)))',   # int(+Inf) -> unprovable, no OverflowError
+            'float(uint(as_type<float>(2143289344u)))',  # uint(NaN) -> unprovable, no ValueError
+        ):
+            vs = (
+                'vertex main0_out main0(uint gl_VertexIndex [[vertex_id]])\n'
+                '{\n'
+                '    main0_out out = {};\n'
+                f'    out.gl_Position.x = {expr};\n'
+                f'    out.gl_Position.y = {expr};\n'
+                '    out.gl_Position.z = 0.0;\n'
+                '    out.gl_Position.w = 1.0;\n'
+                '    return out;\n'
+                '}\n'
+            )
+            self.assertEqual(dmsh_reflect.fullscreen_tri(vs), 0, expr)
+
+    def test_pos_expr_extracts_ue5_screen_pass_and_rejects_unsafe_cases(self):
+        ue_vs = (
+            'struct main0_in\n{\n'
+            '    float4 m_22 [[attribute(0)]];\n'
+            '    float4 m_24 [[attribute(1)]];\n'
+            '};\n'
+            'vertex main0_out main0(main0_in in [[stage_in]], constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]])\n'
+            '{\n'
+            '    main0_out out = {};\n'
+            '    out.gl_Position.x = 0.0;\n'
+            '    out.gl_Position.y = 0.0;\n'
+            '    out.gl_Position.z = 0.0;\n'
+            '    out.gl_Position.w = 1.0;\n'
+            '    float _41 = in.m_22.x;\n'
+            '    float _43 = in.m_22.y;\n'
+            '    float _49 = in.m_22.z;\n'
+            '    float _51 = in.m_22.w;\n'
+            '    float _53 = _43 * (*spvDescriptorSet0.vp_c4)._m0[0].y;\n'
+            '    float _55 = _41 * (*spvDescriptorSet0.vp_c4)._m0[0].x;\n'
+            '    float _57 = _53 + (*spvDescriptorSet0.vp_c4)._m0[0].w;\n'
+            '    float _59 = _55 + (*spvDescriptorSet0.vp_c4)._m0[0].z;\n'
+            '    float _65 = _57 * 2.0;\n'
+            '    float _67 = _59 * 2.0;\n'
+            '    float _73 = _65 * (*spvDescriptorSet0.vp_c4)._m0[2].y;\n'
+            '    float _75 = _67 * (*spvDescriptorSet0.vp_c4)._m0[2].x;\n'
+            '    out.gl_Position.z = _49;\n'
+            '    float _77 = _73 + (-1.0);\n'
+            '    float _79 = _75 + (-1.0);\n'
+            '    out.gl_Position.w = _51;\n'
+            '    float _81 = -_77;\n'
+            '    float _83 = (-0.0) + _81;\n'
+            '    float _99 = rsqrt(1.0 + in.m_24.x);\n'
+            '    out.m_27.x = _99;\n'
+            '    out.gl_Position.x = _79;\n'
+            '    out.gl_Position.y = _83;\n'
+            '    out.gl_Position.z = fma(out.gl_Position.z, 0.5, out.gl_Position.w * 0.5);\n'
+            '    return out;\n'
+            '}\n'
+        )
+        pe = dmsh_reflect.pos_expr(ue_vs)
+        self.assertIsNotNone(pe)
+        self.assertEqual(pe['attr'], 0)
+        self.assertEqual(pe['z_remap'], 1)
+        self.assertEqual(pe['ops'][0], [['a', 0], ['u', 1, 0], ['*'], ['u', 1, 8], ['+'], ['c', 2.0], ['*'], ['u', 1, 32], ['*'], ['c', -1.0], ['+']])
+        self.assertEqual(pe['ops'][1], [['a', 1], ['u', 1, 4], ['*'], ['u', 1, 12], ['+'], ['c', 2.0], ['*'], ['u', 1, 36], ['*'], ['c', -1.0], ['+'], ['n']])
+        self.assertEqual(pe['ops'][2], [['a', 2]])
+        self.assertEqual(pe['ops'][3], [['a', 3]])
+        self.assertEqual(dmsh_reflect.raster_facts('vs', ue_vs).get('pos_expr'), pe)
+
+        # Reject multiple attributes contributing to gl_Position, clip distances, branches, or non-float attributes.
+        two_attr = ue_vs.replace('float _43 = in.m_22.y;', 'float _43 = in.m_24.y;')
+        self.assertIsNone(dmsh_reflect.pos_expr(two_attr))
+        self.assertIsNone(dmsh_reflect.pos_expr(ue_vs.replace('out.gl_Position.w = 1.0;', 'out.gl_Position.w = 1.0; // clip_distance')))
+        self.assertIsNone(dmsh_reflect.pos_expr(ue_vs.replace('out.gl_Position.x = _79;', 'if (_41 > 0.0) { out.gl_Position.x = _79; }')))
+        self.assertIsNone(dmsh_reflect.pos_expr(ue_vs.replace('float4 m_22', 'uint4 m_22')))
+
+        # Branch-invariant early return (Nintendo agl_common depth-copy / downsample vertex shader):
+        # gl_Position is set unconditionally before the branch, and both return paths apply the same z_remap.
+        agl_vs = (
+            'struct main0_in\n{\n'
+            '    float4 m_23 [[attribute(0)]];\n'
+            '    float4 m_25 [[attribute(1)]];\n'
+            '};\n'
+            'vertex main0_out main0(main0_in in [[stage_in]], constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]])\n'
+            '{\n'
+            '    main0_out out = {};\n'
+            '    out.gl_Position.x = 0.0;\n'
+            '    out.gl_Position.y = 0.0;\n'
+            '    out.gl_Position.z = 0.0;\n'
+            '    out.gl_Position.w = 1.0;\n'
+            '    float _126 = in.m_23.x;\n'
+            '    float _128 = in.m_23.y;\n'
+            '    out.gl_Position.x = _126 * 2.0;\n'
+            '    out.gl_Position.y = _128 * 2.0;\n'
+            '    out.gl_Position.z = 1.0;\n'
+            '    if (!(_126 < 0.0))\n'
+            '    {\n'
+            '        out.gl_Position.z = fma(out.gl_Position.z, 0.5, out.gl_Position.w * 0.5);\n'
+            '        return out;\n'
+            '    }\n'
+            '    out.m_28.x = in.m_25.x;\n'
+            '    out.gl_Position.z = fma(out.gl_Position.z, 0.5, out.gl_Position.w * 0.5);\n'
+            '    return out;\n'
+            '}\n'
+        )
+        pe_agl = dmsh_reflect.pos_expr(agl_vs)
+        self.assertIsNotNone(pe_agl)
+        self.assertEqual(pe_agl['attr'], 0)
+        self.assertEqual(pe_agl['z_remap'], 1)
+        self.assertEqual(pe_agl['ops'][0], [['a', 0], ['c', 2.0], ['*']])
+        self.assertEqual(pe_agl['ops'][1], [['a', 1], ['c', 2.0], ['*']])
+        self.assertEqual(pe_agl['ops'][2], [['c', 1.0]])
+        self.assertEqual(pe_agl['ops'][3], [['c', 1.0]])
+        # Reject mismatched z_remap between returns, non-returning branch z_remap, or gl_Position mutation after early return.
+        self.assertIsNone(dmsh_reflect.pos_expr(agl_vs.replace('        out.gl_Position.z = fma(out.gl_Position.z, 0.5, out.gl_Position.w * 0.5);\n', '')))
+        self.assertIsNone(dmsh_reflect.pos_expr(agl_vs.replace('        return out;\n', '')))
+        self.assertIsNone(dmsh_reflect.pos_expr(agl_vs.replace('    out.m_28.x = in.m_25.x;', '    out.gl_Position.z = 0.5;')))
+
+
+class HoistPoolRead1D(unittest.TestCase):
+    POOL_HDR = (
+        'struct spvDescriptorSetBuffer0\n{\n'
+        '    array<texture2d<float>, 1048576> cp_t2d_cb0_40000001 [[id(0)]];\n'
+        '};\n'
+    )
+
+    def test_hoists_and_unswitches_loop_invariant_calls(self):
+        src = self.POOL_HDR + '''
+kernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]])
+{
+    int _10 = 7;
+    int _11 = 9;
+    int _20 = 0;
+    do
+    {
+        int _30 = _10 & 1048575;
+        uint _31 = min(uint(_30), 1048575u);
+        float a = spvDescriptorSet0.cp_t2d_cb0_40000001[int(_31)].read(uint2(uint(_20), 0u), 0).x;
+        int _32 = _10 & 1048575;
+        uint _33 = min(uint(_32), 1048575u);
+        float b = spvDescriptorSet0.cp_t2d_cb0_40000001[int(_33)].read(uint2(uint(_20 + 1), 0u), 0).x;
+        int _34 = _10 & 1048575;
+        uint _35 = min(uint(_34), 1048575u);
+        float c = spvDescriptorSet0.cp_t2d_cb0_40000001[int(_35)].read(uint2(uint(_20 + 2), 0u), 0).x;
+        int _36 = _11 & 1048575;
+        uint _37 = min(uint(_36), 1048575u);
+        float d = spvDescriptorSet0.cp_t2d_cb0_40000001[int(_37)].read(uint2(uint(_20 + 3), 0u), 0).x;
+        _20 = _20 + 1;
+    } while (_20 < 8);
+}
+'''
+        out = dmsh_reflect.hoist_pool_read_1d(dmsh_reflect.pool_arrays(src), 'cs')
+        self.assertEqual(out.count('dm_r1d_resolve('), 3)   # 1 def + 2 unique slots (_10, _11)
+        self.assertIn('if (_dm_r1d_0.kind == 0u && _dm_r1d_1.kind == 0u)', out)
+        self.assertEqual(out.count('dm_r1d_read_buf('), 5)   # 1 def + 4 fast reads
+        self.assertEqual(out.count('dm_r1d_read_cold('), 5)   # 1 def + 4 cold reads
+        self.assertEqual(out.count('dm_pool_read_1d('), 1)   # only the unused definition remains
+        self.assertIn('static __attribute__((noinline)) auto dm_r1d_read_cold(', out)
+        # Mesh stage keeps cold helper inline
+        out_ms = dmsh_reflect.hoist_pool_read_1d(dmsh_reflect.pool_arrays(src), 'ms')
+        self.assertIn('static inline __attribute__((always_inline)) auto dm_r1d_read_cold(', out_ms)
+
+    def test_hoists_without_unswitching_for_two_or_three_calls(self):
+        src = self.POOL_HDR + '''
+kernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]])
+{
+    int _10 = 7;
+    int _20 = 0;
+    do
+    {
+        float a = spvDescriptorSet0.cp_t2d_cb0_40000001[_10].read(uint2(uint(_20), 0u), 0).x;
+        float b = spvDescriptorSet0.cp_t2d_cb0_40000001[_10].read(uint2(uint(_20 + 1), 0u), 0).x;
+        _20 = _20 + 1;
+    } while (_20 < 4);
+}
+'''
+        out = dmsh_reflect.hoist_pool_read_1d(dmsh_reflect.pool_arrays(src), 'cs')
+        self.assertEqual(out.count('dm_r1d_resolve('), 2)   # 1 def + 1 slot
+        self.assertNotIn('dm_r1d_read_buf(spvDescriptorSet0', out)
+        self.assertEqual(out.count('dm_r1d_read(spvDescriptorSet0'), 2)
+
+    def test_skips_loop_varying_and_conditional_indices(self):
+        # Loop-varying index (_20) and conditional index (inside if / after break) must not be hoisted.
+        src = self.POOL_HDR + '''
+kernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]])
+{
+    int _10 = 7;
+    int _20 = 0;
+    do
+    {
+        float a = spvDescriptorSet0.cp_t2d_cb0_40000001[_20].read(uint2(0u, 0u), 0).x;
+        if (_20 == 2) { break; }
+        float b = spvDescriptorSet0.cp_t2d_cb0_40000001[_10].read(uint2(1u, 0u), 0).x;
+        float c = spvDescriptorSet0.cp_t2d_cb0_40000001[_10].read(uint2(2u, 0u), 0).x;
+        _20 = _20 + 1;
+    } while (_20 < 4);
+}
+'''
+        base = dmsh_reflect.pool_arrays(src)
+        self.assertEqual(dmsh_reflect.hoist_pool_read_1d(base, 'cs'), base)
+
+    def test_noinline_cap_and_fragment_early_z_preservation(self):
+        reads = '\n'.join(f'    float v{i} = spvDescriptorSet0.fp_t2d_cb0_40000001[{i}u].read(uint2(0u, 0u), 0).x;' for i in range(18))
+        src = (
+            'struct spvDescriptorSetBuffer0\n{\n'
+            '    array<texture2d<float>, 1048576> fp_t2d_cb0_40000001 [[id(0)]];\n'
+            '};\n'
+            'fragment float4 main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]])\n{\n'
+            f'{reads}\n'
+            '    return float4(v0);\n}\n'
+        )
+        out = dmsh_reflect.hoist_pool_read_1d(dmsh_reflect.pool_arrays(src), 'ps')
+        self.assertIn('static __attribute__((noinline)) auto dm_pool_read_1d(', out)
+        self.assertFalse(dmsh_reflect.fragment_stores(out))
 
 
 if __name__ == '__main__':

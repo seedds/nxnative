@@ -1,0 +1,26 @@
+# The Messenger, Switch update 2.0.3 (v589824), Nintendo SDK 5.5.0.
+title_id	0100DC300AC78000
+program_id	0100DC300AC78000
+name	The Messenger
+ipa	TheMessenger.ipa
+app_category	public.app-category.games
+
+build	v589824	2.0.3	main=fb6206b43c698a4b9fbfee255c47ad03	subsdk0=66ce9a2e7c75fc6d0a7fe1b5d6d5baee	sdk=5afd9bdf1a579f10081d2ba1c4f9c7ac
+package	v589824
+shader_versions	v589824
+
+modules	main subsdk0 sdk
+romfs_marker	Data/resources.assets.resS
+zip_store	.assets:.dat:.png:.resource:.ress:.metallib
+
+# The NPDM declares no system resource. Unity's 3.14 GiB heap fits the 3.25 GiB region.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# Match the near plane Unity selects at NVN device setup in offline pipelines.
+depth_mode	zero
+shader_groups	/Data/=data
+shader_note	The Messenger shaders

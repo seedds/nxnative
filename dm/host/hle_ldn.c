@@ -480,8 +480,10 @@ typedef struct {
 
 static void ldn_ap_broadcast_sync(ldn_client clients[LDN_MAX_CLIENTS], const ldn_netinfo *snap) {
     for (int i = 0; i < LDN_MAX_CLIENTS; i++) {
-        if (clients[i].fd >= 0 && clients[i].accepted)
-            (void)ldn_send_tcp(clients[i].fd, LDN_PKT_SYNC, snap, sizeof *snap, 0);
+        // A station that did not take the Sync is out of step with the room, and its full socket would hold up the later ones too: end its
+        // connection, and the next poll removes it and tells the others.
+        if (clients[i].fd >= 0 && clients[i].accepted && ldn_send_tcp(clients[i].fd, LDN_PKT_SYNC, snap, sizeof *snap, 0) < 0)
+            (void)shutdown(clients[i].fd, SHUT_RDWR);
     }
 }
 
@@ -759,6 +761,10 @@ static void *ldn_sta_thread(void *raw) {
                 ldn_sanitize_netinfo(&next, 0);
                 void *ev = NULL;
                 pthread_mutex_lock(&ctx->mu);
+                if (ctx->sta_stop) {   // Connect gave up, or the station leaves the room: this Sync is too late to change anything
+                    pthread_mutex_unlock(&ctx->mu);
+                    break;
+                }
                 int first = ctx->state == LDN_STA;
                 for (int i = 0; i < 8; i++) {
                     int was = first ? 0 : !!ctx->info.ldn.nodes[i].is_connected;

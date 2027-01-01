@@ -1,7 +1,21 @@
 // nn::ldn over DM_NETWORK=lan (hle_ldn.c): offline cut verification, ldn_mitm wire codec / malformed-input bounds,
 // and full loopback AP + multi-station lifecycle (Scan + ScanFilter, Connect + SyncNetwork, NodeLatestUpdate,
-// SetAdvertiseData, AcceptPolicy / AcceptFilter, Reject, Disconnect, DestroyNetwork, and room peer roster).
+// SetAdvertiseData, AcceptPolicy / AcceptFilter, Reject, Disconnect, DestroyNetwork, and room peer roster), a
+// SyncNetwork that the station thread has just read when Disconnect stops it or Connect gives up, and players who stop
+// reading while their connection stays open.
+#include <poll.h>
+#include <pthread.h>
+#include <sys/socket.h>
+static ssize_t gate_recv(int fd, void *buf, size_t n, int flags);
+static int gate_poll(struct pollfd *fds, nfds_t n, int ms);
+static int gate_timedwait(pthread_cond_t *cond, pthread_mutex_t *mu, const struct timespec *until);
+#define recv(fd, buf, n, flags) gate_recv(fd, buf, n, flags)
+#define poll(fds, n, ms) gate_poll(fds, n, ms)
+#define pthread_cond_timedwait(cond, mu, until) gate_timedwait(cond, mu, until)
 #include "../hle_ldn.c"
+#undef recv
+#undef poll
+#undef pthread_cond_timedwait
 #include <mach-o/getsect.h>
 #include <net/if.h>
 
@@ -12,9 +26,62 @@ static int g_unexpected;
 static _Atomic int g_ap_signals, g_sta1_signals, g_sta2_signals;
 static uint8_t g_ev_ap[0x40], g_ev_sta1[0x40], g_ev_sta2[0x40];
 
+// The late SyncNetwork: while the gate is armed, the station thread stops with the next Sync just read from its socket, as if another thread had
+// its core, and goes on once a guest thread waits for it to end (ldn_stop_sta_locked, which has let go of the lock by then).
+enum { GATE_OFF, GATE_ARMED, GATE_READ };
+static _Atomic int g_gate;
+
+// Players whose app is suspended: their station threads do not get to read, and their connections stay open.
+static _Atomic int g_asleep[2] = {-1, -1};
+static _Atomic int g_full_waits;      // how often the host's thread has waited for room in a player's full socket
+static _Atomic int g_wake_at_full;    // the players go on reading at the first such wait
+static _Thread_local int t_guest;     // in a native wait, so a guest thread (Connect), not the host's own
+
+static void wake_players(void) {
+    for (int i = 0; i < 2; i++) atomic_store(&g_asleep[i], -1);
+}
+
+static int gate_poll(struct pollfd *fds, nfds_t n, int ms) {
+    if (n != 1 || fds->events != POLLOUT || t_guest) return poll(fds, n, ms);
+    atomic_fetch_add(&g_full_waits, 1);
+    if (!atomic_exchange(&g_wake_at_full, 0)) return poll(fds, n, ms);
+    wake_players();
+    return poll(fds, n, 20000);   // however long this Mac takes to run the player's thread
+}
+
+static ssize_t gate_recv(int fd, void *buf, size_t n, int flags) {
+    while (atomic_load(&g_asleep[0]) == fd || atomic_load(&g_asleep[1]) == fd) usleep(1000);
+    ssize_t got = recv(fd, buf, n, flags);
+    int armed = GATE_ARMED;
+    if (got > 4 && ((const uint8_t *)buf)[4] == LDN_PKT_SYNC && atomic_compare_exchange_strong(&g_gate, &armed, GATE_READ)) {
+        for (int i = 0; i < 20000 && atomic_load(&g_gate) == GATE_READ; i++) usleep(1000);
+    }
+    return got;
+}
+
+static int gate_reached(void) {
+    for (int i = 0; i < 20000; i++) {   // far longer than any run needs: only a broken one gets there
+        if (atomic_load(&g_gate) == GATE_READ) return 1;
+        usleep(1000);
+    }
+    return 0;
+}
+
+// Connect's wait for the first Sync. With the gate armed its 2 s are over as soon as the station thread has read the Sync.
+static int gate_timedwait(pthread_cond_t *cond, pthread_mutex_t *mu, const struct timespec *until) {
+    if (atomic_load(&g_gate) == GATE_OFF) return pthread_cond_timedwait(cond, mu, until);
+    pthread_mutex_unlock(mu);
+    (void)gate_reached();
+    pthread_mutex_lock(mu);
+    return ETIMEDOUT;
+}
+
 void dm_thread_native_wait(int entering) {
     if (entering) atomic_fetch_add(&g_wait_depth, 1);
     else atomic_fetch_sub(&g_wait_depth, 1);
+    t_guest = entering;
+    int held = GATE_READ;
+    if (entering) atomic_compare_exchange_strong(&g_gate, &held, GATE_OFF);
 }
 dm_net_mode_t dm_net_mode(void) { return g_test_mode; }
 int dm_net_enabled(void) { return g_test_mode != DM_NET_OFF; }
@@ -74,7 +141,7 @@ static void destroy_ctx(ldn_ctx *ctx) {
 }
 
 static int wait_for_nodes(ldn_ctx *ctx, uint8_t want_nodes) {
-    for (int i = 0; i < 100; i++) {
+    for (int i = 0; i < 500; i++) {
         ldn_netinfo ni;
         if (ldn_get_netinfo(ctx, &ni, NULL, 0) == RES_OK && ni.ldn.node_count == want_nodes) return 1;
         usleep(10000);
@@ -83,7 +150,7 @@ static int wait_for_nodes(ldn_ctx *ctx, uint8_t want_nodes) {
 }
 
 static int wait_for_state(ldn_ctx *ctx, int want_state) {
-    for (int i = 0; i < 100; i++) {
+    for (int i = 0; i < 500; i++) {
         if (ldn_get_state(ctx) == want_state) return 1;
         usleep(10000);
     }
@@ -419,6 +486,145 @@ cleanup_sta1:
     CHECK(atomic_load(&g_wait_depth) == 0, "no native wait left guest core released");
 }
 
+// A Sync that the station thread has read, but not handled, when a guest thread stops it. The stop has decided the outcome: the Sync changes nothing.
+static void check_late_sync(void) {
+    ldn_ctx ap, sta;
+    init_loopback_ctx(&ap, 0, 0x7f000001u);
+    ap.test_default_lcid = 0x01006f8002326000ull;
+    ldn_netcfg cfg = {.intent.lcid = UINT64_MAX, .node_count_max = 4};
+    ldn_seccfg sec = {.security_mode = 1};
+    ldn_usercfg host_user = {.user_name = "Host"}, user = {.user_name = "Late"};
+    ldn_netinfo room = {0}, ni;
+    CHECK(ldn_init(&ap) == RES_OK && ldn_open_ap(&ap) == RES_OK && ldn_create_network(&ap, &cfg, &sec, NULL, &host_user) == RES_OK &&
+          ldn_get_netinfo(&ap, &room, NULL, 0) == RES_OK, "late Sync: the host has a room");
+    init_loopback_ctx(&sta, ap.bound_port, 0x7f000002u);
+    sta.state_ev = g_ev_sta1;
+    CHECK(ldn_init(&sta) == RES_OK && ldn_open_sta(&sta) == RES_OK, "late Sync: the station is open");
+
+    // Disconnect, with the Sync of new advertise data
+    CHECK(ldn_connect(&sta, &room, &user, 1) == RES_OK && wait_for_nodes(&sta, 2), "late Sync: the station joins the room");
+    atomic_store(&g_gate, GATE_ARMED);
+    CHECK(ldn_set_adv(&ap, "new", 3) == RES_OK && gate_reached(), "late Sync: the station thread has the next Sync");
+    int signals = atomic_load(&g_sta1_signals);
+    CHECK(ldn_disconnect(&sta) == RES_OK && ldn_get_state(&sta) == LDN_STA, "late Sync: Disconnect leaves the room");
+    CHECK(atomic_load(&g_sta1_signals) == signals + 1, "late Sync: Disconnect signals one state change");
+    CHECK(wait_for_nodes(&ap, 1), "late Sync: the host sees the station leave");
+
+    // Connect, giving up after its 2 s with the first Sync
+    signals = atomic_load(&g_sta1_signals);
+    uint32_t peers[8];
+    atomic_store(&g_gate, GATE_ARMED);
+    CHECK(ldn_connect(&sta, &room, &user, 1) == LDN_RES_CONNECT_FAILED && atomic_load(&g_gate) == GATE_OFF,
+          "late Sync: Connect gives up while the station thread has the Sync");
+    CHECK(!sta.sta_running && sta.sta_fd < 0, "late Sync: Connect failed, and no thread or socket is left");
+    CHECK(ldn_get_state(&sta) == LDN_STA, "late Sync: Connect failed, so the state is Station, not StationConnected");
+    CHECK(ldn_get_netinfo(&sta, &ni, NULL, 0) == LDN_RES_INVALID_STATE, "late Sync: Connect failed, so there is no network to describe");
+    CHECK(ldn_ctx_room_peers(&sta, peers, 8) == 0, "late Sync: Connect failed, so broadcasts go to no room");
+    CHECK(atomic_load(&g_sta1_signals) == signals, "late Sync: Connect failed, so no state change is signaled");
+    CHECK(ldn_connect(&sta, &room, &user, 1) == RES_OK && ldn_get_state(&sta) == LDN_STA_CONNECTED, "late Sync: the next Connect joins the room");
+    destroy_ctx(&sta);
+    destroy_ctx(&ap);
+    CHECK(atomic_load(&g_wait_depth) == 0, "late Sync: no native wait left guest core released");
+}
+
+static int join_room(ldn_ctx *sta, const ldn_ctx *ap, uint32_t ip_h, const ldn_netinfo *room) {
+    ldn_usercfg user = {.user_name = "Player"};
+    init_loopback_ctx(sta, ap->bound_port, ip_h);
+    return ldn_init(sta) == RES_OK && ldn_open_sta(sta) == RES_OK && ldn_connect(sta, room, &user, 1) == RES_OK;
+}
+
+static void put_to_sleep(int i, ldn_ctx *sta) {
+    pthread_mutex_lock(&sta->mu);
+    atomic_store(&g_asleep[i], sta->sta_fd);
+    pthread_mutex_unlock(&sta->mu);
+}
+
+static int room_nodes(ldn_ctx *ctx) {
+    ldn_netinfo ni;
+    return ldn_get_netinfo(ctx, &ni, NULL, 0) == RES_OK ? ni.ldn.node_count : -1;
+}
+
+// One change of the host's data, until `sta` has it. Returns the ms that took, -1 if it did not come.
+static int next_update(ldn_ctx *ap, ldn_ctx *sta) {
+    static uint32_t count;
+    uint8_t adv[384];
+    memset(adv, 0xa5, sizeof adv);
+    count++;
+    memcpy(adv, &count, sizeof count);
+    uint64_t start = ldn_now_ms();
+    if (ldn_set_adv(ap, adv, sizeof adv) != RES_OK) return -1;
+    while (ldn_now_ms() - start < 20000) {
+        ldn_netinfo ni;
+        if (ldn_get_netinfo(sta, &ni, NULL, 0) == RES_OK && !memcmp(ni.ldn.adv, adv, sizeof adv)) return (int)(ldn_now_ms() - start);
+        usleep(50);
+    }
+    return -1;
+}
+
+// Players who stop reading while their connection stays open, as an app does that iOS has suspended.
+static void check_stuck_players(void) {
+    enum { MANY = 20000,   // updates: far more than two sockets hold (about 900 each)
+           WAITS = 60 };   // of 50 ms: the host gives a player up after about 10 in a row
+    ldn_ctx ap, stuck[2], good, late;
+    init_loopback_ctx(&ap, 0, 0x7f000001u);
+    ap.state_ev = g_ev_ap;
+    ap.test_default_lcid = 0x01006f8002326000ull;
+    ldn_netcfg cfg = {.intent.lcid = UINT64_MAX, .node_count_max = 4};
+    ldn_seccfg sec = {.security_mode = 1};
+    ldn_usercfg host_user = {.user_name = "Host"}, user = {.user_name = "Player"};
+    ldn_netinfo room = {0}, ni;
+    ldn_node_update upd[8];
+    CHECK(ldn_init(&ap) == RES_OK && ldn_open_ap(&ap) == RES_OK && ldn_create_network(&ap, &cfg, &sec, NULL, &host_user) == RES_OK &&
+          ldn_get_netinfo(&ap, &room, NULL, 0) == RES_OK, "stuck player: the host has a room");
+    // The host serves its players in the order they joined, so the good one waits for both others.
+    CHECK(join_room(&stuck[0], &ap, 0x7f000002u, &room) && join_room(&stuck[1], &ap, 0x7f000003u, &room) && join_room(&good, &ap, 0x7f000004u, &room),
+          "stuck player: three players join, and the room is full");
+
+    // Only slow: one reads nothing until the host waits for room in its socket, then goes on.
+    put_to_sleep(0, &stuck[0]);
+    atomic_store(&g_full_waits, 0);
+    atomic_store(&g_wake_at_full, 1);
+    int n = 0, worst = 0;
+    while (n < MANY && !atomic_load(&g_full_waits) && next_update(&ap, &good) >= 0) n++;
+    CHECK(atomic_load(&g_full_waits) > 0, "stuck player: the host waits for a slow player whose socket is full");
+    CHECK(next_update(&ap, &stuck[0]) >= 0 && next_update(&ap, &good) >= 0, "stuck player: a slow one who reads again gets the next update");
+    CHECK(room_nodes(&ap) == 4 && ldn_get_state(&stuck[0]) == LDN_STA_CONNECTED, "stuck player: a slow one who reads again stays in the room");
+    printf("t_ldn: a slow player was %d updates behind when its socket was full\n", n);
+
+    // Stuck: two read nothing more.
+    put_to_sleep(0, &stuck[0]);
+    put_to_sleep(1, &stuck[1]);
+    CHECK(ldn_get_netinfo(&ap, &ni, upd, 8) == RES_OK, "stuck player: consume the host's pending updates");
+    int signals = atomic_load(&g_ap_signals);
+    atomic_store(&g_full_waits, 0);
+    for (n = 0; n < MANY && room_nodes(&ap) > 2 && atomic_load(&g_full_waits) < WAITS; n++) {
+        int ms = next_update(&ap, &good);
+        if (ms > worst) worst = ms;
+        if (ms < 0) break;
+    }
+    printf("t_ldn: two players stopped reading: %d of 4 nodes left after %d updates, the host waited for them %d times, the slowest update took %d ms\n",
+           room_nodes(&ap), n, atomic_load(&g_full_waits), worst);
+    CHECK(atomic_load(&g_full_waits) < WAITS, "stuck player: the host does not wait for a stuck player again at each update");
+    CHECK(wait_for_nodes(&ap, 2) && wait_for_nodes(&good, 2), "stuck player: the stuck ones leave the room, and the other player is told");
+    CHECK(next_update(&ap, &good) >= 0, "stuck player: the other player gets the next update");
+    CHECK(ldn_get_netinfo(&ap, &ni, upd, 8) == RES_OK && upd[1].state_change == LDN_CHANGE_DISCONNECT && upd[2].state_change == LDN_CHANGE_DISCONNECT &&
+          upd[3].state_change == LDN_CHANGE_NONE, "stuck player: the host's NodeLatestUpdate marks both disconnected");
+    CHECK(atomic_load(&g_ap_signals) == signals + n + 1 + 2, "stuck player: the host signals one state change for each who leaves");
+    CHECK(join_room(&late, &ap, 0x7f000005u, &room), "stuck player: another player gets the free place");
+
+    // They wake up: what the host sent before is still there to read, then the connection ends.
+    wake_players();
+    CHECK(wait_for_state(&stuck[0], LDN_STA) && wait_for_state(&stuck[1], LDN_STA) && stuck[0].disconnect_reason == 4,
+          "stuck player: one who wakes up learns that the room is lost");
+    CHECK(ldn_connect(&stuck[0], &room, &user, 1) == RES_OK && wait_for_nodes(&good, 4), "stuck player: one who woke up can join again");
+    destroy_ctx(&late);
+    destroy_ctx(&good);
+    destroy_ctx(&stuck[1]);
+    destroy_ctx(&stuck[0]);
+    destroy_ctx(&ap);
+    CHECK(atomic_load(&g_wait_depth) == 0, "stuck player: no native wait left guest core released");
+}
+
 static void check_pktinfo_send(void) {
     unsigned lo0 = if_nametoindex("lo0");
     CHECK(lo0 != 0, "lo0 interface exists for IP_PKTINFO send check");
@@ -522,6 +728,8 @@ int main(void) {
     check_pktinfo_send();
     check_nacp_lcid();
     check_loopback_room();
+    check_late_sync();
+    check_stuck_players();
     printf("t_ldn: %d checks, %d failed\n", checks, fails);
     return fails != 0;
 }

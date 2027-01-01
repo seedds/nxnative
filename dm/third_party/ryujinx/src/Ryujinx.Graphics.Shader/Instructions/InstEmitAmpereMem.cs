@@ -26,10 +26,12 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             x(0x981, InstName.Ldg, ALdg, N);
             x(0x381, InstName.Ldg, ALdg, N);
+            x(0x980, InstName.Ldg, ALdg, N);
             x(0x8b8, InstName.Ldg, AUldg, N, uniform: true);
             x(0xf8c, InstName.Atoms, AAtoms, N);
             x(0x986, InstName.Stg, AStg, N, writesRd: false);
             x(0x386, InstName.Stg, AStg, N, writesRd: false);
+            x(0x385, InstName.Stg, AStg, N, writesRd: false);
             x(0x98e, InstName.Red, ARed, N, writesRd: false);
             x(0x9a8, InstName.Atom, AAtomg, N);
             x(0x3a8, InstName.Atom, AAtomg, N);
@@ -379,9 +381,11 @@ namespace Ryujinx.Graphics.Shader.Instructions
         // traces back to a storage buffer table entry in c[0].
         private static (Operand Low, Operand High) AGlobalAddress(EmitterContext context, AmpereOp x, int raPairBit, int urLo, int extraOffset, int descBit)
         {
-            bool uniformForm = x.Bit(91);
+            // LD / ST (0x980 / 0x385) take a generic address, here always a global one, with a 32-bit offset and no uniform register
+            bool generic = x.Opcode is 0x980 or 0x385;
+            bool uniformForm = !generic && x.Bit(91);
             bool raPair = uniformForm ? x.Bit(raPairBit) : x.Bit(72);
-            int offset = (int)x.SignedField(40, 64) + extraOffset;
+            int offset = (int)(generic ? x.SignedField(32, 64) : x.SignedField(40, 64)) + extraOffset;
 
             Operand lo = Register(x.Ra, RegisterType.Gpr);
             Operand hi = raPair && x.Ra != RegisterConsts.RegisterZeroIndex ? Register(x.Ra + 1, RegisterType.Gpr) : Const(0);
@@ -418,6 +422,10 @@ namespace Ryujinx.Graphics.Shader.Instructions
             return (lo, hi);
         }
 
+        // SM80+ memory scope/order (bits 77..80, Mesa NAK sm70_encode.rs set_mem_order): 0x7 = .STRONG.GPU, 0xa = .STRONG.SYS.
+        // Cross-threadgroup queues (e.g. UE5 Nanite PersistentNodeAndClusterCull) rely on device-wide cache coherence for these accesses.
+        private static bool AGlobalCoherent(AmpereOp x) => x.Bits(77, 81) is 0x7 or 0xa;
+
         // LDG Rd, [Ra + UR + offset]: size 73..76; the uniform form (0x981) loads only where its predicate (64..67, stored as 7 - P; 67 inverts) holds,
         // and is zero elsewhere
         public static void ALdg(EmitterContext context)
@@ -426,6 +434,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             LsSize size = (LsSize)x.Bits(73, 76);
             int count = GetVectorCount(size);
             StorageKind storageKind = GetStorageKind(size);
+            bool coherent = AGlobalCoherent(x);
 
             Operand pred = null;
 
@@ -477,11 +486,19 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
                 Operand value = context.Load(storageKind, los[index], his[index]);
 
-                if (vector && value.AsgOp is Operation load)
+                if (value.AsgOp is Operation load)
                 {
-                    load.GlobalVectorCount = count;
-                    load.GlobalVectorWord = index;
-                    load.GlobalVectorGroup = group;
+                    if (vector)
+                    {
+                        load.GlobalVectorCount = count;
+                        load.GlobalVectorWord = index;
+                        load.GlobalVectorGroup = group;
+                    }
+
+                    if (coherent)
+                    {
+                        load.GlobalCoherent = true;
+                    }
                 }
 
                 context.Copy(Register(x.Rd + index, RegisterType.Gpr), value);
@@ -589,10 +606,11 @@ namespace Ryujinx.Graphics.Shader.Instructions
             }
         }
 
-        // STG [Ra + UR + offset], Rb: UR at 64 in the uniform form (0x986)
+        // STG [Ra + UR + offset], Rb: UR at 64 in the uniform form (0x986). ST [Ra + offset], Rc (0x385)
         public static void AStg(EmitterContext context)
         {
             AmpereOp x = new(context.CurrOp);
+            int source = x.Opcode == 0x385 ? x.Rc : x.Rb;
             LsSize size = (LsSize)x.Bits(73, 76);
 
             if (size > LsSize.B128)
@@ -602,15 +620,35 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             int count = GetVectorCount(size);
             StorageKind storageKind = GetStorageKind(size);
+            bool coherent = AGlobalCoherent(x);
+
+            // The words of one STG.64 / STG.128 are marked as one access (Operation.GlobalVectorCount): an address traced to no storage buffer then resolves the host pointer
+            // and logs the pool bit once instead of repeating the lookup for every 32-bit word.
+            bool vector = count > 1 && storageKind == StorageKind.GlobalMemory;
+            int group = vector ? ++context.GlobalVectorGroups : 0;
 
             for (int index = 0; index < count; index++)
             {
-                bool isRz = x.Rb + index >= RegisterConsts.RegisterZeroIndex;
-                Operand value = isRz ? Const(0) : Register(x.Rb + index, RegisterType.Gpr);
+                bool isRz = source + index >= RegisterConsts.RegisterZeroIndex;
+                Operand value = isRz ? Const(0) : Register(source + index, RegisterType.Gpr);
 
                 (Operand lo, Operand hi) = AGlobalAddress(context, x, 90, 64, index * 4, 76);
 
-                context.Store(storageKind, lo, hi, value);
+                Operation store = new(Instruction.Store, storageKind, null, lo, hi, value);
+
+                if (vector)
+                {
+                    store.GlobalVectorCount = count;
+                    store.GlobalVectorWord = index;
+                    store.GlobalVectorGroup = group;
+                }
+
+                if (coherent)
+                {
+                    store.GlobalCoherent = true;
+                }
+
+                context.Add(store);
             }
         }
 
@@ -1383,7 +1421,8 @@ namespace Ryujinx.Graphics.Shader.Instructions
             bool inUniform = x.Opcode == 0xf6f;
             bool bindless = x.Opcode == 0x370 || inUniform;
             (int handle, int cbufSlot) = bindless ? (0, TextureOperation.DefaultCbufSlot) : ATexHandle(context, x);
-            SamplerType type = bindless ? SamplerType.Texture2D : context.TranslatorContext.GpuAccessor.QuerySamplerType(handle);
+            int metaSlot = bindless ? -1 : context.TranslatorContext.GpuAccessor.QueryTextureMetadataSlot(handle, cbufSlot);
+            SamplerType type = bindless || metaSlot >= 0 ? SamplerType.Texture2D : context.TranslatorContext.GpuAccessor.QuerySamplerType(handle, cbufSlot);
             TextureFlags flags = bindless ? TextureFlags.Bindless : TextureFlags.None;
 
             int count = BitOperations.PopCount((uint)mask);
@@ -1402,7 +1441,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             if (query == 0)
             {
-                SetBindingPair setAndBinding = bindless ? default : context.ResourceManager.GetTextureOrImageBinding(
+                SetBindingPair setAndBinding = bindless ? default : metaSlot >= 0 ? new SetBindingPair(TextureOperation.SlotQuerySet, metaSlot) : context.ResourceManager.GetTextureOrImageBinding(
                     Instruction.TextureQuerySize, type, TextureFormat.Unknown, TextureFlags.None, cbufSlot, handle);
                 int r = 0;
 
@@ -1416,7 +1455,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             }
             else if (query == 1)
             {
-                SetBindingPair setAndBinding = bindless ? default : context.ResourceManager.GetTextureOrImageBinding(
+                SetBindingPair setAndBinding = bindless ? default : metaSlot >= 0 ? new SetBindingPair(TextureOperation.SlotQuerySet, metaSlot) : context.ResourceManager.GetTextureOrImageBinding(
                     Instruction.TextureQuerySamples, type, TextureFormat.Unknown, TextureFlags.None, cbufSlot, handle);
                 int r = 0;
 

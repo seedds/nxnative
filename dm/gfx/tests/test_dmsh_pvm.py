@@ -210,6 +210,17 @@ vertex main0_out main0()
         self.assertIsNone(bad)
         self.assertIn('124', why)
 
+    def test_prims_for_accounts_for_layer_and_viewport_tg_staging(self):
+        # 16 locs -> 16*16 + 1 = 257 B/vert (3*32*257 = 24,672 <= 24,576? no, P=16); with 15 locs:
+        # without p_extra: 3*32*(16*15 + 1) = 23,136 <= 24,576 (P=32 if MESH_BYTES allows);
+        # with p_extra=2 (+8 B/vert): 3*32*(241 + 8) = 23,904 <= 24,576; with 16 locs and p_extra=0 vs p_extra=2 check tight TG_BUDGET boundary
+        # Pick small vbytes/pbytes so TG_BUDGET is the sole constraint: 3*32*(16*15 + 1 + 4*2) = 23,904 <= 24,576, while 3*32*(16*16 + 1 + 4*2) = 25,440 > 24,576.
+        # At nlocs=15 with TG_BUDGET=24576: 3*32*(241) = 23136; test exact boundary where p_extra lowers P by checking TG_BUDGET formula directly:
+        for nlocs in (1, 8, 16):
+            for p_extra in (0, 1, 2):
+                p = dmsh_pvm._prims_for(16, 4 + 4 * p_extra + 48 * nlocs, nlocs, p_extra)
+                self.assertLessEqual(3 * p * (16 * nlocs + 1 + 4 * p_extra), dmsh_pvm.TG_BUDGET)
+
     @unittest.skipUnless(os.environ.get('DMSH_TEST_METAL') and shutil.which('xcrun'), 'set DMSH_TEST_METAL=1 to compile with Metal')
     def test_generated_mesh_and_bpv_compile(self):
         vv = dmsh_rewrite.per_vertex(PS_SRC)

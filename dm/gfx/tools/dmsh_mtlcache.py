@@ -86,18 +86,33 @@ class Cache:
         one source always splits the same way. Raises CalledProcessError as the compile does, and what split raises"""
         p = self.path(target, open(msl, 'rb').read())
         paths = [p] + [f'{p[:-len(".metallib")]}_x{i if i > 1 else ""}.metallib' for i in range(1, len(libs))]
-        if all(self.store.has(x) for x in paths):
-            for src, dst in zip(paths, libs): self.store.to_file(src, dst)
-            self.count((target, 'reused')); return
-        whole = f'{libs[0]}.tmp-{os.getpid()}-{threading.get_ident()}'
-        self._compile(target, msl, whole)
-        try:
-            with open(whole, 'rb') as f: pieces = split(f.read())
-        finally: os.unlink(whole)
-        if len(pieces) != len(libs): raise ValueError(f'the split gave {len(pieces)} libraries, not {len(libs)}')
+        cached: list[bytes] = []
+        for x in paths:
+            data = self.store.get(x)
+            if data is None: break
+            cached.append(data)
+        reused = len(cached) == len(paths)
+        if reused:
+            pieces = cached
+        else:
+            whole = f'{libs[0]}.tmp-{os.getpid()}-{threading.get_ident()}'
+            try:
+                self._compile(target, msl, whole)
+                with open(whole, 'rb') as f: pieces = split(f.read())
+            finally:
+                if os.path.exists(whole): os.unlink(whole)
+            if len(pieces) != len(libs): raise ValueError(f'the split gave {len(pieces)} libraries, not {len(libs)}')
         for lib, data in zip(libs, pieces):
-            with open(whole, 'wb') as f: f.write(data)
-            os.replace(whole, lib)
+            tmp = f'{lib}.tmp-{os.getpid()}-{threading.get_ident()}'
+            try:
+                with open(tmp, 'wb') as f: f.write(data)
+                os.replace(tmp, lib)
+            except BaseException:
+                if os.path.exists(tmp): os.unlink(tmp)
+                raise
+        if reused:
+            self.count((target, 'reused'))
+            return
         with self.store.batch():
             for path, lib in zip(paths, libs): self.store.put_file(path, lib)
         self.count((target, 'compiled'))

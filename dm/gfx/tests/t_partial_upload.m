@@ -24,12 +24,14 @@ static void geom(const fix_t *f, unsigned l, unsigned *w, unsigned *h, unsigned 
     *w = MAX(f->t.d.width >> l, 1u); *h = f->t.d.target == NVN_TEXTURE_TARGET_1D_ARRAY ? 1 : MAX(f->t.d.height >> l, 1u); *z = f->d3 ? MAX(f->t.d.depth >> l, 1u) : 1;
     *pitch = (size_t)((*w + f->bw - 1) / f->bw) * f->bpb; *rows = (*h + f->bh - 1) / f->bh;
 }
+static int g_flags, g_trim;   // the next make's texture flags; its storage ends with its texels, as nvnTextureInitialize ends it in a pool without room for the padding
 static fix_t *make(int target, NVNformat format, unsigned w, unsigned h, unsigned depth, unsigned levels, size_t source_offset) {
     static uint64_t serial = 97000;
     fix_t *f = calloc(1, sizeof *f); int bw, bh;
     f->t = (tex_t){.magic = MAGIC('T','E','X',0), .has_layout = 1, .serial = serial++};
-    f->t.d = (nvn_texdesc){.target = target, .format = format, .width = w, .height = h, .depth = depth, .levels = levels, .samples = 1};
+    f->t.d = (nvn_texdesc){.target = target, .format = format, .width = w, .height = h, .depth = depth, .levels = levels, .samples = 1, .flags = g_flags};
     nvn_tex_layout(&f->t.d, &f->t.L);
+    if (g_trim) f->t.L.size = nvn_tex_data_size(&f->t.L);
     f->bpb = (unsigned)nvn_fmt_bpb(format, &bw, &bh); f->bw = (unsigned)bw; f->bh = (unsigned)bh;
     f->d3 = target == NVN_TEXTURE_TARGET_3D; f->levels = levels;
     f->layers = target == NVN_TEXTURE_TARGET_2D_ARRAY || target == NVN_TEXTURE_TARGET_CUBEMAP_ARRAY ? depth : target == NVN_TEXTURE_TARGET_CUBEMAP ? 6 : target == NVN_TEXTURE_TARGET_1D_ARRAY ? h : 1;   // a 1D array's height counts its layers
@@ -213,6 +215,11 @@ int main(void) { @autoreleasepool {
     // PRAGMATA's light-profile LUT: a 1D array is one row a layer; uploaded as height rows a layer, it was refused by validation and wrote past each slice without it
     run("R16F 1D array", NVN_TEXTURE_TARGET_1D_ARRAY, NVN_FORMAT_R16F, 512, 64, 1, 1, 0);
     run("RGBA8 1D array with levels", NVN_TEXTURE_TARGET_1D_ARRAY, NVN_FORMAT_RGBA8, 256, 8, 1, 4, 4096);
+    // A compressible texture's padding to 64 KB after its last layer is no reason to read it whole
+    g_flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE;
+    run("compressible RGBA8 array with levels", NVN_TEXTURE_TARGET_2D_ARRAY, NVN_FORMAT_RGBA8, 200, 120, 5, 6, 0);
+    g_trim = 1; run("compressible RGBA8 array at its pool's end", NVN_TEXTURE_TARGET_2D_ARRAY, NVN_FORMAT_RGBA8, 200, 120, 5, 6, 0);
+    g_flags = g_trim = 0;
     cost();
     printf("t_partial_upload: %d checks, %d failed\n", checks, failed); return failed != 0;
 } }

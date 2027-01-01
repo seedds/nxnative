@@ -6,8 +6,8 @@
 #import <Foundation/Foundation.h>
 #import <Network/Network.h>
 #include "dm_lan_peers.h"
-#if __has_include("game_profile.h")
-#include "game_profile.h"   // the game host has a profile (DM_GAME_ID); the separate Mac launcher does not
+#if !defined(DM_MAC_LAUNCHER) && __has_include(<game_profile.h>)
+#include <game_profile.h>   // the game host has a profile (DM_GAME_APP_TITLE_ID); the separate Mac launcher does not
 #include "hle.h"            // dm_control_read: the game's control data
 #endif
 #include <stdio.h>
@@ -192,8 +192,8 @@ static void lcid_set(const uint64_t *ids, int n) {
     }
 }
 
-// The instance name and TXT: a random ID for this process, the title ID the host was built for (DM_GAME_ID, the
-// base game's, which the app's DMTitleID repeats; a bare dmhost on the Mac has no bundle), and the LocalCommunicationIds
+// The instance name and TXT: a random ID for this process, the application's title ID (DM_GAME_APP_TITLE_ID,
+// program 0's title_id, which the app's DMTitleID repeats; a bare dmhost on the Mac has no bundle), and the LocalCommunicationIds
 // this game's nn::ldn can use: those of its control data, the first, which AutoLocalCommunicationId stands for, replaced
 // by the program ID when it is 0 or there is no control data, as hle_ldn.c resolves it. Peers of another protocol
 // version are not this room, nor those of another game unless the two share a LocalCommunicationId (lcid_shared). The
@@ -203,8 +203,8 @@ static void ensure_instance(void) {
     snprintf(g_id, sizeof g_id, "%08x%08x", arc4random(), arc4random());
     snprintf(g_instance, sizeof g_instance, "nxnative-%s", g_id);
     uint64_t ids[LAN_LCID_MAX] = { 0 };
-#ifdef DM_GAME_ID
-    snprintf(g_title, sizeof g_title, "%s", DM_GAME_ID);
+#ifdef DM_GAME_APP_TITLE_ID
+    snprintf(g_title, sizeof g_title, "%s", DM_GAME_APP_TITLE_ID);
     if (dm_control_read(LAN_NACP_LCID, ids, sizeof ids, NULL, 0)) memset(ids, 0, sizeof ids);
     if (!ids[0]) ids[0] = DM_GAME_PROGRAM_ID;
 #endif

@@ -199,6 +199,7 @@ final class GameLauncherTests: XCTestCase {
         // Minimal AppKit host mirroring front_mac.m DmAppDelegate + hle_lifecycle.c SIGTERM shutdown.
         let hostSrc = """
         #import <Cocoa/Cocoa.h>
+        #include <limits.h>
         #include <signal.h>
         #include <stdatomic.h>
         #include <stdio.h>
@@ -211,10 +212,15 @@ final class GameLauncherTests: XCTestCase {
         static const char *g_sigterm_path;
         static _Atomic int g_replied;
 
+        // The test reads a marker as soon as it exists: write it beside its path, then rename it into place whole.
         static void write_marker(const char *path, const char *text) {
             if (!path || !*path) return;
-            FILE *f = fopen(path, "w");
-            if (f) { fputs(text, f); fclose(f); }
+            char tmp[PATH_MAX];
+            snprintf(tmp, sizeof tmp, "%s.part", path);
+            FILE *f = fopen(tmp, "w");
+            if (!f) return;
+            fputs(text, f);
+            if (fclose(f) == 0) rename(tmp, path);
         }
 
         static void reply_yes(void) {
@@ -316,6 +322,9 @@ final class GameLauncherTests: XCTestCase {
                 resultBox.set(res)
                 exited.fulfill()
             }
+            // A scenario that throws must not leave its game running: the game holds this process's stdout, and `swift test`
+            // waits for that to close. The second stop sends SIGTERM; a game that has exited is `.notRunning`.
+            defer { while launcher.stop(gameID: game.id) == .requestedGracefulQuit {} }
             XCTAssertTrue(waitForFile(ready, timeout: 8.0), "\(mode): host did not finish launching")
             let hostPIDStr = try String(contentsOf: ready, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
             let hostPID = try XCTUnwrap(pid_t(hostPIDStr))

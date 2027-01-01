@@ -71,6 +71,29 @@ class Scans(unittest.TestCase):
                 self.assertEqual(cb_extent.uses_of(source, name), want)
         self.assertEqual(cb_extent.uses_of(source, 'vp_c1'), (6, 3))
 
+    def test_interval_overflow_and_narrowing_rejected_for_c1_and_cb_extent(self):
+        tmpl = '''#include <metal_stdlib>
+using namespace metal;
+struct _cb { float4 _m0[4096]; };
+struct spvDescriptorSetBuffer0 { constant _cb* cp_c1 [[id(0)]]; constant _cb* cp_c4 [[id(1)]]; };
+kernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]], uint tid [[thread_position_in_grid]])
+{
+%s
+    float4 v = (*spvDescriptorSet0.cp_c1)._m0[_12] + (*spvDescriptorSet0.cp_c4)._m0[_12];
+}
+'''
+        bindings = [{'kind': dmsh_abi.KIND_CBUF, 'reg': 4, 'msl_name': 'cp_c4'}]
+        for name, setup in (
+            ('mul_overflow_min', '    int _10 = int(tid) & 65535;\n    int _11 = _10 * 65536;\n    int _12 = min(_11, 15);'),
+            ('short_narrow_min', '    int _10 = int(tid) & 65535;\n    int _11 = int(short(_10));\n    int _12 = min(_11, 15);'),
+            ('uint_to_int_min', '    uint _10 = tid;\n    int _11 = int(_10);\n    int _12 = min(_11, 15);'),
+            ('uint_sub_underflow', '    uint _10 = tid & 15u;\n    uint _12 = ((_10 - 1u) >> 1u) + 1u;'),
+        ):
+            with self.subTest(name):
+                src = tmpl % setup
+                self.assertTrue(c1_guard.unproven_in(src, b'{"c1": ""}'))
+                self.assertEqual(cb_extent.extents(src, bindings), {})
+
 
 if __name__ == '__main__':
     unittest.main()

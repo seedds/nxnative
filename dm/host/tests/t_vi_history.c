@@ -22,7 +22,10 @@ uint64_t dm_nvn_frame_count(void) { return g_count; }
 void mtl_present_progress(uint64_t *q, uint64_t *d) { *q = g_in; *d = g_done; }
 double mtl_presented_time(uint64_t n) { return n < 64 ? g_pt[n] : 0; }
 int mtl_gpu_done(uint64_t f, uint64_t *t1) { if (f >= 64) return -1; *t1 = g_gde[f]; return g_gd[f]; }
-void mtl_present_layer(uint32_t w, uint32_t h) { (void)w; (void)h; }
+static int g_present_layer_calls; static uint32_t g_present_layer_w, g_present_layer_h;
+void mtl_present_layer(uint32_t w, uint32_t h) { g_present_layer_calls++; g_present_layer_w = w; g_present_layer_h = h; }
+static char g_test_offscreen_native;
+void *dm_native_window_offscreen_handle(void) { return &g_test_offscreen_native; }
 static int g_hdr_on, g_hdr_req; static uint16_t g_hdr_peak;   // the present's HDR answer (nvn_mtl.m mtl_hdr_vi) and DM_HDR (mtl_hdr_requested): SDR and off until set
 int mtl_hdr_vi(uint16_t *peak) { *peak = g_hdr_on ? g_hdr_peak : 0; return g_hdr_on; }
 int mtl_hdr_requested(void) { return g_hdr_req; }
@@ -252,5 +255,31 @@ int main(void) {
     assert(h_vi_ExtSwapClear(NULL) == RES_OK && g_vrr_rate == 0 && g_ext_ticks == 0);
     g_vrr_avail = 0;
     puts("vi VRR: QueryDisplayVrrSupported, SetDisplayVrrCapability, SetLayerExtendedSwapInterval and ClearLayerExtendedSwapInterval");
+
+    // --- Recording layer: distinct off-screen layer, isolated from main-layer size, crop and pacing ---
+    void *main_layer = NULL, *rec_layer = NULL, *main_native = NULL, *rec_native = NULL;
+    int32_t rec_settings[3] = {1280, 720, 2};
+    assert(h_vi_CreateLayer(&main_layer, display) == RES_OK && main_layer != NULL);
+    g_present_layer_calls = 0;
+    assert(h_vi_CreateRecordingLayer(&rec_layer, display, rec_settings) == RES_OK && rec_layer != NULL && rec_layer != main_layer);
+    assert(g_present_layer_calls == 0);
+    int lw = -1, lh = -1; dm_vi_layer_size(&lw, &lh); assert(lw == 0 && lh == 0);
+    assert(h_vi_CreateRecordingLayer(NULL, display, NULL) == RES_OK);
+    assert(h_vi_GetNative(&main_native, main_layer) == RES_OK && main_native != NULL && main_native != &g_test_offscreen_native);
+    assert(h_vi_GetNative(&rec_native, rec_layer) == RES_OK && rec_native == &g_test_offscreen_native);
+    assert(h_vi_GetNative(NULL, rec_layer) == RES_OK);
+    assert(h_vi_SetCrop(main_layer, 0, 0, 1920, 1080) == RES_OK);
+    assert(h_vi_SetCrop(rec_layer, 0, 0, 1280, 720) == RES_OK);
+    int crop[4] = {0}; dm_vi_layer_crop(crop);
+    assert(crop[0] == 0 && crop[1] == 0 && crop[2] == 1920 && crop[3] == 1080);
+    g_vrr_avail = 1;
+    assert(h_vi_ExtSwap(main_layer, 1, 48) == RES_OK && g_vrr_rate == 48 && g_ext_ticks == 0);
+    assert(h_vi_ExtSwap(rec_layer, 2, 120) == RES_OK && g_vrr_rate == 48 && g_ext_ticks == 0);
+    assert(h_vi_ExtSwapClear(rec_layer) == RES_OK && g_vrr_rate == 48 && g_ext_ticks == 0);
+    assert(h_vi_ExtSwapClear(main_layer) == RES_OK && g_vrr_rate == 0 && g_ext_ticks == 0);
+    g_vrr_avail = 0;
+    assert(h_vi_SetRecordingLayerEnabled(1) == RES_OK && h_vi_SetRecordingLayerEnabled(0) == RES_OK);
+    h_vi_SetRecordingLayerCompEnabled(rec_layer, 1);
+    puts("vi recording layer: off-screen native window, isolated from main-layer size, crop and pacing, toggles succeed");
     return 0;
 }

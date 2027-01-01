@@ -1,4 +1,4 @@
-"""Shader members of an Alchemy IGA v13 archive.
+"""Shader members of an Alchemy IGA v12 or v13 archive (same layout, only the version differs).
 
 The name table pairs physical and virtual names. Use the virtual names to
 select shader IGZs so even a multi-gigabyte update archive is read by index.
@@ -8,7 +8,7 @@ import lzma
 import struct
 
 
-MAGIC = b'IGA\x1a\x0d\0\0\0'
+MAGICS = (b'IGA\x1a\x0c\0\0\0', b'IGA\x1a\x0d\0\0\0')   # v12: Crash Bandicoot N. Sane Trilogy; v13: Crash Team Racing Nitro-Fueled
 HEADER = struct.Struct('<8s8IQ2I')
 ENTRY = struct.Struct('<4I')
 BLOCK = 0x8000
@@ -30,8 +30,8 @@ def shader_members(file, label):
     magic, toc_size, count, sector, _, _, large, medium, small, names_at, names_size, _ = HEADER.unpack(read_at(0, HEADER.size, size))
     table_at = count * (4 + ENTRY.size)
     table_end = table_at + 4 * large + 2 * medium + small
-    if magic != MAGIC or not sector or sector & (sector - 1) or not table_end <= toc_size <= names_at - HEADER.size or names_size < 4 * count:
-        raise ValueError(f'{label}: invalid IGA v13 table layout')
+    if magic not in MAGICS or not sector or sector & (sector - 1) or not table_end <= toc_size <= names_at - HEADER.size or names_size < 4 * count:
+        raise ValueError(f'{label}: invalid IGA table layout')
     toc = read_at(HEADER.size, toc_size, names_at)
     names = read_at(names_at, names_size, size)
 

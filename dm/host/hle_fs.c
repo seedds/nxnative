@@ -1081,6 +1081,9 @@ static Result save_size_get(int64_t *size, int64_t *journal, int device, int use
 // capacity as monotonic no-ops, grows monotonically per dimension without shrinking (so e.g. journal=0
 // keeps the current journal), requires 1 MiB alignment on each growing dimension (ResultExtensionSizeInvalid),
 // and fails if persisting the record fails.
+// A game may extend its save before it mounts it, so the sync step of the first mount comes first here too: the record is part of what is synced (its hash and its date), and
+// written before the cloud's save is in, it makes a save nobody played on this device look changed, and newer than the cloud's.
+static Result save_sync_or_stop(const char *dd, int user);
 static Result save_size_extend(int device, int user, int64_t size, int64_t journal) {
     if (size < 0 || journal < 0) return RES_INVALID_SIZE;
     const char *d = getenv("DM_SAVE");
@@ -1089,8 +1092,7 @@ static Result save_size_extend(int device, int user, int64_t size, int64_t journ
         LOG("[RED] fs extend %s save data: DM_SAVE is unset or too long, cannot record size", device ? "device" : "account");
         return RES_FAIL;
     }
-    uint64_t lock_tok = 0;
-    int lr = save_store_acquire_temp(lock_base, &lock_tok);
+    int lr = save_store_acquire(lock_base);
     if (lr == SS_LOCK_BUSY) {
         LOG("[RED] fs extend %s save data: save %s is in use by another process", device ? "device" : "account", lock_base);
         return RES_TARGET_LOCKED;
@@ -1099,6 +1101,8 @@ static Result save_size_extend(int device, int user, int64_t size, int64_t journ
         LOG("[RED] fs extend %s save data: cannot lock %s (errno=%d)", device ? "device" : "account", lock_base, errno);
         return RES_FAIL;
     }
+    Result sr = save_sync_or_stop(lock_base, device ? 0 : user);
+    if (sr != RES_OK) return sr;
     int64_t max_s = 0, max_j = 0;
     save_size_max_limit(device, &max_s, &max_j, NULL);
     pthread_mutex_lock(&g_lock);
@@ -1106,21 +1110,18 @@ static Result save_size_extend(int device, int user, int64_t size, int64_t journ
     save_size_current_locked(p, device, &cur_s, &cur_j, NULL);
     if (size <= cur_s && journal <= cur_j) {
         pthread_mutex_unlock(&g_lock);
-        save_store_release(lock_tok);
         LOG("fs extend %s save data to %lld bytes (journal %lld): already %lld / %lld",
             device ? "device" : "account", (long long)size, (long long)journal, (long long)cur_s, (long long)cur_j);
         return RES_OK;
     }
     if ((size > cur_s && size > max_s) || (journal > cur_j && journal > max_j)) {
         pthread_mutex_unlock(&g_lock);
-        save_store_release(lock_tok);
         LOG("fs extend %s save data (%lld bytes, journal %lld) exceeds max (%lld, %lld)",
             device ? "device" : "account", (long long)size, (long long)journal, (long long)max_s, (long long)max_j);
         return RES_EXT_SIZE_TOO_LARGE;
     }
     if ((size > cur_s && size % SAVE_EXT_UNIT) || (journal > cur_j && journal % SAVE_EXT_UNIT)) {
         pthread_mutex_unlock(&g_lock);
-        save_store_release(lock_tok);
         LOG("fs extend %s save data to %lld bytes (journal %lld): not aligned to 1 MiB",
             device ? "device" : "account", (long long)size, (long long)journal);
         return RES_EXT_SIZE_INVALID;
@@ -1129,7 +1130,6 @@ static Result save_size_extend(int device, int user, int64_t size, int64_t journ
     int64_t new_j = journal > cur_j ? journal : cur_j;
     int bad = save_size_put_locked(p, device, new_s, new_j);
     pthread_mutex_unlock(&g_lock);
-    save_store_release(lock_tok);
     if (bad) return RES_FAIL;
     save_sync_committed_user(device ? 0 : user);
     LOG("fs extend %s save data to %lld bytes (journal %lld)", device ? "device" : "account", (long long)new_s, (long long)new_j);
@@ -1188,7 +1188,7 @@ HLE_FORCE("_ZN2nn2fs19GetCacheStorageSizeEPlS1_i", "fsp-srv; cache storage size:
 HLE_FORCE("_ZN2nn2fs16GetFreeSpaceSizeEPlPKc", "fsp-srv; free space of a mount: 256 MB (the host directory has no size limit of its own)", Result, h_fs_FreeSpace, int64_t *out, const char *path) {
     (void)path; if (out) *out = 256 << 20; return RES_OK;
 }
-HLE_FORCE("_ZN2nn2fs14ExtendSaveDataERKNS_7account3UidEll", "fsp-srv; extend save data: record the new size beside DM_SAVE", Result, h_fs_ExtendSave, const void *uid, int64_t size, int64_t journal) {
+HLE_FORCE("_ZN2nn2fs14ExtendSaveDataERKNS_7account3UidEll", "fsp-srv; extend save data: record the new size beside DM_SAVE", Result, h_fs_ExtendSave, const void *uid, int64_t size, int64_t journal) { dm_thread_service_request();
     int user = dm_account_user(uid);
     if (user < 0) return RES_TARGET_NOT_FOUND;
     return save_size_extend(0, user, size, journal);
@@ -1210,11 +1210,11 @@ HLE_FORCE("_ZN2nn2fs18IsSaveDataExistingERKNS_7account3UidE", "fsp-srv; this gam
 // its own save as SaveReadOnly at boot; refused, the game aborted at the first boot that found an account save (main+0x349d880 checks that the mount it reads from is named
 // SaveReadOnly, and calls the abort at main+0x3917260 otherwise), so every run after its first save stopped about 48 s in
 // Without a save folder it answers TargetNotFound, as before, and the game's own MountSaveData stops the run with the reason
-// The save sync of the first mount (save_sync.h). A save that a pull of the cloud's left half replaced and could not put back is not mounted: the game would play on, and
-// commit and send, a save that is neither this device's nor the cloud's. What this device's save is made of stays where the log's [save-sync] lines say, and the next
+// The save sync of the first mount, or of an extension before it (save_sync.h). A save that a pull of the cloud's left half replaced and could not put back is not mounted: the
+// game would play on, and commit and send, a save that is neither this device's nor the cloud's. What this device's save is made of stays where the log's [save-sync] lines say, and the next
 // start tries again
 static Result save_sync_or_stop(const char *dd, int user) {
-    int r = save_sync_mount_user(dd, DM_GAME_ID, user, user == dm_account_preselected_user());
+    int r = save_sync_mount_user(dd, dm_save_title(), user, user == dm_account_preselected_user());
     if (r == SS_LOCK_BUSY) {
         LOG("[RED] save %s is in use by another process: not mounted", dd);
         return RES_TARGET_LOCKED;
@@ -1243,7 +1243,12 @@ HLE_FORCE("_ZN2nn2fs21MountSaveDataReadOnlyEPKcNS_13ApplicationIdERKNS_7account3
     if (save_app_self(app) == DM_GAME_PROGRAM_ID) return user >= 0 ? mount_own_save_ro(name, user) : 0x7d402u;
     LOG("[RED] fs read-only mount of another program's save data %s: program %016llx, the host has none", name, (unsigned long long)app); return 0x7d402u;   // fs ResultTargetNotFound
 }
-const char *dm_save_title(void) { return DM_GAME_ID; }   // save_sync.h: the iPhone launcher names the cloud file with it before the game runs
+// Stable application identity for cloud saves: all programs of a multi-program application share one local DM_SAVE and one cloud
+// destination under program 0's application title ID (matching Info.plist DMTitleID on Mac and iOS), rather than the shared profile ID
+// or a child program's ID.
+const char *dm_save_title(void) {
+    return dm_game_app_title_id();
+}
 HLE_FORCE("_ZN2nn2fs13MountSaveDataEPKcRKNS_7account3UidE", "fsp-srv; each registered account has its own host save transaction", Result, h_fs_MountSave, const char *name, const void *uid) { dm_thread_service_request();
     // NULL is the host's internal primary/device-save route, not a guest UID.
     int user = uid ? dm_account_user(uid) : 0;
@@ -1278,7 +1283,7 @@ HLE_FORCE("_ZN2nn2fs19MountDeviceSaveDataEPKc", "fsp-srv; device save data → t
     return mount_save_ex(name, dd, 0, 1, 0);
 }
 HLE_FORCE("_ZN2nn2fs21GetDeviceSaveDataSizeEPlS1_", "fsp-srv; device save data size from ExtendDeviceSaveData record or control.nacp", Result, h_fs_DeviceSaveSize, int64_t *size, int64_t *journal) { return save_size_get(size, journal, 1, 0); }
-HLE_FORCE("_ZN2nn2fs20ExtendDeviceSaveDataEll", "fsp-srv; extend device save data: record the new size beside DM_SAVE", Result, h_fs_ExtendDeviceSave, int64_t size, int64_t journal) { return save_size_extend(1, 0, size, journal); }
+HLE_FORCE("_ZN2nn2fs20ExtendDeviceSaveDataEll", "fsp-srv; extend device save data: record the new size beside DM_SAVE", Result, h_fs_ExtendDeviceSave, int64_t size, int64_t journal) { dm_thread_service_request(); return save_size_extend(1, 0, size, journal); }
 // The restore flag marks save data the system restored from a backup (cloud save data backup), which a game may check once and then clear with the commit option below; the host never restores
 HLE_FORCE("_ZN2nn2fs22GetSaveDataRestoreFlagEPbPKc", "fsp-srv; save data restored from a backup: never", Result, h_fs_RestoreFlag, uint8_t *out, const char *name) { (void)name; *out = 0; return RES_OK; }
 static _Atomic uint64_t g_save_commits;   // number of successful commits (used by the front end when going to background to wait for "the game's current save has been committed")

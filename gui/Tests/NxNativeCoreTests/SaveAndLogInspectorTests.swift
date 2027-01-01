@@ -525,4 +525,209 @@ final class SaveAndLogInspectorTests: XCTestCase {
         )
         XCTAssertEqual(try Data(contentsOf: parentBackup.appendingPathComponent("save_device/common.dat")), Data("dev".utf8))
     }
+
+    func testBackupRejectsSymlinkedCommittedSaveItemsWithoutCreatingBackup() throws {
+        let fm = FileManager.default
+        let realTarget = root.appendingPathComponent("real_save_target", isDirectory: true)
+        try write(Data("1".utf8), to: realTarget.appendingPathComponent("slot.sav"))
+        let backupsDir = root.appendingPathComponent("linked_backups", isDirectory: true)
+        try fm.createDirectory(at: backupsDir, withIntermediateDirectories: true)
+
+        // 1. Absolute symlink as configured save root is rejected (including via DM_SAVE with trailing slash).
+        let absSaveLink = root.appendingPathComponent("abs_case/save", isDirectory: true)
+        try fm.createDirectory(at: absSaveLink.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.createSymbolicLink(atPath: absSaveLink.path, withDestinationPath: realTarget.path)
+        let resolvedAbsLink = SaveAndLogInspector.resolveSaveURL(
+            rawOverride: absSaveLink.path + "/",
+            defaultSaveURL: root.appendingPathComponent("unused/save", isDirectory: true),
+            applicationSupportURL: root
+        )
+
+        XCTAssertThrowsError(try SaveAndLogInspector.backupSaves(
+            titleID: "010015100B514000",
+            saveURL: resolvedAbsLink,
+            to: backupsDir
+        )) { error in
+            guard case .linkedSaveSource(let source)? = error as? SaveBackupError else {
+                return XCTFail("Unexpected error for absolute symlink save root: \(error)")
+            }
+            XCTAssertEqual(source.lastPathComponent, "save")
+        }
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: backupsDir.path), [])
+
+        // A destination inside the symlinked save root's target is still rejected as destinationInsideSave.
+        XCTAssertThrowsError(try SaveAndLogInspector.backupSaves(
+            titleID: "010015100B514000",
+            saveURL: absSaveLink,
+            to: realTarget.appendingPathComponent("nested", isDirectory: true)
+        )) { error in
+            guard case .destinationInsideSave(_, let source)? = error as? SaveBackupError else {
+                return XCTFail("Unexpected error for destination inside symlinked save target: \(error)")
+            }
+            XCTAssertEqual(source.lastPathComponent, "save")
+        }
+
+        // 2. Relative symlink and dangling symlink at save root are both rejected.
+        let relSaveLink = root.appendingPathComponent("rel_case/save", isDirectory: true)
+        try fm.createDirectory(at: relSaveLink.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.createSymbolicLink(atPath: relSaveLink.path, withDestinationPath: "../real_save_target")
+        XCTAssertThrowsError(try SaveAndLogInspector.backupSaves(
+            titleID: "010015100B514000",
+            saveURL: relSaveLink,
+            to: backupsDir
+        )) { error in
+            guard case .linkedSaveSource(let source)? = error as? SaveBackupError else {
+                return XCTFail("Unexpected error for relative symlink save root: \(error)")
+            }
+            XCTAssertEqual(source.lastPathComponent, "save")
+        }
+
+        let danglingSaveLink = root.appendingPathComponent("dangling_case/save", isDirectory: true)
+        try fm.createDirectory(at: danglingSaveLink.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.createSymbolicLink(atPath: danglingSaveLink.path, withDestinationPath: "/nonexistent/nxnative-target")
+        XCTAssertThrowsError(try SaveAndLogInspector.backupSaves(
+            titleID: "010015100B514000",
+            saveURL: danglingSaveLink,
+            to: backupsDir
+        )) { error in
+            guard case .linkedSaveSource(let source)? = error as? SaveBackupError else {
+                return XCTFail("Unexpected error for dangling symlink save root: \(error)")
+            }
+            XCTAssertEqual(source.lastPathComponent, "save")
+        }
+
+        // 3. Symlinked sibling committed items (_user2, _device, .users, .size) are rejected.
+        let externalFile = root.appendingPathComponent("external_sidecar.txt")
+        try writeText("nxnative-users-1 01\n", to: externalFile)
+
+        let siblingCases: [(String, String)] = [
+            ("save_user2", realTarget.path),
+            ("save_device", realTarget.path),
+            ("save.users", externalFile.path),
+            ("save.size", externalFile.path)
+        ]
+        for (index, (linkedName, targetPath)) in siblingCases.enumerated() {
+            let caseDir = root.appendingPathComponent("sibling_link_\(index)", isDirectory: true)
+            let saveBase = caseDir.appendingPathComponent("save", isDirectory: true)
+            try write(Data("ok".utf8), to: saveBase.appendingPathComponent("main.sav"))
+            let linkURL = caseDir.appendingPathComponent(linkedName)
+            try fm.createSymbolicLink(atPath: linkURL.path, withDestinationPath: targetPath)
+
+            XCTAssertThrowsError(try SaveAndLogInspector.backupSaves(
+                titleID: "010015100B514000",
+                saveURL: saveBase,
+                to: backupsDir
+            ), "Expected rejection for symlinked \(linkedName)") { error in
+                guard case .linkedSaveSource(let source)? = error as? SaveBackupError else {
+                    return XCTFail("Unexpected error for \(linkedName): \(error)")
+                }
+                XCTAssertEqual(source.lastPathComponent, linkedName)
+            }
+        }
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: backupsDir.path), [])
+    }
+
+    func testBackupRejectsNestedSymlinksPreexistingAndMidCopy() throws {
+        let fm = FileManager.default
+        let backupsDir = root.appendingPathComponent("nested_link_backups", isDirectory: true)
+        try fm.createDirectory(at: backupsDir, withIntermediateDirectories: true)
+
+        let liveFile = root.appendingPathComponent("live_slot.sav")
+        try write(Data("1".utf8), to: liveFile)
+
+        // 1. Pre-existing nested symlink (including a hidden symlink) inside save/ is rejected before creating a backup folder.
+        let saveBase = root.appendingPathComponent("nested_pre/save", isDirectory: true)
+        let nestedDir = saveBase.appendingPathComponent("slot1", isDirectory: true)
+        try write(Data("real".utf8), to: nestedDir.appendingPathComponent("real.sav"))
+        let hiddenLink = nestedDir.appendingPathComponent(".linked.sav")
+        try fm.createSymbolicLink(atPath: hiddenLink.path, withDestinationPath: liveFile.path)
+
+        XCTAssertThrowsError(try SaveAndLogInspector.backupSaves(
+            titleID: "010015100B514000",
+            saveURL: saveBase,
+            to: backupsDir
+        )) { error in
+            guard case .linkedSaveSource(let source)? = error as? SaveBackupError else {
+                return XCTFail("Unexpected error for nested symlink: \(error)")
+            }
+            XCTAssertEqual(source.lastPathComponent, ".linked.sav")
+        }
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: backupsDir.path), [])
+
+        // 1b. Pre-existing nested directory symlink inside save/ is rejected without descending into it.
+        let dirLinkSave = root.appendingPathComponent("nested_dir_link/save", isDirectory: true)
+        let externalDir = root.appendingPathComponent("external_slot_dir", isDirectory: true)
+        try write(Data("ext".utf8), to: externalDir.appendingPathComponent("slot.sav"))
+        try fm.createDirectory(at: dirLinkSave, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(
+            atPath: dirLinkSave.appendingPathComponent("linked_slot").path,
+            withDestinationPath: externalDir.path
+        )
+        XCTAssertThrowsError(try SaveAndLogInspector.backupSaves(
+            titleID: "010015100B514000",
+            saveURL: dirLinkSave,
+            to: backupsDir
+        )) { error in
+            guard case .linkedSaveSource(let source)? = error as? SaveBackupError else {
+                return XCTFail("Unexpected error for nested directory symlink: \(error)")
+            }
+            XCTAssertEqual(source.lastPathComponent, "linked_slot")
+        }
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: backupsDir.path), [])
+
+        // 2. A nested symlink introduced mid-copy (without changing top-level save identity) is rejected and cleaned up.
+        let midSave = root.appendingPathComponent("nested_mid/save", isDirectory: true)
+        let midSub = midSave.appendingPathComponent("slot1", isDirectory: true)
+        try write(Data("1".utf8), to: midSub.appendingPathComponent("main.sav"))
+        try writeText("536870912 33554432\n", to: URL(fileURLWithPath: midSave.path + ".size"))
+
+        let existing = backupsDir.appendingPathComponent("010015100B514000-save-2026-01-01T00-00-09Z", isDirectory: true)
+        try writeText("keep", to: existing.appendingPathComponent("marker.txt"))
+
+        XCTAssertThrowsError(try SaveAndLogInspector.backupSaves(
+            titleID: "010015100B514000",
+            saveURL: midSave,
+            to: backupsDir,
+            stamp: "2026-01-01T00-00-09Z",
+            copyItem: { src, dst in
+                if src.lastPathComponent == "save" {
+                    try fm.createSymbolicLink(
+                        atPath: midSub.appendingPathComponent("injected.sav").path,
+                        withDestinationPath: liveFile.path
+                    )
+                }
+                try fm.copyItem(at: src, to: dst)
+            }
+        )) { error in
+            guard case .linkedSaveSource(let source)? = error as? SaveBackupError else {
+                return XCTFail("Unexpected error for mid-copy nested symlink: \(error)")
+            }
+            XCTAssertEqual(source.lastPathComponent, "injected.sav")
+        }
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: backupsDir.path), [existing.lastPathComponent])
+    }
+
+    func testBackupAllowsSymlinkedAncestorAndProducesIndependentData() throws {
+        let fm = FileManager.default
+        let realSupport = root.appendingPathComponent("real_support", isDirectory: true)
+        let realSave = realSupport.appendingPathComponent("save", isDirectory: true)
+        let slotFile = realSave.appendingPathComponent("slot.sav")
+        try write(Data("1".utf8), to: slotFile)
+
+        let linkedSupport = root.appendingPathComponent("linked_support", isDirectory: true)
+        try fm.createSymbolicLink(atPath: linkedSupport.path, withDestinationPath: realSupport.path)
+        let saveViaLinkedAncestor = linkedSupport.appendingPathComponent("save", isDirectory: true)
+
+        let backupsDir = root.appendingPathComponent("ancestor_backups", isDirectory: true)
+        let backupRoot = try SaveAndLogInspector.backupSaves(
+            titleID: "010015100B514000",
+            saveURL: saveViaLinkedAncestor,
+            to: backupsDir
+        )
+
+        // Mutating the live save after backup must not affect the backed-up copy.
+        try write(Data("2".utf8), to: slotFile)
+        XCTAssertEqual(try Data(contentsOf: backupRoot.appendingPathComponent("save/slot.sav")), Data("1".utf8))
+        XCTAssertEqual(try Data(contentsOf: slotFile), Data("2".utf8))
+    }
 }

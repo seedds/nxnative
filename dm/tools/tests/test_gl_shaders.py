@@ -897,6 +897,58 @@ class JobScheduling(unittest.TestCase):
             self.assertEqual(seen[0][0], 'macosx')
             self.assertIn('-fmetal-math-mode=relaxed', seen[0][1])
 
+    def test_crab_archive_glsl_sources(self):
+        vert = b'attribute highp vec4 pos;\nvoid main() { gl_Position = pos; }\n'
+        frag = b'void main() { gl_FragColor = vec4(1.0); }\n'
+        header = b'CRAB' + struct.pack('<I', 1)
+        members = [
+            ('shaders/test.vsh', vert, 0),
+            ('shaders/test.fsh', frag, 0),
+            ('shaders/compressed.vsh', vert, 1),   # compressed: ignored
+            ('shaders/not_shader.txt', b'hello', 0),
+            ('shaders/snippet.glsl', b'vec4 helper() { return vec4(1.0); }\n', 0),   # no main()
+        ]
+        body = bytearray(header)
+        toc_entries = []
+        for name, data, flags in members:
+            off = len(body)
+            body.extend(data)
+            toc_entries.append((off, len(data), flags, name.encode()))
+        toc_off = len(body)
+        toc = bytearray(struct.pack('<I', len(toc_entries)))
+        for off, size, flags, nb in toc_entries:
+            toc.extend(struct.pack('<IIBH', off, size, flags, len(nb)) + nb + struct.pack('<I', 0))
+        body.extend(toc)
+        body.extend(struct.pack('<I4s', toc_off, b'CAOE'))
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / 'shaders.bar').write_bytes(bytes(body))
+            (root / 'other.bar').write_bytes(b'NOTCRAB')
+            found = list(gl_shaders.sources([str(root)]))
+            self.assertEqual(found, [
+                (vert, 'vert', '/shaders.bar:shaders/test.vsh'),
+                (frag, 'frag', '/shaders.bar:shaders/test.fsh'),
+            ])
+            # Also verify translation succeeds for both extracted GLSL ES 1.00 shaders
+            res_v = gl_shaders.translate(vert, 'vert', '0000000000000010', str(root))
+            res_f = gl_shaders.translate(frag, 'frag', '0000000000000011', str(root))
+            self.assertIsInstance(res_v, tuple, res_v)
+            self.assertIsInstance(res_f, tuple, res_f)
+
+    def test_desktop_420pack_brace_initializer(self):
+        # NVIDIA accepts C-style `{ ... }` aggregate initializers before GLSL 4.20 without an explicit extension directive (River City Girls Zero's modelview.fs).
+        frag = (b'#version 410\n'
+                b'struct Material { vec3 diffuse; float reflectivity; };\n'
+                b'uniform Material material = {vec3(0.75f, 0.25f, 0.0f), 32};\n'
+                b'out vec4 fragColor;\n'
+                b'void main() { fragColor = vec4(material.diffuse, material.reflectivity); }\n')
+        with tempfile.TemporaryDirectory() as td:
+            res = gl_shaders.translate(frag, 'frag', '0000000000000012', td)
+            self.assertIsInstance(res, tuple, res)
+            _, fields = res
+            self.assertIn('u:material.diffuse=0:vec3:0:0', fields)
+            self.assertIn('u:material.reflectivity=12:float:0:0', fields)
+
 
 def gpu_fixture(out):
     """Original GLSL → table and metallib → GL imports and GPU pixels in t_gl_imports.m."""

@@ -40,5 +40,4 @@ On an Apple M6 Mac mini (macOS 27.2.1, 1.0.1, 1920×1080 game output in a window
 - **No IPA has been run and iOS is untested.** All testing so far is on macOS.
 - **Combined profile validation:** `depth_mode zero` (verified in PR #3271) and `tex_flush_upload` / `tex_dirty_upload` (verified in PR #3338) have not yet been re-tested together with the `c6a187a50` compact reader on a fresh Mac pack.
 - The 786 two-module vertex programs are generated into the shader library, though PR #3338's recorded route had not yet exercised one at draw time.
-- The pipeline prewarm list `pso_manifest.tsv` is empty (first visits to new areas compile pipelines on demand).
 - The memory keys are the survey's values (runs settled around 2.1–2.8 GB resident) and have not been pushed to a failing allocation.

@@ -18,16 +18,16 @@ static int checks, failed;
 #define CHECK(c, label) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s\n", label); } } while (0)
 
 static int cpu_pool_live_has(const tex_t *t) {
-    pthread_mutex_lock(&g_cpu_tex_mu);
+    os_unfair_lock_lock(&g_cpu_tex_mu);
     const cpu_pool *cp = cpu_pool_get(t->pool, 0);
     int r = cp && nvn_hm_get(&cp->live, &t->serial) != NULL;
-    pthread_mutex_unlock(&g_cpu_tex_mu);
+    os_unfair_lock_unlock(&g_cpu_tex_mu);
     return r;
 }
 static int cpu_pool_present(const void *pool) {
-    pthread_mutex_lock(&g_cpu_tex_mu);
+    os_unfair_lock_lock(&g_cpu_tex_mu);
     int r = cpu_pool_get(pool, 0) != NULL;
-    pthread_mutex_unlock(&g_cpu_tex_mu);
+    os_unfair_lock_unlock(&g_cpu_tex_mu);
     return r;
 }
 static void retired_classification(void) {
@@ -450,8 +450,8 @@ static void excluded_and_large_dlog(void) {
     h_nvnMemoryPoolFinalize((NVNmemoryPool *)&pool);
     defer_drain(); munmap(mem, len);
 }
-static int resident(id o) { pthread_mutex_lock(&g_res_mu); int r = [g_res_objects containsObject:o]; pthread_mutex_unlock(&g_res_mu); return r; }
-static void settle(void) { for (int i = 0; i < 2; i++) { g_fence++; pthread_mutex_lock(&g_mu); g_done = g_fence; pthread_mutex_unlock(&g_mu); defer_drain(); } }   // the GPU passed every fence
+static int resident(id o) { os_unfair_lock_lock(&g_res_mu); int r = [g_res_objects containsObject:o]; os_unfair_lock_unlock(&g_res_mu); return r; }
+static void settle(void) { for (int i = 0; i < 2; i++) { g_fence++; pthread_mutex_lock(&g_done_mu); g_done = g_fence; pthread_mutex_unlock(&g_done_mu); defer_drain_wait(); } }   // the GPU passed every fence, and no completion handler's drain is still releasing
 // The GPU's first write over a texture taken from its storage (cpu_unc_drop): every serial that held the package now holds its texture, the package goes, and the serials go one by
 // one, the last through the ghost table. The texture stays resident while any serial entry, live or finalized, holds it, and leaves the residency set with the last. Ocarina of Time's
 // 260x260 terrain tiles handed over this way left the set with the package, or with the first holder a ghost eviction dropped, while still drawn: GPU address faults (#1326)
@@ -487,7 +487,7 @@ static void handover_holders(void) {
     atomic_fetch_add(&g_cur_frame, GHOST_IDLE);   // not resolved for that long: the entries that come past NGHOST evict it
     for (uint64_t i = 0; i < NGHOST; i++) tex_put((1ull << 61) + i, [NSObject new]);
     settle();
-    pthread_mutex_lock(&g_smu); int left = own_stats_locked().retire_wait; pthread_mutex_unlock(&g_smu);
+    os_unfair_lock_lock(&g_smu); int left = own_stats_locked().retire_wait; os_unfair_lock_unlock(&g_smu);
     CHECK(!resident(ta) && !left, "hand-over: the last holder's release takes it out of the residency set");
     h_nvnTextureFinalize(&c); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&pool); settle();
     CHECK(!resident(tc), "hand-over: the pool's own texture goes with the pool");
@@ -496,21 +496,24 @@ static void handover_holders(void) {
 // Retirement's two conditions, one after the other: the queue waits for the fence of the submission in flight at the retirement (completion), then asks the owner (eligibility,
 // own_retire_locked). An object an entry holds waits in the owner; its last count going hands it back behind the submission then in flight, so the entry's last encodings complete
 // before it leaves the residency set. The entry here holds a view of the texture (an sRGB / linear twin's): the entry's own drop retires the view, and only the owner's hand-back
-// retires the texture. One step of the GPU: fence() passes one fence
-static void fence(void) { g_fence++; pthread_mutex_lock(&g_mu); g_done = g_fence; pthread_mutex_unlock(&g_mu); defer_drain(); }
+// retires the texture. commit_one() puts a submission in flight (without one the retirement waits for nothing: defer_fence_now); one step of the GPU, fence(), completes all committed
+static void commit_one(void) { g_fence++; }
+static void fence(void) { g_fence++; pthread_mutex_lock(&g_done_mu); g_done = g_fence; pthread_mutex_unlock(&g_done_mu); defer_drain(); }
 static void retire_after_completion(void) {
     id<MTLTexture> x = [g_dev newTextureWithDescriptor:[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:4 height:4 mipmapped:NO]];
     res_add(x); res_commit();
     uint64_t k = (1ull << 62) + 990001; tex_put(k, [x newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm]);   // a serial's entry holds a view of it
-    pthread_mutex_lock(&g_smu); uint32_t w0 = own_stats_locked().retire_wait; pthread_mutex_unlock(&g_smu);
+    os_unfair_lock_lock(&g_smu); uint32_t w0 = own_stats_locked().retire_wait; os_unfair_lock_unlock(&g_smu);
+    commit_one();
     defer_obj_release(x);   // retired: behind the submission now in flight
     defer_drain();
     CHECK(resident(x), "retire: before its fence passes, a retired texture stays resident (the queue does not ask the owner yet)");
     fence();
-    pthread_mutex_lock(&g_smu); uint32_t w1 = own_stats_locked().retire_wait; pthread_mutex_unlock(&g_smu);
+    os_unfair_lock_lock(&g_smu); uint32_t w1 = own_stats_locked().retire_wait; os_unfair_lock_unlock(&g_smu);
     CHECK(resident(x) && w1 == w0 + 1, "retire: its fence passed, an entry still holds it: it stays resident and waits in the owner");
+    commit_one();
     serial_del(k);   // the last entry goes: handed back behind the submission in flight
-    pthread_mutex_lock(&g_smu); uint32_t w2 = own_stats_locked().retire_wait; pthread_mutex_unlock(&g_smu);
+    os_unfair_lock_lock(&g_smu); uint32_t w2 = own_stats_locked().retire_wait; os_unfair_lock_unlock(&g_smu);
     defer_drain();
     CHECK(resident(x) && w2 == w0, "retire: handed back, it stays resident until the submission in flight when its last entry went completes");
     fence(); res_commit();
@@ -546,8 +549,8 @@ static void retire_across_threads(void) {
     CHECK(!atomic_load(&g_lost_residency) && resident(x), "across threads: held by a live entry's view, the texture never left the residency set");
     atomic_fetch_add(&g_cur_frame, GHOST_IDLE);   // idle, the ghost entry goes as newer ones come
     for (uint64_t i = 0; i < NGHOST; i++) tex_put((1ull << 61) + 1000 + i, [NSObject new]);
-    serial_del(hold); defer_drain(); fence(); fence(); res_commit();
-    pthread_mutex_lock(&g_smu); uint32_t waiting = own_stats_locked().retire_wait; char why[256] = ""; int ok = own_check_locked(why, sizeof why); pthread_mutex_unlock(&g_smu);
+    serial_del(hold); settle(); res_commit();
+    os_unfair_lock_lock(&g_smu); uint32_t waiting = own_stats_locked().retire_wait; char why[256] = ""; int ok = own_check_locked(why, sizeof why); os_unfair_lock_unlock(&g_smu);
     CHECK(!resident(x) && !waiting, "across threads: its last entry gone, it is handed back and leaves the residency set");
     if (!ok) fprintf(stderr, "owner: %s\n", why);
     CHECK(ok, "across threads: the owner's counts and waiting objects agree with its tables");
@@ -569,7 +572,7 @@ static void defer_drain_wait_inflight(void) {
         p->entered = entered; p->gate = gate; p->done = &done;
         defer_obj_at(p, 1, g_fence + 1);
     }
-    g_fence++; pthread_mutex_lock(&g_mu); g_done = g_fence; pthread_mutex_unlock(&g_mu);
+    g_fence++; pthread_mutex_lock(&g_done_mu); g_done = g_fence; pthread_mutex_unlock(&g_done_mu);
     pthread_t drainer, releaser;
     pthread_create(&drainer, NULL, defer_drain_worker, NULL);
     dispatch_semaphore_wait(entered, DISPATCH_TIME_FOREVER);   // drainer has popped p from g_deferred and is mid-dealloc
@@ -579,7 +582,7 @@ static void defer_drain_wait_inflight(void) {
     defer_drain_wait();
     CHECK(done == 1, "defer_drain_wait blocks until an in-flight defer_drain finishes dealloc");
     pthread_join(releaser, NULL); pthread_join(drainer, NULL);
-    g_fence = f0; pthread_mutex_lock(&g_mu); g_done = d0; pthread_mutex_unlock(&g_mu);
+    g_fence = f0; pthread_mutex_lock(&g_done_mu); g_done = d0; pthread_mutex_unlock(&g_done_mu);
 }
 // A CPU write published through a buffer must be visible to a texture sharing its
 // storage. Compare no flush, a direct pool flush, and a buffer-relative flush.
@@ -633,15 +636,15 @@ static void pool_index(void) {
     mtl_tex_init(&live0); mtl_tex_cpu_written(&live0); cpu_unc_take(&live0);
     for (int i = 0; i < M; i++) { tex_t a = {.serial=nvn_new_serial(), .pool=&pools[0], .mem=&mem[0]}; if (!i) first = a; mtl_tex_cpu_written(&a); }
     tex_t b = {.serial=nvn_new_serial(), .pool=&pools[1], .mem=&mem[1]}; mtl_tex_cpu_written(&b);
-    pthread_mutex_lock(&g_cpu_tex_mu);
+    os_unfair_lock_lock(&g_cpu_tex_mu);
     cpu_pool *cp0 = cpu_pool_get(&pools[0], 0), *cp1 = cpu_pool_get(&pools[1], 0);
     uint32_t ret0 = cp0 ? cp0->retired.n : 0, ret1 = cp1 ? cp1->retired.n : 0, unc0 = cp0 ? cp0->unc.n : 0;
-    pthread_mutex_unlock(&g_cpu_tex_mu);
+    os_unfair_lock_unlock(&g_cpu_tex_mu);
     CHECK(ret0 == M && ret1 == 1 && unc0 == 1 && mtl_cpu_tex_count() == 1 && tex_cpu_written(&first) && tex_cpu_written(&b), "one pool collects retired classifications beside live and unc entries");
     tex_t dropped = {0};
-    uint64_t t0 = bp_now();
+    uint64_t t0 = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);   // this thread's own time: a busy CI runner is no reason to fail
     for (int i = 0; i < DROPS; i++) { tex_t c = {.serial=nvn_new_serial(), .pool=&pools[2], .mem=&mem[2]}; dropped = c; mtl_tex_cpu_written(&c); mtl_alias_drop_pool(&pools[2]); }
-    double ms = (bp_now() - t0) / 1e6;
+    double ms = (clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - t0) / 1e6;
     printf("%d Finalizes of a small pool beside %d entries of another: %.1f ms\n", DROPS, M, ms);
     CHECK(!tex_cpu_written(&dropped) && !cpu_pool_present(&pools[2]) && tex_cpu_written(&first) && tex_cpu_written(&b), "a Finalize takes out its own pool's entries and no other pool's");
     CHECK(ms < 40, "the Finalizes do not walk the other pool's entries");
@@ -1098,6 +1101,109 @@ static void flush_upload_checks(void) {
     h_nvnTextureFinalize(&t_live); h_nvnTextureFinalize(&t_gpu); h_nvnTextureFinalize(&t_comp); h_nvnTextureFinalize(&t_bc);
     h_nvnMemoryPoolFinalize((NVNmemoryPool *)&pool); mtl_drain(); munmap(mem, len);
 }
+// Cross-submission in-flight GPU CopyBufferToBuffer into texture storage:
+// - nvn_ft_poll / ft_written must not swallow edge-only or zero-storage registered textures while the GPU copy is still in flight;
+// - once the copy finishes, g_ft_pend re-checks and promotes them even though dlog_cur already moved past;
+// - on-demand first use (nvn_ft_written / tex_cpu_content / tex_init_fill) waits for the overlapping in-flight copy before reading mem_any.
+static void inflight_b2b_texture_coherence(void) {
+    const size_t pool_len = 256u << 10, big_len = 16u << 20;
+    uint8_t *dst_cpu = mmap(NULL, pool_len, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    uint8_t *dst_nocpu = mmap(NULL, pool_len, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    uint8_t *src_mem = mmap(NULL, pool_len, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    uint8_t *dummy_src = mmap(NULL, big_len, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    uint8_t *dummy_dst = mmap(NULL, big_len, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    if (dst_cpu == MAP_FAILED || dst_nocpu == MAP_FAILED || src_mem == MAP_FAILED || dummy_src == MAP_FAILED || dummy_dst == MAP_FAILED) abort();
+    memset(dst_cpu, 0, pool_len);
+    memset(dst_nocpu, 0, pool_len);
+    memset(src_mem, 0x7E, pool_len);
+    memset(dummy_src, 0x33, big_len);
+    memset(dummy_dst, 0, big_len);
+    pool_t p_cpu = {0}, p_nocpu = {0}, p_src = {0}, p_dsrc = {0}, p_ddst = {0};
+    pool_builder_t b_cpu = {.mem = dst_cpu, .size = pool_len, .flags = NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+    pool_builder_t b_nocpu = {.mem = dst_nocpu, .size = pool_len, .flags = NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+    pool_builder_t b_src = {.mem = src_mem, .size = pool_len, .flags = NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+    pool_builder_t b_dsrc = {.mem = dummy_src, .size = big_len, .flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+    pool_builder_t b_ddst = {.mem = dummy_dst, .size = big_len, .flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+    CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&p_cpu, (const NVNmemoryPoolBuilder *)&b_cpu), "inflight b2b: CPU pool initialized");
+    CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&p_nocpu, (const NVNmemoryPoolBuilder *)&b_nocpu), "inflight b2b: CPU_NO_ACCESS pool initialized");
+    CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&p_src, (const NVNmemoryPoolBuilder *)&b_src), "inflight b2b: src pool initialized");
+    CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&p_dsrc, (const NVNmemoryPoolBuilder *)&b_dsrc), "inflight b2b: dummy src pool initialized");
+    CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&p_ddst, (const NVNmemoryPoolBuilder *)&b_ddst), "inflight b2b: dummy dst pool initialized");
+
+    // t_edge: 4x4 RGBA8 (64 bytes, 100% edge slice, no interior pages); t_demand: 4x4 RGBA8 resolved on-demand; t_nocpu: 16x16 RGBA8 in CPU_NO_ACCESS (tex_init_fill)
+    NVNtextureBuilder tb; h_nvnTextureBuilderSetDefaults(&tb);
+    h_nvnTextureBuilderSetTarget(&tb, NVN_TEXTURE_TARGET_2D);
+    h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA8);
+    h_nvnTextureBuilderSetSize2D(&tb, 4, 4);
+    NVNtexture t_edge = {0}, t_demand = {0}, t_nocpu = {0};
+    h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&p_cpu, 0x10000);
+    CHECK(h_nvnTextureInitialize(&t_edge, &tb), "inflight b2b: edge-only texture initialized");
+    h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&p_cpu, 0x20000);
+    CHECK(h_nvnTextureInitialize(&t_demand, &tb), "inflight b2b: on-demand edge-only texture initialized");
+    h_nvnTextureBuilderSetSize2D(&tb, 16, 16);
+    h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&p_nocpu, 0x10000);
+    CHECK(h_nvnTextureInitialize(&t_nocpu, &tb), "inflight b2b: CPU_NO_ACCESS texture initialized");
+    const tex_t *te = (const tex_t *)&t_edge, *td = (const tex_t *)&t_demand, *tn = (const tex_t *)&t_nocpu;
+
+    // Build Sub 1: several 16 MB dummy copies so Sub 1 stays in flight on GPU, followed by OP_COPY_B2B into t_edge, t_demand, t_nocpu.
+    enum { N_DUMMY = 6 };
+    uint8_t cmd[(N_DUMMY + 3) * 32 + 8];
+    size_t pos = 0;
+    op_hdr hc = {.op = OP_COPY_B2B, .size = 32}, he = {.op = OP_END, .size = 8};
+    for (int i = 0; i < N_DUMMY; i++) {
+        uint64_t s = (uint64_t)(uintptr_t)dummy_src, d = (uint64_t)(uintptr_t)dummy_dst, n = big_len;
+        memcpy(cmd + pos, &hc, 8); memcpy(cmd + pos + 8, &s, 8); memcpy(cmd + pos + 16, &d, 8); memcpy(cmd + pos + 24, &n, 8); pos += 32;
+    }
+    struct { uint64_t s, d, n; } copies[3] = {
+        {(uint64_t)(uintptr_t)src_mem, (uint64_t)(uintptr_t)te->mem, te->L.size},
+        {(uint64_t)(uintptr_t)src_mem, (uint64_t)(uintptr_t)td->mem, td->L.size},
+        {(uint64_t)(uintptr_t)src_mem, (uint64_t)(uintptr_t)tn->mem, tn->L.size},
+    };
+    for (int i = 0; i < 3; i++) {
+        memcpy(cmd + pos, &hc, 8); memcpy(cmd + pos + 8, &copies[i].s, 8); memcpy(cmd + pos + 16, &copies[i].d, 8); memcpy(cmd + pos + 24, &copies[i].n, 8); pos += 32;
+    }
+    memcpy(cmd + pos, &he, 8);
+
+    // Sub 1: commit WITHOUT waiting so the copies are in flight on Metal.
+    mtl_sub_begin();
+    mtl_exec(cmd);
+    uint64_t f1 = mtl_sub_commit();
+
+    // Sub 2 immediately after Sub 1: poll registered textures while Sub 1 is in flight, then resolve t_demand and t_nocpu on-demand.
+    mtl_sub_begin();
+    nvn_ft_poll();
+    id<MTLTexture> mt_demand = tex_mtl(td);
+    id<MTLTexture> mt_nocpu = tex_mtl(tn);
+    CHECK(mt_demand != nil && tex_cpu_written(td), "inflight b2b: on-demand nvn_ft_written waits and promotes texture");
+    CHECK(mt_nocpu != nil, "inflight b2b: CPU_NO_ACCESS texture resolved");
+    // Read back t_nocpu and t_demand into src_mem+0x20000/0x30000 via GPU CopyTextureToBuffer to verify non-zero texels arrived.
+    NVNcommandBuffer cb; CHECK(h_nvnCommandBufferInitialize(&cb, NULL), "inflight b2b: readback cmdbuf initialized");
+    h_nvnCommandBufferAddCommandMemory(&cb, (const NVNmemoryPool *)&p_src, 0x30000, 0x10000);
+    h_nvnCommandBufferBeginRecording(&cb);
+    NVNcopyRegion r4 = {0, 0, 0, 4, 4, 1}, r16 = {0, 0, 0, 16, 16, 1};
+    h_nvnCommandBufferCopyTextureToBuffer(&cb, &t_demand, NULL, &r4, (uint64_t)(uintptr_t)(src_mem + 0x20000), 0);
+    h_nvnCommandBufferCopyTextureToBuffer(&cb, &t_nocpu, NULL, &r16, (uint64_t)(uintptr_t)(src_mem + 0x24000), 0);
+    NVNcommandHandle ch = h_nvnCommandBufferEndRecording(&cb);
+    memset(src_mem + 0x20000, 0, 0x8000);
+    mtl_exec(nvn_rec_linear(ch, NULL));
+    uint64_t f2 = mtl_sub_commit();
+    CHECK(mtl_wait(f1, 5000000000ull) && mtl_wait(f2, 5000000000ull), "inflight b2b: Sub 1 and Sub 2 completed");
+    CHECK(src_mem[0x20000] == 0x7E && src_mem[0x20000 + 63] == 0x7E, "inflight b2b: on-demand texture uploaded non-zero GPU-copied pixels");
+    CHECK(src_mem[0x24000] == 0x7E && src_mem[0x24000 + 16 * 16 * 4 - 1] == 0x7E, "inflight b2b: tex_init_fill waited for cross-submission GPU copy");
+
+    // Sub 3 after Sub 1 completed: nvn_ft_poll drains g_ft_pend and promotes t_edge even though dlog_cur already moved past in Sub 2.
+    mtl_sub_begin();
+    nvn_ft_poll();
+    CHECK(tex_cpu_written(te) && !nvn_ft_tracked(te->serial), "inflight b2b: deferred edge-only texture promoted after GPU copy landed");
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "inflight b2b: Sub 3 completed");
+
+    h_nvnCommandBufferFinalize(&cb);
+    h_nvnTextureFinalize(&t_edge); h_nvnTextureFinalize(&t_demand); h_nvnTextureFinalize(&t_nocpu);
+    h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p_cpu); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p_nocpu);
+    h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p_src); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p_dsrc); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p_ddst);
+    mtl_drain();
+    munmap(dst_cpu, pool_len); munmap(dst_nocpu, pool_len); munmap(src_mem, pool_len); munmap(dummy_src, big_len); munmap(dummy_dst, big_len);
+}
 int main(int argc, const char **argv) { @autoreleasepool {
     enum { N = 6442, BASE = 1000 };
     static tex_t t[N];
@@ -1140,7 +1246,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
         mtl_init(); write_texels_bounds(); finalized_upload(0); finalized_upload(1);
         queued_movie_snapshot(0); queued_movie_snapshot(1); movie_alias_and_lifecycle();
         upload_tear_stress(stress_n, 0); upload_tear_stress(stress_n, 1);
-        for (int i=0;i<3;i++) flushed_buffer_upload(i); finalize_during_walk(); poll_asks_again(); copy_finalize_keeps_registration(); pool_finalize_drops_registration(); poll_beside(); hot_edge_demotion(); unresolved_zero_stays_gpu(); gpu_owned_interior_only(); excluded_and_large_dlog(); image_first_use(); handover_holders(); retire_after_completion(); retire_across_threads(); sibling_write_texels_clears_gws(); flush_upload_checks();
+        for (int i=0;i<3;i++) flushed_buffer_upload(i); finalize_during_walk(); poll_asks_again(); copy_finalize_keeps_registration(); pool_finalize_drops_registration(); poll_beside(); hot_edge_demotion(); unresolved_zero_stays_gpu(); gpu_owned_interior_only(); excluded_and_large_dlog(); image_first_use(); handover_holders(); retire_after_completion(); retire_across_threads(); sibling_write_texels_clears_gws(); flush_upload_checks(); inflight_b2b_texture_coherence();
     }
     printf("t_cpu_tex: %d checks, %d failed\n", checks, failed); return failed != 0;
 } }

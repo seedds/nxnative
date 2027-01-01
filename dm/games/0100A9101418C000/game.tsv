@@ -1,0 +1,38 @@
+# BUSTAFELLOWS 1.0.3 (Switch v196608 over base v0). Unity 2019.4.15f1 IL2CPP, FMOD, Nintendo SDK 10.4.1, NVN.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	0100A9101418C000
+program_id	0100A9101418C000
+
+# ---- App ----
+name	BUSTAFELLOWS
+ipa	Bustafellows.ipa
+app_category	public.app-category.adventure-games
+
+# ---- Versions ----
+build	v196608	1.0.3	main=36da546d284e2642b3cd9e28ebad3683	subsdk0=84e50460493a12f26100e5150fbff271	sdk=d9add76fc264863d85fbbd1d70076c76
+package	v196608
+shader_versions	v196608
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/cg
+zip_store	.dat:.mp4:.resource:.unity3d:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource. Unity reserves a 3.14 GiB StandardAllocator region in the alias space.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	BUSTAFELLOWS shaders
+
+# ---- Graphics ----
+# The game sets NVN depth_mode near=0 during initialization; offline pipeline prebuild uses the same depth convention.
+depth_mode	zero

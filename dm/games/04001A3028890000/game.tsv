@@ -1,0 +1,42 @@
+# Clive Barker's Hellraiser: Revival (Switch 2, base v0, display version 1.6). Plays on the Mac: see README.md
+# Unreal Engine 5.6.1, Wwise v2024.1.15, Bink 2, Oodle, DLSS, NintendoSDK_movie, Nintendo SDK 22.2.4 (Ounce), NVN2. Format: see dm/games/README.md.
+
+# ---- Identity ----
+title_id	04001A3028890000
+program_id	04001A3028890000
+
+# ---- App ----
+name	Clive Barker's Hellraiser: Revival
+ipa	CliveBarkersHellraiserRevival.ipa
+app_category	public.app-category.action-games
+
+# ---- Versions ----
+build	v0	1.6	main=bcf9fd047785755b84fa248163d8b83c	subsdk0=0a0d62b2cbaa06f39065fd05f5ae2cc6	sdk=8477d42412b2e942d2d753017ecbe5b2
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# The host supplies DLSS (subsdk1) via MetalFX and libc (subsdk2); subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Hellraiser/Content/Paks/pakchunk0-Switch2.ucas
+zip_store	.bk2:.mp4:.pak:.png:.ttf:.txt:.ucas:.utoc:.metallib
+
+# ---- Memory ----
+# The NPDM declares 32 MiB of system resource on the Switch 2's 9 GiB pool; Unreal's 62 GiB
+# engine reservation and FMallocBinned3 are handled by the shared Unreal matchers, and the game
+# never sets a heap. Loading the Prologue overflowed the 4.375 GiB provisional alias region
+# (engine region clamped to 4.06 GiB; unclamped Mac runs reached +4.25 GiB, 2.75 GiB mapped at
+# once), so size the alias region to 5.375 GiB (6.00 GiB total reserve; 5.06 GiB engine region).
+mem_reserve	0x180000000
+mem_alias	0x158000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x2000000
+
+# ---- Graphics ----
+# The game selects near-zero depth through nvnDeviceSetDepthMode at boot.
+depth_mode	zero
+# The game caps itself at 30 fps via rhi.SyncInterval=2; the shared Unreal CVar matcher lowers it to 1 for 60 fps.
+fps_target	60
+shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
+shader_note	Clive Barker's Hellraiser: Revival shaders

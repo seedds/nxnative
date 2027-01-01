@@ -42,15 +42,45 @@ class FrameRateOption(unittest.TestCase):
                 self.assertEqual(fps['options'],[['30','30 fps']]+([['40','40 fps']] if has else [])+[['60','60 fps']],(header,platform))
 
     def test_sword_and_shield_offer_30_and_60_fps(self):
+        self.check_runtime_fps_options('0100ABF008968000', '01008DB008C2C000')
+
+    def test_three_houses_offers_30_and_60_fps(self):
+        self.check_runtime_fps_options('010055D009F78000')
+
+    def check_runtime_fps_options(self, *gids):
         with tempfile.TemporaryDirectory() as tmp, patch.object(settings.nacp, 'languages', return_value=['en-US']):
             (Path(tmp) / 'main.fixups.tsv').write_text('# FPS_CUT_MODE\t0xc000\n')
-            for gid in ('0100ABF008968000', '01008DB008C2C000'):
+            for gid in gids:
                 for platform in ('ios', 'mac'):
                     with patch.dict(settings.os.environ, {'SETTINGS_PLATFORM': platform, 'GFXAPI': 'nvn'}):
                         rows = {s['env']: s for s in settings.build(gid, tmp, 'unused')['settings']}
+                    self.assertIn('DM_FPS_TARGET', rows, (gid, platform))
                     self.assertEqual(rows['DM_FPS_TARGET']['default'], '60', (gid, platform))
                     self.assertEqual(rows['DM_FPS_TARGET']['options'], [['30', '30 fps'], ['60', '60 fps']], (gid, platform))
                     self.assertEqual(rows['DM_FRAMEGEN']['needs'], 'DM_FPS_TARGET=30', (gid, platform))
+
+    def test_all_runtime_fps_patch_profiles_set_fps_target(self):
+        tools_dir = str(Path(__file__).resolve().parents[1])
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        import docs_patches
+        runtime_gids = []
+        for g in docs_patches.games():
+            pp = g.dir / 'patches.py'
+            if not pp.is_file():
+                continue
+            mod = docs_patches.load(pp, g.id)
+            has_fps_60 = any(r.get('fps_60') for rules in getattr(mod, 'MATCH_CUTS', {}).values() for r in rules)
+            has_fps_req = any(
+                r.get('fps_required')
+                for tbl in ('MATCH_STUBS', 'MATCH_FRAME_STEP')
+                for rules in getattr(mod, tbl, {}).values()
+                for r in rules
+            )
+            if has_fps_60 or has_fps_req:
+                self.assertNotEqual(g.get('fps_target', '0'), '0', f'{g.id}: runtime fps patch needs fps_target in game.tsv')
+                runtime_gids.append(g.id)
+        self.assertIn('010055D009F78000', runtime_gids)
 
 class UpscalerSetting(unittest.TestCase):
     def test_only_for_games_naming_their_upscaler(self):

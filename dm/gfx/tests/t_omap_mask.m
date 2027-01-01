@@ -48,6 +48,22 @@ int main(void) { @autoreleasepool {
     CHECK(pso_desc(&k, vs, fs, nil, 0).colorAttachments[0].writeMask == (MTLColorWriteMaskRed | MTLColorWriteMaskBlue), "channel mask and output map combine");
     k.chmask = 15; fs->rf.omap_known = 0;
     CHECK(pso_desc(&k, vs, fs, nil, 0).colorAttachments[0].writeMask == MTLColorWriteMaskAll, "no recorded output map: the channel mask alone");
+    // Shared-exponent RGB9E5Float has no alpha channel and Metal aborts on any partial writeMask (0x1..0xe, including RGB without Alpha).
+    k.cfmt[0] = MTLPixelFormatRGB9E5Float; fs->rf.omap_known = 1;
+    const uint32_t rgb9_all[] = {0x1, 0x7, 0xf};
+    for (unsigned i = 0; i < sizeof rgb9_all / sizeof *rgb9_all; i++) {
+        fs->rf.omap = rgb9_all[i]; k.chmask = 0xf;
+        MTLRenderPipelineDescriptor *rd = pso_desc(&k, vs, fs, nil, 0);
+        CHECK(rd.colorAttachments[0].writeMask == MTLColorWriteMaskAll, "RGB9E5Float with any RGB output map widens to WriteMaskAll");
+        for (int metal4 = 0; metal4 < 2; metal4++) {
+            id<MTLRenderPipelineState> ps = metal4 ? pso_build(rd, 0, &error) : [g_dev newRenderPipelineStateWithDescriptor:rd error:&error];
+            CHECK(ps != nil, "RGB9E5Float pipeline compiles on both paths");
+        }
+    }
+    fs->rf.omap = 0xf; k.chmask = 0x8;
+    CHECK(pso_desc(&k, vs, fs, nil, 0).colorAttachments[0].writeMask == MTLColorWriteMaskNone, "RGB9E5Float alpha-only channel mask maps to WriteMaskNone");
+    k.chmask = 0x0;
+    CHECK(pso_desc(&k, vs, fs, nil, 0).colorAttachments[0].writeMask == MTLColorWriteMaskNone, "RGB9E5Float empty channel mask maps to WriteMaskNone");
     printf("output map write mask: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 }}

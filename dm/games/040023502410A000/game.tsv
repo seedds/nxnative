@@ -1,0 +1,39 @@
+# Cronos: The New Dawn (Switch 2, update v655360, in-game version 0629_1846_v10-416154)
+# Unreal Engine 5, Wwise, Bink 2, Oodle, DLSS, NintendoSDK_movie, SDK 20.5.7 (Ounce), NVN2. Format: see dm/games/README.md.
+
+# ---- Identity ----
+title_id	040023502410A000
+program_id	040023502410A000
+
+# ---- App ----
+name	Cronos: The New Dawn
+ipa	CronosTheNewDawn.ipa
+app_category	public.app-category.action-games
+
+# ---- Versions ----
+build	v655360	?	main=b64e94b5631a0dfaaf603a020b4acc48	subsdk2=bf46245dc9fe60bf7b64a6c79c05f11c	sdk=0a8d7d939328d97c16eeb93ae4ed3ec0
+package	v655360
+shader_versions	v655360
+
+# ---- Files ----
+# The host supplies DLSS (subsdk0) via MetalFX and CUDA / libc (subsdk1); subsdk2 is NintendoSDK_movie.
+modules	main subsdk2 sdk
+romfs_marker	Cronos/Content/Paks/pakchunk2-Switch2.ucas
+zip_store	.bk2:.pak:.ttf:.txt:.ucas:.utoc:.metallib
+
+# ---- Memory ----
+# The NPDM declares 50 MiB of system resource. Unreal's 62 GiB engine reservation and
+# FMallocBinned3 are handled by the shared Unreal matchers; alias usage reached +3.01 GB.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x3200000
+
+# ---- Graphics ----
+# The game selects near-zero depth through nvnDeviceSetDepthMode at boot.
+depth_mode	zero
+# The game caps itself at 30 fps via rhi.SyncInterval=2; the shared Unreal CVar matcher raises it to 60 fps.
+fps_target	60
+shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
+shader_note	Cronos: The New Dawn shaders

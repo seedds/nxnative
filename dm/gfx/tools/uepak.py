@@ -156,6 +156,7 @@ LEGACY_FOOTER = (4, 5, 6)   # version 5 makes compressed block bounds relative t
 LEGACY = (*LEGACY_FOOTER, 8, 9)   # per-file entries; version 9 may freeze them into a memory image. Version 8 (DRAGON BALL Z: KAKAROT, UE 4.2x) keeps version 4's index with the FPakEntry
 #   compression method as an index (from 1) into the footer's method names, and version 11's footer: key GUID, encrypted flag, magic 0xcc from the end, five 32-byte names after the SHA-1
 LEGACY_METHODS = {1: 'Zlib', 2: 'Gzip', 3: 'LZ5', 4: 'Custom'}   # compression flags of a legacy pak (3: DRAGON QUEST XI S's engine, see the header)
+BUILTIN_METHODS = ('', 'Zlib', 'Zstd', 'LZ4')   # pak entry methods Pak.read decodes in Python; others (Oodle, LZ5) need decode=OodleHost
 SHORT_V8_MAGIC_BACK = 0xac   # four compression method slots, with a one-byte method in each FPakEntry
 
 def magic_back(f):
@@ -813,6 +814,18 @@ def unreal_paks(romfs, inline=None, mains=()):
         if inline is None or (scan_inline if inline else extract_archives): out.append(p)
     return out
 
+def pak_archives_need_decoder(romfs, mains=()):
+    """Whether any .ushaderbytecode entry in an Unreal pak under romfs uses a pak compression method Pak.read cannot decode in Python (such as Oodle)."""
+    keys = Keys(mains)
+    for pak in unreal_paks(romfs, inline=False, mains=mains):
+        p = Pak(pak, keys(pak))
+        with p.f:
+            for path in p.files:
+                if not path.endswith('.ushaderbytecode'): continue
+                e = p.entry(path)
+                if not e.get('deleted') and e['method'] not in BUILTIN_METHODS: return True
+    return False
+
 def job(romfs, main_nso, work, decode=None):
     """The shader code archives of every pak under the RomFS into <work>/archives, and one Oodle job (<work>/oodle.job) of every compressed shader in them; <work>/job.json lists them.
     The shader libraries of IoStore containers (Unreal Engine 5.6, FINAL FANTASY RESONANCE: no archive in the pak) go there already decoded: their container blocks and shader groups are
@@ -854,21 +867,22 @@ def job(romfs, main_nso, work, decode=None):
             listing.append(dict(name=name, pak=os.path.relpath(t.path, romfs), path=f'chunk {t.ids[i].hex()}', shaders=len(archive(b)['shaders']), compressed=0, compression='IoStore, decoded'))
     for pak in unreal_paks(romfs, inline=False, mains=[main_nso]):
         p = Pak(pak, keys(pak))
-        for path in sorted(x for x in p.files if x.endswith('.ushaderbytecode') and not p.entry(x).get('deleted')):
-            b = p.read(path); what = f'{pak}: {path}'; name = os.path.basename(path)
-            v1 = b.startswith(b'\x01\0\0\0')
-            if v1: b = archive_v1_decoded(b, what)
-            a = archive(b, what)
-            if v1: comp, how = [], 'v1, decoded'
-            else:
-                comp = [i for i, (_, size, raw, _) in enumerate(a['shaders']) if size != raw]
-                raws = lz4_shaders(b, a) if comp else None
-                if raws: b = decoded_archive(b, raws); comp, how = [], 'LZ4'   # decoded here: the Oodle job gets none of them
-                else: how = 'Oodle' if comp else ''
-            open(os.path.join(work, 'archives', name), 'wb').write(b)
-            for i in comp:
-                off, size, raw, _ = a['shaders'][i]; recs.append((name, i, b[a['code'] + off:a['code'] + off + size], raw))
-            listing.append(dict(name=name, pak=os.path.relpath(pak, romfs), path=path, shaders=len(a['shaders']), compressed=len(comp), compression=how))
+        with p.f:
+            for path in sorted(x for x in p.files if x.endswith('.ushaderbytecode') and not p.entry(x).get('deleted')):
+                b = p.read(path, decode=decode); what = f'{pak}: {path}'; name = os.path.basename(path)
+                v1 = b.startswith(b'\x01\0\0\0')
+                if v1: b = archive_v1_decoded(b, what)
+                a = archive(b, what)
+                if v1: comp, how = [], 'v1, decoded'
+                else:
+                    comp = [i for i, (_, size, raw, _) in enumerate(a['shaders']) if size != raw]
+                    raws = lz4_shaders(b, a) if comp else None
+                    if raws: b = decoded_archive(b, raws); comp, how = [], 'LZ4'   # decoded here: the Oodle job gets none of them
+                    else: how = 'Oodle' if comp else ''
+                open(os.path.join(work, 'archives', name), 'wb').write(b)
+                for i in comp:
+                    off, size, raw, _ = a['shaders'][i]; recs.append((name, i, b[a['code'] + off:a['code'] + off + size], raw))
+                listing.append(dict(name=name, pak=os.path.relpath(pak, romfs), path=path, shaders=len(a['shaders']), compressed=len(comp), compression=how))
     with open(os.path.join(work, 'oodle.job'), 'wb') as f:
         f.write(struct.pack('<II', JOB_MAGIC, len(recs)))
         for _, _, c, raw in recs: f.write(struct.pack('<II', len(c), raw)); f.write(c)

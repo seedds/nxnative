@@ -94,6 +94,13 @@ class ReadImage(unittest.TestCase):
         other = self.root / 'other'; (other / 'only').mkdir(parents=True); romfs_image.pack(other, self.image)   # a new image at the same path: a new scan sees it
         self.assertEqual([e.name for e in romfs.scandir(self.image)], ['only'])
 
+    def test_a_mapping_answers_membership_as_bytes_do(self):   # mmap itself compares a magic with one byte at a time: always false (GitHub issue #3838)
+        for path in (self.src / 'data/archive', self.virtual / 'data/archive'):
+            with self.subTest(path), romfs.open(path, 'rb') as f, romfs.mmap.mmap(f.fileno(), 0, access=romfs.mmap.ACCESS_READ) as m:
+                for at in (0, 4, len(self.data)):   # wherever the mapping was read to
+                    m.seek(at)
+                    for magic in (b'\x03\x02\x23\x07', b'C\0AB', b'A', b'BNSH', b'CBA'): self.assertEqual(magic in m, magic in self.data, (at, magic))
+
     def test_seek_read_and_mmap_cannot_cross_an_entry_boundary(self):
         with romfs.open(self.virtual / 'data/archive', 'rb') as f:
             f.seek(-5, 2); self.assertEqual(f.read(100), self.data[-5:])

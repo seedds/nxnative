@@ -1,5 +1,7 @@
 """NSP script: a title ID no profile has, whose main is a build a profile registers (a regional release of the same build, GitHub issue #114), packs from a profile derived
-from that one (same_build, game.py by_build, derive_profile with the folder's title ID and main.npdm's program ID). No game files, keys or Xcode needed (temporary files only)."""
+from that one (same_build, game.py by_build, derive_profile with the folder's title ID, main.npdm's program ID and the prewarm list players of that title recorded). No game files, keys
+or Xcode needed (temporary files only)."""
+import gzip
 import importlib.util
 import os
 from pathlib import Path
@@ -19,6 +21,10 @@ nsp.pg, nsp.nacp = profile_guess, nacp   # main sets them
 
 PROFILE, OTHER, PROGRAM = 0x0100AAAA00000000, 0x0100AAAA00FFF000, 0x0100AAAA00FFF000
 BID, UPD_BID = 'ab' * 16, 'cd' * 16
+
+
+OWN_LIST = '# The profile\'s\nC\t00000000000000a1_b\nR\taa0100\nC\t00000000000000a0_b\n'
+TITLE_LIST = '# The title\'s\nG\t00000000000000c1\t00000000000000c0\nC\t00000000000000a0_b\nR\taa01000000\nR\taa0101\nC\t00000000000000b0_b\nR\taa0101\nM\t-\taa0100\n'
 
 
 def nso(path, bid):   # an NSO header: the build ID at +0x40
@@ -111,6 +117,71 @@ class Alias(unittest.TestCase):
         self.assertEqual(game.Game(out).builds()['v0']['display'], '1.8.0')
         nso(d / 'ExeFS/main', BID)
         self.assertEqual(nsp.derive_profile(g, out, 'v0', d, ['main'], nup_label='1.8.0'), '1.0.0')
+
+    def pack(self, app=OTHER):   # the profile a build packs from, after the steps that make its tables: (its folder, its prewarm list's rows)
+        d = self.tmp / 'extract/v0'; nso(d / 'ExeFS/main', BID); g = game.load(f'{PROFILE:016X}'); out = self.tmp / 'derived' / g.id
+        repo = self.tmp / 'repo'; (repo / 'dm').mkdir(parents=True, exist_ok=True)
+        if not (repo / 'dm/games').exists(): (repo / 'dm/games').symlink_to(self.tmp / 'games')
+        with mock.patch.object(game, 'HERE', self.tmp / 'games'):
+            nsp.derive_profile(g, out, 'v0', d, ['main'], app); nsp.provisional_prep(sys.executable, repo, {}, self.tmp, game.Game(out))
+        self.assertEqual(sum((out / n).is_file() for n in game.MANIFEST_NAMES), 1)   # one list, so no reader takes the other
+        raw = game.Game(out).manifest().read_bytes()
+        return out, [l for l in (gzip.decompress(raw) if raw.startswith(game.GZIP_MAGIC) else raw).decode().splitlines() if not l.startswith('#')]
+
+    def prewarm_list(self, tid, text, name='pso_manifest.tsv.gz'):   # a repository list: dm/games/<title ID>/, with or without a profile beside it
+        p = self.tmp / 'games' / f'{tid:016X}' / name; p.parent.mkdir(exist_ok=True); p.write_bytes(game.gzip_bytes(text) if name.endswith('.gz') else text.encode()); return p
+
+    def test_the_titles_own_prewarm_list_reaches_the_build(self):   # Valiant Hearts 010099700B01A000 has a list, the profile that registers its main (01006C70146A2002) none
+        self.prewarm_list(OTHER, TITLE_LIST); self.prewarm_list(0x0100AAAA00EEE000, 'C\t00000000000000e0_b\n')
+        rows = [l for l in TITLE_LIST.splitlines() if not l.startswith('#')]
+        self.assertEqual(self.pack()[1], rows)
+        self.assertEqual(self.pack(PROFILE)[1], [])   # the profile's own title takes no other title's list
+
+    def test_a_title_without_a_list_takes_only_the_profiles(self):
+        self.prewarm_list(0x0100AAAA00EEE000, TITLE_LIST)   # an unrelated title's
+        out, rows = self.pack()
+        self.assertEqual((rows, (out / 'pso_manifest.tsv').read_text()), ([], nsp.EMPTY_TABLES['pso_manifest.tsv']))
+        own = self.prewarm_list(PROFILE, OWN_LIST)
+        for app in (OTHER, PROFILE):
+            with self.subTest(app=f'{app:016X}'): self.assertEqual((self.pack(app)[0] / own.name).read_bytes(), own.read_bytes())
+
+    def test_both_titles_prewarm_lists_are_merged(self):
+        own = [l for l in OWN_LIST.splitlines() if not l.startswith('#')]
+        for name in game.MANIFEST_NAMES:
+            with self.subTest(profile_list=name):
+                for p in [*self.tmp.glob('derived'), self.tmp / 'games' / f'{OTHER:016X}']: shutil.rmtree(p, ignore_errors=True)
+                for n in game.MANIFEST_NAMES: (self.tmp / 'games' / f'{PROFILE:016X}' / n).unlink(missing_ok=True)
+                src = self.prewarm_list(PROFILE, OWN_LIST.rstrip('\n'), name); before = src.read_bytes()
+                self.assertEqual(self.pack()[1], own)
+                self.prewarm_list(OTHER, TITLE_LIST)   # the title's list came after a first build: its rows arrive in the kept folder
+                (self.tmp / 'derived' / f'{PROFILE:016X}/shader_map.tsv').write_text('# split\n')
+                out, rows = self.pack()
+                # the profile's rows first; of the title's, neither the C row nor the R row the profile has (a longer pipeline key, the same zero-extended), and its repeated row once.
+                # An M row is not the R row with its key
+                self.assertEqual(rows, own + ['G\t00000000000000c1\t00000000000000c0', 'R\taa0101', 'C\t00000000000000b0_b', 'M\t-\taa0100'])
+                self.assertEqual((out / 'shader_map.tsv').read_text(), '# split\n')   # a new list keeps the split's tables
+                self.assertEqual(src.read_bytes(), before)   # the repository's list is only read
+
+    def test_a_repeat_build_keeps_the_merged_list(self):
+        self.prewarm_list(PROFILE, OWN_LIST); title = self.prewarm_list(OTHER, TITLE_LIST)
+        out, rows = self.pack(); p = out / 'pso_manifest.tsv.gz'; st = p.stat(), p.read_bytes()
+        self.assertEqual(self.pack()[1], rows); self.assertEqual((p.stat().st_mtime_ns, p.stat().st_ino, p.read_bytes()), (st[0].st_mtime_ns, st[0].st_ino, st[1]))
+        shutil.rmtree(out); self.pack(); self.assertEqual(p.read_bytes(), st[1])   # and a fresh folder gets the same bytes
+        p.write_bytes(game.gzip_bytes('C\t00000000000000d0_b\n'))   # edited by hand: kept while the lists it was made from are the same
+        self.assertEqual(self.pack()[1], ['C\t00000000000000d0_b'])
+        self.prewarm_list(OTHER, TITLE_LIST.replace('R\taa0101\n', '')); self.assertEqual(self.pack()[1], [r for r in rows if r != 'R\taa0101'])   # a row taken out of the repository's list goes
+        title.unlink(); self.assertEqual(self.pack()[1], [l for l in OWN_LIST.splitlines() if not l.startswith('#')])
+
+    def test_a_damaged_prewarm_list_leaves_the_other(self):
+        own, title = ([l for l in t.splitlines() if not l.startswith('#')] for t in (OWN_LIST, TITLE_LIST))
+        whole = game.gzip_bytes(TITLE_LIST)
+        for name, raw in {'cut short': whole[:-12], 'not deflate': whole[:10] + b'\xff' * 20, 'bad checksum': whole[:-8] + bytes(8), 'header only': whole[:4], 'not text': b'C\t\xff\n'}.items():
+            with self.subTest(damage=name):
+                shutil.rmtree(self.tmp / 'derived', ignore_errors=True)
+                self.prewarm_list(PROFILE, OWN_LIST); self.prewarm_list(OTHER, TITLE_LIST).write_bytes(raw)
+                self.assertEqual(self.pack()[1], own)
+                self.prewarm_list(PROFILE, OWN_LIST).write_bytes(raw); self.prewarm_list(OTHER, TITLE_LIST)
+                self.assertEqual(self.pack()[1], title)
 
     def test_app_version_normalizes_the_packed_build_before_using_the_label(self):
         d = self.tmp / 'extract/v0'

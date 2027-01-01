@@ -9,9 +9,7 @@ static void test_clock_freeze(int reason, int on) {
         else { g_freeze_mask &= ~(1u << reason); g_freeze_off[reason]++; }
     }
 }
-#define guest_clock_freeze_for test_clock_freeze
 #include "../nvn/nvn_mtl.m"
-#undef guest_clock_freeze_for
 #include <stdlib.h>
 #include <unistd.h>
 
@@ -57,6 +55,8 @@ static NSData * _Nonnull gzip_utf8(NSString *text) {
 }
 
 int main(void) { @autoreleasepool {
+    static const nvn_pso_sys_ops pso_sys = { .clock_freeze_fn = test_clock_freeze };
+    nvn_pso_set_sys_ops(&pso_sys);
     char tmpl[] = "/tmp/t_shmap_warm.XXXXXX";
     if (!mkdtemp(tmpl)) { perror("mkdtemp"); return 2; }
     NSString *dir = @(tmpl);
@@ -150,7 +150,7 @@ int main(void) { @autoreleasepool {
     EXPECT_EQ("warm_parse reads gzipped manifest rows", 1, gz_lines == 2 && gz_tasks.count == 2);
     NSString *user_tsv = [dir stringByAppendingPathComponent:@"pso_user.tsv"];
     setenv("DM_PSO_USER", user_tsv.UTF8String, 1);
-    g_pso_user_checked = 0; g_pso_user = NULL; g_pso_user_seen = nil;
+    g_pso_user_checked = 0; g_pso_user = NULL; pso_seen_reset();
     pso_user_record("C\t3333333333333333_b\n");   // already in pso_manifest.tsv.gz
     pso_user_record("C\t4444444444444444_b\n");   // new row
     if (g_pso_user) { fclose(g_pso_user); g_pso_user = NULL; }
@@ -178,7 +178,7 @@ int main(void) { @autoreleasepool {
     wp = warm_paths(NULL);
     EXPECT_EQ("warm_paths uses the downloaded manifest without a shader map path", 1, wp.count == 1 && [wp[0] isEqualToString:dl_gz]);
     NSString *dl_user = [dl_root stringByAppendingPathComponent:@"pso_user.tsv"];
-    g_pso_user_checked = 0; g_pso_user = NULL; g_pso_user_seen = nil;
+    g_pso_user_checked = 0; g_pso_user = NULL; pso_seen_reset();
     pso_user_record("C\t5555555555555555_b\n");   // already in downloaded manifest
     pso_user_record("C\t6666666666666666_b\n");   // new row
     if (g_pso_user) { fclose(g_pso_user); g_pso_user = NULL; }
@@ -232,7 +232,7 @@ int main(void) { @autoreleasepool {
               [cap_tasks[2]->key isEqualToString:@"3333333333333333_b"]);
 
     // When capped, a skipped seed row built on demand is recorded into pso_user.tsv so the next launch warms it first, while existing user rows stay deduplicated.
-    g_pso_user_checked = 0; g_pso_user = NULL; g_pso_user_seen = nil;
+    g_pso_user_checked = 0; g_pso_user = NULL; pso_seen_reset();
     pso_user_record("C\t4444444444444444_b\n");   // already in pso_user.tsv
     pso_user_record("C\t8888888888888888_b\n");   // in seed past cap -> must be promoted into pso_user.tsv
     if (g_pso_user) { fclose(g_pso_user); g_pso_user = NULL; }
@@ -653,6 +653,41 @@ int main(void) { @autoreleasepool {
         msl_image_reset();
         EXPECT_EQ("msl_image_reset closes sibling image slots", 1, atomic_load(&g_msl_slots[2].img) == NULL);
         g_sib_libs = nil; g_shlib = nil;
+
+        // The same two libraries inside an app whose name has letters outside ASCII (#3644's app has a Korean name). programs.tsv gets the path as dm/mac/launcher.c writes it: the
+        // UTF-8 bytes realpath() reads back from the file system, each letter in the form the folder was made with, in one piece or in parts (e and its accent).
+        NSString *korean = @"\uC0BC\uAD6D\uC9C0" "8 REMAKE.app", *accent = @"Pok\u00E9mon.app";
+        NSArray<NSString *> *apps = @[@"Three Kingdoms 8 REMAKE.app", korean, korean.decomposedStringWithCanonicalMapping, accent, accent.decomposedStringWithCanonicalMapping];
+        for (NSUInteger i = 0; i < apps.count; i++) {
+            // One folder per name: APFS takes both forms of a name for the same file
+            NSString *top = [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"app%lu", (unsigned long)i]];
+            char made[PATH_MAX], app[PATH_MAX];
+            snprintf(made, sizeof made, "%s/%s", top.UTF8String, apps[i].UTF8String);
+            if (mkdir(top.UTF8String, 0755) || mkdir(made, 0755) || !realpath(made, app)) { perror(made); return 2; }
+            NSString *app1 = [@(app) stringByAppendingPathComponent:@"sib1"], *app2 = [@(app) stringByAppendingPathComponent:@"sib2"];
+            if (![NSFileManager.defaultManager copyItemAtPath:sib1 toPath:app1 error:nil] || ![NSFileManager.defaultManager copyItemAtPath:sib2 toPath:app2 error:nil]) { printf("cannot copy the siblings into %s\n", app); return 2; }
+            // Keys of this round's own, as the shader table keeps those of the rounds before
+            NSString *k1 = [NSString stringWithFormat:@"eeee%012lu", (unsigned long)i], *k2 = [NSString stringWithFormat:@"ffff%012lu", (unsigned long)i];
+            put(app1, @"shader_map.tsv", [NSString stringWithFormat:@"v0\trdb\tpixel\t%@\tsibling-only\n", k1]);
+            put(app2, @"shader_map.tsv", [NSString stringWithFormat:@"v0\trdb\tcompute\t%@\tsibling-img\n", k2]);
+            FILE *tsv = fopen(ptsv.UTF8String, "w");
+            if (!tsv) { perror("programs.tsv"); return 2; }
+            fprintf(tsv, "%d\tDM_MSL_DIR=%s/none\tDM_NVN_SHMAP=%s/sib1/shader_map.tsv\n", dup_idx, app, app);   // a library that is not there: skipped with a line in the log
+            fprintf(tsv, "%d\tDM_MSL_DIR=%s/sib1\tDM_NVN_SHMAP=%s/sib1/shader_map.tsv\n", sib1_idx, app, app);
+            fprintf(tsv, "%d\tDM_MSL_DIR=%s/sib2\tDM_NVN_SHMAP=%s/sib2/shader_map.tsv\n", sib2_idx, app, app);
+            fclose(tsv);
+            setenv("DM_PROGRAMS", ptsv.UTF8String, 1);
+            dm_programs_each(shmap_add_sibling_cb, NULL);
+            unsetenv("DM_PROGRAMS");
+
+            char what[256];
+            snprintf(what, sizeof what, "%s (%zu bytes): sibling libraries found", apps[i].UTF8String, strlen(apps[i].UTF8String));
+            EXPECT_EQ(what, 2, (long long)g_sib_libs.count);
+            EXPECT_EQ("  its folder library holds the first sibling's shader", 1, msl_lib_index(k1) == 1 && msl_data([msl_dir_at(1) stringByAppendingPathComponent:@"cccc000000000003_b.json"]) != nil);
+            EXPECT_EQ("  its .img library holds the second sibling's shader", 1, msl_lib_index(k2) == 2 && msl_data([msl_dir_at(2) stringByAppendingPathComponent:@"dddd000000000004_b.json"]) != nil);
+            msl_image_reset();
+            g_sib_libs = nil; g_shlib = nil;
+        }
     }
 
     // Two-generation (hot / warm) pipeline cache rotation (#4223): policy parsing, warm promotion,
@@ -829,6 +864,47 @@ int main(void) { @autoreleasepool {
         atomic_store_explicit(&g_pbase_arch_n, 0, memory_order_relaxed);
         os_unfair_lock_unlock(&g_pbase_lock);
         g_fence = f0; atomic_store(&g_done, d0);
+    }
+
+    // Compact NvShader size, lazy c[1] materialization / zero-bank sharing / content dedup, and ae==nil argument length.
+    {
+        EXPECT_EQ("NvShader compact instance size <= 2048 bytes", 1, class_getInstanceSize([NvShader class]) <= 2048);
+
+        // Compact g_shmap table parses bytes without populating g_shmap dictionary, while explicit overrides in g_shmap win.
+        NSMutableDictionary *saved_shmap = g_shmap;
+        NSMutableDictionary *saved_owner = g_shmap_tbl_owner;
+        g_shmap_tbl_owner = [NSMutableDictionary dictionary];
+        g_shmap = g_shmap_tbl_owner;
+        const char *tsv = "package\tindex\tstage\tdm_ctl_sha16\tsource\n"
+                          "pkg\t0\tvertex\taaaa1111bbbb2222\t-\n"
+                          "pkg\t1\tgeometry\tcccc3333dddd4444\t-\n";
+        EXPECT_EQ("shmap_parse_bytes adds 2 compact entries", 2, (long long)shmap_parse_bytes(tsv, strlen(tsv), 0));
+        EXPECT_EQ("shmap_parse_bytes leaves g_shmap dictionary empty", 0, (long long)g_shmap.count);
+        EXPECT_EQ("shmap_stage_only resolves compact vertex entry", 1, [shmap_stage_only(@"aaaa1111bbbb2222") isEqualToString:@"vertex"]);
+        EXPECT_EQ("shmap_stage_only resolves compact geometry entry", 1, [shmap_stage_only(@"cccc3333dddd4444") isEqualToString:@DMSH_KIND_GEOMETRY]);
+        g_shmap[@"aaaa1111bbbb2222"] = @"compute";
+        EXPECT_EQ("g_shmap override takes precedence over compact table", 1, [shmap_stage_only(@"aaaa1111bbbb2222") isEqualToString:@"compute"]);
+        g_shmap = saved_shmap;
+        g_shmap_tbl_owner = saved_owner;
+
+        // All-zero c[1] marks c1_zero with 0 bank allocations (CPU-only, no Metal device needed).
+        size_t alloc0 = g_c1_alloc_bytes;
+        uint64_t cnt0 = g_c1_count;
+        NvShader *sz = [[NvShader alloc] initCompact];
+        strlcpy(sz->key, "c1zero0000000001_b", sizeof sz->key);
+        sz->rf.has_c1 = 1; sz->rf.c1_len = 64; sz->rf.c1 = calloc(1, 64);
+        c1_ensure(sz);
+        EXPECT_EQ("all-zero c1 marks c1_zero with 0 bank bytes", 1, sz->c1_zero && !sz->c1buf && !sz->rf.c1 && g_c1_alloc_bytes == alloc0 && g_c1_count == cnt0);
+
+        // shader_arg_len computes encoded length cleanly when ae == nil.
+        NvShader *sarg = [[NvShader alloc] initCompact];
+        sarg->rf.b = calloc(2, sizeof(nvn_rbind));
+        sarg->rf.b_cap = 2;
+        sarg->rf.nb = 2;
+        sarg->rf.b[0] = (nvn_rbind){.kind = NVN_RB_CBUF, .reg = 0, .aid = 0};
+        sarg->rf.b[1] = (nvn_rbind){.kind = NVN_RB_TEXU, .reg = 1, .aid = 2, .n = 4};
+        EXPECT_EQ("shader_arg_len with ae == nil computes 8 * (max_aid + 1)", 48, (long long)shader_arg_len(sarg));
+        EXPECT_EQ("shader_arg_len caches into arg_len with ae still nil", 1, sarg->ae == nil && sarg->arg_len == 48);
     }
 
     [NSFileManager.defaultManager removeItemAtPath:dir error:nil];

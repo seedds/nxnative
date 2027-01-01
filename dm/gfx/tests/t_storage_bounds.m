@@ -54,7 +54,7 @@ static const char *kSource =
     "    out[i] = uint2(old, atomic_fetch_add_explicit((device atomic_uint *)word, 2u, memory_order_relaxed));\n"
     "}\n";
 
-static id<MTLCommandQueue> g_q; static id<MTLLibrary> g_lib;
+static id<MTLLibrary> g_lib;
 static id<MTLComputePipelineState> kernel_named(NSString *name) {
     NSError *error = nil; id<MTLFunction> fn = [g_lib newFunctionWithName:name];
     id<MTLComputePipelineState> pso = fn ? [g_dev newComputePipelineStateWithFunction:fn error:&error] : nil;
@@ -159,13 +159,44 @@ int main(void) { @autoreleasepool {
     binding s = bind_addr(base);
     CHECK("the run's buffer, from its start", s.buf && s.off == 0 && s.buf.length == RUN);
     CHECK("nothing before; the run's words in all", s.before == 0 && s.total == RUN / 4);
-    {   // Sparse virtual pool (PRAGMATA): mtl_lookup_why_ex reports whole_ord == 0 and sb_note_addr latches sb_live.
+    {   // Sparse virtual pool with no NVNbuffer (raw pool address, issue #2618): whole_ord == 0 and sb_note_addr latches sb_live.
         void *mb = NULL; uint64_t mo = 0, gpu = 0, blen = 0; int whole_ord = 1;
         int hit = mtl_lookup_why_ex(base, MTL_LEN_UNKNOWN, "t_storage_bounds sparse", &mb, &mo, &gpu, &blen, &whole_ord);
         NvShader *sh = [NvShader new]; sh->rf.sblen = 1; sh->rf.sblen_fits = 1;
         nvn_rbind rbq = {.kind = NVN_RB_SBUFQ, .reg = 0, .sbx = 1};
         g_sb_flip = 0; sb_note_addr(sh, &rbq, base, hit, whole_ord);
         CHECK("sparse virtual pool clears whole_ord and latches sb_live", hit && whole_ord == 0 && sh->sb_live && g_sb_flip);
+    }
+    {   // Fully-backed NVNbuffer inside a virtual pool: whole_ord == 1 (including pc_get cache hit) and sb_live stays 0.
+        buf_t bfull = {0}; buf_builder_t bb = {.pool = &vp, .off = 0x4000, .size = 0x8000};
+        CHECK("init fully-backed virtual NVNbuffer", h_nvnBufferInitialize((NVNbuffer *)&bfull, (const NVNbufferBuilder *)&bb));
+        uint64_t baddr = (uint64_t)h_nvnBufferGetAddress((const NVNbuffer *)&bfull);
+        void *mb = NULL; uint64_t mo = 0, gpu = 0, blen = 0; int wo1 = 0, wo2 = 0;
+        int hit1 = mtl_lookup_why_ex(baddr, MTL_LEN_UNKNOWN, "t_storage_bounds vbuf backed", &mb, &mo, &gpu, &blen, &wo1);
+        int hit2 = mtl_lookup_why_ex(baddr + 0x100, MTL_LEN_UNKNOWN, "t_storage_bounds vbuf backed cached", &mb, &mo, &gpu, &blen, &wo2);
+        NvShader *sh = [NvShader new]; sh->rf.sblen = 1; sh->rf.sblen_fits = 1;
+        nvn_rbind rbq = {.kind = NVN_RB_SBUFQ, .reg = 0, .sbx = 1};
+        g_sb_flip = 0; sb_note_addr(sh, &rbq, baddr, hit1, wo1);
+        CHECK("fully-backed virtual NVNbuffer sets whole_ord on miss and cache hit and keeps sb_live == 0",
+              hit1 && hit2 && wo1 == 1 && wo2 == 1 && !sh->sb_live && !g_sb_flip);
+
+        // Overlapping partially-mapped sparse NVNbuffer (extends past mapped RUN into unmapped tail): fails closed to whole_ord == 0.
+        buf_t bsparse = {0}; buf_builder_t bs = {.pool = &vp, .off = 0, .size = VPOOL};
+        CHECK("init partially-mapped sparse NVNbuffer", h_nvnBufferInitialize((NVNbuffer *)&bsparse, (const NVNbufferBuilder *)&bs));
+        int wo3 = 1;
+        int hit3 = mtl_lookup_why_ex(baddr, MTL_LEN_UNKNOWN, "t_storage_bounds vbuf sparse tail", &mb, &mo, &gpu, &blen, &wo3);
+        nvn_rbind rbq2 = {.kind = NVN_RB_SBUFQ, .reg = 0, .sbx = 2};
+        g_sb_flip = 0; sb_note_addr(sh, &rbq2, baddr, hit3, wo3);
+        CHECK("partially-mapped sparse NVNbuffer clears whole_ord and latches only its sbx bit",
+              hit3 && wo3 == 0 && sh->sb_live == 2u && g_sb_flip && sb_checked_need(NULL, sh) == 1 && sb_mask_for(sh, 1) == 0xFFFFFFFDu);
+        h_nvnBufferFinalize((NVNbuffer *)&bsparse);
+
+        // After removing the sparse buffer, fully-backed buffer restores whole_ord == 1; after finalizing it, raw pool returns whole_ord == 0.
+        int wo4 = 0, wo5 = 1;
+        int hit4 = mtl_lookup_why_ex(baddr, MTL_LEN_UNKNOWN, "t_storage_bounds vbuf restored", &mb, &mo, &gpu, &blen, &wo4);
+        h_nvnBufferFinalize((NVNbuffer *)&bfull);
+        int hit5 = mtl_lookup_why_ex(baddr, MTL_LEN_UNKNOWN, "t_storage_bounds vbuf gone", &mb, &mo, &gpu, &blen, &wo5);
+        CHECK("g_vbuf_gen invalidates whole_ord on buffer add and finalize", hit4 && wo4 == 1 && hit5 && wo5 == 0);
     }
     {   int first = -4; uint32_t n = READ / 4 + 4;
         id<MTLBuffer> out = run_kernel(@"rd", &s, &first, sizeof first, n, n * 4);
@@ -220,6 +251,81 @@ int main(void) { @autoreleasepool {
     {   int first = 0; id<MTLBuffer> out = run_kernel(@"rd", &d, &first, sizeof first, 64, 64 * 4);
         const uint32_t *o = out.contents; int zeros = 1; for (int i = 0; i < 64; i++) zeros &= o[i] == 0;
         CHECK("every word reads 0", zeros); }
+
+    // 4. shader_load_z must clear rf.sblen_fits when the compiled MTLFunction lacks DMSH_SB_FITS_FC (so encode_args never skips
+    //    sblen and binds zero_bank_gpu() against unconditional length-table checks, #4533), and keep it when DMSH_SB_FITS_FC is present.
+    {   char tmpl[] = "/tmp/t_storage_bounds.XXXXXX";
+        char *td = mkdtemp(tmpl);
+        CHECK("mkdtemp for shader_load_z sblen_fits check", td != NULL);
+        if (td) {
+            NSString *dir = @(td);
+            NSString *src = [NSString stringWithFormat:
+                @"#include <metal_stdlib>\nusing namespace metal;\n"
+                "constant uint dm_sb_fits [[function_constant(%u)]];\n"
+                "constant uint dm_sb_fits_mask = is_function_constant_defined(dm_sb_fits) ? dm_sb_fits : 0u;\n"
+                "struct _dm_sblen { uint4 _m0[1]; };\n"
+                "struct spvDescriptorSetBuffer0 { device uint* s0 [[id(0)]]; constant _dm_sblen* c27 [[id(1)]]; };\n"
+                "kernel void main_nofc(constant spvDescriptorSetBuffer0& a [[buffer(0)]]) {\n"
+                "    if ((uint(0) + (*a.c27)._m0[0].x) < (*a.c27)._m0[0].y)\n"
+                "        atomic_fetch_add_explicit((device atomic_uint*)a.s0, 1u, memory_order_relaxed);\n"
+                "}\n"
+                "kernel void main_withfc(constant spvDescriptorSetBuffer0& a [[buffer(0)]]) {\n"
+                "    if ((((dm_sb_fits_mask & 1u) != 0u) || (uint(0) + (*a.c27)._m0[0].x) < (*a.c27)._m0[0].y))\n"
+                "        atomic_fetch_add_explicit((device atomic_uint*)a.s0, 1u, memory_order_relaxed);\n"
+                "}\n", (unsigned)DMSH_SB_FITS_FC];
+            NSString *metal_path = [dir stringByAppendingPathComponent:@"sb.metal"];
+            NSString *nofc_lib = [dir stringByAppendingPathComponent:@"sb_nofc.metallib"];
+            NSString *withfc_lib = [dir stringByAppendingPathComponent:@"sb_withfc.metallib"];
+            [src writeToFile:metal_path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            NSTask *cc = [NSTask new];
+            cc.executableURL = [NSURL fileURLWithPath:@"/usr/bin/xcrun"];
+            cc.arguments = @[@"-sdk", @"macosx", @"metal", metal_path, @"-o", nofc_lib];
+            NSError *ce = nil; int ok_cc = [cc launchAndReturnError:&ce];
+            if (ok_cc) [cc waitUntilExit];
+            CHECK("compile sblen_fits fixture metallib", ok_cc && cc.terminationStatus == 0);
+            if (ok_cc && cc.terminationStatus == 0) {
+                [NSFileManager.defaultManager copyItemAtPath:nofc_lib toPath:withfc_lib error:nil];
+                NSArray *binds = @[
+                    @{@"kind": @DMSH_KIND_SBUF, @"reg": @0, @"arg_id": @0, @"rw": @YES, @"sbx": @0, @"msl_name": @"s0"},
+                    @{@"kind": @DMSH_KIND_SBLEN, @"arg_id": @1, @"msl_name": @"c27"},
+                ];
+                for (NSArray *pair in @[@[@"sb_nofc", @"main_nofc"], @[@"sb_withfc", @"main_withfc"]]) {
+                    NSDictionary *meta = @{@"chain": @(DMSH_CHAIN), @"route": @"B", @"entry": pair[1], @"bindings": binds, @"vertex_inputs": @[]};
+                    NSData *jd = [NSJSONSerialization dataWithJSONObject:meta options:0 error:nil];
+                    [jd writeToFile:[dir stringByAppendingPathComponent:[pair[0] stringByAppendingString:@".json"]] atomically:YES];
+                }
+                NSString *saved_dir = g_msl_dir;
+                g_msl_dir = dir;
+                NvShader *sh_no = shader_load_z(@"sb_nofc", 2, 0, 0, 0);
+                NvShader *sh_yes = shader_load_z(@"sb_withfc", 2, 0, 0, 0);
+                g_msl_dir = saved_dir;
+                CHECK("shader without dm_sb_fits clears rf.sblen_fits while keeping rf.sblen", sh_no && sh_no->rf.sblen == 1 && sh_no->rf.sblen_fits == 0);
+                CHECK("shader with dm_sb_fits keeps rf.sblen_fits == 1", sh_yes && sh_yes->rf.sblen == 1 && sh_yes->rf.sblen_fits == 1);
+                if (sh_no && sh_yes) {
+                    uint32_t *pm; if (posix_memalign((void **)&pm, (size_t)getpagesize(), POOL)) abort();
+                    memset(pm, 0, POOL); mtl_pool_add(pm, POOL);
+                    uint32_t *c_no = pm + 16, *c_yes = pm + 32;
+                    mtl_sub_begin();
+                    id<MTL4ComputeCommandEncoder> enc = enc_c_begin();
+                    S.ssbo[2][0] = (p_bind_buf){.stage = 2, .index = 0, .addr = (uint64_t)(uintptr_t)c_no, .size = 64};
+                    args_dirty_all(); encode_args((id)enc, sh_no, 2, 0);
+                    id<MTLComputePipelineState> p_no = geo_pso_for(sh_no, "t_storage_bounds nofc", 1, 0);
+                    CHECK("nofc shader populates sblen instead of skipping", p_no && sh_no->ab_sblen_skipped == 0);
+                    if (p_no) { enc_c_pso(enc, p_no); enc_c_dispatch(enc, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1)); }
+                    S.ssbo[2][0] = (p_bind_buf){.stage = 2, .index = 0, .addr = (uint64_t)(uintptr_t)c_yes, .size = 64};
+                    args_dirty_all(); encode_args((id)enc, sh_yes, 2, 0);
+                    id<MTLComputePipelineState> p_yes = geo_pso_for(sh_yes, "t_storage_bounds withfc", 1, 0);
+                    CHECK("withfc shader skips sblen and specializes dm_sb_fits", p_yes && sh_yes->ab_sblen_skipped == 1);
+                    if (p_yes) { enc_c_pso(enc, p_yes); enc_c_dispatch(enc, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1)); }
+                    enc_c_end(enc); mtl_sub_commit(); mtl_finish();
+                    CHECK("nofc shader bounded atomic writes with populated sblen", *c_no == 1u);
+                    CHECK("withfc shader bounded atomic writes with dm_sb_fits=0xFFFFFFFFu", *c_yes == 1u);
+                    mtl_pool_del(pm); free(pm);
+                }
+            }
+            [NSFileManager.defaultManager removeItemAtPath:dir error:nil];
+        }
+    }
 
     printf("t_storage_bounds: %d checks, %d failed\n", checks, failed);
     return failed != 0;

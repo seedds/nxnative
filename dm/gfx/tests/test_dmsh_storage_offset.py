@@ -58,6 +58,19 @@ class StorageOffset(unittest.TestCase):
         self.assertNotIn((3, 0x10 // 4), [s[:2] for s in sbufs], sbufs)   # not c[3][0x10] as a handle
         self.assertIn('<< 4', msl, msl[:3000])
 
+    def test_ampere_shifted_push_constant_offset_is_not_a_bindless_handle(self):
+        # Indiana Jones (computeterrainblocklodsfixup, strandsupdateconstraintsperparticle): a UBO 64-bit pointer c[3][0x10] plus a 16-byte-strided push-constant
+        # integer (c[24][0x100] << 4). The high word comes from c[3][0x14], not ABindlessConstant's ((hi << 4) | (lo >> 28)) & 0x1ffff, so TryUnwrapHandle must
+        # not mistake the push-constant index for a bindless constant-buffer handle base.
+        uldc64_c3_10 = (ULDC64_C0_10[0], ULDC64_C0_10[1] | 3 << 54)   # ULDC.64 UR4, c[3][0x10]
+        mov_r6_c0_10 = (MOV_R6_C3_10[0], (MOV_R6_C3_10[1] & ~(0x1f << 54)))   # MOV R6, c[0][0x10] -> mapped to c[24][0x100] (push block 1)
+        body = inst(*uldc64_c3_10) + inst(*mov_r6_c0_10) + inst(*LEA_R2_R6_UR4_4) + inst(*MOV_R3_UR5) + inst(*LDG_R5_R2) + inst(*SUATOM_R5) + inst(*A_EXIT)
+        res, msl = self.translate(dict(stage='cs', arch='sm86', nvn2_cs=[1, 0, 0, 0x40, 0, 0, 0, 0x10]), body)
+        sbufs = [(s['cb_slot'], s['cb_offset'], s.get('handle', False)) for s in res['sbufs']]
+        self.assertIn((3, 0x10 // 4, False), sbufs, sbufs)
+        self.assertFalse(any(slot == 24 for slot, _, _ in sbufs), sbufs)
+        self.assertIn('<< 4', msl, msl[:3000])
+
     def test_embedded_constants_are_not_storage_buffer_bases(self):
         c1 = bytes(0x48) + struct.pack('<2f', 1.0, 2.0)
         body = code(mov_c(1, 3, 4), shl_i(1, 1, 4), iadd_c(2, 1, 1, 0x48),

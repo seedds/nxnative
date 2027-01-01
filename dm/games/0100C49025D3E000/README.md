@@ -52,6 +52,7 @@ On the Mac (2026-10-29): the accessibility settings, the EA SPORTS and FC 27 log
 
 ## Found on this game
 
+- **LAN mode `nifm` Internet requests (`DM_NETWORK=lan`, issue #4327):** [LAN mode: `nifm` requires `SetLocalNetworkMode(true)`](../../../docs/reference/services.md#lan-mode-nifm-requires-setlocalnetworkmodetrue) (live FC 27 retest pending).
 - [Maxwell PRMT byte permutation](../../../docs/reference/shaders.md#maxwell-prmt-byte-permutation)
 
 - **Offline depth metadata:** [Offline pipeline archive and profile depth disagree](../../../docs/reference/shaders.md#offline-pipeline-archive-and-profile-depth-disagree). The key was missing until the check boots began reading it; the archive at this mode has not been rebuilt or measured here.

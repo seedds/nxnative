@@ -1,0 +1,41 @@
+# HOT WHEELS INFINITE RUSH (Switch 2, base v0, display version 1.0.9)
+# Unreal Engine 5.7.4, Wwise, Oodle, NintendoSDK_movie, EOSSDK NRO, SDK 20.5.15 (Ounce), NVN2. Format: see dm/games/README.md.
+
+# ---- Identity ----
+title_id	0400DBB02626E000
+program_id	0400DBB02626E000
+
+# ---- App ----
+name	HOT WHEELS INFINITE RUSH
+ipa	HotWheelsInfiniteRush.ipa
+app_category	public.app-category.racing-games
+
+# ---- Versions ----
+build	v0	1.0.9	main=e23ebab4466a4e0105140f2196f75e67	subsdk0=2f1ad4154aecbb0c128030906af67685	sdk=820cd7d096aac448693f504400cc2375
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie. main also loads nro/EOSSDK-Switch2-Shipping.nro via nn::ro (ModuleInfo-Shipping.nrr).
+modules	main subsdk0 sdk
+romfs_marker	hotwheels3/Content/Paks/pakchunk0-Switch2.ucas
+zip_store	.mp4:.nro:.pak:.ttf:.txt:.ucas:.utoc:.metallib
+
+# ---- Memory ----
+# The NPDM declares 40 MiB of system resource. Unreal's 62 GiB engine reservation and
+# FMallocBinned3 are handled by the shared Unreal matchers; open-world track loads reach
+# alias +5.51 GB (3.50 GB mapped), which fits the Mac's 128 GiB alias region and entitled
+# iOS's 16 GiB auto-probed alias region (an unentitled 4.375 GiB alias region aborts at track load).
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x2800000
+
+# ---- Graphics ----
+# The game selects near-zero depth through nvnDeviceSetDepthMode at boot.
+depth_mode	zero
+# The game caps itself at 30 fps via Unreal's t.MaxFPS; the shared Unreal CVar matcher raises it to 60 fps.
+fps_target	60
+shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
+shader_note	HOT WHEELS INFINITE RUSH shaders

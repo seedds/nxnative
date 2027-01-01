@@ -278,6 +278,12 @@ def game_root(g):
     return g.folder / f'{g.id}-work' / 'regress'
 
 
+def split_has_shaders(path):
+    # An older regression run can have valid fingerprints for a header-only map.
+    with path.open('rb') as f:
+        return any(row and not row.startswith((b'#', b'package\tindex\tstage\t')) for row in map(bytes.strip, f))
+
+
 class Game:
     def __init__(self, folder, build):
         self.folder, self.build, self.id = folder, build, build.name[:16].upper()
@@ -369,6 +375,8 @@ class Game:
                 build_pkg, prof_obj, skey, write_tables=plan.write_tables, tables_dir=own,
             )
             if note is not None:
+                if plan.write_tables and not split_has_shaders(own / 'shader_map.tsv'):
+                    raise HarnessError(f'{self.id}: the build shader map for {tid} contains no shaders')
                 state = {'status': 'reused', 'key': skey, 'rev_key': rev_key}
                 self._split[tid] = state
                 self._pkg[tid] = build_pkg
@@ -382,6 +390,8 @@ class Game:
                     key_file=sdir / 'pkg.key', output_key_file=sdir / 'pkg.outputs.key', require_all_tables=False,
                 )
                 if cached_note is not None:
+                    if not split_has_shaders(sdir / 'tables/shader_map.tsv'):
+                        raise HarnessError(f'{self.id}: the cached shader split for {tid} contains no shaders')
                     state = {'status': 'regenerated', 'cached': True, 'key': skey, 'rev_key': rev_key}
                 else:
                     part = sdir.with_name(f'{sdir.name}.partial.{os.getpid()}')
@@ -418,6 +428,9 @@ class Game:
                     if not (part / 'pkg').is_dir() or not (part / 'tables/shader_map.tsv').is_file():
                         shutil.rmtree(part, ignore_errors=True)
                         raise HarnessError(f'{self.id}: shader_split.py of {tid} did not produce pkg and shader_map.tsv')
+                    if re.search(r'^shaders: 0 \(', out_text, re.M) or not split_has_shaders(part / 'tables/shader_map.tsv'):
+                        shutil.rmtree(part, ignore_errors=True)
+                        raise HarnessError(f'{self.id}: shader_split.py of {tid} found no shaders in main or the RomFS')
                     shutil.rmtree(part / '_profile', ignore_errors=True)
                     out_key = tool_inputs.split_output_key(part / 'pkg', prof_obj, write_tables=True, tables_dir=part / 'tables')
                     (part / 'pkg.outputs.key').write_text(f'{out_key}\n')
@@ -430,6 +443,9 @@ class Game:
             return state, sdir / 'pkg', sdir / 'tables'
 
         outputs_ok = build_pkg.is_dir() and (own / 'shader_map.tsv').is_file()
+        if outputs_ok and not split_has_shaders(own / 'shader_map.tsv'):
+            outputs_ok = False
+            reason = f'{reason}; existing build shader map contains no shaders'
         outputkf = build_pkg.with_name(build_pkg.name + '.outputs.key')
         if outputs_ok and outputkf.is_file():
             if plan.meta is not None:

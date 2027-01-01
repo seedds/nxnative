@@ -67,6 +67,8 @@ final class LauncherModel: ObservableObject {
     #if os(macOS)
     let micDeviceFixed: Bool
     @Published var micDevice: String = "default"
+    let audioDeviceFixed: Bool
+    @Published var audioDevice: String = "default"
     #endif
 
     private static let padPrefKeys = ["DmMenuPosition", "DmPadSwapFace", "DmPadShow", "DmPadScale", "DmPadOpacity"]
@@ -90,6 +92,15 @@ final class LauncherModel: ObservableObject {
             micDevice = saved
         } else {
             micDevice = "default"
+        }
+        let fixedAudio = fixed.contains("DM_AUDIO_DEVICE") || env["DM_AUDIO_DEVICE"] != nil
+        audioDeviceFixed = fixedAudio
+        if fixedAudio, let v = env["DM_AUDIO_DEVICE"] {
+            audioDevice = v
+        } else if !ignoreSaved, let saved = defaults.object(forKey: "launcher.DM_AUDIO_DEVICE") as? String, !saved.isEmpty {
+            audioDevice = saved
+        } else {
+            audioDevice = "default"
         }
         #endif
         if ignoreSaved { fputs("launcher: saved choices ignored (DM_SAVED_CHOICES=0)\n", stderr) }
@@ -181,8 +192,15 @@ final class LauncherModel: ObservableObject {
         return false
         #endif
     }
+    var audioDeviceChanged: Bool {
+        #if os(macOS)
+        return !audioDeviceFixed && audioDevice != "default"
+        #else
+        return false
+        #endif
+    }
     var changed: Bool {
-        settings.contains { !fixed.contains($0.env) && !$0.isDefault(values[$0.env] ?? $0.def) } || padPrefsChanged || micDeviceChanged
+        settings.contains { !fixed.contains($0.env) && !$0.isDefault(values[$0.env] ?? $0.def) } || padPrefsChanged || micDeviceChanged || audioDeviceChanged
     }
 
     // Reset every launcher choice to the game's defaults on the screen; values fixed by an env file or at launch stay. The saved choices are forgotten when Play applies
@@ -191,6 +209,7 @@ final class LauncherModel: ObservableObject {
         for s in settings where !fixed.contains(s.env) { values[s.env] = s.def }
         #if os(macOS)
         if settings.contains(where: { $0.env == "DM_MIC" }) && !micDeviceFixed { micDevice = "default" }
+        if !audioDeviceFixed { audioDevice = "default" }
         #endif
         if padPrefsChanged { padPrefsChanged = false; clearPadPrefsOnApply = true }
         fputs("launcher: settings reset to the game's defaults\n", stderr)
@@ -229,6 +248,21 @@ final class LauncherModel: ObservableObject {
                     let tag = micDevice == "default" ? "" : (persist ? " (changed)" : " (saved choice)")
                     fputs("launcher: DM_MIC_DEVICE=\(micDevice)\(tag)\n", stderr)
                 }
+            }
+        }
+        if audioDeviceFixed {
+            if let v = ProcessInfo.processInfo.environment["DM_AUDIO_DEVICE"] {
+                fputs("launcher: DM_AUDIO_DEVICE kept at \(v) (\(fromLaunch.contains("DM_AUDIO_DEVICE") ? "launch environment" : "env file"))\n", stderr)
+            }
+        } else {
+            if persist && !ignoreSaved {
+                if audioDevice == "default" { defaults.removeObject(forKey: "launcher.DM_AUDIO_DEVICE") }
+                else { defaults.set(audioDevice, forKey: "launcher.DM_AUDIO_DEVICE") }
+            }
+            if audioDevice != "default" {
+                setenv("DM_AUDIO_DEVICE", audioDevice, 1)
+                let tag = persist ? " (changed)" : " (saved choice)"
+                fputs("launcher: DM_AUDIO_DEVICE=\(audioDevice)\(tag)\n", stderr)
             }
         }
         #endif

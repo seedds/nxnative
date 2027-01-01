@@ -910,6 +910,9 @@ struct AdvancedSettingsContent: View {
         let sections = m.sections(basic: false).filter { !m.rows(in: $0, basic: false).isEmpty }
         let showPeers = m.values["DM_NETWORK"] == "lan"
         let peersInControls = showPeers && sections.contains("Controls")
+        #if os(macOS)
+        let audioInGame = sections.contains("Game")
+        #endif
         let files = EnvFiles.read
         VStack(alignment: .leading, spacing: 0) {
             ForEach(Array(sections.enumerated()), id: \.element) { i, section in
@@ -917,11 +920,20 @@ struct AdvancedSettingsContent: View {
                 Text(section).font(.headline).padding(.leading, 10).padding(.top, i == 0 ? 4 : 24).padding(.bottom, 8)
                 Box {
                     ForEach(rows) { SettingLine($0, m).equatable() }
+                    #if os(macOS)
+                    if audioInGame && section == "Game" { AudioOutputDeviceRow(m: m) }
+                    #endif
                     if peersInControls && section == "Controls" { LanPeersRow(m: m) }
                 }
             }
+            #if os(macOS)
+            if !audioInGame {
+                Text("Audio").font(.headline).padding(.leading, 10).padding(.top, sections.isEmpty ? 4 : 24).padding(.bottom, 8)
+                Box { AudioOutputDeviceRow(m: m) }
+            }
+            #endif
             if showPeers && !peersInControls {
-                Text("Network").font(.headline).padding(.leading, 10).padding(.top, sections.isEmpty ? 4 : 24).padding(.bottom, 8)
+                Text("Network").font(.headline).padding(.leading, 10).padding(.top, 24).padding(.bottom, 8)
                 Box { LanPeersRow(m: m) }
             }
             if !files.isEmpty {

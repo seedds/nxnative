@@ -28,7 +28,7 @@ class PooledProgressTests(unittest.TestCase):
                 if text == 'progress: 19/20': release.set()
                 return n
         lines = Output()
-        with mock.patch.object(split, 'scan_file', scan), cf.ThreadPoolExecutor(4) as ex, contextlib.redirect_stdout(lines):
+        with mock.patch.object(split._scan, 'scan_file', scan), cf.ThreadPoolExecutor(4) as ex, contextlib.redirect_stdout(lines):
             try: results = split.pooled(ex, list(range(20)), 20)
             finally: release.set()   # unblock the worker before the executor joins it if the scan fails
         self.assertEqual(results, list(range(20)))   # the job order, as pool.map gave it
@@ -38,7 +38,7 @@ class PooledProgressTests(unittest.TestCase):
 
     def test_batches_and_an_offset_count_every_job_once(self):
         lines = io.StringIO()
-        with mock.patch.object(split, 'scan_file', lambda job: job * 2), cf.ThreadPoolExecutor(3) as ex, contextlib.redirect_stdout(lines):
+        with mock.patch.object(split._scan, 'scan_file', lambda job: job * 2), cf.ThreadPoolExecutor(3) as ex, contextlib.redirect_stdout(lines):
             results = split.pooled(ex, list(range(37)), 40, start=3, chunk=16)
         self.assertEqual(results, [j * 2 for j in range(37)])
         self.assertEqual(lines.getvalue().split('\n')[-2], 'progress: 40/40')   # the 3 jobs before, then all 37 of these
@@ -52,7 +52,7 @@ class PooledProgressTests(unittest.TestCase):
             for name, size in [('a.bin', 10), ('b.bin', 20), ('big.pak', 3 << 20), ('c.bin', 30)] + [(f'f{k}.bin', 40) for k in range(12)]:
                 path = os.path.join(d, name); Path(path).write_bytes(b'x' * size); jobs.append((path, name))
             lines = io.StringIO()
-            with mock.patch.object(split, 'scan_file', scan), cf.ProcessPoolExecutor(2, mp_context=multiprocessing.get_context('fork')) as ex, contextlib.redirect_stdout(lines):
+            with mock.patch.object(split._scan, 'scan_file', scan), cf.ProcessPoolExecutor(2, mp_context=multiprocessing.get_context('fork')) as ex, contextlib.redirect_stdout(lines):
                 with self.assertRaises(cf.process.BrokenProcessPool): split.pooled(ex, jobs, len(jobs))
         out = lines.getvalue().split('\n')
         counts = [int(l.split()[1].split('/')[0]) for l in out if l.startswith('progress: ')]

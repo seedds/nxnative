@@ -257,7 +257,7 @@ class ReadImage(unittest.TestCase):
             path = _WinPath()
             @staticmethod
             def walk(top): yield top + '\\data', [], ['archive']
-        with patch.object(shader_split, 'os', _WinOS()):
+        with patch.object(shader_split._scan, 'os', _WinOS()):
             self.assertEqual(shader_split.source_files(r'C:\RomFS.img', 'aoc/0'),
                              [(r'C:\RomFS.img\data\archive', 'aoc/0/data/archive')])
 

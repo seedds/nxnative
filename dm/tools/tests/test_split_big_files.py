@@ -51,7 +51,7 @@ class BigFiles(unittest.TestCase):
         def whole(d, real=ss.whole):
             if not isinstance(d, bytes): taken.append(len(d))
             return real(d)
-        with patch.object(ss._blob, 'GENERIC_READ_MAX', limit), patch.object(ss._blob, 'SCAN_CHUNK', chunk), patch.object(ss, 'open', reads), patch.object(ss._comp, 'whole', whole):
+        with patch.object(ss._blob, 'GENERIC_READ_MAX', limit), patch.object(ss._blob, 'SCAN_CHUNK', chunk), patch.object(ss._scan, 'open', reads), patch.object(ss._comp, 'whole', whole):
             try: result = ss.scan_file_in((str(path), name))
             except SystemExit as e: result = str(e)
         return result, bool(reads.whole or taken), reads.chunked

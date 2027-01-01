@@ -16,7 +16,7 @@ import fuzzlib
 import kpka
 
 ss = fuzzlib.import_shader_split()
-from split import compression as split_compression   # noqa: E402
+from split import compression as split_compression, nvn as split_nvn   # noqa: E402
 
 HARNESS = 'shader_split'
 fuzzlib.guard(ss, kpka)
@@ -217,7 +217,7 @@ def check(data):
         if not str(e).startswith('[RED] '): raise   # red(): the declared rejection
     finally:
         split_compression._YAZ0_NATIVE = prev
-        ss.BAHS_VAR.clear()
+        split_nvn.BAHS_VAR.clear()
 
 
 if __name__ == '__main__':

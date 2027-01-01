@@ -1,8 +1,13 @@
-"""MonoGame XNB/LZX decompression (and MGFX shader extraction, completed in Step 2)."""
-
+"""Layer 1b MonoGame XNB/LZX decompression and MGFX effect shader reader."""
+import re
 import struct
+import zlib
 
 from decomp import lz4_block
+from romfs import open, os
+from shader_binary import CTL_MAGIC, GFX_MAGIC, check, red, sph_stage
+from split import compression as _comp, glslc as _glslc
+from split.compression import NEST, _zlib_header
 
 
 class LzxError(Exception):
@@ -269,3 +274,232 @@ def xnb_decompress(d, first_block=False):
     if d[5] & 0x40:
         return lz4_block(body, dec_size)
     return d[14:]
+
+
+class _Rd:   # a little-endian reader over bytes, with .NET's BinaryReader strings (7-bit encoded length + UTF-8)
+    def __init__(self, d, p): self.d, self.p = d, p
+    def u8(self): self.p += 1; return self.d[self.p - 1]
+    def i32(self) -> int:
+        v: int = struct.unpack_from('<i', self.d, self.p)[0]
+        self.p += 4
+        return v
+    def u32(self) -> int:
+        v: int = struct.unpack_from('<I', self.d, self.p)[0]
+        self.p += 4
+        return v
+    def un(self, f): v = struct.unpack_from(f, self.d, self.p); self.p += struct.calcsize(f); return v[0] if len(v) == 1 else v
+    def raw(self, n): self.p += n; return self.d[self.p - n:self.p]
+    def str(self):
+        n = sh = 0
+        while True:
+            b = self.u8(); n |= (b & 0x7f) << sh; sh += 7
+            if b < 0x80: return self.raw(n)
+
+MGFX = b'MGFX'
+
+XNB_EXTENSIONS = ('.xnb', '.zxnb', '.xnz')
+
+def mgfx_effect(d, p, label):
+    """A MonoGame effect at d[p:] (Celeste: MonoGame for the Switch, its C# compiled to C++ by Sickhead's BRUTE; 13 in Content/Effects/*.xnb, whose XNB 'S' files are read by EffectReader,
+    and SpriteBatch's in main): 'MGFX', u8 version 8, u8 profile, u32 effect key; the constant buffers {name, i16 size, u8 count, {u8 parameter, u16 offset} each}; the shaders {u8 vertex (1) or
+    pixel (0), u32 length, the bytecode, u8 sampler count, {u8 type, u8 texture slot, u8 sampler slot, u8 has state (then 20 bytes of state), name, u8 parameter} each, u8 count + constant buffer
+    indices, u8 count + attributes {name, u8 usage, u8 index, i16 location}}; the bytecode is u32 control length, the control section, u32 code length, the code area. Then the parameters and the
+    techniques and passes, read to the end so that a misread shows: a pass names its vertex and pixel shader by index, 255 for none. → [(label, stage, ctl, code)], or None when the header is not
+    version 5, 8 or 10's or its first shader is not an NVN one (four bytes 'MGFX' anywhere in a main).
+    Version 5 (Bastion: MonoGame 3.0's EffectReader, 24 XNB files in Content/Effects and 7 .dx11.mgfxo files in Resources) has no effect key and no constant buffer names, each shader's
+    bytecode is a whole GLSLC output of one stage, and its shaders are written in MonoGame's DirectX layout: no sampler names and no attribute list.
+    Version 10 (MonoGame 3.8+, TMNT: Shredder's Revenge: 6 stock effects in main and 13 Content/Shaders/*.zxnb effects) widens the effect-level counts and indices (constant buffers, their
+    parameter bindings, shaders, parameters, annotations, techniques, passes and pass shader indices, -1 for none) from u8 to i32 and ends with a trailing 'MGFX' signature."""
+    ver = d[p + 4] if p + 5 <= len(d) else None
+    if ver not in (5, 8, 10): return None
+    v5, v10 = ver == 5, ver == 10
+    xnb = label.lower().endswith(XNB_EXTENSIONS)
+    r = _Rd(d, p + (6 if v5 else 10))
+    def count() -> int: return r.i32() if v10 else r.u8()
+    try:
+        ncb = count()
+        if not 0 <= ncb < 0x1000: return None
+        for _ in range(ncb):
+            if not v5: r.str()
+            r.raw(2)
+            npar = count()
+            if not 0 <= npar < 0x10000: return None
+            r.raw((6 if v10 else 3) * npar)
+        nsh = count()
+        if not 0 < nsh < 0x1000 or r.p + 13 > len(d): return None
+        if d[r.p + 5:r.p + 9] != b'\x91\x68\x86\x19' if v5 else d[r.p + 9:r.p + 13] != CTL_MAGIC: return None   # the first shader's stage, length (and control length)
+    except (IndexError, struct.error): return None
+    def no_annotations():
+        if count(): red(f'{label} MGFX @{p:#x}: annotations (MonoGame writes none)')
+    out = []
+    try:
+        for i in range(nsh):
+            vs, n = r.u8(), r.u32()
+            if r.p + n > len(d):   # a shader whose length runs past the data: a stray 'MGFX' in other content, not an effect
+                if xnb: red(f'{label} MGFX @{p:#x}: shader {i} claims {n:#x} bytes past the end of the file')
+                return None
+            bc = r.raw(n)
+            if v5:
+                g = _glslc.glslc_shaders(bc, f'{label} MGFX @{p:#x} shader {i}', need=False)
+                if vs > 1 or len(g) != 1 or bc[:4] != b'\x91\x68\x86\x19' or struct.unpack_from('<I', bc, 0x44)[0] != n: red(f'{label} MGFX @{p:#x} shader {i}: {n:#x} bytes, not one GLSLC output of one stage')
+                (_, st, ctl, code), = g
+            else:
+                nctl = struct.unpack_from('<I', bc, 0)[0]; ncode = struct.unpack_from('<I', bc, 4 + nctl)[0] if 8 + nctl <= n else -1
+                if vs > 1 or 8 + nctl + ncode != n: red(f'{label} MGFX @{p:#x} shader {i}: {n:#x} bytes, not a control section and a code area')
+                ctl, code = bc[4:4 + nctl], bc[8 + nctl:]
+                st = sph_stage(code) if code[:4] == GFX_MAGIC else None
+            why = check(label, st, ctl, code) if st == ('ps', 'vs')[vs] else f'the SPH stage is {st}, the effect says {("pixel", "vertex")[vs]}'
+            if why: red(f'{label} MGFX @{p:#x} shader {i}: {why}')
+            out.append((f'{label}#MGFX@{p:#x}#{i}', st, ctl, code))
+            for _ in range(r.u8()):
+                r.raw(3)
+                if r.u8(): red(f'{label} MGFX @{p:#x} shader {i}: a sampler state (none in the version 5 effects seen)') if v5 else r.raw(20)   # address u / v / w, border colour, filter, max anisotropy, max mip level, mip LOD bias
+                if not v5: r.str()
+                r.u8()
+            r.raw(r.u8())
+            if not v5:
+                for _ in range(r.u8()): r.str(); r.raw(4)
+        def params():   # {u8 class, u8 type, name, semantic, annotations, u8 rows, u8 columns, elements, struct members, the value when it has neither} each → how many
+            n = count()
+            if not 0 <= n < 0x10000: red(f'{label} MGFX @{p:#x}: invalid parameter count {n}')
+            for _ in range(n):
+                typ = r.raw(2)[1]; r.str(); r.str(); no_annotations()
+                rows, cols = r.u8(), r.u8()
+                if params() + params(): continue
+                if typ in (1, 2, 3): r.raw(4 * rows * cols)   # bool, int32, single
+                elif typ == 4: r.str()
+            return n
+        params()
+        none = -1 if v10 else 255
+        ntech = count()
+        if not 0 <= ntech < 0x1000: red(f'{label} MGFX @{p:#x}: invalid technique count {ntech}')
+        for _ in range(ntech):   # techniques
+            r.str(); no_annotations()
+            npass = count()
+            if not 0 <= npass < 0x1000: red(f'{label} MGFX @{p:#x}: invalid pass count {npass}')
+            for _ in range(npass):   # passes: name, annotations, vertex / pixel shader index, then the blend, depth-stencil and rasterizer states when present
+                r.str(); no_annotations(); v, f = count(), count()
+                if v != none and not 0 <= v < len(out) or f != none and not 0 <= f < len(out): red(f'{label} MGFX @{p:#x}: a pass names shader {v} / {f} of {len(out)}')
+                for n in (18, 25, 12):
+                    if r.u8(): r.raw(n)
+        if v10 and r.raw(4) != MGFX: red(f'{label} MGFX @{p:#x}: missing trailing MGFX signature at {r.p - 4:#x}')
+    except (IndexError, struct.error):
+        red(f'{label} MGFX @{p:#x}: effect is truncated at {r.p:#x} (size {len(d):#x})')
+    # in Bastion's 24 XNB files the length in front of 'MGFX' (EffectReader reads that many bytes) runs to the file's end, about 0xff0 bytes past the effect, all zeros
+    if r.p > len(d) or xnb and d[r.p:].strip(b'\0'): red(f'{label} MGFX @{p:#x}: the effect ends at {r.p:#x}, the file at {len(d):#x}')
+    return out
+
+def _xnb_varint(buf, pos):
+    """Read a non-negative .NET 7-bit encoded int at buf[pos:] → (value, next_pos), (None, pos) if short, or (-1, pos) if malformed."""
+    val = sh = 0
+    while pos < len(buf):
+        b = buf[pos]; pos += 1
+        val |= (b & 0x7f) << sh
+        if b < 0x80: return val, pos
+        sh += 7
+        if sh >= 35: return -1, pos
+    return None, pos
+
+def _xnb_has_effect_reader(d):
+    """Whether an uncompressed XNB buffer (with or without its 10-byte XNB header) lists an .EffectReader in its type reader table."""
+    if d[:3] == b'XNB':
+        if len(d) < 11 or (d[4] == 5 and d[5] & 0xC0): return False
+        pos = 10
+    else:
+        pos = 0
+    n, pos = _xnb_varint(d, pos)
+    if n is None or not 0 <= n <= 0x10000: return False
+    for _ in range(n):
+        ln, pos = _xnb_varint(d, pos)
+        if ln is None or not 0 <= ln <= 0x10000 or pos + ln + 4 > len(d): return False
+        if b'.EffectReader' in d[pos:pos + ln]: return True
+        pos += ln + 4
+    return False
+
+def mgfx_shaders(d, label, offsets=None):
+    out = []
+    for at in ((m.start() for m in re.finditer(MGFX, d)) if offsets is None else offsets): out += mgfx_effect(d, at, label) or []
+    if label.lower().endswith(XNB_EXTENSIONS) and (_xnb_has_effect_reader(d) or b'.EffectReader' in d[:0x200]) and not out:
+        red(f'{label}: an XNB effect without an MGFX version 5, 8 or 10 effect of NVN shaders')
+    return out
+
+def deflated_xnb_effect(path, label):
+    """Raw DEFLATE (.zxnb, TMNT) or a little-endian XNB size and a zlib stream (.xnz, Owlboy).
+    Peek at the reader table and inflate only effects and internally compressed XNBs.
+    Return b'' for other assets and None for an unrelated file with the same extension."""
+    limit = max(_comp.GZIP_FLOOR, NEST * os.path.getsize(path))
+    with open(path, 'rb') as f:
+        expected = None
+        if path.lower().endswith('.xnz'):
+            prefix = f.read(6)
+            if not _zlib_header(prefix, 4): return None
+            expected = struct.unpack_from('<I', prefix)[0]
+            f.seek(4)
+        dec = zlib.decompressobj(zlib.MAX_WBITS if expected is not None else -zlib.MAX_WBITS)
+        head = bytearray()
+        def pull(need):
+            while len(head) < need and not dec.eof and len(head) <= limit:
+                want = min(need, limit + 1) - len(head)
+                if dec.unconsumed_tail:
+                    head.extend(dec.decompress(dec.unconsumed_tail, want))
+                    continue
+                chunk = f.read(4096)
+                if not chunk: break
+                head.extend(dec.decompress(chunk, want))
+        def read_varint(pos):
+            val = sh = 0
+            while True:
+                pull(pos + 1)
+                if pos >= len(head): return None, pos
+                b = head[pos]; pos += 1
+                val |= (b & 0x7f) << sh
+                if b < 0x80: return val, pos
+                sh += 7
+                if sh >= 35: return -1, pos
+        try:
+            pull(10)
+        except zlib.error:
+            return None
+        if len(head) < 10 or head[:3] != b'XNB':
+            return b''
+        is_effect = head[4] == 5 and bool(head[5] & 0xC0)
+        if not is_effect:
+            try:
+                n, pos = read_varint(10)
+                if n is not None and 0 <= n <= 0x10000:
+                    for _ in range(n):
+                        ln, pos = read_varint(pos)
+                        if ln is None or not 0 <= ln <= 0x10000: break
+                        pull(pos + ln + 4)
+                        if len(head) > limit: red(f'{label}: DEFLATE stream expands beyond its {limit:#x} byte budget')
+                        if pos + ln > len(head):
+                            if not dec.eof: red(f'{label}: truncated DEFLATE stream')
+                            break
+                        if b'.EffectReader' in head[pos:pos + ln]:
+                            is_effect = True
+                            break
+                        pos += ln + 4
+            except zlib.error as e:
+                red(f'{label}: invalid DEFLATE stream ({e})')
+        if not is_effect:
+            return b''
+        out, total = [bytes(head)], len(head)
+        try:
+            if dec.unconsumed_tail:
+                part = dec.decompress(dec.unconsumed_tail, limit - total + 1)
+                out.append(part); total += len(part)
+            while not dec.eof and total <= limit:
+                chunk = f.read(65536)
+                if not chunk: break
+                part = dec.decompress(chunk, limit - total + 1)
+                out.append(part); total += len(part)
+            if total <= limit:
+                part = dec.flush()
+                out.append(part); total += len(part)
+        except zlib.error as e:
+            red(f'{label}: invalid DEFLATE stream ({e})')
+        if total > limit: red(f'{label}: DEFLATE stream expands beyond its {limit:#x} byte budget')
+        if not dec.eof: red(f'{label}: truncated DEFLATE stream')
+        if expected is not None and total != expected:
+            red(f'{label}: XNZ declares {expected} bytes, decoded {total}')
+        return b''.join(out)

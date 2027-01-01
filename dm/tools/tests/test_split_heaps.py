@@ -49,11 +49,11 @@ class HeapsPak(unittest.TestCase):
 class HeapsCache(unittest.TestCase):
     def test_each_comment_is_decoded_and_scanned(self):
         seen = []
-        real, ss.glslc_shaders = ss.glslc_shaders, lambda d, label, need=True, skip=(): seen.append((d, label, need)) or [(label, 'ps', b'c', d)]
+        real, ss._glslc.glslc_shaders = ss._glslc.glslc_shaders, lambda d, label, need=True, skip=(): seen.append((d, label, need)) or [(label, 'ps', b'c', d)]
         try:
             d = b'#version 140\nvoid main() {}\n//BIN=' + base64.b64encode(b'output one') + b'#\n\n\xff\0\0\0\0#version 140\n//BIN=' + base64.b64encode(b'output two!') + b'#\n\n'
             found = ss.heaps_shaders(d, '/res.pak/shaders.cache.nx')
-        finally: ss.glslc_shaders = real
+        finally: ss._glslc.glslc_shaders = real
         self.assertEqual([s[0] for s in seen], [b'output one', b'output two!'])
         self.assertTrue(all(not s[2] for s in seen))
         self.assertEqual(len(found), 2)

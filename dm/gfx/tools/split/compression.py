@@ -6,6 +6,7 @@ import gzip
 import io
 from multiprocessing.util import Finalize
 from pathlib import Path
+import re
 import struct
 import subprocess
 import tempfile
@@ -26,6 +27,7 @@ NSGZ_MAX = 16 << 20   # top-level expansion floor (matches fuzzlib.allowed); spa
 GZIP_FLOOR = 1 << 30   # ungzip's budget for any file: deflate reaches about 1000x on repetitive data, and a file over budget counts as unreadable, which stops a registered game's build even if it holds no shaders
 LZ4_FRAME_MAGIC = bytes.fromhex('04224d18')   # the frame of HAL's other .cmp container (the ubin/ map data)
 EMZ = b'#EMZ'
+ZLIB_HEAD = re.compile(b'\x78[\x01\x5e\x9c\xda]')
 
 YAZ0_RUNS = tuple((len(r[0]), tuple(map(len, r[1:]))) for r in (format(h, '08b').split('0') for h in range(256)))   # a group header's literal runs: before its first back-reference, and after each one
 YAZ0_REF = tuple((b >> 4 and (b >> 4) + 2, ((b & 15) << 8) + 1) for b in range(256))   # a back-reference's first byte: its length (0: one more byte + 0x12) and its distance less the second byte

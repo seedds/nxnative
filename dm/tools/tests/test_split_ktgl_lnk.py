@@ -74,7 +74,7 @@ class KtglLnk(unittest.TestCase):
             (len(non_shader), non_shader_blob, 1),
             (len(tex_only), tex_only, 0),
         ])
-        with patch.object(ss, 'glslc_shaders', return_value=[]) as glslc_shaders, tempfile.TemporaryDirectory() as t:
+        with patch.object(ss._glslc, 'glslc_shaders', return_value=[]) as glslc_shaders, tempfile.TemporaryDirectory() as t:
             p = os.path.join(t, 'data_00.lnk')
             with open(p, 'wb') as f:
                 f.write(archive)

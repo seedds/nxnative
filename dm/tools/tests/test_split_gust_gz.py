@@ -39,14 +39,14 @@ class GustGz(unittest.TestCase):
     def test_scan_reads_the_inflated_file(self):
         inner = b'archive ' + b'\x91\x68\x86\x19' + bytes(64)
         seen = []
-        real = ss.glslc_shaders
-        ss.glslc_shaders = lambda d, label, need=True, skip=(): seen.append(bytes(d)) or []
+        real = ss._glslc.glslc_shaders
+        ss._glslc.glslc_shaders = lambda d, label, need=True, skip=(): seen.append(bytes(d)) or []
         try:
             with tempfile.TemporaryDirectory() as t:
                 p = os.path.join(t, 'pe_pack.elixir.gz')
                 with open(p, 'wb') as f: f.write(chunked(inner))
                 ss.scan_file_in((p, 'Data/NX/PostEffect/pe_pack.elixir.gz'))
-        finally: ss.glslc_shaders = real
+        finally: ss._glslc.glslc_shaders = real
         self.assertEqual(seen, [inner])
 
 

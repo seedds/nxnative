@@ -155,7 +155,7 @@ class DxLibShadersTest(unittest.TestCase):
                 return [(label, 'vs' if stage == 0 else 'ps', b'ctl', b'code')]
 
             env = {'DM_OODLE_HOST': str(mock_host), 'DM_OODLE_MODULES': 'unused', 'J': '2'}
-            with mock.patch.dict(os.environ, env), mock.patch.object(ss, 'glslc_shaders', side_effect=fake_glslc_shaders):
+            with mock.patch.dict(os.environ, env), mock.patch.object(ss._glslc, 'glslc_shaders', side_effect=fake_glslc_shaders):
                 res = ss.dxlib_glsl_shaders(img, 'main')
             self.assertEqual(len(res), 2)
             self.assertEqual({(st, ln) for st, ln, _ in seen}, {(0, len(vs_src)), (1, len(ps_src))})

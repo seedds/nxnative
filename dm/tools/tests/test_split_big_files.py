@@ -131,7 +131,7 @@ class BigFiles(unittest.TestCase):
                 with self.subTest(name, limit=limit), patch.object(ss, 'scan_blob') as scan:
                     self.scan('x.bin', data + bytes(LIMIT), limit); scan.assert_not_called()
 
-        with patch.object(ss, 'roulibr_table', return_value=True), patch.object(ss, 'scan_blob') as scan:
+        with patch.object(ss._nvn, 'roulibr_table', return_value=True), patch.object(ss, 'scan_blob') as scan:
             self.scan('x.bin', bytes(LIMIT + 1), LIMIT); scan.assert_called_once()
 
     def test_mapping_is_closed_on_return_and_on_error(self):

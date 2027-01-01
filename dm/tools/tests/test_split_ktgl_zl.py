@@ -42,7 +42,7 @@ class KtglZl(unittest.TestCase):
         inner = b'PKTF ' + b'\x91\x68\x86\x19' + bytes(64)
         for name in ('ST010.pktf.ZL_', 'ST010.pktf.zl_'):
             with self.subTest(name=name):
-                with patch.object(ss, 'glslc_shaders', return_value=[]) as glslc_shaders, tempfile.TemporaryDirectory() as t:
+                with patch.object(ss._glslc, 'glslc_shaders', return_value=[]) as glslc_shaders, tempfile.TemporaryDirectory() as t:
                     p = os.path.join(t, name)
                     with open(p, 'wb') as f: f.write(zl(inner))
                     ss.scan_file_in((p, f'STAGE/ST010/{name}'))
@@ -51,14 +51,14 @@ class KtglZl(unittest.TestCase):
     def test_scan_leaves_malformed_size_uninflated(self):
         inner = b'PKTF ' + b'\x91\x68\x86\x19' + bytes(64)
         seen = []
-        real = ss.glslc_shaders
-        ss.glslc_shaders = lambda d, label, need=True, skip=(): seen.append(bytes(d)) or []
+        real = ss._glslc.glslc_shaders
+        ss._glslc.glslc_shaders = lambda d, label, need=True, skip=(): seen.append(bytes(d)) or []
         try:
             with tempfile.TemporaryDirectory() as t:
                 p = os.path.join(t, 'ST010.pktf.ZL_')
                 with open(p, 'wb') as f: f.write(zl(inner, length=len(inner) + 1))
                 ss.scan_file_in((p, 'STAGE/ST010/ST010.pktf.ZL_'))
-        finally: ss.glslc_shaders = real
+        finally: ss._glslc.glslc_shaders = real
         self.assertEqual(seen, [])
 
 

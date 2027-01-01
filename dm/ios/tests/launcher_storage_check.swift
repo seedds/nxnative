@@ -437,6 +437,9 @@ private func gzipTest(_ text: String) -> Data {
         expect(AccountUsers.effectiveSlot(defaults: d) == 0, "unregistered DM_USER falls back to User 1")
         unsetenv("DM_USER")
         expect(AccountUsers.applyToEnv(defaults: d) == 1 && String(cString: getenv("DM_USER")) == "2", "applyToEnv sets DM_USER from saved account.user")
+        setenv("DM_USER", "", 1)
+        expect(AccountUsers.fixedEnvValue() == nil && AccountUsers.effectiveSlot(defaults: d) == 1, "empty DM_USER honors saved account.user")
+        expect(AccountUsers.applyToEnv(defaults: d) == 1 && String(cString: getenv("DM_USER")) == "2", "applyToEnv overwrites empty DM_USER from saved account.user")
         unsetenv("DM_USER")
         AccountUsers.select(0, defaults: d)
         expect(d.object(forKey: AccountUsers.prefKey) == nil && AccountUsers.effectiveSlot(defaults: d) == 0 && AccountUsers.saveDir(slot: 0) == uSave,

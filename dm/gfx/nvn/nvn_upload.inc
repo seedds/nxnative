@@ -2268,7 +2268,13 @@ static void *tex_mtl_resolve(const tex_t *ct, int *in_storage, int retired, id<M
             // found a few pages written took a texture and uploaded, the writer wrote a few more meanwhile, and the next draw's look found those (Ocarina of Time, 22 uploads of
             // one texture in one submission, docs/reference/frame-rate.md). A write by this thread is in order with the commands it replays and is looked for (own); outside a
             // submission (a present) every look reads the pages
-            int written = !tracked || (now != pk->seen && nvn_dirty_since_span(pk->span, t->mem, t->L.size, pk->stamp));
+            uintptr_t plo = (uintptr_t)t->mem, phi = plo + t->L.size;
+            if (pk->hot_edge) pkg_prot_span(pk, t, &plo, &phi);
+            int prot_written = !tracked || (now != pk->seen && phi > plo && nvn_dirty_since_span(pk->span, (const void *)plo, phi - plo, pk->stamp));
+            int hot_written = !pk->sparse && pk->hot_edge &&
+                              (!atomic_load_explicit(&g_sub_open, memory_order_relaxed) || pk->sub != g_sub_serial || pk->own != own) &&
+                              pkg_hot_edges_changed(pk, t);
+            int written = prot_written || hot_written;
             // Untracked storage needs a fresh upload in each submission, and after ordered writes, just like a range that is always dirty.
             int kept = written && !pk->sparse && atomic_load_explicit(&g_sub_open, memory_order_relaxed) && pk->sub == g_sub_serial && pk->own == own;
             int clean = !written || kept;

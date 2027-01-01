@@ -147,6 +147,13 @@ static inline int g_cond_wait(pthread_cond_t *cv, const struct timespec *dl) {
     if (t_nwdef) { g_unlock(); g_lock(); return 0; }   // this hold's wakes first, with G let go: a spurious wakeup to the caller
     return dl ? pthread_cond_timedwait(cv, &G, dl) : pthread_cond_wait(cv, &G);
 }
+// Monotonic relative wait on cv holding G (avoids CLOCK_REALTIME / __gettimeofday per wait in block()).
+static inline int g_cond_wait_rel(pthread_cond_t *cv, int64_t rem_ns) {
+    if (t_nwdef) { g_unlock(); g_lock(); return 0; }
+    if (rem_ns <= 0) return ETIMEDOUT;
+    struct timespec rel = { (time_t)(rem_ns / 1000000000ll), (long)(rem_ns % 1000000000ll) };
+    return pthread_cond_timedwait_relative_np(cv, &G, &rel);
+}
 #define MAX_H 4096
 static struct { int type; void *obj; } g_h[MAX_H];
 static pthread_key_t g_keythr;
@@ -396,11 +403,20 @@ static int64_t block(thr_t *t, int kind, int64_t ns) {
     t->wkind = kind; t->woke = 0; t->wseq = ++g_wseq; wait_link(t);
     if (ns == 0) { wait_unlink(t); t->wkind = 0; return R_TIMEOUT; }
     hand_leave(t);
-    struct timespec dl;
-    if (ns > 0) { clock_gettime(CLOCK_REALTIME, &dl); dl.tv_sec += ns / 1000000000; dl.tv_nsec += ns % 1000000000;
-                  if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; } }
+    uint64_t end_ns = 0;
+    int64_t rem_ns = ns;
     while (!t->woke) {
-        int rc = g_cond_wait(&t->cv, ns > 0 ? &dl : NULL);
+        int rc;
+        if (ns > 0) {
+            if (!end_ns) end_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + (uint64_t)ns;
+            else {
+                uint64_t cur = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                rem_ns = cur < end_ns ? (int64_t)(end_ns - cur) : 0;
+            }
+            rc = g_cond_wait_rel(&t->cv, rem_ns);
+        } else {
+            rc = g_cond_wait(&t->cv, NULL);
+        }
         if (rc == ETIMEDOUT && !t->woke) { wait_unlink(t); t->wkind = 0; return R_TIMEOUT; }
     }
     return t->wres;

@@ -201,10 +201,11 @@ static void pkg_edge_heap_sub(size_t n) {
     atomic_fetch_sub_explicit(&g_pkg_edge_allocs, 1, memory_order_relaxed);
     atomic_fetch_sub_explicit(&g_pkg_edge_bytes, (uint64_t)n, memory_order_relaxed);
 }
+static void pkg_hot_del(NvPkg *pk);
 @implementation NvPkg
 - (void)nvnOwnAddParts:(void (^)(id part))add { if (tex) add(tex); if (view) add(view); if (twin) add(twin); if (spare) add(spare); }
 - (void)nvnOwnMarkRetired { retired = 1; }
-- (void)dealloc { tx_vc_set_free(tex_views); tx_vc_set_free(sample_views); defer_obj_release(tex); if (view) defer_obj_unref(view); if (twin) defer_obj_unref(twin); defer_obj_release(spare); if (eb) defer_obj_release(eb); else { for (int i = 0; i < 2; i++) if (edge[i]) { pkg_edge_heap_sub(edge_n[i]); edge_free(edge[i]); } } free(ph); free(wt_t); }
+- (void)dealloc { pkg_hot_del(self); tx_vc_set_free(tex_views); tx_vc_set_free(sample_views); defer_obj_release(tex); if (view) defer_obj_unref(view); if (twin) defer_obj_unref(twin); defer_obj_release(spare); if (eb) defer_obj_release(eb); else { for (int i = 0; i < 2; i++) if (edge[i]) { pkg_edge_heap_sub(edge_n[i]); edge_free(edge[i]); } } free(ph); free(wt_t); }
 @end
 // Uploaded backing changes on the replay thread. Drop the old views before publishing a replacement.
 void pkg_replace_texture(NvPkg *pk, id<MTLTexture> texture) {
@@ -393,17 +394,54 @@ void pkg_miss_report(NvPkg *pk, const tex_t *t, uint64_t now) {
 // every frame: 73,232 re-uploads in 70 s of play from a save, every one checked of unchanged content, 12 GB of upload staging in 8 minutes. So the bytes of the storage in those edge pages
 // are kept at the upload (pkg_edges_take), and a texture whose only written pages are its edges, with those bytes unchanged, is protected again instead of re-uploaded (pkg_edges_clean).
 // The edges are the whole storage when it lies within two pages (no page wholly inside)
-static void pkg_edge_ranges(const tex_t *t, uintptr_t r[2][2], uintptr_t *ia, uintptr_t *ie) {
-    uintptr_t pg = (uintptr_t)getpagesize(), a = (uintptr_t)t->mem, e = a + t->L.size;
+static void pkg_edge_ranges_mem(uintptr_t a, size_t size, uintptr_t r[2][2], uintptr_t *ia, uintptr_t *ie) {
+    uintptr_t pg = (uintptr_t)getpagesize(), e = a + size;
     *ia = (a + pg - 1) & ~(pg - 1); *ie = e & ~(pg - 1);
     if (*ie <= *ia) { r[0][0] = a; r[0][1] = e; r[1][0] = r[1][1] = 0; *ia = *ie = 0; return; }
     r[0][0] = a; r[0][1] = *ia; r[1][0] = *ie; r[1][1] = e;
 }
+static void pkg_edge_ranges(const tex_t *t, uintptr_t r[2][2], uintptr_t *ia, uintptr_t *ie) {
+    pkg_edge_ranges_mem((uintptr_t)t->mem, t->L.size, r, ia, ie);
+}
+static os_unfair_lock g_pkg_hot_mu = OS_UNFAIR_LOCK_INIT;
+static void **g_pkg_hot;
+static size_t g_npkg_hot, g_cpkg_hot;
+static _Atomic size_t g_pkg_hot_live;
+static void pkg_hot_add(NvPkg *pk) {
+    os_unfair_lock_lock(&g_pkg_hot_mu);
+    if (!pk->hot_pos) {
+        if (g_npkg_hot == g_cpkg_hot) {
+            size_t nc = g_cpkg_hot ? g_cpkg_hot * 2 : 16;
+            void **nv = realloc(g_pkg_hot, nc * sizeof *nv);
+            if (!nv) { os_unfair_lock_unlock(&g_pkg_hot_mu); return; }
+            g_pkg_hot = nv; g_cpkg_hot = nc;
+        }
+        g_pkg_hot[g_npkg_hot++] = (__bridge void *)pk;
+        pk->hot_pos = (uint32_t)g_npkg_hot;
+        atomic_store_explicit(&g_pkg_hot_live, g_npkg_hot, memory_order_release);
+    }
+    os_unfair_lock_unlock(&g_pkg_hot_mu);
+}
+static void pkg_hot_del(NvPkg *pk) {
+    if (!pk->hot_pos && !atomic_load_explicit(&g_pkg_hot_live, memory_order_acquire)) return;
+    os_unfair_lock_lock(&g_pkg_hot_mu);
+    if (pk->hot_pos) {
+        size_t idx = (size_t)pk->hot_pos - 1;
+        void *last = g_pkg_hot[--g_npkg_hot];
+        if (idx < g_npkg_hot) { g_pkg_hot[idx] = last; ((__bridge NvPkg *)last)->hot_pos = (uint32_t)(idx + 1); }
+        pk->hot_pos = 0;
+        atomic_store_explicit(&g_pkg_hot_live, g_npkg_hot, memory_order_release);
+    }
+    os_unfair_lock_unlock(&g_pkg_hot_mu);
+}
 void pkg_edges_drop(NvPkg *pk) {
+    pkg_hot_del(pk);
     for (int i = 0; i < 2; i++) {
         if (!pk->eb && pk->edge[i]) { pkg_edge_heap_sub(pk->edge_n[i]); edge_free(pk->edge[i]); }
         pk->edge[i] = NULL; pk->edge_n[i] = 0;
+        pk->edge_skips[i] = 0;
     }
+    pk->hot_edge = 0;
 }
 static void pkg_edge_failed(uint64_t bytes) {
     atomic_fetch_add_explicit(&g_pkg_edge_fails, 1, memory_order_relaxed);
@@ -478,6 +516,53 @@ int pkg_inner_written(const NvPkg *pk, const tex_t *t) {   // a page wholly insi
     uintptr_t r[2][2], ia, ie; pkg_edge_ranges(t, r, &ia, &ie);
     return ie > ia && nvn_dirty_since_span(pk->span, (const void *)ia, ie - ia, pk->stamp);
 }
+enum { PKG_HOT_EDGE_THRESH = 4 };
+// Sub-span of t->mem still covered by write-protection after demoting hot shared edge pages (matches ft_prot_span in hle_nvn.c).
+void pkg_prot_span(const NvPkg *pk, const tex_t *t, uintptr_t *plo, uintptr_t *phi) {
+    uintptr_t a = (uintptr_t)t->mem, e = a + t->L.size;
+    if (!pk || !pk->hot_edge) { *plo = a; *phi = e; return; }
+    uintptr_t r[2][2], ia, ie; pkg_edge_ranges(t, r, &ia, &ie);
+    if (!ia) {
+        if (pk->hot_edge & 1u) { *plo = e; *phi = e; return; }
+        *plo = a; *phi = e; return;
+    }
+    uintptr_t lo = (pk->hot_edge & 1u) ? ia : a;
+    uintptr_t hi = (pk->hot_edge & 2u) ? ie : e;
+    if (hi <= lo) { *plo = e; *phi = e; return; }
+    *plo = lo; *phi = hi;
+}
+int pkg_hot_edges_changed(const NvPkg *pk, const tex_t *t) {
+    if (!pk || !pk->hot_edge || !t->mem) return 0;
+    uint64_t lo = (uint64_t)(uintptr_t)t->mem, hi = lo + t->L.size;
+    if (tx_pkg_edge_gpu_busy(t, lo, hi)) return 1;
+    uintptr_t r[2][2], ia, ie; pkg_edge_ranges(t, r, &ia, &ie);
+    for (int i = 0; i < 2; i++) {
+        if (!(pk->hot_edge & (1u << i)) || !pk->edge_n[i]) continue;
+        if (!pk->edge[i] || !r[i][0] || memcmp(pk->edge[i], (const void *)r[i][0], pk->edge_n[i])) return 1;
+    }
+    return 0;
+}
+void pkg_hot_edges_poll(void) {
+    if (!atomic_load_explicit(&g_pkg_hot_live, memory_order_acquire)) return;
+    uintptr_t dirty[64][2]; int ndirty = 0, over = 0;
+    os_unfair_lock_lock(&g_pkg_hot_mu);
+    for (size_t k = 0; k < g_npkg_hot; k++) {
+        __unsafe_unretained NvPkg *pk = (__bridge NvPkg *)g_pkg_hot[k];
+        if (!pk->hot_edge || !pk->mem || !pk->size || !pk->span) continue;
+        if (nvn_dirty_span((const void *)pk->mem, pk->size) != pk->span) continue;
+        uintptr_t r[2][2], ia, ie; pkg_edge_ranges_mem(pk->mem, pk->size, r, &ia, &ie);
+        for (int i = 0; i < 2; i++) {
+            if (!(pk->hot_edge & (1u << i)) || !pk->edge_n[i] || !r[i][0]) continue;
+            if (!pk->edge[i] || memcmp(pk->edge[i], (const void *)r[i][0], pk->edge_n[i])) {
+                if (ndirty < 64) { dirty[ndirty][0] = r[i][0]; dirty[ndirty][1] = pk->edge_n[i]; ndirty++; }
+                else over = 1;
+            }
+        }
+    }
+    os_unfair_lock_unlock(&g_pkg_hot_mu);
+    for (int i = 0; i < ndirty; i++) nvn_dirty_gpu_written(dirty[i][0], dirty[i][1]);
+    if (over) nvn_dirty_touch();
+}
 int pkg_edges_clean(NvPkg *pk, const tex_t *t) {   // the covered pages were written since the upload: 1 = only edge pages, and the texture's bytes there are as uploaded
     if (!pk->span || (!pk->edge_n[0] && !pk->edge_n[1])) return 0;
     // Never compare CPU memory while a GPU write (queued or in-flight) targets this texture's storage:
@@ -485,7 +570,29 @@ int pkg_edges_clean(NvPkg *pk, const tex_t *t) {   // the covered pages were wri
     uint64_t lo = (uint64_t)(uintptr_t)t->mem, hi = lo + t->L.size;
     if (tx_pkg_edge_gpu_busy(t, lo, hi)) return 0;
     uintptr_t r[2][2], ia, ie; pkg_edge_ranges(t, r, &ia, &ie);
-    uint64_t st = nvn_dirty_now(); nvn_dirty_protect(t->mem, t->L.size);   // take the stamp, protect, then read (as pkg_upload): a later write is seen at the next check
+    if (ie > ia && nvn_dirty_since_span(pk->span, (const void *)ia, ie - ia, pk->stamp)) return 0;
+    int d[2] = {0, 0};
+    for (int i = 0; i < 2; i++)
+        if (!(pk->hot_edge & (1u << i)) && r[i][1] > r[i][0] &&
+            nvn_dirty_since_span(pk->span, (const void *)r[i][0], r[i][1] - r[i][0], pk->stamp)) d[i] = 1;
+    for (int i = 0; i < 2; i++) if (pk->edge_n[i]) {
+        if (!pk->edge[i] || !r[i][0] || memcmp(pk->edge[i], (const void *)r[i][0], pk->edge_n[i])) return 0;
+    }
+    // Demote shared edge pages that repeatedly take writes beside the texture without changing it (Clubhouse Games Switch 2: 2 faults/frame forever).
+    int promoted = 0;
+    for (int i = 0; i < 2; i++) {
+        if (d[i] && pk->edge_n[i] && ++pk->edge_skips[i] >= PKG_HOT_EDGE_THRESH) {
+            pk->hot_edge |= (uint8_t)(1u << i);
+            promoted = 1;
+        }
+    }
+    if (promoted) {
+        if (!pk->mem) { pk->mem = (uintptr_t)t->mem; pk->size = t->L.size; }
+        pkg_hot_add(pk);
+    }
+    uintptr_t plo, phi; pkg_prot_span(pk, t, &plo, &phi);
+    uint64_t st = nvn_dirty_now();
+    if (phi > plo) nvn_dirty_protect((const void *)plo, phi - plo);   // take the stamp, protect remaining span, then re-read: a later write is seen at the next check
     if (ie > ia && nvn_dirty_since_span(pk->span, (const void *)ia, ie - ia, pk->stamp)) return 0;
     for (int i = 0; i < 2; i++) if (pk->edge_n[i]) {
         if (!pk->edge[i] || !r[i][0] || memcmp(pk->edge[i], (const void *)r[i][0], pk->edge_n[i])) return 0;
@@ -2623,6 +2730,7 @@ int mtl_tex_write_subregion(const tex_t *t, unsigned level, unsigned layer0, con
     if (pk->mem != (uintptr_t)t->mem || pk->size != t->L.size) return 0;
     if (gws_owned(pk->mem, pk->mem + pk->size)) return 0;
     if (atomic_load_explicit(&pk->wt_gen, memory_order_acquire) == 0) {
+        if (pk->hot_edge) return 0;
         uint64_t st = atomic_load_explicit(&pk->wt_stamp, memory_order_acquire);
         if (!pk->span || (nvn_dirty_now() != st && nvn_dirty_since_span(pk->span, t->mem, t->L.size, st))) return 0;
     }
@@ -2755,7 +2863,10 @@ static void wt_flush_list(wt_patch_t *list, size_t n) {
             }
             int dropped = tx_up_lost_take(pk->tex);
             uint64_t now = nvn_dirty_now();
-            int ext = !pk->span || (now != pk->seen && nvn_dirty_since_span(pk->span, (const void *)pk->mem, pk->size, pk->stamp));
+            uintptr_t plo = pk->mem, phi = pk->mem + pk->size;
+            if (pk->wt_t && pk->hot_edge) pkg_prot_span(pk, pk->wt_t, &plo, &phi);
+            int ext = !pk->span || (now != pk->seen && phi > plo && nvn_dirty_since_span(pk->span, (const void *)plo, phi - plo, pk->stamp))
+                      || (pk->wt_t && pk->hot_edge && pkg_hot_edges_changed(pk, pk->wt_t));
             if (ext && !dropped && pk->wt_t && pkg_edges_clean(pk, pk->wt_t)) ext = 0;
             if ((dropped || ext) && pk->wt_t) {
                 id<MTLTexture> reuse = nil;

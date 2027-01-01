@@ -490,6 +490,7 @@ static void *nq_worker(void *unused) {
                 nq_receipt *local_fences[NQ_COALESCE_MAX];
                 unsigned nlocal_fences = 0, co_nodes = 0;
                 nq_queue *cur_q = q;
+                mtl_exec_keep_lc(1);
                 for (nq_node *cur = n; ; ) {
                     mtl_ubq_set(cur->ubq); mtl_b2tq_set(cur->b2tq, cur->bytes); mtl_sbq_set(cur->sbq);
                     mtl_exec(cur->bytes);
@@ -578,6 +579,7 @@ static void *nq_worker(void *unused) {
                     if (nx->submit_rg > sub_rg) { sub_rg = mtl_reg_gen_now(); mtl_sub_set_reg_gen(sub_rg); }
                     cur = nx;
                 }
+                mtl_exec_keep_lc(0);
                 fence=mtl_sub_commit();
                 mtl_sub_set_reg_gen(0);
             } else {

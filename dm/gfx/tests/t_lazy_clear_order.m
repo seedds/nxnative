@@ -968,6 +968,67 @@ int main(void) { @autoreleasepool {
     rt_dims_defers_materialization();
     color_clean_clear_elision();
     clear_tex_lazy_fold();
+
+    // Interleaved same-dimension color + depth clears batch in lc_land(), and mtl_exec_keep_lc(1) preserves
+    // queued clears across OP_END so the next command buffer in a coalesced submission can adopt them.
+    {
+        tex_t c[2], d[2]; id<MTLTexture> mc[2], md[2];
+        int ok_alloc = 1;
+        for (int i = 0; i < 2; i++) {
+            c[i] = (tex_t){.magic = MAGIC('T','E','X',0), .serial = (uint64_t)(99920 + i),
+                .d = {.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 8, .height = 8, .depth = 1, .levels = 1, .samples = 1}};
+            d[i] = (tex_t){.magic = MAGIC('T','E','X',0), .serial = (uint64_t)(99922 + i),
+                .d = {.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_DEPTH24_STENCIL8, .width = 8, .height = 8, .depth = 1, .levels = 1, .samples = 1}};
+            MTLTextureDescriptor *dc = tex_desc(&c[i], 0), *dd = tex_desc(&d[i], 0);
+            dc.usage |= MTLTextureUsageRenderTarget; dd.usage |= MTLTextureUsageRenderTarget;
+            mc[i] = [g_dev newTextureWithDescriptor:dc]; md[i] = [g_dev newTextureWithDescriptor:dd];
+            if (!mc[i] || !md[i]) { ok_alloc = 0; break; }
+            res_add(mc[i]); res_add(md[i]); mtl_tex_init(&c[i]); mtl_tex_init(&d[i]);
+            serial_put(c[i].serial, mc[i]); serial_put(d[i].serial, md[i]);
+        }
+        CHECK(ok_alloc, "batched color+depth targets allocate");
+        if (ok_alloc) {
+            state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+            for (int i = 0; i < 2; i++) {
+                R.rt = (p_set_rt){.n = 1, .color = {&c[i]}}; R.has_rt = 1; R.clear_c[0] = 1;
+                R.cc[0] = MTLClearColorMake(i == 0 ? 1 : 0, i == 1 ? 1 : 0, 0, 1);
+                lc_push();
+                R.rt = (p_set_rt){.n = 0, .depth = &d[i]}; R.has_rt = 1; R.clear_d = 1; R.cd = i == 0 ? 0.25 : 0.75; R.clear_s = 1; R.cs = (uint32_t)(i + 1);
+                lc_push();
+            }
+            int enc0 = g_cm_enc;
+            lc_land();
+            CHECK(g_cm_enc == enc0 + 2, "interleaved 2 color + 2 depth clears batch into 2 render encoders");
+            id<MTLBuffer> out = [g_dev newBufferWithLength:2 * 2048 options:MTLResourceStorageModeShared]; res_add(out);
+            for (int i = 0; i < 2; i++)
+                enc_b_copy_texture_buffer(blit(), mc[i], 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(8, 8, 1), out, (NSUInteger)i * 2048, 256, 2048);
+            CHECK(mtl_wait(mtl_sub_commit(), 10000000000ull) && !mtl_last_commit_error(), "batched color+depth clears complete cleanly");
+            const uint8_t w0[4] = {255, 0, 0, 255}, w1[4] = {0, 255, 0, 255};
+            CHECK(!memcmp((const uint8_t *)out.contents, w0, 4) && !memcmp((const uint8_t *)out.contents + 2048, w1, 4),
+                  "batched color+depth clears wrote exact colours");
+
+            // mtl_exec_keep_lc(1) preserves clears across OP_END so the next command buffer adopts them.
+            state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+            nops = 0;
+            *(p_set_rt *)op(OP_SET_RT, sizeof(p_set_rt)) = (p_set_rt){.n = 1, .color = {&c[0]}};
+            *(p_clear_color *)op(OP_CLEAR_COLOR, sizeof(p_clear_color)) = (p_clear_color){.index = 0, .mask = 0xf, .rgba = {0, 0, 1, 1}};
+            *(p_set_rt *)op(OP_SET_RT, sizeof(p_set_rt)) = (p_set_rt){.n = 1, .color = {&c[1]}};
+            op(OP_END, 0);
+            uint64_t t0, l0, t1, l1; mtl_lc_stats(&t0, &l0);
+            mtl_exec_keep_lc(1);
+            mtl_exec(ops);
+            CHECK(g_nlc == 1, "mtl_exec_keep_lc(1) retains lazy clear across OP_END");
+            mtl_exec_keep_lc(0);
+            R.rt = (p_set_rt){.n = 1, .color = {&c[0]}}; R.has_rt = 1;
+            CHECK(rp_begin() != nil, "next pass adopts retained clear");
+            rp_end();
+            mtl_lc_stats(&t1, &l1);
+            CHECK(g_nlc == 0 && t1 - t0 == 1 && l1 == l0, "retained clear is adopted with zero clear-only passes");
+            mtl_sub_commit(); mtl_drain();
+            for (int i = 0; i < 2; i++) { mtl_tex_release(&c[i]); mtl_tex_release(&d[i]); }
+        }
+    }
+
     printf("lazy clear order: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 } }

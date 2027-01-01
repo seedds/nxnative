@@ -336,6 +336,42 @@ int main(void) { @autoreleasepool {
     EXPECT("dealloc post: live bytes 0", 0, b0);
     EXPECT("dealloc post: shim live buffers 0", 0, g_live_n);
 
+    // 7. Hot shared edge demotion: repeated neighbor writes beside edge0 demote page 0 out of write-protection
+    //    after PKG_HOT_EDGE_THRESH clean skips, stop further SIGSEGV faults on page 0, and still detect writes inside edge0.
+    @autoreleasepool {
+        NvPkg *pk3 = [NvPkg new];
+        pk3->span = nvn_dirty_span(t.mem, t.L.size);
+        pk3->stamp = nvn_dirty_now();
+        nvn_dirty_protect(t.mem, t.L.size);
+        pkg_edges_take(pk3, &t);
+        for (int i = 0; i < 4; i++) {
+            pool[tex_off - 16] ^= 0x11;
+            EXPECT("hot edge warmup clean", 1, pkg_edges_clean(pk3, &t));
+        }
+        EXPECT("hot edge0 demoted after threshold skips", 1, (pk3->hot_edge & 1) != 0 && (pk3->hot_edge & 2) == 0);
+        uintptr_t plo = 0, phi = 0;
+        pkg_prot_span(pk3, &t, &plo, &phi);
+        EXPECT("pkg_prot_span skips demoted page 0", (uintptr_t)(pool + pg), plo);
+        EXPECT("pkg_prot_span still covers interior + edge1", (uintptr_t)(pool + tex_off + tex_size), phi);
+        nvn_dirty_protect((const void *)plo, (size_t)(phi - plo));
+        uint64_t flt0, unp0;
+        nvn_dirty_stats(&flt0, &unp0);
+        pool[tex_off - 16] ^= 0x22;
+        uint64_t flt1, unp1;
+        nvn_dirty_stats(&flt1, &unp1);
+        EXPECT("neighbor write on demoted edge0 causes zero faults", flt0, flt1);
+        EXPECT("unchanged demoted edge0 reports clean", 0, pkg_hot_edges_changed(pk3, &t));
+        uint64_t rgen0 = nvn_dirty_span_gen(pk3->span);
+        pkg_hot_edges_poll();
+        EXPECT("pkg_hot_edges_poll keeps span gen stable when edge0 unchanged", rgen0, nvn_dirty_span_gen(pk3->span));
+        pool[tex_off + 8] ^= 0x33;
+        EXPECT("write inside demoted edge0 is detected", 1, pkg_hot_edges_changed(pk3, &t));
+        pkg_hot_edges_poll();
+        EXPECT("pkg_hot_edges_poll stamps dirty span when edge0 bytes change", 1, nvn_dirty_span_gen(pk3->span) != rgen0);
+        pool[tex_off + 8] ^= 0x33;
+        pk3 = nil;
+    }
+
     nvn_dirty_remove_range(pool);
     munmap(pool, pool_len);
     printf("t_pkg_edges_oom: %d checks, %d failed\n", checks, failed);

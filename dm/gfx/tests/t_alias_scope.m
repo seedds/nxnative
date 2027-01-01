@@ -479,6 +479,62 @@ int main(void) { @autoreleasepool {
         mtl_sub_commit();
     }
 
+    // Pass 22 (relaxed): single-handle NVN_RB_TEXU resolves through a CPU-readable UBO so non-aliased
+    // handles skip mid-pass flushes, aliased handles trigger named flushes, and unbound UBOs stay conservative.
+    {
+        uint8_t *ubo_mem = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        CHECK("Pass 22 UBO memory maps", ubo_mem != MAP_FAILED);
+        if (ubo_mem != MAP_FAILED) {
+            mtl_pool_add(ubo_mem, 4096);
+            reg_view(64 + 14, own);
+            reg_view(64 + 15, t2_view);
+            NvProg *p_texu = [NvProg new]; NvShader *fs_texu = [NvShader new]; fs_texu->stage = 1;
+            fs_texu->rf.nb = 1;
+            fs_texu->rf.b[0].kind = NVN_RB_TEXU; fs_texu->rf.b[0].reg = 0; fs_texu->rf.b[0].off = 0; fs_texu->rf.b[0].n = 0;
+            p_texu->sh[1] = fs_texu;
+
+            mtl_sub_begin();
+            g_pc_rep_tp = pc_tp();
+            g_last_end_relaxed = 1; g_game_barrier = 0;
+            S.tex_base = 64;
+            S.ubo[1][0].addr = (uint64_t)(uintptr_t)ubo_mem; S.ubo[1][0].size = 256;
+
+            // (a) Handle points to own (not on dirty heap): no mid-pass flush.
+            *(uint64_t *)ubo_mem = 14ull;
+            ad_clear(); ad_note(d1, 1u);
+            g_stat_pass++; g_enc = enc_r_begin_pass(d_own);
+            uint64_t mid0 = g_ad_mid, midbl0 = g_ad_mid_bl;
+            ad_draw(p_texu);
+            CHECK("Single-handle NVN_RB_TEXU to non-aliased texture skips mid-pass flush",
+                  g_ad_mid == mid0 && g_ad_mid_bl == midbl0 && g_rp.ad_flushed == 0);
+            rp_end();
+
+            // (b) Handle points to t2_view (aliased on dirty heap): named mid-pass flush.
+            *(uint64_t *)ubo_mem = 15ull;
+            ad_clear(); ad_note(d1, 1u);
+            g_stat_pass++; g_enc = enc_r_begin_pass(d_own);
+            mid0 = g_ad_mid; midbl0 = g_ad_mid_bl;
+            ad_draw(p_texu);
+            CHECK("Single-handle NVN_RB_TEXU to aliased texture triggers named mid-pass flush",
+                  g_ad_mid == mid0 + 1 && g_ad_mid_bl == midbl0 && g_rp.ad_flushed == 1);
+            rp_end();
+
+            // (c) Unbound UBO: conservative unnamed mid-pass flush.
+            S.ubo[1][0].addr = 0; S.ubo[1][0].size = 0;
+            ad_clear(); ad_note(d1, 1u);
+            g_stat_pass++; g_enc = enc_r_begin_pass(d_own);
+            mid0 = g_ad_mid; midbl0 = g_ad_mid_bl;
+            ad_draw(p_texu);
+            CHECK("Single-handle NVN_RB_TEXU with unbound UBO triggers conservative unnamed mid-pass flush",
+                  g_ad_mid == mid0 && g_ad_mid_bl == midbl0 + 1 && g_rp.ad_flushed == 1);
+            rp_end();
+
+            mtl_sub_commit();
+            mtl_pool_del(ubo_mem);
+            munmap(ubo_mem, 4096);
+        }
+    }
+
     mtl_finish();
     atomic_fetch_sub(&g_image_heap_n, 1);
 

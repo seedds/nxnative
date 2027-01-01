@@ -71,7 +71,7 @@ static int fb_tile_ready(NvShader *vs, NvShader *fs, id<MTLFunction> fn, const u
 // (docs/reference/frame-rate.md, "Per-draw checks walked every reflected binding"). Made once a shader.
 // lists_nb is stored last with release and read with acquire, so a thread that sees it set also sees both lists; the lists are made under g_sh_lists_lock, so two threads that both find them missing do not write them at once
 static os_unfair_lock g_sh_lists_lock = OS_UNFAIR_LOCK_INIT;
-static __attribute__((noinline)) void sh_lists_make(NvShader *sh) {
+static __attribute__((noinline)) void sh_lists_make(__unsafe_unretained NvShader *sh) {
     os_unfair_lock_lock(&g_sh_lists_lock);
     if (__atomic_load_n(&sh->lists_nb, __ATOMIC_ACQUIRE) == sh->rf.nb + 1) { os_unfair_lock_unlock(&g_sh_lists_lock); return; }   // another thread made them meanwhile
     int n = 0, m = 0, dn = 0, unk = 0;
@@ -134,11 +134,11 @@ static __attribute__((noinline)) void sh_lists_make(NvShader *sh) {
     __atomic_store_n(&sh->lists_nb, (int16_t)(sh->rf.nb + 1), __ATOMIC_RELEASE);
     os_unfair_lock_unlock(&g_sh_lists_lock);
 }
-static inline void sh_lists(NvShader *sh) { if (__builtin_expect(__atomic_load_n(&sh->lists_nb, __ATOMIC_ACQUIRE) != sh->rf.nb + 1, 0)) sh_lists_make(sh); }
-static inline int sh_tex_list(NvShader *sh, const uint8_t **l) { sh_lists(sh); *l = sh->tex_idx; return sh->tex_n; }
-static inline int sh_buf_list(NvShader *sh, const uint8_t **l) { sh_lists(sh); *l = sh->buf_idx; return sh->buf_n; }
+static inline void sh_lists(__unsafe_unretained NvShader *sh) { if (__builtin_expect(__atomic_load_n(&sh->lists_nb, __ATOMIC_ACQUIRE) != sh->rf.nb + 1, 0)) sh_lists_make(sh); }
+static inline int sh_tex_list(__unsafe_unretained NvShader *sh, const uint8_t **l) { sh_lists(sh); *l = sh->tex_idx; return sh->tex_n; }
+static inline int sh_buf_list(__unsafe_unretained NvShader *sh, const uint8_t **l) { sh_lists(sh); *l = sh->buf_idx; return sh->buf_n; }
 // Pre-promote any chunked large pool that a shader's unknown-length bindings (size=0 SBUFP / SBUFU / SBUFQ / GMEM) will touch, before a render or compute encoder opens, so old chunks are drained and freed first.
-static void big_prepare_shader(NvShader *sh, int nvn_stage) {
+static void big_prepare_shader(__unsafe_unretained NvShader *sh, int nvn_stage) {
     if (!sh || !atomic_load_explicit(&g_big_chunked_n, memory_order_relaxed)) return;
     sh_lists(sh);
     if (!sh->has_unk_buf) return;
@@ -163,13 +163,13 @@ static void big_prepare_shader(NvShader *sh, int nvn_stage) {
     }
     if (gm) big_prepare_gmem();
 }
-static void big_prepare_draw(NvProg *pr, const p_draw_idx *di) {
+static void big_prepare_draw(__unsafe_unretained NvProg *pr, const p_draw_idx *di) {
     if (!atomic_load_explicit(&g_big_chunked_n, memory_order_relaxed)) return;
     if (di && di->ind) big_prepare_addr(di->ibuf, "indirect index buffer");
     if (!pr) return;
     for (int st = 0; st < 5; st++) if (pr->sh[st]) big_prepare_shader(pr->sh[st], st);
 }
-static int big_prog_needs_promote(NvProg *pr) {
+static int big_prog_needs_promote(__unsafe_unretained NvProg *pr) {
     if (!pr || !atomic_load_explicit(&g_big_chunked_n, memory_order_relaxed)) return 0;
     for (int st = 0; st < 5; st++) {
         NvShader *sh = pr->sh[st];
@@ -208,7 +208,7 @@ static int fb_tiled_on(void) {
     }
     return sw_on(g_fb_tiled_mode);
 }
-static int fb_tile_plan(NvProg *pr, uint32_t wm, uint64_t tile[4]) {
+static int fb_tile_plan(__unsafe_unretained NvProg *pr, uint32_t wm, uint64_t tile[4]) {
     __unsafe_unretained NvShader *vs = pr->sh[0], *fs = pr->sh[1]; memset(tile, 0, 4 * sizeof *tile);   // the program holds them (no retain and release a draw)
     int tiled_ok = g_fb_tiled_bar && fb_tiled_on() && !pr->sh[2] && !pr->sh[3] && !pr->sh[4];
     if (g_fb_mode != 1 || !vs || !fs->rf.nfc || !fs->rf.bf || (!(fs->rf.fc_proj | fs->rf.fc_fpos) && !tiled_ok) || !fs->rf.color_known || !fs->rf.nfo || !fb_tile_on()) return 0;
@@ -270,7 +270,7 @@ static int fb_tile_plan(NvProg *pr, uint32_t wm, uint64_t tile[4]) {
 // weight, *hi also a level a linear mip filter fetches at weight 0 (the one above an integer LOD). 0 when unknown: only a combined handle's sampler (the shader's SAMPT binding of the
 // same slot) is known here. The sampler's minimum and maximum LOD clamp whatever LOD the shader asks for (an explicit one too); without a mip filter it reads the base level. A texel
 // fetch names its level without the sampler: the slot's reads are taken as samples
-static int fb_reach(const NvShader *fs, unsigned reg, int sid, int n, int *lo, int *hs, int *hi) {
+static int fb_reach(__unsafe_unretained const NvShader *fs, unsigned reg, int sid, int n, int *lo, int *hs, int *hi) {
     int combined = 0; for (int j = 0; j < fs->rf.nb && !combined; j++) combined = fs->rf.b[j].kind == NVN_RB_SAMPT && fs->rf.b[j].reg == reg;
     if (!combined || sid <= 0 || n < 1) return 0;
     os_unfair_lock_lock(&g_rmu); int ok = sid < g_nsreg && g_sreg_ok[sid]; samp_par sp = ok ? g_sreg[sid] : (samp_par){0}; os_unfair_lock_unlock(&g_rmu);
@@ -308,7 +308,7 @@ static uint32_t fb_depth_planes(int tid, uint64_t ser) { return fb_depth_planes_
 // Which planes the fragment shader's uniform handles (TEXU) read: resolve as encode_args reads them. Fire Emblem Fortune's Weave's
 // decals are bindless and write depth; taking every bindless shader as a depth reader ended the pass before each of them (about 30 passes a frame, each loading and storing four targets).
 // texa: whether a table of handles in c2 (TEXA), not read here, counts as naming it
-static uint32_t fb_texu_reads(ubo_local_rc *urc, NvShader *fs, const tex_t *rt, uint64_t rt_loc, const void **rt_root, int texa) {
+static uint32_t fb_texu_reads(ubo_local_rc *urc, __unsafe_unretained NvShader *fs, const tex_t *rt, uint64_t rt_loc, const void **rt_root, int texa) {
     uint64_t ser = rt->serial;
     uint32_t planes = 0;
     const uint8_t *texs; int ntexs = sh_tex_list(fs, &texs);
@@ -515,7 +515,7 @@ static id<MTLTexture> fb_depth_view(fb_cache_t *e, MTLPixelFormat pf, MTLTexture
 }
 // This draw's texture slot b, texture tid of serial ser, the depth attachment: substitute a copy of its level and layer; 0 when that cannot be (not a single-level 2D or 1-slice 2D-array view of it).
 // reuse_only: only reuse a snapshot already live in g_fbc since the last cache-invalidating barrier (never allocate, evict, copy or end the pass).
-static int fb_depth_snap(NvShader *fs, const nvn_rbind *b, int tid, uint64_t ser, int reuse_only) {
+static int fb_depth_snap(__unsafe_unretained NvShader *fs, const nvn_rbind *b, int tid, uint64_t ser, int reuse_only) {
     if (g_fb_n >= 4 || (b->dtt != MTLTextureType2D && b->dtt != MTLTextureType2DArray)) return 0;
     if (reuse_only && (g_fb_mode != 1 || R.clear_d || R.clear_s || (g_nlc && lc_overlaps_tex(R.rt.depth)))) return 0;
     uint64_t dser; int lv, sl; rt_sub(&R.rt, 8, &dser, &lv, &sl);
@@ -1116,7 +1116,7 @@ static __attribute__((noinline)) void fb_prepare_slow(__unsafe_unretained NvProg
             //   rule began with
             int n = (int)t.mipmapLevelCount, a = lv - (int)tl, lo = 0, hs = n - 1, hi = n - 1;
             int known = !image && !texu && fb_reach(fs, b->reg, (int)(handle >> 20), n, &lo, &hs, &hi);
-            if (g_fb_mode == 1 && !((wm | g_fb_wmask) >> k & 1)) { g_fb_rmask |= 1u << k; continue; }   // nothing in this pass has written it so far: read directly
+            if (g_fb_mode == 1 && !((wm | g_fb_wmask) >> k & 1) && !R.clear_c[k]) { g_fb_rmask |= 1u << k; continue; }   // nothing in this pass has written or cleared it so far: read directly
             if (n != 1 && known && lo == hs && lo != a) {
                 id<MTLTexture> use = fb_view(tid, ser, base, t, tl + (NSUInteger)lo, 1, ts, tn);
                 if (!use) { RED_ONCE(143, "same-pass feedback sampling: cannot make the view of level %lu that the sampler pins (format %lu); left as is", (unsigned long)(tl + (NSUInteger)lo), (unsigned long)t.pixelFormat); continue; }

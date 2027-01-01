@@ -1696,6 +1696,7 @@ void mtl_sub_begin(void) {
         g_npkg_kept = 0;
     }
     seg_clk_put(g_sclk); g_sclk = NULL;
+    pkg_hot_edges_poll();
     treg_sampled_pkg_notes(pkg_kept_full);
     movie_kept_flush();
     sub_cut_begin();
@@ -4854,7 +4855,7 @@ static void rp_end_at(const char *fn, int line) { if (__builtin_expect(g_side_en
     if (g_nua_pend) ua_flush(1);
     AP_E(0);
 }
-    if (g_unb) { g_unb = 0; R.rt = g_unb_rt; R.has_rt = 1; R.dup_prefer = 0; }   // finalize the old attachments and queued mesh draws before applying deferred targets
+    if (g_unb) { g_unb = 0; g_fb_tiled_bar = 0; R.rt = g_unb_rt; R.has_rt = 1; R.dup_prefer = 0; }   // finalize the old attachments and queued mesh draws before applying deferred targets
 }
 // The format an attachment is actually attached with: the view's format if the view changes the format and can be attached, otherwise the base texture's. Shared by attaching (attach) and pipeline prediction (pso_predict_rest) so both agree --
 // prediction used the base format, so for a pass written through an sRGB view (Mario's last pass) the predicted pipeline had the wrong format and the real one was compiled at the first draw (from d2r-mobile e2a0c9a9b)
@@ -6061,55 +6062,110 @@ static size_t lc_color_bpp(const lc_group *g, int j) {
     if (!nvn_fmt_to_mtl(fmt, &vpf, swz) || !vpf) return 0;
     return mtl_pf_block_bytes((MTLPixelFormat)vpf);
 }
-// Land every waiting clear, oldest first, batching consecutive compatible standalone color clears into one render pass
+static int lc_group_dim(const lc_group *g, uint32_t *bw, uint32_t *bh, uint32_t *bsmp, size_t *cbytes) {
+    uint32_t w = 0, h = 0, smp = 0; size_t pb = 0; int any = 0;
+    for (int j = 0; j < g->rt.n && j < 8; j++) {
+        if (!g->clear_c[j]) continue;
+        const tex_t *t = g->rt.color[j];
+        if (!t || t->d.target == NVN_TEXTURE_TARGET_3D ||
+            (g->rt.has_cview[j] && g->rt.cview[j].set_layers && g->rt.cview[j].nlayers > 1)) return 0;
+        uint32_t tw = 0, th = 0;
+        unsigned lv = g->rt.has_cview[j] && g->rt.cview[j].set_levels ? g->rt.cview[j].base_level : 0;
+        tex_lsize(t, MIN(lv, 32u), &tw, &th, NULL);
+        uint32_t ts = MAX(t->d.samples, 1u);
+        size_t bpp = lc_color_bpp(g, j);
+        if (!tw || !th || !bpp || pb + bpp > 32) return 0;
+        if (any && (tw != w || th != h || ts != smp)) return 0;
+        w = tw; h = th; smp = ts; pb += bpp; any = 1;
+    }
+    if (g->clear_d || g->clear_s) {
+        const tex_t *t = g->rt.depth;
+        if (!t || t->d.target == NVN_TEXTURE_TARGET_3D ||
+            (g->rt.has_dview && g->rt.dview.set_layers && g->rt.dview.nlayers > 1)) return 0;
+        uint32_t tw = 0, th = 0;
+        unsigned lv = g->rt.has_dview && g->rt.dview.set_levels ? g->rt.dview.base_level : 0;
+        tex_lsize(t, MIN(lv, 32u), &tw, &th, NULL);
+        uint32_t ts = MAX(t->d.samples, 1u);
+        if (!tw || !th) return 0;
+        if (any && (tw != w || th != h || ts != smp)) return 0;
+        w = tw; h = th; smp = ts; any = 1;
+    }
+    if (!any) return 0;
+    *bw = w; *bh = h; *bsmp = smp; *cbytes = pb;
+    return 1;
+}
+static int lc_groups_overlap(const lc_group *a, const lc_group *b) {
+    for (int i = 0; i < 8; i++) {
+        if (!a->clear_c[i] || !a->rt.color[i]) continue;
+        for (int j = 0; j < 8; j++) if (b->clear_c[j] && b->rt.color[j] && (a->rt.color[i]->serial == b->rt.color[j]->serial || tex_storage_overlap(a->rt.color[i], b->rt.color[j]))) return 1;
+        if ((b->clear_d || b->clear_s) && b->rt.depth && (a->rt.color[i]->serial == b->rt.depth->serial || tex_storage_overlap(a->rt.color[i], b->rt.depth))) return 1;
+    }
+    if ((a->clear_d || a->clear_s) && a->rt.depth) {
+        for (int j = 0; j < 8; j++) if (b->clear_c[j] && b->rt.color[j] && (a->rt.depth->serial == b->rt.color[j]->serial || tex_storage_overlap(a->rt.depth, b->rt.color[j]))) return 1;
+        if ((b->clear_d || b->clear_s) && b->rt.depth && (a->rt.depth->serial == b->rt.depth->serial || tex_storage_overlap(a->rt.depth, b->rt.depth))) return 1;
+    }
+    return 0;
+}
+// Land every waiting clear, oldest first, batching compatible non-overlapping color and depth/stencil clears of matching size/samples into one render pass
 static void lc_land(void) {
     if (!g_nlc) return;
     int n = g_nlc; g_nlc = 0;
-    for (int gi = 0; gi < n; ) {
-        lc_group cur = g_lc[gi++]; lc_fixup_ptrs(&cur);
-        if (!cur.clear_d && !cur.clear_s && !cur.rt.depth && cur.rt.n > 0 && cur.rt.n < 8 && cur.rt.color[0]) {
-            uint32_t bw = 0, bh = 0; size_t pixel_bytes = 0; int ok = 1;
-            unsigned blv = cur.rt.has_cview[0] && cur.rt.cview[0].set_levels ? cur.rt.cview[0].base_level : 0;
-            tex_lsize(cur.rt.color[0], MIN(blv, 32u), &bw, &bh, NULL);
-            uint32_t bsmp = MAX(cur.rt.color[0]->d.samples, 1u);
-            for (int j = 0; j < cur.rt.n && ok; j++) {
-                const tex_t *t = cur.rt.color[j];
-                if (!cur.clear_c[j] || !t || t->d.target == NVN_TEXTURE_TARGET_3D ||
-                    (cur.rt.has_cview[j] && cur.rt.cview[j].set_layers && cur.rt.cview[j].nlayers > 1)) { ok = 0; break; }
-                size_t bpp = lc_color_bpp(&cur, j);
-                if (!bpp || pixel_bytes + bpp > 32) { ok = 0; break; }
-                pixel_bytes += bpp;
-            }
-            if (ok && bw && bh) {
-                while (gi < n && cur.rt.n < 8) {
-                    const lc_group *nx = &g_lc[gi];
-                    if (nx->clear_d || nx->clear_s || nx->rt.depth || nx->rt.n <= 0 || cur.rt.n + nx->rt.n > 8) break;
-                    size_t add_bytes = 0; int compat = 1;
-                    for (int j = 0; j < nx->rt.n && compat; j++) {
-                        const tex_t *nt = nx->rt.color[j];
-                        if (!nx->clear_c[j] || !nt || nt->d.target == NVN_TEXTURE_TARGET_3D ||
-                            (nx->rt.has_cview[j] && nx->rt.cview[j].set_layers && nx->rt.cview[j].nlayers > 1)) { compat = 0; break; }
-                        uint32_t nw = 0, nh = 0;
-                        unsigned nlv = nx->rt.has_cview[j] && nx->rt.cview[j].set_levels ? nx->rt.cview[j].base_level : 0;
-                        tex_lsize(nt, MIN(nlv, 32u), &nw, &nh, NULL);
-                        size_t bpp = lc_color_bpp(nx, j);
-                        if (nw != bw || nh != bh || MAX(nt->d.samples, 1u) != bsmp || !bpp || pixel_bytes + add_bytes + bpp > 32) { compat = 0; break; }
-                        add_bytes += bpp;
-                        for (int k = 0; k < cur.rt.n; k++)
-                            if (cur.rt.color[k] && (cur.rt.color[k]->serial == nt->serial || tex_storage_overlap(cur.rt.color[k], nt))) { compat = 0; break; }
-                    }
-                    if (!compat) break;
-                    for (int j = 0; j < nx->rt.n; j++) {
-                        int d = cur.rt.n++;
-                        cur.ctex[d] = nx->ctex[j]; cur.rt.color[d] = &cur.ctex[d];
-                        cur.rt.has_cview[d] = nx->rt.has_cview[j]; cur.rt.cview[d] = nx->rt.cview[j];
-                        cur.clear_c[d] = nx->clear_c[j]; cur.cc[d] = nx->cc[j];
-                        cur.clear_c_bar[d] = nx->clear_c_bar[j];
-                    }
-                    pixel_bytes += add_bytes;
-                    if (nx->bar > cur.bar) cur.bar = nx->bar;
-                    gi++;
+    uint8_t done[LC_MAX]; memset(done, 0, (size_t)n);
+    for (int gi = 0; gi < n; gi++) {
+        if (done[gi]) continue;
+        done[gi] = 1;
+        lc_group cur = g_lc[gi]; lc_fixup_ptrs(&cur);
+        uint32_t bw = 0, bh = 0, bsmp = 0; size_t pixel_bytes = 0;
+        if (lc_group_dim(&cur, &bw, &bh, &bsmp, &pixel_bytes)) {
+            int cur_has_ds = cur.clear_d || cur.clear_s || cur.rt.depth != NULL;
+            // Compact cur's cleared colors to slots 0..nc-1 so merged colors fill consecutive slots.
+            int nc = 0;
+            for (int j = 0; j < cur.rt.n && j < 8; j++) {
+                if (!cur.clear_c[j] || !cur.rt.color[j]) continue;
+                if (j != nc) {
+                    cur.ctex[nc] = cur.ctex[j]; cur.rt.color[nc] = &cur.ctex[nc];
+                    cur.rt.has_cview[nc] = cur.rt.has_cview[j]; cur.rt.cview[nc] = cur.rt.cview[j];
+                    cur.clear_c[nc] = cur.clear_c[j]; cur.cc[nc] = cur.cc[j];
+                    cur.clear_c_bar[nc] = cur.clear_c_bar[j];
+                    cur.clear_c[j] = 0; cur.rt.color[j] = NULL;
                 }
+                nc++;
+            }
+            cur.rt.n = nc;
+            for (int k = gi + 1; k < n && (cur.rt.n < 8 || !cur_has_ds); k++) {
+                if (done[k]) continue;
+                const lc_group *nx = &g_lc[k];
+                int nx_has_ds = nx->clear_d || nx->clear_s;
+                if (nx_has_ds && cur_has_ds) continue;
+                int nx_nc = 0;
+                for (int j = 0; j < nx->rt.n && j < 8; j++) if (nx->clear_c[j] && nx->rt.color[j]) nx_nc++;
+                if (cur.rt.n + nx_nc > 8) continue;
+                uint32_t nw = 0, nh = 0, nsmp = 0; size_t add_bytes = 0;
+                if (!lc_group_dim(nx, &nw, &nh, &nsmp, &add_bytes)) continue;
+                if (nw != bw || nh != bh || nsmp != bsmp || pixel_bytes + add_bytes > 32) continue;
+                if (lc_groups_overlap(&cur, nx)) continue;
+                int blocked = 0;
+                for (int m = gi + 1; m < k && !blocked; m++)
+                    if (!done[m] && lc_groups_overlap(&g_lc[m], nx)) blocked = 1;
+                if (blocked) continue;
+                for (int j = 0; j < nx->rt.n && j < 8; j++) {
+                    if (!nx->clear_c[j] || !nx->rt.color[j]) continue;
+                    int d = cur.rt.n++;
+                    cur.ctex[d] = nx->ctex[j]; cur.rt.color[d] = &cur.ctex[d];
+                    cur.rt.has_cview[d] = nx->rt.has_cview[j]; cur.rt.cview[d] = nx->rt.cview[j];
+                    cur.clear_c[d] = nx->clear_c[j]; cur.cc[d] = nx->cc[j];
+                    cur.clear_c_bar[d] = nx->clear_c_bar[j];
+                }
+                if (nx_has_ds) {
+                    cur.dtex = nx->dtex; cur.rt.depth = &cur.dtex;
+                    cur.rt.has_dview = nx->rt.has_dview; cur.rt.dview = nx->rt.dview;
+                    cur.clear_d = nx->clear_d; cur.clear_s = nx->clear_s;
+                    cur.cd = nx->cd; cur.cs = nx->cs;
+                    cur_has_ds = 1;
+                }
+                pixel_bytes += add_bytes;
+                if (nx->bar > cur.bar) cur.bar = nx->bar;
+                done[k] = 1;
             }
         }
         lc_land_group(&cur);
@@ -6487,9 +6543,42 @@ static void lc_take_rt(uint8_t cmask) {
     }
     if (any_taken || any_landed) lc_compact();
 }
+// Whether fb_prepare / vtx_feedback_split inspects every texture/image binding of pr so matching R.rt clears can be absorbed
+// into R.clear_* first (letting mip-chain downsamples clear their target level as MTLLoadActionClear while sampling lower levels).
+static int lc_prog_fb_covered(NvProg *pr) {
+    if (!pr || !fb_mode()) return 0;
+    for (int st = 0; st < 5; st++) {
+        __unsafe_unretained NvShader *sh = pr->sh[st];
+        if (!sh) continue;
+        sh_lists(sh);
+        if (st == 1) {
+            if (!sh->fb_texu_ok) return 0;
+            for (int ti = 0; ti < sh->tex_n; ti++) {
+                const nvn_rbind *b = &sh->rf.b[sh->tex_idx[ti]];
+                if (b->kind == NVN_RB_TEXU && b->n) return 0;
+                if (b->kind == NVN_RB_IMG && (b->rw || b->atom || b->reg >= 32)) return 0;
+                if (b->kind == NVN_RB_TBUF || b->kind == NVN_RB_TBUFU) return 0;
+            }
+        } else {
+            if (sh->rf.dyn || sh->rf.pool || sh->rf.htab) return 0;
+            for (int ti = 0; ti < sh->tex_n; ti++) {
+                const nvn_rbind *b = &sh->rf.b[sh->tex_idx[ti]];
+                if (b->kind != NVN_RB_TEX || b->reg >= NTEX) return 0;
+            }
+        }
+    }
+    return 1;
+}
 // The draw about to open a pass: land any waiting clears its program explicitly names, take matching clears for this pass's attachments, then land any remaining before-barrier clears for bindless/pool shaders
 static void lc_take(NvProg *pr) {
     if (!pr) { lc_land(); return; }
+    if (lc_prog_fb_covered(pr)) {
+        // Absorb matching subresource clears into R.clear_* first so mip-chain passes sampling another level of the same texture
+        // do not split into a separate clear-only pass + load pass; true same-level feedback is still flushed by fb_prepare / vtx_feedback_split.
+        lc_take_rt(0xff);
+        for (int st = 0; st < 5 && g_nlc; st++) lc_resolve_stage(pr->sh[st], st);
+        return;
+    }
     int deferred_unknown = 0;
     for (int st = 0; st < 5 && g_nlc; st++) deferred_unknown |= lc_resolve_stage_ex(pr->sh[st], st, 1);
     uint8_t cmask = 0xff;
@@ -6538,13 +6627,15 @@ static void b2b_flush(void) {
 static inline int exec_has_pending(void) {
     return (g_unb | g_nlc | g_mrun.n | g_b2b_n | g_b2b_notes_pend | g_ndraw_copy) != 0;
 }
+static int g_exec_keep_lc;
+void mtl_exec_keep_lc(int on) { g_exec_keep_lc = on != 0; }
 // Canonical per-command pending-deferral drain in mtl_exec(): lands any deferred unbind,
 // lazy clears, batched mesh run, copy-run page stamps, sparse/package notes, or mid-pass
 // deferred copies that cannot cross op.
 static void exec_drain_pending(uint32_t op, const void *a) {
     int sub_end = op == OP_END && g_ret_n;   // a sub-list's end returns to its caller
     if (g_unb && !unb_keeps(op) && !(op == OP_BARRIER && !g_pass_swrite && unb_keeps_barrier(a)) && !sub_end) { PD("M %llu deferred targets land before op %u", g_stat_pass, (unsigned)op); rp_flush(); sub_cut(); }   // see g_unb
-    if (g_nlc && !lc_keeps(op) && !sub_end) lc_land();   // see lc_keeps
+    if (g_nlc && !lc_keeps(op) && !sub_end && !(op == OP_END && g_exec_keep_lc)) lc_land();   // see lc_keeps; mtl_sub_commit / sync_barrier lands any remaining clears
     if (g_mrun.n && !geo_mesh_keeps(op) && !sub_end) geo_mesh_flush();   // see geo_mesh_keeps
     if (g_b2b_n && op != OP_COPY_B2B && !sub_end) b2b_flush();
     if (g_b2b_notes_pend && op != OP_COPY_B2B && !sub_end) { g_b2b_notes_pend = 0; treg_sparse_notes(); treg_sampled_pkg_notes(0); }

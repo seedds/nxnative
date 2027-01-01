@@ -414,7 +414,7 @@ static __attribute__((noinline)) uint8_t ad_sh_flags_build(__unsafe_unretained N
             else if ((k == NVN_RB_SBUFP && !(b->reg < 32 && (sh->sb_ro >> b->reg & 1))) || k == NVN_RB_SBUFU || k == NVN_RB_SBUFQ) f |= 2u;
             else if (k == NVN_RB_GMEM) f |= 4u;
         }
-        if (k == NVN_RB_TEX && b->reg < NTEX) f |= 16u;
+        if ((k == NVN_RB_TEX && b->reg < NTEX) || (k == NVN_RB_TEXU && !b->n && b->reg < 16 && (!b->soff || b->sreg < 16))) f |= 16u;
         else if (k == NVN_RB_TEXU || k == NVN_RB_TEXD || k == NVN_RB_TEXA || k == NVN_RB_TEXP || k == NVN_RB_TEXH || k == NVN_RB_IMG || k == NVN_RB_IMGU || k == NVN_RB_IMGQ || k == NVN_RB_IMGP || k == NVN_RB_TBUF || k == NVN_RB_TBUFU || k == NVN_RB_GMEM) f |= 8u;
     }
     sh->ad_sh_flags = f;
@@ -432,12 +432,33 @@ static __attribute__((noinline)) void ad_prog_build(__unsafe_unretained NvProg *
     for (int st = 0; st < 6; st++) { __unsafe_unretained NvShader *s = pr->sh[st]; if (s) ad_sh_scan(s, st == 1, st, &lw, &lbl, &ltex); }
     pr->ad_lw = lw; pr->ad_lbl = lbl; pr->ad_ltex = ltex; pr->ad_built = 1;
 }
+static inline int ad_texu_tid(int st, const nvn_rbind *b, int *unknown) {
+    uint64_t usz = 0; const uint8_t *ubase = ubo_rc_base(st, b->reg, &usz);
+    if (!ubase) { *unknown = 1; return -1; }
+    uint32_t hw = 0;
+    if (b->off >= 0 && (uint64_t)b->off + 4 <= usz) memcpy(&hw, ubase + b->off, 4);
+    if (b->soff) {
+        uint64_t ssz = 0; const uint8_t *sbase = ubo_rc_base(st, b->sreg, &ssz);
+        if (!sbase) { *unknown = 1; return -1; }
+        uint32_t other = 0; int so = b->soff - 1;
+        if (so >= 0 && (uint64_t)so + 4 <= ssz) memcpy(&other, sbase + so, 4);
+        hw |= b->raw_id ? other << 20 : other;
+    }
+    *unknown = 0;
+    return ubo_tex_id(hw);
+}
 static uint64_t g_ad_seen_pass; static uint32_t g_ad_seen[256]; static int g_ad_nseen;   // slot textures already checked in this pass
 static inline int ad_scan_tex(__unsafe_unretained NvShader *sh, int st, int *why) {
     if (!sh) return 0;
     if (g_ad_seen_pass != g_stat_pass) { g_ad_seen_pass = g_stat_pass; g_ad_nseen = 0; }
-    for (int i = 0; i < sh->rf.nb; i++) { const nvn_rbind *b = &sh->rf.b[i]; if (b->kind != NVN_RB_TEX || b->reg >= NTEX) continue;
-        int tid = bound_tex_id(bound_tex(st, b->reg)); if (tid < 0) continue;
+    for (int i = 0; i < sh->rf.nb; i++) { const nvn_rbind *b = &sh->rf.b[i];
+        int tid = -1;
+        if (b->kind == NVN_RB_TEX && b->reg < NTEX) tid = bound_tex_id(bound_tex(st, b->reg));
+        else if (b->kind == NVN_RB_TEXU && !b->n && b->reg < 16 && (!b->soff || b->sreg < 16)) {
+            int unk = 0; tid = ad_texu_tid(st, b, &unk);
+            if (unk) { *why = 2; return 1; }
+        } else continue;
+        if (tid < 0) continue;
         int q = 0; for (; q < g_ad_nseen; q++) if (g_ad_seen[q] == (uint32_t)tid) break;
         if (q < g_ad_nseen) continue;
         os_unfair_lock_lock(&g_rmu); void *tv = (tid < g_ntreg && g_treg[tid].ok) ? g_treg[tid].view : NULL; id<MTLTexture> t = (__bridge id<MTLTexture>)tv; os_unfair_lock_unlock(&g_rmu);
@@ -451,8 +472,14 @@ static inline int ad_scan_tex(__unsafe_unretained NvShader *sh, int st, int *why
 static int rpw_scan(__unsafe_unretained NvShader *sh, int st) {
     if (!sh) return 0;
     if (g_rpw_seen_pass != g_stat_pass) { g_rpw_seen_pass = g_stat_pass; g_rpw_nseen = 0; }
-    for (int i = 0; i < sh->rf.nb; i++) { const nvn_rbind *b = &sh->rf.b[i]; if (b->kind != NVN_RB_TEX || b->reg >= NTEX) continue;
-        int tid = bound_tex_id(bound_tex(st, b->reg)); if (tid < 0) continue;
+    for (int i = 0; i < sh->rf.nb; i++) { const nvn_rbind *b = &sh->rf.b[i];
+        int tid = -1;
+        if (b->kind == NVN_RB_TEX && b->reg < NTEX) tid = bound_tex_id(bound_tex(st, b->reg));
+        else if (b->kind == NVN_RB_TEXU && !b->n && b->reg < 16 && (!b->soff || b->sreg < 16)) {
+            int unk = 0; tid = ad_texu_tid(st, b, &unk);
+            if (unk) return 1;
+        } else continue;
+        if (tid < 0) continue;
         int q = 0; for (; q < g_rpw_nseen; q++) if (g_rpw_seen[q] == (uint32_t)tid) break;
         if (q < g_rpw_nseen) continue;
         os_unfair_lock_lock(&g_rmu); id<MTLTexture> t = (tid < g_ntreg && g_treg[tid].ok) ? (__bridge id<MTLTexture>)(void *)g_treg[tid].view : nil; os_unfair_lock_unlock(&g_rmu);

@@ -74,7 +74,7 @@ class Nesting(unittest.TestCase):
     def test_yaz0_expansion_is_charged_before_it_is_decoded(self):
         # one member, no overlap, that expands about 87 times: the second budget stops it from its header, without decoding it
         d = fz.sarc([(b'bomb.szs', yaz0(bytes(4 << 20)))])
-        with mock.patch.object(ss, 'yaz0', wraps=ss.yaz0) as dec, self.assertRaisesRegex(SystemExit, 'Yaz0 archive members expand to more than 16 times the file'):
+        with mock.patch.object(ss._comp, 'yaz0', wraps=ss._comp.yaz0) as dec, self.assertRaisesRegex(SystemExit, 'Yaz0 archive members expand to more than 16 times the file'):
             ss.scan_blob(d, '/bomb.sarc', [])
         self.assertEqual(dec.call_count, 0)
 
@@ -183,7 +183,7 @@ class NestedZstd(unittest.TestCase):
         # Add a one-byte dictionary ID to a single-segment synthetic frame.
         self.assertTrue(packed[4] & 32)
         packed = packed[:4] + bytes([packed[4] | 1, 7]) + packed[5:]
-        with mock.patch.object(ss, 'ZDICTS', {}):
+        with mock.patch.object(ss._comp, 'ZDICTS', {}):
             with self.assertRaisesRegex(SystemExit, 'needs zstd dictionary 7'):
                 self.scan(fz.sarc([(b'model.zs', packed)]))
 
@@ -201,7 +201,7 @@ class NestedZstd(unittest.TestCase):
             data = dictionary.read_bytes(); zstd = ss.zstd_mod()
             packed = zstd.compress(inner, zstd_dict=zstd.ZstdDict(data))
         self.assertEqual(ss.zs_dict_id(packed), 7)
-        with mock.patch.object(ss, 'ZDICTS', {7: data}), mock.patch.object(ss, '_ZD', {}):
+        with mock.patch.object(ss._comp, 'ZDICTS', {7: data}), mock.patch.object(ss._comp, '_ZD', {}):
             outer = fz.sarc([(b'model.zs', packed), (b'padding', b'\1' * len(inner))])
             self.assertEqual({s[1] for s in self.scan(outer)}, {'vs', 'ps'})
 

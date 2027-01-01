@@ -98,7 +98,7 @@ class AnvilForgeTests(unittest.TestCase):
             self.assertEqual(taken, {p})
             self.assertGreaterEqual(len(jobs), 1)
             found = []
-            with mock.patch.object(shader_split, 'oodle', side_effect=lambda blk, u: rec2 if blk == fake_oodle and u == len(rec2) else b''):
+            with mock.patch.object(shader_split._comp, 'oodle', side_effect=lambda blk, u: rec2 if blk == fake_oodle and u == len(rec2) else b''):
                 for job in jobs:
                     _, keys, _, _ = shader_split.scan_file_in(job)
                     found.extend(keys.values())

@@ -756,8 +756,8 @@ class OodleTables(unittest.TestCase):
             return p
         with patch.object(ss.subprocess, 'Popen', side_effect=exited) as spawn:
             self.assertEqual(self.scan(bytes(16) + self.export()), [])
-            assert ss._OODLE is not None
-            self.assertIsNone(ss._OODLE[0])
+            assert ss._comp._OODLE is not None
+            self.assertIsNone(ss._comp._OODLE[0])
             self.assertEqual(self.scan(bytes(16) + self.export()), [])
             self.assertEqual(spawn.call_count, 1)
         self.stop()
@@ -781,14 +781,14 @@ class OodleTables(unittest.TestCase):
         # shader_split.oodle_ask + _oodle_close
         proc = FakeProc()
         err = io.BytesIO(b'windows oodle died\n')
-        ss._OODLE = (proc, err)
+        ss._comp._OODLE = (proc, err)
         try:
             self.assertEqual(ss.oodle_ask(b'x', 4), (None, True))
             self.assertTrue(proc.waited)
             self.assertTrue(proc.stdin.closed)
             self.assertIn('windows oodle died', ss.oodle_said())
         finally:
-            ss._OODLE = None
+            ss._comp._OODLE = None
 
         # uepak.OodleHost.__call__ + close
         proc2 = FakeProc()

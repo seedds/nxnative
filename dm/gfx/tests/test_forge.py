@@ -167,7 +167,7 @@ class ForgeTests(unittest.TestCase):
             jobs, taken = shader_split.forge_jobs([(p31, 'DataNX_AC2.forge'), (p28, 'DataPC_Fenyx.forge')], parts=4)
             self.assertEqual(taken, {p31, p28})
             keys = {}
-            with mock.patch.object(shader_split, 'oodle', side_effect=lambda blk, n: scim_blob if blk == fake_oodle and n == len(scim_blob) else b''):
+            with mock.patch.object(shader_split._comp, 'oodle', side_effect=lambda blk, n: scim_blob if blk == fake_oodle and n == len(scim_blob) else b''):
                 for job in jobs:
                     _, found, _, _ = shader_split.scan_file_in(job)
                     keys.update(found)

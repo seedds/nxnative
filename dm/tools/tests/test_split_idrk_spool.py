@@ -49,11 +49,11 @@ def variant_stage(base, tag_byte: int):
 
 class TestIdrkSlicingAndSpool(unittest.TestCase):
     def setUp(self):
-        self._old_spool = ss.SPOOL_DIR
+        self._old_spool = ss._rec.SPOOL_DIR
 
     def tearDown(self):
-        ss._spool_close()
-        ss.SPOOL_DIR = self._old_spool
+        ss._rec._spool_close()
+        ss._rec.SPOOL_DIR = self._old_spool
 
     def test_idrk_jobs_slicing_matches_unsliced_with_padding_and_false_magic(self):
         vs1 = variant_stage(fixture.VS, 1)
@@ -140,10 +140,11 @@ class TestIdrkSlicingAndSpool(unittest.TestCase):
             mem_rows, mem_facts, mem_stat = ss.write_packages(str(mem_pkg), mem_keys)
 
             # Spooled path
-            ss.SPOOL_DIR = str(spool_dir)
-            sp_uniq1 = {k: ss._spool_put(*v) for k, v in mem_uniq1.items()}
-            sp_uniq2 = {k: ss._spool_put(*v) for k, v in mem_uniq2.items()}
-            ss._SPOOL_FH.flush()
+            ss._rec.SPOOL_DIR = str(spool_dir)
+            sp_uniq1 = {k: ss._rec._spool_put(*v) for k, v in mem_uniq1.items()}
+            sp_uniq2 = {k: ss._rec._spool_put(*v) for k, v in mem_uniq2.items()}
+            assert ss._rec._SPOOL_FH is not None
+            ss._rec._SPOOL_FH.flush()
 
             # Verify _filter_target_nvn2 handles SpoolRef
             _, kept_nvn1, _, _ = ss._filter_target_nvn2(('a', sp_uniq1, set(), {}), False)

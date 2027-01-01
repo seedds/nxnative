@@ -25,13 +25,13 @@ def gfpak(entries):
 class GfpakTests(unittest.TestCase):
     def setUp(self):
         self.calls = []
-        self.real_oodle = shader_split.oodle
+        self.real_oodle = shader_split._comp.oodle
         def fake_oodle(comp, n):   # stands in for the game's decoder in the Mac host (DM_OODLE_SERVE)
             self.calls.append((bytes(comp), n)); return b'K' * n
-        shader_split.oodle = fake_oodle
+        shader_split._comp.oodle = fake_oodle
 
     def tearDown(self):
-        shader_split.oodle = self.real_oodle
+        shader_split._comp.oodle = self.real_oodle
 
     def test_entries_by_compression(self):
         # Sword's entries are LZ4; Pokémon Legends: Arceus's are Oodle Kraken (compression 3)

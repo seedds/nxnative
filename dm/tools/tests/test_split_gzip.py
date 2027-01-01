@@ -71,13 +71,13 @@ class GzipSources(unittest.TestCase):
         self.assertEqual((keys, pairs, extra, log), ({}, set(), {}, ''))
 
     def test_decoded_byte_budget_allows_exact_limit(self):
-        with mock.patch.object(ss, 'GZIP_FLOOR', 1 << 20):
+        with mock.patch.object(ss._comp, 'GZIP_FLOOR', 1 << 20):
             (_, keys, pairs, extra), log = self.scan(gzip.compress(bytes(1 << 20)))
         self.assertEqual((keys, pairs, extra, log), ({}, set(), {}, ''))
 
     def test_decoded_byte_budget_counts_all_members(self):
         for data in [gzip.compress(bytes((1 << 20) + 1)), gzip.compress(bytes(1 << 20)) + gzip.compress(b'x')]:
-            with self.subTest(members=len(data)), mock.patch.object(ss, 'GZIP_FLOOR', 1 << 20):
+            with self.subTest(members=len(data)), mock.patch.object(ss._comp, 'GZIP_FLOOR', 1 << 20):
                 (_, keys, pairs, extra), log = self.scan(data)
                 self.assertEqual((keys, pairs), ({}, set())); self.assertIsInstance(extra, tuple); self.assertEqual(extra[0], 'unreadable')
                 self.assertIn('expands beyond', extra[1]); self.assertIn('0x100000', log)

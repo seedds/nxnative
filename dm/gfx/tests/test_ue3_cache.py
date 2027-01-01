@@ -37,14 +37,14 @@ def package(body, block=0x40, compress=None, wide=False):
 
 class Ue3CacheTests(unittest.TestCase):
     def setUp(self):
-        self.real_oodle, self.real_skip = shader_split.oodle, shader_split.KEY_SKIP
+        self.real_oodle, self.real_skip = shader_split._comp.oodle, shader_split._rec.KEY_SKIP
         self.calls = []
         def fake_oodle(comp, n):   # stands in for the game's decoder in the Mac host (DM_OODLE_SERVE): the "compressed" block is the raw one behind a two-byte header
             self.calls.append(len(comp)); self.assertEqual(comp[:2], b'\x8c\x0a'); return comp[2:2 + n]
-        shader_split.oodle = fake_oodle
+        shader_split._comp.oodle = fake_oodle
 
     def tearDown(self):
-        shader_split.oodle, shader_split.KEY_SKIP = self.real_oodle, self.real_skip
+        shader_split._comp.oodle, shader_split._rec.KEY_SKIP = self.real_oodle, self.real_skip
 
     def test_package_tag_tells_ue3_from_ue4(self):
         self.assertTrue(shader_split.ue3_package(shader_split.UE3_TAG + struct.pack('<HH', 864, 0x80e3)))
@@ -197,10 +197,10 @@ class Ue3CacheTests(unittest.TestCase):
     def test_key_skip_masks_the_compile_information(self):
         (c1, k1), (_, k2) = shader(1), shader(2)
         k2 = k1[:0x7d0] + k2[0x7d0:0x7e8] + k1[0x7e8:]   # the same section but its compile information
-        shader_split.KEY_SKIP = (0, 0)
+        shader_split._rec.KEY_SKIP = (0, 0)
         self.assertNotEqual(shader_split.skey(k1, c1), shader_split.skey(k2, c1))
         self.assertFalse(shader_split.same_shader((k1, c1), (k2, c1)))
-        shader_split.KEY_SKIP = (0x7d0, 0x18)
+        shader_split._rec.KEY_SKIP = (0x7d0, 0x18)
         self.assertEqual(shader_split.skey(k1, c1), shader_split.skey(k2, c1))
         self.assertTrue(shader_split.same_shader((k1, c1), (k2, c1)))
         self.assertEqual(shader_split.skey(k1, c1), shader_split.hashlib.sha256(k1[:0x7d0] + bytes(0x18) + k1[0x7e8:] + c1).hexdigest()[:16])

@@ -2706,14 +2706,16 @@ class ShaderExtractionReuse(unittest.TestCase):
                 tools = t / 'dm/gfx/tools'
                 tools.mkdir()
                 for p in (REPO / 'dm/gfx/tools').iterdir():
-                    if p.name != 'shader_split.py':
+                    if p.name != 'split':
                         (tools / p.name).symlink_to(p)
-                src = (REPO / 'dm/gfx/tools/shader_split.py').read_text(encoding='utf-8')
+                split_dst = tools / 'split'
+                shutil.copytree(REPO / 'dm/gfx/tools/split', split_dst)
                 if shared_override is not None:
+                    rec_path = split_dst / 'records.py'
+                    src = rec_path.read_text(encoding='utf-8')
                     old_expr = "(sh + 15) // 16 * 16"
                     self.assertIn(old_expr, src)
-                    src = src.replace(old_expr, str(shared_override), 1)
-                (tools / 'shader_split.py').write_text(src, encoding='utf-8')
+                    rec_path.write_text(src.replace(old_expr, str(shared_override), 1), encoding='utf-8')
                 tr = regress.Tree.__new__(regress.Tree)
                 tr.path, tr.id = t, name
                 return tr

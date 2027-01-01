@@ -147,7 +147,7 @@ class BackslashZip(unittest.TestCase):
         raw = bytes(d)
         with self.assertRaises(NotImplementedError):
             zipfile.ZipFile(io.BytesIO(raw))
-        with ss.open_zip(io.BytesIO(raw)) as z, patch.object(ss, 'oodle', return_value=payload) as mock_oodle:
+        with ss.open_zip(io.BytesIO(raw)) as z, patch.object(ss._comp, 'oodle', return_value=payload) as mock_oodle:
             self.assertEqual(ss.zip_member(z, 'Shaders/a.ext', False), payload)
             mock_oodle.assert_called_once_with(fake_oodle, len(payload))
             self.assertEqual(ss.zip_member(z, 'empty.txt', False), b'')

@@ -356,7 +356,7 @@ class FromSoftwareCgsbReaders(unittest.TestCase):
 
             p_krak = Path(tmp) / 'grass.shaderbnd.dcx'
             p_krak.write_bytes(self.dcx(outer, b'KRAK'))
-            with mock.patch.object(ss, 'oodle', side_effect=lambda body, n: body):
+            with mock.patch.object(ss._comp, 'oodle', side_effect=lambda body, n: body):
                 _, shaders_k, _, extra_k = ss.scan_file((str(p_krak), 'shader/grass.shaderbnd.dcx'))
             self.assertEqual(set(shaders_k), set(shaders))
             self.assertEqual(extra_k, {})

@@ -340,12 +340,13 @@ static AudioDeviceID env_out_device(void) {
     if (!want || !*want) return kAudioObjectUnknown;
     AudioObjectPropertyAddress pa = {kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
     UInt32 sz = 0; AudioDeviceID found = kAudioObjectUnknown;
-    if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &pa, 0, NULL, &sz) || !sz) return kAudioObjectUnknown;
+    if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &pa, 0, NULL, &sz) || sz < sizeof(AudioDeviceID)) return kAudioObjectUnknown;
     UInt32 cap = sz;
     AudioDeviceID *ids = malloc(cap);
     if (!ids || AudioObjectGetPropertyData(kAudioObjectSystemObject, &pa, 0, NULL, &sz, ids)) { free(ids); return kAudioObjectUnknown; }
-    if (sz > cap) sz = cap;
-    for (UInt32 i = 0; i < sz / sizeof *ids && found == kAudioObjectUnknown; i++) {
+    UInt32 n = cap / sizeof *ids;
+    if (sz < cap) { UInt32 got = sz / sizeof *ids; if (got < n) n = got; }
+    for (UInt32 i = 0; i < n && found == kAudioObjectUnknown; i++) {
         AudioObjectPropertyAddress na = {kAudioObjectPropertyName, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
         CFStringRef name = NULL; UInt32 nsz = sizeof(CFStringRef); char buf[256] = {0};
         if (!AudioObjectGetPropertyData(ids[i], &na, 0, NULL, &nsz, &name) && name) {

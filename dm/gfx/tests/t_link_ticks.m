@@ -23,17 +23,7 @@ static int test_clock_gettime(clockid_t clock, struct timespec *t) {
 static int test_pthread_cond_timedwait(pthread_cond_t *, pthread_mutex_t *, const struct timespec *);
 static int test_cond_timedwait_relative(pthread_cond_t *, pthread_mutex_t *, const struct timespec *);
 static double test_media_time(void) { return test_now / 1e9; }
-#define clock_gettime test_clock_gettime
-#define CACurrentMediaTime test_media_time
-#define pthread_cond_timedwait test_pthread_cond_timedwait
-#define pthread_cond_timedwait_relative_np test_cond_timedwait_relative
-#define nvn_game_fps nvn_game_fps_mtl_default
 #include "../nvn/nvn_mtl.m"
-#undef nvn_game_fps
-#undef pthread_cond_timedwait_relative_np
-#undef pthread_cond_timedwait
-#undef CACurrentMediaTime
-#undef clock_gettime
 static uint64_t test_mach_time(void) { return 0; }
 static kern_return_t test_mach_wait_until(uint64_t);
 #define mach_absolute_time test_mach_time   // sleep_until_ns
@@ -321,6 +311,12 @@ static int hold_off_case(void) {
     printf("t_link_ticks hold-off: %d checks, %d failed\n", checks, failed); return failed != 0;
 }
 int main(int argc, char **argv) { @autoreleasepool {
+    nvn_present_set_sys_ops(&(nvn_present_sys_ops){
+        .clock_gettime_fn = test_clock_gettime,
+        .media_time_fn = test_media_time,
+        .cond_timedwait_fn = test_pthread_cond_timedwait,
+        .cond_timedwait_rel_fn = test_cond_timedwait_relative,
+    });
     if (argc > 1 && !strcmp(argv[1], "snap")) return snap_case();
     if (argc > 1 && !strcmp(argv[1], "hold-off")) return hold_off_case();
     setenv("DM_RT", "0", 1); setenv("DM_PRESENT_SNAP", "0", 1);

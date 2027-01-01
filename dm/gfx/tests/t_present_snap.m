@@ -43,6 +43,7 @@ static tex_t source_n(unsigned i, int n) {   // n x n texels of 73 + i (n at mos
 static tex_t source(unsigned i) { return source_n(i, 8); }
 static void pixels(id<MTLTexture> t, int value) {
     id<MTLBuffer> out = [g_dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+    if (!out) { CHECK("snapshot readback buffer allocated", 0); return; }
     id<MTLCommandBuffer> cb = [g_q commandBuffer]; id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
     [b copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(8,8,1)
         toBuffer:out destinationOffset:0 destinationBytesPerRow:32 destinationBytesPerImage:256];
@@ -66,6 +67,7 @@ static void suspend_case(void) {
     state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
     CHECK("prior submission completed", mtl_wait(mtl_sub_commit(), 2000000000ull));
     id<MTLSharedEvent> gpu_gate = [g_dev newSharedEvent];
+    if (!gpu_gate) { CHECK("gpu gate event created", 0); return; }
     [g_q4 waitForEvent:gpu_gate value:1];
     gate_encoder();
     // The OS has stopped the display link before notifying the app to suspend.

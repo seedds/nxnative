@@ -24,6 +24,8 @@ static void *dev_realloc_or_die(void *p, size_t bytes, const char *what) {
 
 // ---- Device and queues ----
 
+_Atomic int g_red_once[210];
+
 id<MTLDevice> g_dev;
 id<MTLCommandQueue> g_q;
 id<MTL4CommandQueue> g_q4;

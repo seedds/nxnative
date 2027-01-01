@@ -87,10 +87,10 @@ class LauncherSettingsTests(unittest.TestCase):
                 listed = settings.build(BOTW, first, first / 'control.nacp', other_programs=[second])
                 self.assertEqual({r['env']: r for r in listed['settings']}['DM_HDR']['options'], options)
 
-    def test_launcher_and_host_ask_for_the_same_hdr_query(self):   # settings.py's vi-hdr and nvn_mtl.m mtl_hdr_game_native
+    def test_launcher_and_host_ask_for_the_same_hdr_query(self):   # settings.py's vi-hdr and nvn_present.m mtl_hdr_game_native
         prefix = '_ZN2nn2vi21QueryDisplayHdrStatus'
         self.assertTrue(HDR_QUERY.startswith(prefix))
-        for path in ('dm/games/settings.py', 'dm/gfx/nvn/nvn_mtl.m'):
+        for path in ('dm/games/settings.py', 'dm/gfx/nvn/nvn_present.m'):
             with self.subTest(path=path):
                 names = set(re.findall(r"""['"](_ZN2nn2vi\d+QueryDisplayHdr\w*)['"]""", (ROOT / path).read_text(encoding='utf-8')))
                 self.assertEqual(names, {prefix})

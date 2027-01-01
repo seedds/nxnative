@@ -16,8 +16,8 @@ dm/gfx/nvn/nvn_capture.inc	bugprone-command-processor	1
 dm/gfx/nvn/nvn_capture.inc	bugprone-suspicious-memory-comparison	2
 dm/gfx/nvn/nvn_capture.inc	bugprone-suspicious-realloc-usage	7
 dm/gfx/nvn/nvn_geometry.inc	clang-analyzer-unix.Malloc	1
-dm/gfx/nvn/nvn_mtl.m	bugprone-suspicious-memory-comparison	2
-dm/gfx/nvn/nvn_mtl.m	clang-analyzer-nullability.NullablePassedToNonnull	7
+dm/gfx/nvn/nvn_mtl.m	bugprone-suspicious-memory-comparison	1
+dm/gfx/nvn/nvn_mtl.m	clang-analyzer-nullability.NullablePassedToNonnull	5
 dm/gfx/nvn/nvn_mtl.m	clang-analyzer-unix.cstring.UninitializedRead	1
 dm/gfx/nvn/nvn_rec.h	clang-analyzer-nullability.NullablePassedToNonnull	1
 dm/gfx/tests/t_alpha.m	clang-analyzer-nullability.NullablePassedToNonnull	1
@@ -35,7 +35,6 @@ dm/gfx/tests/t_present_alloc.m	bugprone-unsafe-functions	1
 dm/gfx/tests/t_present_alloc.m	clang-analyzer-nullability.NullablePassedToNonnull	1
 dm/gfx/tests/t_present_rescue.m	bugprone-unsafe-functions	1
 dm/gfx/tests/t_present_snap.m	bugprone-unsafe-functions	1
-dm/gfx/tests/t_present_snap.m	clang-analyzer-nullability.NullablePassedToNonnull	1
 dm/gfx/tests/t_pso_archive.m	bugprone-suspicious-memory-comparison	1
 dm/gfx/tests/t_pso_bundle.m	bugprone-command-processor	1
 dm/gfx/tests/t_pso_stall.m	bugprone-command-processor	1

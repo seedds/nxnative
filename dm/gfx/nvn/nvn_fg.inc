@@ -6,10 +6,10 @@
 // present's first tick and the present's own picture half the hold later (g_fg_owe). Present snapshots are turned on automatically with a ring of at least 3, and each slot is
 // freed once the present after its own has been taken (snap_slot_free).
 //
-// Included by nvn_mtl.m right after g_snap[] declarations and before snap_take.
+// Included by nvn_present.m right after g_snap[] declarations and before snap_take.
 
-static int g_fg_mode = -1;
-static int fg_on(void) {
+int g_fg_mode = -1;
+int fg_on(void) {
     if (g_fg_mode >= 0) return g_fg_mode;
     const char *e = getenv("DM_FRAMEGEN"); int v = e && atoi(e) > 0;
     int sup = g_q4 != nil;
@@ -42,9 +42,9 @@ static double fg_fixed_scale(void) {
 // Timing and statistics state
 static id<MTL4CounterHeap> g_fg_heap;
 static id<MTLBuffer> g_fg_tsbuf;   // 8 bytes: 4-byte copy around timestamp writes (a timestamp in an empty encoder reads 0)
-static double g_fg_gpu_last;
+double g_fg_gpu_last;
 static uint64_t g_fg_seq;
-static int g_fg_warm;
+int g_fg_warm;
 static uint64_t g_fg_made, g_fg_resets;
 
 static void fg_ensure_heap(void) {
@@ -90,7 +90,7 @@ static id<MTLRenderPipelineState> g_fg_scale_pso; static MTLPixelFormat g_fg_sca
 static id<MTL4ArgumentTable> g_fg_scale_args; static id<MTLSamplerState> g_fg_scale_samp;
 static id<MTLBuffer> g_fg_uv[SNAP_MAX];
 
-static int fg_scale(id<MTL4CommandBuffer> cb, int k, id<MTLTexture> src, id<MTLTexture> dst, const NSUInteger r[4]) {
+int fg_scale(id<MTL4CommandBuffer> cb, int k, id<MTLTexture> src, id<MTLTexture> dst, const NSUInteger r[4]) {
     NSError *e = nil;
     if (!g_fg_scale_pso || g_fg_scale_fmt != dst.pixelFormat) {
         id<MTLLibrary> lib = host_lib("present", &e);
@@ -135,12 +135,12 @@ typedef struct { int32_t R, coarse, patch, sub; float lambda, zbias; int32_t gx,
 enum { FGW_LUMA0, FGW_DOWN2, FGW_SEARCH, FGW_MEDIAN, FGW_CONF, FGW_PIN, FGW_PICK, FGW_INTERP };
 static id<MTLComputePipelineState> g_fgw_ps[8]; static id<MTL4ArgumentTable> g_fgw_args; static int g_fgw_ok = -1;
 static NSUInteger g_fgw_key[3], g_fgw_lw[FGW_LEVELS], g_fgw_lh[FGW_LEVELS];
-static id<MTLTexture> g_fgw_mv[FGW_LEVELS], g_fgw_mvt, g_fgw_mvf, g_fgw_conf, g_fgw_mvp, g_fgw_msel;
+id<MTLTexture> g_fgw_mv[FGW_LEVELS]; id<MTLTexture> g_fgw_msel; static id<MTLTexture> g_fgw_mvt, g_fgw_mvf, g_fgw_conf, g_fgw_mvp;
 static id<MTLBuffer> g_fgw_params[SNAP_MAX];   // per ring slot: 8 fgw_params structs (zero CPU/GPU race)
 typedef struct { uint64_t ev; void *objs; } fgw_retire_ent;
 static os_unfair_lock g_fgw_retire_lk = OS_UNFAIR_LOCK_INIT;
 static fgw_retire_ent *g_fgw_retire;
-static size_t g_fgw_retire_n, g_fgw_retire_cap;
+size_t g_fgw_retire_n; static size_t g_fgw_retire_cap;
 
 // Retire completed scratch-texture sets from g_snap_res once g_snap_ev passes the last snapshot command buffer that could reference them.
 static void fgw_retire_drain(void) {

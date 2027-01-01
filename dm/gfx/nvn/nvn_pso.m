@@ -29,8 +29,7 @@ void *front_metal_layer(void);
 #define MLOG(...) dm_log("[dm] [nvn-mtl] " __VA_ARGS__)
 #define MDIE(...) do { MLOG("[RED] " __VA_ARGS__); abort(); } while (0)
 #define VB_SLOT(st) ((st) < 14 ? 16 + (st) : (st))
-static _Atomic int g_pso_red_once[256];
-#define RED_ONCE(k, ...) do { _Static_assert((k) < 256, "RED_ONCE out of range"); if (!atomic_fetch_add_explicit(&g_pso_red_once[k], 1, memory_order_relaxed)) MLOG("[RED] " __VA_ARGS__); } while (0)
+#define RED_ONCE(k, ...) do { _Static_assert((k) < sizeof g_red_once / sizeof *g_red_once, "a RED_ONCE key past g_red_once: raise its size"); if (!atomic_fetch_add_explicit(&g_red_once[k], 1, memory_order_relaxed)) MLOG("[RED] " __VA_ARGS__); } while (0)
 
 static uint64_t bp_now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 static void hm_rel(void *v) { CFRelease(v); }

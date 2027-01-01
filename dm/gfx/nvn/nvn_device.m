@@ -31,6 +31,10 @@ dispatch_queue_t g_feedback_q;
 char g_feedback_key;
 _Atomic int g_classic_ok;
 int g_classic;
+_Atomic uint64_t g_fence;
+_Atomic uint64_t g_done;
+_Atomic uint64_t g_sub_open;
+_Atomic uint64_t g_cur_frame;
 
 static nvn_device_factory_fn g_device_factory;
 void nvn_device_set_factory(nvn_device_factory_fn fn) { g_device_factory = fn; }

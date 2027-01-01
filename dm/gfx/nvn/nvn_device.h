@@ -19,6 +19,12 @@ extern char g_feedback_key;
 extern _Atomic int g_classic_ok;   // mtl_device_classic permits classic fallback while initialization is in progress
 extern int g_classic;              // device has no Metal 4 and only the classic part started
 
+// Submission and frame timeline counters (Layer 0 primitives: updated by replay, read by Layers 1-4)
+extern _Atomic uint64_t g_fence;       // highest committed fence value (incremented exclusively by the submit thread)
+extern _Atomic uint64_t g_done;        // GPU complete and all CPU-visible effects through this fence published
+extern _Atomic uint64_t g_sub_open;    // open submission's fence, 0 with none open
+extern _Atomic uint64_t g_cur_frame;   // frame being replayed (presents so far)
+
 // Test seam for overriding MTLCreateSystemDefaultDevice() during initialization (t_mtl_init.m, t_device.m).
 typedef id<MTLDevice> (*nvn_device_factory_fn)(void);
 void nvn_device_set_factory(nvn_device_factory_fn fn);

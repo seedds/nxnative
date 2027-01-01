@@ -1,6 +1,5 @@
-// The NVN resource owner (nvn_owner.m): what an NVN texture or program serial resolves to, which texture holds a storage's bytes (the sharing table), who holds each object, the
-// change generation of all that, and whether a retired object may leave the residency set. The replay layer (nvn_mtl.m) makes the objects, encodes with them, keeps the
-// deferred-release queue and the residency set; it changes the owner's state only through the functions below.
+// The NVN resource owner and deferred-release queue (nvn_owner.m): what an NVN texture or program serial resolves to, which texture holds a storage's bytes (the sharing table),
+// who holds each object, the change generation of all that, and GPU-fenced retirement / residency removal. Depends only on Layer 0 (nvn_device.h) and nvn_tex.h.
 //
 // Tables (all under g_smu but the program pins):
 //   live    serial → object (MTLTexture, NvPkg, NvProg) of a live serial: serial_put / serial_del, and tex_put for a texture whose object is live or an external texture (2^62 and up)
@@ -44,7 +43,16 @@
 #include <stdint.h>
 #include "nvn_hmap.h"
 #include "nvn_obj.h"
+#import "nvn_device.h"
 @protocol MTLTexture;
+
+// Protocol adopted by composite wrapper objects (such as NvPkg) so Layer 1 ownership can enumerate owned sub-parts on pool finalization and mark retirement on last hold drop
+// without reverse link hooks or knowledge of Layer 2 wrapper internals.
+@protocol NvOwnComposite <NSObject>
+@optional
+- (void)nvnOwnAddParts:(void (^)(id part))add;
+- (void)nvnOwnMarkRetired;
+@end
 
 // Tables from serial (or key) to a retained object
 #ifdef __clang_analyzer__
@@ -202,11 +210,33 @@ void own_each_locked(void (^fn)(uint64_t serial, id o, int ghost));
 // each. The replay layer's eviction of idle uploaded textures (nvn_mtl.m pkg_evict_idle). → how many went
 uint32_t own_drop_where_locked(int (^gone)(id o), void (^each)(uint64_t serial));
 
-// ---- What the replay layer provides (nvn_mtl.m). Called with g_smu held
-void own_hook_drop(id o, int keep_resident);   // an object the owner lets go: released after the submission in flight (keep_resident: it stays in the residency set, as something else holds it)
-uint64_t own_hook_submission(void);            // the submission being encoded (g_fence + 1): a lookup's mark, which ALIAS_IDLE_SUBS and GHOST_IDLE_SUBS count from
-uint64_t own_hook_frame(void);                 // the frame being replayed (presents so far): a ghost or sharing-table entry's use, which ALIAS_IDLE and GHOST_IDLE count from
-void own_hook_parts(id o, void (^add)(id part));   // the textures an entry's object stands for besides itself (a packaged texture's), which entries may hold directly
+// ---- Deferred release and retirement policy seams (Layer 1 -> Layer 0)
+@interface NvDeferredRelease : NSObject { @public id object; uint64_t fence; int keep_resident; } @end
+extern NSMutableArray<NvDeferredRelease *> *g_deferred;
+extern pthread_mutex_t g_deferred_mu;
+
+typedef void (*own_drop_fn_t)(id o, int keep_resident);
+typedef uint64_t (*defer_fence_fn_t)(void);
+typedef void (*defer_post_drain_fn_t)(void);
+void own_set_drop_hook(own_drop_fn_t fn);             // test seam (t_serial_owner): NULL uses defer_obj_at(..., defer_fence_now())
+void defer_set_fence_fn(defer_fence_fn_t fn);         // replay policy hook: default returns g_fence + 1 (nested dealloc always inherits t_defer_fence)
+void defer_set_post_drain_fn(defer_post_drain_fn_t fn); // post-drain hook (gsb_tmp_drain)
+
+uint64_t defer_fence_now(void);
+void defer_obj_at(id obj, int keep_resident, uint64_t fence);
+void defer_objs_at(void *const *objs, size_t n, int keep_resident, uint64_t fence);
+void defer_obj_release(id obj);
+void defer_obj_unref(id obj);
+int defer_drain(void);
+void defer_drain_wait(void);
+void defer_drain_buffers(CFSetRef bufs);
+void defer_kick(void);
+void defer_idle_commit(void);
+
+// Second mapping of a texture buffer's 2D rows (nvn_rows_alias): tracks its source pool buffer for defer_drain_buffers and keeps MTL4VisibilityOptionResourceAlias active.
+void rows_alias_attach(id<MTLBuffer> ab, id<MTLBuffer> src);
+id<MTLBuffer> rows_alias_src(id o);
+id<MTLBuffer> tex_root_buf(id o);
 
 // ---- Queries and seams for the tests (t_serial_owner links the owner alone; the replay layer does not call these). Caller holds g_smu
 const void *own_live_ref_locked(uint64_t k);

@@ -19,20 +19,35 @@
 static int checks, failed;
 #define CHECK(c, label) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s (line %d)\n", label, __LINE__); } } while (0)
 
-// The replay layer's side, recorded
+int dm_guest_file_active(void) { return 0; }
+
+@interface TestPkg : NSObject <NvOwnComposite> { @public id part; int retired; } @end
+@implementation TestPkg
+- (void)nvnOwnAddParts:(void (^)(id p))add { if (part) add(part); }
+- (void)nvnOwnMarkRetired { retired = 1; }
+@end
+
+static int g_nested_dealloc_ran;
+static uint64_t g_nested_dealloc_fence;
+@interface TestNestedDealloc : NSObject @end
+@implementation TestNestedDealloc
+- (void)dealloc { g_nested_dealloc_ran++; g_nested_dealloc_fence = defer_fence_now(); }
+@end
+
+static uint64_t g_custom_fence_val;
+static uint64_t test_custom_fence(void) { return g_custom_fence_val; }
+static int g_post_drain_calls;
+static void test_post_drain(void) { g_post_drain_calls++; }
+
+// The replay layer's drop seam, recorded
 static NSMutableArray *g_dropped;   // what the owner let go, kept alive here as the deferred release keeps it until the submission completes
 static NSMutableArray<NSNumber *> *g_dropped_keep;
 // The owner's change generation and its last note, read as the replay layer's caches read them
 static uint64_t last_note(void) { uint64_t s = ~0ull; own_note_at(atomic_load(&g_ser_gen), &s); return s; }
 #define g_changed_n ((int)atomic_load(&g_ser_gen))
 #define g_changed_last (last_note())
-static uint64_t g_sub = 1;          // the submission being encoded
-static uint64_t g_frame = 1;        // the frame being replayed
-void own_hook_drop(id o, int keep_resident) { [g_dropped addObject:o]; [g_dropped_keep addObject:@(keep_resident)]; }
-uint64_t own_hook_submission(void) { return g_sub; }
-uint64_t own_hook_frame(void) { return g_frame; }
-static NSMapTable *g_parts;   // object → the part own_hook_parts names (a packaged texture's texture)
-void own_hook_parts(id o, void (^add)(id part)) { id p = g_parts ? [g_parts objectForKey:o] : nil; if (p) add(p); }
+static inline uint64_t sub_now(void) { return atomic_load(&g_fence) + 1; }
+static void test_drop_hook(id o, int keep_resident) { [g_dropped addObject:o]; [g_dropped_keep addObject:@(keep_resident)]; }
 static int dropped(id o, int keep) { for (NSUInteger i = 0; i < g_dropped.count; i++) if (g_dropped[i] == o && g_dropped_keep[i].intValue == keep) return 1; return 0; }
 static int ndropped(id o, int keep) { int n = 0; for (NSUInteger i = 0; i < g_dropped.count; i++) n += g_dropped[i] == o && g_dropped_keep[i].intValue == keep; return n; }
 static int retire(id o) { os_unfair_lock_lock(&g_smu); int r = own_retire_locked(o); os_unfair_lock_unlock(&g_smu); return r; }   // the drain's question, once the fence has passed
@@ -42,7 +57,7 @@ static int live(uint64_t k) { return serial_get(k) != nil; }
 static int ghost(uint64_t k) { __block int r = 0; os_unfair_lock_lock(&g_smu); own_each_locked(^(uint64_t s, id o, int g) { (void)o; if (s == k && g) r = 1; }); os_unfair_lock_unlock(&g_smu); return r; }
 static uint32_t ghost_n(void) { os_unfair_lock_lock(&g_smu); uint32_t n = own_stats_locked().ghost; os_unfair_lock_unlock(&g_smu); return n; }
 static uint64_t ghost_puts(void) { os_unfair_lock_lock(&g_smu); uint64_t n = own_stats_locked().ghost_puts; os_unfair_lock_unlock(&g_smu); return n; }
-static void idle(void) { g_frame += GHOST_IDLE; }   // every ghost entry unused for GHOST_IDLE frames
+static void idle(void) { atomic_fetch_add(&g_cur_frame, GHOST_IDLE); }   // every ghost entry unused for GHOST_IDLE frames
 static void trim_all(void) { for (int i = 0; i < 4096 && ghost_n() > NGHOST; i++) own_ghost_trim(); }   // commits until the idle entries past NGHOST have gone
 static int holds(id o) { os_unfair_lock_lock(&g_smu); int r = entry_holds((__bridge void *)o); os_unfair_lock_unlock(&g_smu); return r; }
 static int live_holds(id o) { os_unfair_lock_lock(&g_smu); int r = serial_table_holds((__bridge void *)o); os_unfair_lock_unlock(&g_smu); return r; }
@@ -69,6 +84,9 @@ static int has(const alias_key *k) { os_unfair_lock_lock(&g_smu); int r = own_al
 static own_alias_stats ast(void) { os_unfair_lock_lock(&g_smu); own_alias_stats s = own_alias_stats_locked(); os_unfair_lock_unlock(&g_smu); return s; }
 
 int main(void) { @autoreleasepool {
+    atomic_store(&g_fence, 0);
+    atomic_store(&g_cur_frame, 1);
+    own_set_drop_hook(test_drop_hook);
     g_dropped = [NSMutableArray array]; g_dropped_keep = [NSMutableArray array];
     g_keys = [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsObjectPointerPersonality valueOptions:NSPointerFunctionsStrongMemory];
     step("start");
@@ -164,7 +182,7 @@ int main(void) { @autoreleasepool {
         for (int i = 0; i < N; i++) tex_put(BASE + (uint64_t)i, [NSObject new]);
         uint64_t puts = ghost_puts(); int found = 0;
         for (int f = 0; f < 2 * GHOST_IDLE; f++) {
-            g_frame++; g_sub += 25; own_ghost_trim();   // 25 submissions a frame, each commit trimming
+            atomic_fetch_add(&g_cur_frame, 1); atomic_fetch_add(&g_fence, 25); own_ghost_trim();   // 25 submissions a frame, each commit trimming
             for (int i = 0; i < N; i++) found += tex_get(BASE + (uint64_t)i) != nil;
         }
         CHECK(found == N * 2 * GHOST_IDLE && ghost_puts() == puts, "finalized serials resolved every frame stay past NGHOST: every lookup found, no put");
@@ -180,9 +198,9 @@ int main(void) { @autoreleasepool {
         enum { BASE = 946000, EXTRA = 64 };
         for (int i = 0; i < NGHOST + EXTRA; i++) tex_put(BASE + (uint64_t)i, [NSObject new]);   // the last case's entries, idle, go as these come
         CHECK(ghost_n() == NGHOST + EXTRA && ghost(BASE), "entries put in this frame and submission all stay");
-        g_sub += GHOST_IDLE_SUBS - 1; own_ghost_trim();
+        atomic_fetch_add(&g_fence, GHOST_IDLE_SUBS - 1); own_ghost_trim();
         CHECK(ghost_n() == NGHOST + EXTRA, "not idle one submission short of GHOST_IDLE_SUBS");
-        g_sub++; own_ghost_trim(); own_ghost_trim();
+        atomic_fetch_add(&g_fence, 1); own_ghost_trim(); own_ghost_trim();
         CHECK(ghost_n() == NGHOST && !ghost(BASE) && ghost(BASE + NGHOST + EXTRA - 1), "idle after GHOST_IDLE_SUBS submissions, the frame unchanged: the table is back at NGHOST");
         step("ghost idle by submissions");
     }
@@ -381,7 +399,7 @@ int main(void) { @autoreleasepool {
         CHECK(own_alias_take(f.serial, &ka) == a && ghost(f.serial) && tex_get(f.serial) == a, "a finalized serial's lookup goes to the ghost table");
         step("lookups");
         // the takeover: another description over the bytes. a is held by live entries: spared whatever its last lookup
-        g_frame += ALIAS_IDLE;
+        atomic_fetch_add(&g_cur_frame, ALIAS_IDLE);
         tex_t s4 = texture(97005); tex_live(&s4);
         CHECK(own_alias_publish(s4.serial, &kr, r) == r && has(&ka) && has(&kr), "the takeover spares an entry live serials hold");
         step("takeover spares held");
@@ -389,10 +407,10 @@ int main(void) { @autoreleasepool {
         CHECK(!live_holds(a) && holds(a), "its live serials finalized: only the ghost entry holds it");
         id g = [NSObject new]; tex_t s5 = texture(97006), f2 = texture(97012); tex_live(&s5);
         CHECK(own_alias_take(f2.serial, &ka) == a && ghost(f2.serial), "a replayed record looks it up (a finalized serial: ghost table)");
-        g_sub += 30;   // a multi-submission frame (e.g. Ocarina of Time's ~25 submissions/frame) must still spare ka within ALIAS_IDLE frames
+        atomic_fetch_add(&g_fence, 30);   // a multi-submission frame (e.g. Ocarina of Time's ~25 submissions/frame) must still spare ka within ALIAS_IDLE frames
         os_unfair_lock_lock(&g_smu); uint32_t took = own_alias_take_over_locked(&kg); os_unfair_lock_unlock(&g_smu);
         CHECK(took == 0 && has(&ka), "an entry no live serial holds is spared within ALIAS_IDLE frames even past 30 submissions in one frame");
-        g_frame += ALIAS_IDLE;
+        atomic_fetch_add(&g_cur_frame, ALIAS_IDLE);
         uint64_t taken = ast().taken; notes = g_changed_n; [g_dropped removeAllObjects]; [g_dropped_keep removeAllObjects];
         CHECK(own_alias_publish(s5.serial, &kg, g) == g && !has(&ka) && !shared(a) && has(&kg), "past ALIAS_IDLE frames an entry only ghost entries hold is taken over");
         CHECK(dropped(a, 0) && !ghost(f.serial) && !ghost(f2.serial) && !tex_get(f.serial) && !holds(a) && retire(a) == 1 && !waiting(),
@@ -401,22 +419,22 @@ int main(void) { @autoreleasepool {
         CHECK(has(&kr), "the entry s4 holds live stays");
         step("takeover");
         // a lookup refreshes an entry's last lookup; with the frame standing still, ALIAS_IDLE_SUBS submissions still make it idle
-        tex_end(&s4); g_frame += ALIAS_IDLE;
+        tex_end(&s4); atomic_fetch_add(&g_cur_frame, ALIAS_IDLE);
         tex_t s6 = texture(97007); tex_live(&s6);
         CHECK(own_alias_take(s6.serial, &kr) == r, "a lookup of the idle entry");
         tex_end(&s6);
         id a3 = [NSObject new]; tex_t s7 = texture(97008); tex_live(&s7);
         CHECK(own_alias_publish(s7.serial, &ka, a3) == a3 && has(&kr), "the lookup's mark spares it from the next takeover");
-        g_sub += ALIAS_IDLE_SUBS - 1;
+        atomic_fetch_add(&g_fence, ALIAS_IDLE_SUBS - 1);
         os_unfair_lock_lock(&g_smu); took = own_alias_take_over_locked(&ka); os_unfair_lock_unlock(&g_smu);
         CHECK(took == 0 && has(&kr), "with the frame unchanged, one submission short of ALIAS_IDLE_SUBS still spares it");
-        g_sub++;
+        atomic_fetch_add(&g_fence, 1);
         os_unfair_lock_lock(&g_smu); took = own_alias_take_over_locked(&ka); os_unfair_lock_unlock(&g_smu);
         CHECK(took == 1 && !has(&kr) && !shared(r), "at ALIAS_IDLE_SUBS submissions with the frame unchanged, the takeover evicts it");
         step("lookup marks");
         {   // replacement under a key retires the old texture: replaced in the map alone, it stayed in the set of shared textures and was released at once
             alias_key kx = akey(Q, 1 << 20, NVN_FORMAT_RGBA8); id x1 = [NSObject new], x2 = [NSObject new];
-            os_unfair_lock_lock(&g_smu); own_alias_put_locked(&kx, x1, g_sub); own_alias_put_locked(&kx, x2, g_sub); id now = own_alias_get_locked(&kx); os_unfair_lock_unlock(&g_smu);
+            os_unfair_lock_lock(&g_smu); own_alias_put_locked(&kx, x1, sub_now()); own_alias_put_locked(&kx, x2, sub_now()); id now = own_alias_get_locked(&kx); os_unfair_lock_unlock(&g_smu);
             CHECK(now == x2 && shared(x2) && !shared(x1) && dropped(x1, 0), "a texture put over a key's entry replaces it, and the old one is retired");
             step("replacement");
             os_unfair_lock_lock(&g_smu); int del = own_alias_del_locked(&kx), again = own_alias_del_locked(&kx); os_unfair_lock_unlock(&g_smu);
@@ -444,28 +462,27 @@ int main(void) { @autoreleasepool {
             // that holds the package's texture (the GPU's first write over its storage hands it to the package's serials, own_hook_parts); another pool's texture keeps its entry, and
             // the object's own Finalize, later, finds nothing to end
             const uint64_t R = 0x7000, S = 0x8000;
-            id pkg = [NSObject new], ptex = [NSObject new], other = [NSObject new];
-            g_parts = [NSMapTable strongToStrongObjectsMapTable]; [g_parts setObject:ptex forKey:pkg];
+            id ptex = [NSObject new], other = [NSObject new];
+            TestPkg *pkg = [TestPkg new]; pkg->part = ptex;
             tex_t l = texture(97020), o2 = texture(97021), f = texture(97022);
             l.pool = (void *)(uintptr_t)R; o2.pool = (void *)(uintptr_t)S; f.pool = (void *)(uintptr_t)R;
             tex_live(&l); tex_live(&o2); tex_live(&f);
             tex_put(l.serial, pkg); tex_put(o2.serial, other);
             tex_end(&f); tex_put(f.serial, ptex);   // finalized before its pool, and resolved since: a ghost entry
-            CHECK(live(l.serial) && live(o2.serial) && ghost(f.serial), "the pool's live object, another pool's, and a finalized one");
+            CHECK(live(l.serial) && live(o2.serial) && ghost(f.serial) && !pkg->retired, "the pool's live object, another pool's, and a finalized one");
             step("pool index");
             own_alias_stats b0 = ast(); uint64_t g0 = atomic_load(&g_ser_gen);
             os_unfair_lock_lock(&g_smu); uint32_t shared_gone = own_pool_finalize_locked((const void *)(uintptr_t)R, NULL); os_unfair_lock_unlock(&g_smu);
             int l_noted = 0, f_noted = 0; uint64_t sn = 0;
             for (uint64_t g = g0 + 1; g <= atomic_load(&g_ser_gen); g++) if (own_note_at(g, &sn)) { l_noted |= sn == l.serial; f_noted |= sn == f.serial; }
-            CHECK(!shared_gone && !live(l.serial) && !ghost(f.serial) && !holds(pkg) && !holds(ptex) && dropped(pkg, 0) && dropped(ptex, 0) && l_noted && f_noted,
-                  "a pool's Finalize ends its live object's entry and the finalized serial's entry that holds a part of it, each noted, though the sharing table names neither");
+            CHECK(!shared_gone && !live(l.serial) && !ghost(f.serial) && !holds(pkg) && !holds(ptex) && dropped(pkg, 0) && dropped(ptex, 0) && pkg->retired == 1 && l_noted && f_noted,
+                  "a pool's Finalize ends its live object's entry and the finalized serial's entry that holds a part of it, marks composite retired, each noted");
             CHECK(serial_get(o2.serial) == other && ast().pool_entries == b0.pool_entries + 2, "another pool's texture keeps its entry; the entries that went are counted");
             step("pool finalize: its live objects");
             CHECK(tex_end(&l) == 1 && !live(l.serial), "the object's own Finalize, later: it was live, and there is nothing left to end");
             os_unfair_lock_lock(&g_smu); own_pool_finalize_locked((const void *)(uintptr_t)S, NULL); os_unfair_lock_unlock(&g_smu);
             CHECK(!live(o2.serial) && tex_end(&o2) == 1, "the other pool's Finalize ends its texture's entry in turn");
             step("pool finalize: the index emptied");
-            g_parts = nil;
         }
         // a twin's lookup (peek), then its parent's pool goes, then the publication: refused
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
@@ -503,7 +520,7 @@ int main(void) { @autoreleasepool {
             tex_end(&base); tex_end(&twin);
             id<MTLTexture> gv = [up2 newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB];
             CHECK(own_view_put(twin.serial, &kt, gv) == 1 && ghost(twin.serial) && holds(up2) && !live_holds(up2), "a finalized twin view in g_ghost holds its shared parent");
-            g_frame += ALIAS_IDLE;
+            atomic_fetch_add(&g_cur_frame, ALIAS_IDLE);
             alias_key kt2 = akey(P, 1 << 20, NVN_FORMAT_R32F);
             id<MTLTexture> rep_p = [dev newTextureWithDescriptor:d];
             tex_t rep_s = texture(97015); tex_live(&rep_s);
@@ -554,7 +571,7 @@ int main(void) { @autoreleasepool {
             step("retire: shared");
             // multi-key alias refcount: one object under two alias keys stays shared and resident until the last key leaves
             alias_key mk1 = akey(0x5100, 0, NVN_FORMAT_RGBA8), mk2 = akey(0x5100, 1ll << ALIAS_CELL, NVN_FORMAT_RGBA8);
-            os_unfair_lock_lock(&g_smu); own_alias_put_locked(&mk1, p, g_sub); own_alias_put_locked(&mk2, p, g_sub); os_unfair_lock_unlock(&g_smu);
+            os_unfair_lock_lock(&g_smu); own_alias_put_locked(&mk1, p, sub_now()); own_alias_put_locked(&mk2, p, sub_now()); os_unfair_lock_unlock(&g_smu);
             before = ndropped(p, 0); int k1_before = ndropped(p, 1);
             os_unfair_lock_lock(&g_smu); own_alias_del_locked(&mk1); os_unfair_lock_unlock(&g_smu);
             CHECK(shared(p) && ndropped(p, 0) == before && ndropped(p, 1) == k1_before + 1 && retire(p) == 0, "deleting one of two alias keys keeps the texture shared and resident");
@@ -618,13 +635,13 @@ int main(void) { @autoreleasepool {
             id<MTLTexture> view = [parent newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB];
             alias_key k1 = akey(0x7000, 0, NVN_FORMAT_RGBA8), k2 = akey(0x7000, 1ll << ALIAS_CELL, NVN_FORMAT_RGBA8), k3 = akey(0x7000, 2ll << ALIAS_CELL, NVN_FORMAT_RGBA8),
                       k4 = akey(0x7000, 3ll << ALIAS_CELL, NVN_FORMAT_RGBA8), k5 = akey(0x7000, 4ll << ALIAS_CELL, NVN_FORMAT_RGBA8);
-            uint64_t t0 = g_sub;
+            uint64_t t0 = sub_now();
             os_unfair_lock_lock(&g_smu);
             own_alias_put_locked(&k1, rd, t0); own_alias_put_locked(&k2, rd, t0 + 50); own_alias_put_locked(&k3, rt, t0 + 70);
             own_alias_put_locked(&k4, held, t0); own_alias_put_locked(&k5, parent, t0);
             os_unfair_lock_unlock(&g_smu);
             serial_put(970001, held); serial_put(970002, view);
-            g_sub = t0 + 100;
+            atomic_store(&g_fence, t0 + 99);   // sub_now() == t0 + 100
             os_unfair_lock_lock(&g_smu); own_alias_unheld u = own_alias_unheld_locked(); os_unfair_lock_unlock(&g_smu);
             CHECK(u.entries == 3, "the unheld count takes the sharing table's entries no serial, view or pin holds (two keys of one texture, a render target)");
             CHECK(u.bytes == rd.allocatedSize + rt.allocatedSize, "their bytes count each texture once, leaving out the serial-held one and the parent of a held view");
@@ -794,9 +811,9 @@ int main(void) { @autoreleasepool {
                 alias_key k1 = akey(P, 0, NVN_FORMAT_RGBA8), k2 = akey(P, 0, NVN_FORMAT_R32F), kb = akey(P, 0x100000, NVN_FORMAT_RGBA8);
                 kb.d.target = NVN_TEXTURE_TARGET_BUFFER; kb.d.width = 64; kb.d.height = 1;
                 os_unfair_lock_lock(&g_smu);
-                own_alias_put_locked(&k1, ht1, g_sub);
-                own_alias_put_locked(&k2, ht2, g_sub);
-                own_alias_put_locked(&kb, bt, g_sub);
+                own_alias_put_locked(&k1, ht1, sub_now());
+                own_alias_put_locked(&k2, ht2, sub_now());
+                own_alias_put_locked(&kb, bt, sub_now());
                 own_alias_unheld au = own_alias_unheld_locked();
                 uint64_t hbytes = heap.allocatedSize ? heap.allocatedSize : heap.size;
                 own_pool_finalize_locked((const void *)(uintptr_t)P, NULL);
@@ -810,9 +827,9 @@ int main(void) { @autoreleasepool {
         enum { NOVER = 24 };
         for (int i = 0; i < NOVER; i++) {
             alias_key k = akey(P + 0x100, (int64_t)i * 64, NVN_FORMAT_RGBA8);
-            os_unfair_lock_lock(&g_smu); own_alias_put_locked(&k, [NSObject new], g_sub); os_unfair_lock_unlock(&g_smu);
+            os_unfair_lock_lock(&g_smu); own_alias_put_locked(&k, [NSObject new], sub_now()); os_unfair_lock_unlock(&g_smu);
         }
-        g_frame += ALIAS_IDLE;
+        atomic_fetch_add(&g_cur_frame, ALIAS_IDLE);
         alias_key big = akey(P + 0x100, 0, NVN_FORMAT_R32F); big.d.width = 64; big.d.height = 64;
         id big_obj = [NSObject new];
         tex_t sbig = texture(98801); tex_live(&sbig);
@@ -827,7 +844,7 @@ int main(void) { @autoreleasepool {
         // own_alias_take_over_range spares recent, then evicts once idle
         CHECK(own_alias_take_over_range((const void *)(uintptr_t)(P + 0x100), 0, 16384) == 0 && has(&big),
               "own_alias_take_over_range spares recently used shared textures");
-        g_frame += ALIAS_IDLE;
+        atomic_fetch_add(&g_cur_frame, ALIAS_IDLE);
         CHECK(own_alias_take_over_range((const void *)(uintptr_t)(P + 0x100), 0, 16384) == 1 && !has(&big),
               "own_alias_take_over_range evicts idle unheld shared textures in the overwritten range");
         step("alias takeover > 16 and range takeover");
@@ -850,7 +867,7 @@ int main(void) { @autoreleasepool {
         own_alias_publish(98903, &kpin, opin); mtl_tex_pin(98903); serial_del(98903);
         own_alias_publish_retired(&ktreg, otreg); own_treg_hold((__bridge const void *)otreg, 1);
         own_alias_publish_retired(&krec, orec);
-        os_unfair_lock_lock(&g_smu); own_alias_put_locked(&k2d, o2d, g_sub); os_unfair_lock_unlock(&g_smu);
+        os_unfair_lock_lock(&g_smu); own_alias_put_locked(&k2d, o2d, sub_now()); os_unfair_lock_unlock(&g_smu);
         // 12 idle unheld buffer textures (crossing single-cell and multi-cell boundaries to exercise alias_del_batch > 4 and multi-cell compaction)
         enum { NIDLE = 12 };
         alias_key kidle[NIDLE];
@@ -859,10 +876,10 @@ int main(void) { @autoreleasepool {
             own_alias_publish_retired(&kidle[i], [NSObject new]);
         }
         CHECK(own_alias_buf_any(), "own_alias_buf_any reports buffer textures in g_alias");
-        g_frame += ALIAS_BUF_IDLE - 1;
+        atomic_fetch_add(&g_cur_frame, ALIAS_BUF_IDLE - 1);
         os_unfair_lock_lock(&g_smu); uint32_t t0 = own_alias_trim_buf_locked(ALIAS_BUF_IDLE, ALIAS_BUF_IDLE_SUBS, ALIAS_BUF_TRIM); os_unfair_lock_unlock(&g_smu);
         CHECK(t0 == 0, "own_alias_trim_buf_locked spares buffer textures one frame short of ALIAS_BUF_IDLE");
-        g_frame++;
+        atomic_fetch_add(&g_cur_frame, 1);
         // Touch krec right before trimming so only krec is recent
         CHECK(own_alias_take_retired(&krec) == orec, "own_alias_take_retired refreshes recent buffer texture");
         int gen_before = g_changed_n;
@@ -878,10 +895,10 @@ int main(void) { @autoreleasepool {
               "live, ghost, pinned, treg-held, recent, and non-buffer entries all stay");
         step("buf trim spares held/recent/2d");
         // With frame standing still, ALIAS_BUF_IDLE_SUBS submissions make krec idle too
-        g_sub += ALIAS_BUF_IDLE_SUBS - 1;
+        atomic_fetch_add(&g_fence, ALIAS_BUF_IDLE_SUBS - 1);
         os_unfair_lock_lock(&g_smu); uint32_t t3 = own_alias_trim_buf_locked(ALIAS_BUF_IDLE, ALIAS_BUF_IDLE_SUBS, ALIAS_BUF_TRIM); os_unfair_lock_unlock(&g_smu);
         CHECK(t3 == 0 && has(&krec), "recent buffer texture spared one submission short of ALIAS_BUF_IDLE_SUBS");
-        g_sub++;
+        atomic_fetch_add(&g_fence, 1);
         os_unfair_lock_lock(&g_smu); uint32_t t4 = own_alias_trim_buf_locked(ALIAS_BUF_IDLE, ALIAS_BUF_IDLE_SUBS, ALIAS_BUF_TRIM); os_unfair_lock_unlock(&g_smu);
         CHECK(t4 == 1 && !has(&krec), "idle unheld buffer texture evicted after ALIAS_BUF_IDLE_SUBS submissions with frame standing still");
         step("buf trim by submissions");
@@ -894,7 +911,7 @@ int main(void) { @autoreleasepool {
             own_alias_publish_retired(&kd, o);
             if (i < NSURV) { surv_objs[i] = o; own_treg_hold((__bridge const void *)o, 1); }
         }
-        g_frame += ALIAS_IDLE;
+        atomic_fetch_add(&g_cur_frame, ALIAS_IDLE);
         alias_key cover = bkey(0x100000, 16384);   // covers the full 64 KB cell
         int gen_take = g_changed_n;
         id ocover = [NSObject new];
@@ -916,6 +933,46 @@ int main(void) { @autoreleasepool {
         tex_end(&slive);
         CHECK(!own_alias_buf_any(), "pool finalize clears own_alias_buf_any when no buffer textures remain");
         step("buf trim cleanup");
+    }
+
+    {   // Standalone Layer 1 deferred-release queue and policy seams (without nvn_mtl.m)
+        own_set_drop_hook(NULL);
+        atomic_store(&g_fence, 500000);
+        atomic_store(&g_done, 499999);
+        CHECK(defer_fence_now() == 500001, "default defer_fence_now returns g_fence + 1");
+        g_custom_fence_val = 500042;
+        defer_set_fence_fn(test_custom_fence);
+        CHECK(defer_fence_now() == 500042, "defer_set_fence_fn overrides fence policy");
+        defer_set_fence_fn(NULL);
+        defer_set_post_drain_fn(test_post_drain);
+
+        // Composite retirement marks retired only when last hold drops, and queues directly into g_deferred
+        TestPkg *cp = [TestPkg new];
+        __weak TestPkg *wcp = cp;
+        serial_put(995001, cp);
+        serial_put(995002, cp);
+        cp = nil;
+        serial_del(995001);
+        { TestPkg *s = wcp; CHECK(s != nil && !s->retired, "composite not marked retired while another hold remains"); }
+        serial_del(995002);
+        { TestPkg *s = wcp; CHECK(s != nil && s->retired == 1, "composite marked retired on last hold drop and held in g_deferred until g_done advances"); }
+        int posts0 = g_post_drain_calls;
+        defer_drain();
+        CHECK(wcp != nil && g_post_drain_calls == posts0 + 1, "defer_drain keeps entry before fence and runs post-drain hook");
+
+        // Nested -dealloc inherits the wrapper's completed fence even when g_fence has moved ahead
+        g_nested_dealloc_ran = 0; g_nested_dealloc_fence = 0;
+        @autoreleasepool {
+            TestNestedDealloc *nd = [TestNestedDealloc new];
+            defer_obj_at(nd, 1, 500001);
+        }
+        atomic_store(&g_fence, 500099);
+        atomic_store(&g_done, 500001);
+        defer_drain_wait();
+        CHECK(wcp == nil && g_nested_dealloc_ran == 1 && g_nested_dealloc_fence == 500001,
+              "defer_drain_wait releases completed entries and nested -dealloc inherits wrapper's fence");
+        defer_set_post_drain_fn(NULL);
+        step("standalone deferred release");
     }
 
     printf("serial owner: %d checks, %d failed\n", checks, failed);

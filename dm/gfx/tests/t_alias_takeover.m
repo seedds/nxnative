@@ -25,7 +25,7 @@ static int held(id o) { os_unfair_lock_lock(&g_smu); int r = serial_table_holds(
 static alias_key akey(const void *pool, int64_t off, NVNformat format, int w) { alias_key k; memset(&k, 0, sizeof k); k.pool = (uint64_t)(uintptr_t)pool; k.off = off; k.d = tex(0, format, w).d; return k; }
 static int64_t ksize(const alias_key *k) { nvn_texlayout L; nvn_tex_layout(&k->d, &L); return (int64_t)L.size; }
 static void idle_put(const alias_key *k, id o) { own_alias_put_locked(k, o, 0); }   // an entry no lookup found lately. Under g_smu
-static void seen_put(const alias_key *k, id o) { own_alias_put_locked(k, o, own_hook_submission()); }   // one looked up in this submission. Under g_smu
+static void seen_put(const alias_key *k, id o) { own_alias_put_locked(k, o, g_fence + 1); }   // one looked up in this submission. Under g_smu
 static own_alias_stats ast(void) { return own_alias_stats_locked(); }   // under g_smu
 static int consistent(void) { char why[256] = ""; int ok = own_check_locked(why, sizeof why); if (!ok) fprintf(stderr, "owner: %s\n", why); return ok; }   // under g_smu
 static int has(const alias_key *k) { return own_alias_get_locked(k) != nil; }

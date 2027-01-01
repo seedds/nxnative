@@ -241,15 +241,12 @@ static uint64_t g_pq_done;
 static uint64_t g_pq_read;
 static void cb_end(id cb, id<MTLResidencySet> also);   // every Metal 4 command buffer ends here (after nvn_rec.h)
 static id<MTLSharedEvent> g_ev;
-static _Atomic uint64_t g_fence;                // Highest committed fence value (incremented exclusively by the submit thread)
-static _Atomic uint64_t g_sub_open;             // the open submission's fence, 0 with none open: from mtl_sub_begin until its commit has taken that fence and encoded everything (pool_gone_release)
 static void (*g_pool_gone_between)(void);       // test hook (t_pool_retire): runs between pool_gone_release's two reads; the host never sets it
 static void (*g_active_fence_between)(void);    // test hook (t_sparse_shadow): runs between mtl_active_fence's two reads; the host never sets it
 static int g_cut_copy;                          // a buffer → texture copy was encoded since the last commit: the next pass boundary commits the segment (sub_cut)
 static os_unfair_lock g_mu = OS_UNFAIR_LOCK_INIT;
 static pthread_mutex_t g_done_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER;
-static _Atomic uint64_t g_done;                 // GPU complete and all CPU-visible effects through this fence published
 static _Atomic uint64_t g_fb_done;              // Highest fence through which Metal's real commit feedback has run (never advanced by post_early; gates MTL4CommandAllocator reset/release)
 static _Atomic(uint32_t *) g_mesh_scr;         // the mesh scratch buffer's head words, once made (nvn_geometry.inc mesh_scratch): post_complete publishes g_done there
 static _Atomic uint64_t g_arena_made, g_arena_live, g_arena_live_bytes, g_arena_freed, g_arena_freed_bytes;
@@ -836,198 +833,16 @@ static void res_top_once(NSError *err) {
     if (now - atomic_load(&since) > 60000000000ull) { atomic_store(&since, now); atomic_store(&fails, 0); }
     if (atomic_fetch_add(&fails, 1) >= 32) MDIE("the GPU is out of memory: 32 command buffers failed within a minute (GPU allocated %llu MB, recommended working set %llu MB)", (unsigned long long)(g_dev.currentAllocatedSize >> 20), (unsigned long long)(g_dev.recommendedMaxWorkingSetSize >> 20));
 }
-@interface NvDeferredRelease : NSObject { @public id object; uint64_t fence; int keep_resident; } @end
-@implementation NvDeferredRelease @end
-static NSMutableArray<NvDeferredRelease *> *g_deferred;
-static pthread_mutex_t g_deferred_mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t g_deferred_cv = PTHREAD_COND_INITIALIZER;
-static unsigned g_deferred_draining;
-// Deferred release has two meanings that must be kept apart (the root of the GPU memory fault on the first frame on entering Travincal):
-//   defer_obj_release = this object is retired: drop the reference after the submissions that used it complete, and remove it from the residency set once no serial entry holds it (the owner's own_retire_locked);
-//   defer_obj_unref   = only the reference I hold is no longer wanted, the object itself may still be in use (the view cache of a texture ID may hold the base texture itself): only drop the reference, leave the residency set alone.
-// Previously only the former existed: when the view cache was invalidated, a texture that 'is still the current storage of some serial' was also removed from the residency set. Invalidation used to happen only when the base texture was really replaced, so it was never hit;
-// after the transparency chain's in-place composite swapped the storage of two textures, each of the two live textures was removed once this way, and afterwards they are used as attachments and sampled every frame as usual - the GPU accesses non-resident memory.
-static void defer_kick(void);
-// Most objects wait for the next submission's fence. A caller that knows no submission still to come can reach the object passes an earlier one (mtl_pool_del); a fence the GPU has
-// already passed is then drained at once (defer_kick), as no feedback handler is left to do it
-static void defer_obj_at(id obj, int keep_resident, uint64_t fence) {
-    if (!obj) return;
-    NvDeferredRelease *d = [NvDeferredRelease new]; d->object = obj; d->fence = fence; d->keep_resident = keep_resident;
-    pthread_mutex_lock(&g_deferred_mu);
-    if (!g_deferred) g_deferred = [NSMutableArray array];
-    [g_deferred addObject:d];
-    pthread_mutex_unlock(&g_deferred_mu);
-    // After the entry is in: a feedback handler stores g_done before it drains, so either its drain finds the entry or this load sees its fence
-    if (fence <= atomic_load(&g_done)) defer_kick();
-}
-static void defer_objs_at(void *const *objs, size_t n, int keep_resident, uint64_t fence) {
-    if (!n) return;
-    pthread_mutex_lock(&g_deferred_mu);
-    if (!g_deferred) g_deferred = [NSMutableArray array];
-    for (size_t i = 0; i < n; i++) {
-        if (!objs[i]) continue;
-        NvDeferredRelease *d = [NvDeferredRelease new];
-        d->object = (__bridge id)objs[i];
-        d->fence = fence;
-        d->keep_resident = keep_resident;
-        [g_deferred addObject:d];
-    }
-    pthread_mutex_unlock(&g_deferred_mu);
-    if (fence <= atomic_load(&g_done)) defer_kick();
-}
 static int on_sub_thread(void);
 static id<MTL4CommandBuffer> g_up_cb;
-static _Thread_local int t_defer_in;
-static _Thread_local uint64_t t_defer_fence;
-// Nested retirements from a deferred wrapper's -dealloc (e.g. NvPkg, NvSparseTbuf) inherit the wrapper's already-completed fence instead of re-deferring behind g_fence + 1.
-// Outside an open submission on the submit thread (e.g. mtl_sub_begin -> tu_tick / mem_trim before g_sub_open is set and with no upload batch open), retired objects were
-// last referenced at most by g_fence, not the upcoming g_fence + 1.
-static inline uint64_t defer_fence_now(void) {
-    if (t_defer_in) return t_defer_fence;
+static void gsb_tmp_drain(void);
+// Replay retirement fence policy (registered with Layer 1 nvn_owner.m via defer_set_fence_fn):
+// outside an open submission on the submit thread (with no upload batch open), retired objects were last referenced at most by g_fence, not g_fence + 1.
+static uint64_t mtl_defer_fence(void) {
     if (!g_cb && !g_up_cb && on_sub_thread() &&
         !atomic_load_explicit(&g_sub_open, memory_order_acquire))
         return atomic_load_explicit(&g_fence, memory_order_acquire);
-    return g_fence + 1;
-}
-static void defer_obj_release(id obj) { defer_obj_at(obj, 0, defer_fence_now()); }
-static void defer_obj_unref(id obj) { defer_obj_at(obj, 1, defer_fence_now()); }
-// Its own autorelease pool: mtl_sub_begin drains before it pushes the submission's pool, on the guest submit thread, whose implicit pool is never drained. The weak-table lookups and the residency-set removal
-// autorelease the retired object, so whatever that thread drained (instead of the completion handler, which wins the race only when the CPU is idle) stayed alive for good: in Metroid Dread every
-// re-upload of its map mask kept the old texture and its 32 MB upload staging block, and GPU memory grew by several GB within minutes under CPU load.
-// → how many finished entries it handed back to the queue (g_smu busy)
-static void gsb_tmp_drain(void);
-static int defer_drain(void) { int back = 0, draining = 0; @autoreleasepool {
-    NSMutableArray<NvDeferredRelease *> *ready = [NSMutableArray array];
-    pthread_mutex_lock(&g_deferred_mu);
-    // One pass that keeps the rest: removing each from the middle moved the whole tail, quadratic in the queue, which a scene load fills (PR 1444 saw minutes in memmove)
-    uint64_t done = g_done; NSMutableArray<NvDeferredRelease *> *keep = nil;
-    for (NvDeferredRelease *d in g_deferred) if (d->fence <= done) { [ready addObject:d]; }
-    if (ready.count) { keep = [NSMutableArray arrayWithCapacity:g_deferred.count - ready.count]; for (NvDeferredRelease *d in g_deferred) if (d->fence > done) [keep addObject:d]; g_deferred = keep; g_deferred_draining++; draining = 1; }
-    pthread_mutex_unlock(&g_deferred_mu);
-    // A retired resource a serial entry still holds keeps its residency: the owner decides (own_retire_locked: eligibility, after the fence here gave completion) and keeps
-    // what an entry holds until its last entry goes. g_smu is only tried: this runs on the completion handler's thread too, which must not wait on
-    // the submit thread's long holds; when it is busy, those entries wait for the next drain
-    // Each entry is sorted once, here, into the resources that may leave the residency set and the rest. When g_smu is busy, the rest are drained now and the resources go back to
-    // g_deferred: from then on they belong to whichever drain takes them next (the submit thread or a completion handler), which releases the object and clears d->object. So nothing
-    // here may read an entry it has handed back: sorting them again after the hand-back sent conformsToProtocol: to an object another drain had just freed (a crash in
-    // class_conformsToProtocol from a completion handler, ROMANCE OF THE THREE KINGDOMS XIV in its main menu)
-    NSMutableArray<NvDeferredRelease *> *res_ready = nil, *rest = [NSMutableArray arrayWithCapacity:ready.count];
-    for (NvDeferredRelease *d in ready) {
-        if (!d->keep_resident && [d->object conformsToProtocol:@protocol(MTLResource)]) { if (!res_ready) res_ready = [NSMutableArray array]; [res_ready addObject:d]; }
-        else [rest addObject:d];
-    }
-    if (res_ready && os_unfair_lock_trylock(&g_smu)) {
-        for (NvDeferredRelease *d in res_ready) if (!own_retire_locked(d->object)) d->keep_resident = 1;
-        os_unfair_lock_unlock(&g_smu);
-    } else if (res_ready) {
-        ready = rest; back = (int)res_ready.count;
-        pthread_mutex_lock(&g_deferred_mu); [g_deferred addObjectsFromArray:res_ready]; pthread_mutex_unlock(&g_deferred_mu);
-    }
-    for (NvDeferredRelease *d in ready) {
-        id obj = d->object;
-        if (g_res_check_on) { os_unfair_lock_lock(&g_res_mu); NSArray *u = [g_res_last_use objectForKey:obj]; os_unfair_lock_unlock(&g_res_mu);
-            CFIndex refs = CFGetRetainCount((__bridge CFTypeRef)obj);   // d, obj and the array's enumeration hold some; a released object has nobody else
-            if (u && [u[0] unsignedLongLongValue] > d->fence && (!d->keep_resident || refs <= 3) && g_res_late++ < 40) {
-                int is_tex = [obj conformsToProtocol:@protocol(MTLTexture)]; id<MTLTexture> t = is_tex ? obj : nil;
-                MLOG("[RED] released too early #%llu: %s %p (%lux%lu format %lu) retired behind fence %llu, bound by shader %s in submission %llu; %s, references %ld", (unsigned long long)g_res_late, is_tex ? "texture" : "object", (__bridge void *)obj, (unsigned long)t.width, (unsigned long)t.height, (unsigned long)t.pixelFormat, (unsigned long long)d->fence, [u[1] UTF8String], [u[0] unsignedLongLongValue], d->keep_resident ? "reference dropped" : "out of the residency set", (long)refs); } }
-        if (!d->keep_resident && [obj conformsToProtocol:@protocol(MTLResource)]) {
-            os_unfair_lock_lock(&g_res_mu);
-            int registered = res_has_locked(obj);
-            os_unfair_lock_unlock(&g_res_mu);
-            if (registered) res_remove((id<MTLResource>)obj);
-        }
-        int prev_in = t_defer_in; uint64_t prev_f = t_defer_fence;
-        t_defer_in = 1; t_defer_fence = d->fence;
-        d->object = nil;
-        obj = nil;   // drop the strong local inside the scope so ARC runs -dealloc while t_defer_in is set
-        t_defer_in = prev_in; t_defer_fence = prev_f;
-    }
-} if (draining) { pthread_mutex_lock(&g_deferred_mu); if (!--g_deferred_draining) pthread_cond_broadcast(&g_deferred_cv); pthread_mutex_unlock(&g_deferred_mu); } gsb_tmp_drain(); return back; }
-// Drain every entry ready up to g_done and wait for any concurrent defer_drain() (a feedback handler or defer_kick()) to finish releasing the entries it took. Caller holds no locks.
-static void defer_drain_wait(void) {
-    for (;;) {
-        int back = defer_drain();
-        pthread_mutex_lock(&g_deferred_mu);
-        while (g_deferred_draining) pthread_cond_wait(&g_deferred_cv, &g_deferred_mu);
-        uint64_t done = g_done; int more = 0;
-        for (NvDeferredRelease *d in g_deferred) if (d->fence <= done) { more = 1; break; }
-        pthread_mutex_unlock(&g_deferred_mu);
-        if (!more) return;
-        if (back) sched_yield();
-    }
-}
-// Associated with a second mapping of a texture buffer's 2D rows (nvn_rows_alias): keeps the pool's buffer alive (its address identifies the rows), tells defer_drain_buffers which
-// pool buffer the alias stands for, and keeps MTL4VisibilityOptionResourceAlias on while any aliased rows live (as NvStoragePair does for g_pair_n)
-static char g_tb2_src_key;
-@interface NvRowsAlias : NSObject { @public id<MTLBuffer> src; } @end
-@implementation NvRowsAlias
-- (void)dealloc { atomic_fetch_sub(&g_rows_alias_n, 1); }
-@end
-static inline id<MTLBuffer> rows_alias_src(id o) {
-    if (!o) return nil;
-    NvRowsAlias *a = objc_getAssociatedObject(o, &g_tb2_src_key);
-    return a ? a->src : nil;
-}
-static inline id<MTLBuffer> tex_root_buf(id o) {
-    if (!o || ![o conformsToProtocol:@protocol(MTLTexture)]) return nil;
-    id<MTLTexture> t = (id<MTLTexture>)o;
-    while (t.parentTexture) t = t.parentTexture;
-    return t.buffer;
-}
-// Immediately release deferred entries naming buffers in `bufs` or textures backed by them, after the GPU has been drained. Caller holds no locks.
-static void defer_drain_buffers(CFSetRef bufs) { @autoreleasepool {
-    if (!bufs || !CFSetGetCount(bufs)) return;
-    NSMutableArray<NvDeferredRelease *> *ready = [NSMutableArray array];
-    pthread_mutex_lock(&g_deferred_mu);
-    if (g_deferred.count) {
-        NSMutableArray<NvDeferredRelease *> *keep = [NSMutableArray arrayWithCapacity:g_deferred.count];
-        for (NvDeferredRelease *d in g_deferred) {
-            id obj = d->object;
-            id<MTLBuffer> rb = tex_root_buf(obj);
-            id<MTLBuffer> asrc = rows_alias_src(rb ? (id)rb : obj);
-            if ((obj && CFSetContainsValue(bufs, (__bridge const void *)obj)) || (rb && CFSetContainsValue(bufs, (__bridge const void *)rb)) || (asrc && CFSetContainsValue(bufs, (__bridge const void *)asrc))) [ready addObject:d];
-            else [keep addObject:d];
-        }
-        if (ready.count) g_deferred = keep;
-    }
-    pthread_mutex_unlock(&g_deferred_mu);
-    if (!ready.count) return;
-    os_unfair_lock_lock(&g_smu);
-    for (NvDeferredRelease *d in ready) {
-        id obj = d->object;
-        if (obj && [obj conformsToProtocol:@protocol(MTLResource)] && !own_retire_locked(obj)) d->keep_resident = 1;
-        else if (obj && [obj conformsToProtocol:@protocol(MTLTexture)]) d->keep_resident = 0;
-    }
-    os_unfair_lock_unlock(&g_smu);
-    for (NvDeferredRelease *d in ready) {
-        id obj = d->object;
-        if (!d->keep_resident && [obj conformsToProtocol:@protocol(MTLResource)]) res_remove((id<MTLResource>)obj);
-        int prev_in = t_defer_in; uint64_t prev_f = t_defer_fence;
-        t_defer_in = 1; t_defer_fence = atomic_load(&g_done);
-        d->object = nil;
-        obj = nil;
-        t_defer_in = prev_in; t_defer_fence = prev_f;
-    }
-} }
-// A drain off the submit thread for entries whose fence had passed when they were queued. Between submissions no feedback handler comes: Ocarina of Time out of focus waits in
-// oe::PopNotificationMessage and submits nothing, while its streaming threads remade a run of about 10 MB of a virtual pool 70 times a second (vrun_set). Each old buffer waited for
-// the next submission's fence, and GPU allocated went from 11 to 20 GB in 12 s, with 6.7 GB of swap in 20 s (PR #1392). Entries handed back while g_smu was busy are tried again 10 ms later
-static void defer_kick(void) {
-    static _Atomic int queued;
-    if (atomic_exchange(&queued, 1)) return;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ @autoreleasepool {
-        atomic_store(&queued, 0);   // before the drain: an entry queued during it kicks again
-        int back = defer_drain(); res_commit();
-        if (back) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ defer_kick(); });
-    } });
-}
-// What a drain takes out of the residency set leaves it, and is released, at the set's next commit, which the next submission makes. With none open none may come: the drain is
-// committed off this thread then (a feedback handler's, or the submit thread closing its submission). Each side writes, then reads the other's state behind a full fence, so one of
-// them sees what is left
-static void defer_idle_commit(void) {
-    atomic_thread_fence(memory_order_seq_cst);
-    if (atomic_load(&g_sub_open)) return;
-    if (res_pending()) defer_kick();
+    return atomic_load_explicit(&g_fence, memory_order_acquire) + 1;
 }
 
 // A list of shader keys the host keeps for the next shader build: each key appended once to the file the environment names (bf_want.tsv, shader_missing.txt). A shader's key is
@@ -1212,6 +1027,8 @@ static int present_queue_ensure(void) {   // mtl_init_once (for 1/ab) or present
 }
 static void pool_fallback_init(void);
 static void mtl_init_once(void) {
+    defer_set_fence_fn(mtl_defer_fence);
+    defer_set_post_drain_fn(gsb_tmp_drain);
     const char *link = getenv("DM_PRESENT_LINK");
     g_dm_present_link = link ? atoi(link) : 1; if (g_dm_present_link < 0 || g_dm_present_link > 2) g_dm_present_link = 1; g_present_link_env = link != NULL;   // Default 1 (real-device same-process alternation: when load exceeds one display-link period, long frames 15% → 0 and frame intervals even out; no difference from 0 at a steady 60); DM_PRESENT_LINK=0 turns it off   // 1 = present on every tick of a 60 Hz display link; 2 = 120 Hz display link, the game presents a frame every other display-link tick (when behind, it can present on the next 8.33 ms display-link tick)
     const char *latency = getenv("DM_PRESENT_LATENCY");
@@ -3331,7 +3148,6 @@ static uint64_t g_alloc_fence[ALLOC_MAX]; static uint64_t g_alloc_waits, g_alloc
 // GPU (PR #2090). ALLOC_SHARE bounds an allocator's memory while no frame ends (a loading screen): after that many submissions the next takes another.
 // Recycling, reset, and DM_NVN_ALLOCPROF=2 dealloc are gated on g_fb_done (Metal's real commit feedback, not early SharedEvent g_done) so IOGPUNotificationQueue has completed
 // every command buffer before its allocator is reset or released.
-static _Atomic uint64_t g_cur_frame;
 static uint64_t g_alloc_frame, g_alloc_shared, g_alloc_shares; static int g_alloc_used;   // the current allocator: the frame it was taken in, the submissions it has served since its reset; submissions that shared one so far
 int mtl_wait(uint64_t fence, uint64_t timeout_ns);
 static int mtl_wait_at(uint64_t fence, uint64_t timeout_ns, int site);
@@ -3475,6 +3291,7 @@ void mtl_sub_begin(void) {
     if (g_cb) MDIE("submit re-entered");
     if (!atomic_load(&g_sub_thread_set) || !pthread_equal(g_sub_thread, pthread_self())) nvn_dirty_own_thread();
     g_sub_thread = pthread_self(); atomic_store(&g_sub_thread_set, 1);
+    defer_set_fence_fn(mtl_defer_fence);
     up_idle_release();
     atomic_store(&g_last_commit_error, 0);
     g_sub_pool = objc_autoreleasePoolPush();
@@ -3692,7 +3509,7 @@ static const void *g_gp_e;   // the encoder g_gp_cur belongs to: guard gp_end ag
 static double g_gp_min_ms = -1; static uint64_t g_gp_quiet, g_gp_reported;
 static pthread_mutex_t g_gp_rep_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_bw_load, g_bw_store, g_gp_bw_l0, g_gp_bw_s0;   // the bandwidth ledger (defined with the pass statistics below) and its values at the last render pass end
-static uint64_t g_stat_pass, g_stat_draw; static _Atomic uint64_t g_cur_frame; static uint32_t g_seg; static uint32_t g_gp_copies, g_gp_disp, g_gp_ubd;   // copies / dispatches encoded (for the compute encoders' labels)
+static uint64_t g_stat_pass, g_stat_draw; static uint32_t g_seg; static uint32_t g_gp_copies, g_gp_disp, g_gp_ubd;   // copies / dispatches encoded (for the compute encoders' labels)
 static int gp_active(void) {
     if (__builtin_expect(g_gp_f0 == -1, 1)) return 0;
     if (g_gp_f0 == -2) { const char *e = getenv("DM_NVN_GPUPROF");
@@ -6181,7 +5998,6 @@ static struct {
     _Atomic uint32_t ni;
     _Atomic int pending;
 } g_gpu[GRING];
-static _Atomic uint64_t g_cur_frame;
 // ---------- Same-process alternating measurement (DM_NVN_UB, off by default: without the environment variable the code below only adds one 'is it enabled' check) ----------
 // On a hot real device the system keeps adjusting power / frequency, and segment comparison (segments A and B each run for a minute) cannot resolve differences of <10%; within the same run, toggle by phase in turn and take differences of adjacent phase pairs, so the drift cancels.
 // DM_NVN_UB="name=item,item;name=item", one phase every DM_NVN_UB_N frames (default 180, minimum 60): even phases = baseline (nothing changed), odd phases take one category in turn. Each item of a category:
@@ -7020,11 +6836,6 @@ static void ua_drop_pool(const void *pool);
 static void ua_upgrade(id<MTLTexture> old_base, id<MTLTexture> new_base);
 static void ua_note_write(const tex_t *t, id<MTLTexture> mt, int is_clear, int zero_clear);
 static void ua_note_cpu_write(const tex_t *t, id<MTLTexture> mt);
-static void pkg_mark_retired_locked(id o);
-// The serial tables, the sharing table, the change generation and retirement's eligibility are nvn_owner.m's (nvn_owner.h). What it asks of the replay layer:
-void own_hook_drop(id o, int keep_resident) { if (!keep_resident) pkg_mark_retired_locked(o); if (keep_resident) defer_obj_unref(o); else defer_obj_release(o); }   // released once the submission in flight completes
-uint64_t own_hook_submission(void) { return g_fence + 1; }
-uint64_t own_hook_frame(void) { return atomic_load(&g_cur_frame); }
 void mtl_tex_init(const tex_t *t) {
     if (!t->serial) return;
     movie_tex_reinit(t);
@@ -7070,7 +6881,7 @@ int mtl_tex_init_gl(tex_t *t, uint32_t name) {
 typedef struct vc_set vc_set;
 static void vc_set_free(void *p);
 @class NvWtAlias;
-@interface NvPkg : NSObject { @public id<MTLTexture> tex, spare, view, twin; vc_set *tex_views, *sample_views; uint64_t stamp, seen, hash, spare_fence, spare_t, vgen, vseen, wseen, sub, own, lost_gen, size, movie_gen; uintptr_t mem; const void *pool; uint32_t used_tu; const void *span; int fmt, sparse, vbase, part; uint8_t sp_untracked, retired; uint8_t *edge[2]; uint32_t edge_n[2], stored; id ps; id<MTLBuffer> eb; uint64_t *ph, up_frame, up_sub; uint32_t nph, missed; _Atomic int wt_ok; _Atomic uint64_t wt_gen, wt_own_gen, wt_stamp; uint64_t wt_flushed, wt_own_flushed; tex_t *wt_t; NvWtAlias *wt_alias; } @end   // hash: full hash of the uploaded content under DM_NVN_DIRTYCHECK; span: its tracked range (nvn_dirty_span, NULL = untracked);
+@interface NvPkg : NSObject <NvOwnComposite> { @public id<MTLTexture> tex, spare, view, twin; vc_set *tex_views, *sample_views; uint64_t stamp, seen, hash, spare_fence, spare_t, vgen, vseen, wseen, sub, own, lost_gen, size, movie_gen; uintptr_t mem; const void *pool; uint32_t used_tu; const void *span; int fmt, sparse, vbase, part; uint8_t sp_untracked, retired; uint8_t *edge[2]; uint32_t edge_n[2], stored; id ps; id<MTLBuffer> eb; uint64_t *ph, up_frame, up_sub; uint32_t nph, missed; _Atomic int wt_ok; _Atomic uint64_t wt_gen, wt_own_gen, wt_stamp; uint64_t wt_flushed, wt_own_flushed; tex_t *wt_t; NvWtAlias *wt_alias; } @end   // hash: full hash of the uploaded content under DM_NVN_DIRTYCHECK; span: its tracked range (nvn_dirty_span, NULL = untracked);
 // sparse: in a sparse virtual pool, read through its page table (hle_nvn.c nvn_sparse_*), vgen the page table's generation at the upload and vseen at the last look; view: what it is bound as (sparse_view)
 // ps: its placement sparse texture (NvSparse, sparse_make), which tex is: mapped and uploaded tile by tile (sparse_sync)
 // edge: the uploaded bytes of the storage's first and last host pages where other data shares them (pkg_edges_take); in eb from the first GPU store into its storage on (pkg_edges_gpu),
@@ -7092,11 +6903,10 @@ static void pkg_edge_heap_sub(size_t n) {
     atomic_fetch_sub_explicit(&g_pkg_edge_bytes, (uint64_t)n, memory_order_relaxed);
 }
 @implementation NvPkg
+- (void)nvnOwnAddParts:(void (^)(id part))add { if (tex) add(tex); if (view) add(view); if (twin) add(twin); if (spare) add(spare); }
+- (void)nvnOwnMarkRetired { retired = 1; }
 - (void)dealloc { vc_set_free(tex_views); vc_set_free(sample_views); defer_obj_release(tex); if (view) defer_obj_unref(view); if (twin) defer_obj_unref(twin); defer_obj_release(spare); if (eb) defer_obj_release(eb); else { for (int i = 0; i < 2; i++) if (edge[i]) { pkg_edge_heap_sub(edge_n[i]); free(edge[i]); } } free(ph); free(wt_t); }
 @end
-static void pkg_mark_retired_locked(id o) {
-    if ([o isKindOfClass:[NvPkg class]] && !own_holds_locked((__bridge const void *)o)) ((NvPkg *)o)->retired = 1;
-}
 // Uploaded backing changes on the replay thread. Drop the old views before publishing a replacement.
 static void pkg_replace_texture(NvPkg *pk, id<MTLTexture> texture) {
     if (pk->tex == texture) return;
@@ -7229,8 +7039,6 @@ void mtl_alias_drop_range(const void *pool, const void *base, uint64_t off, uint
     }
     treg_drop_unmap_range(pool, (int64_t)off, (int64_t)(off + size));
 }
-// A packaged texture's entries hold the package, and once the GPU has written over its storage, its texture itself (cpu_unc_drop): both are the package's
-void own_hook_parts(id o, void (^add)(id part)) { if (![o isKindOfClass:[NvPkg class]]) return; NvPkg *pk = o; add(pk->tex); add(pk->view); add(pk->twin); add(pk->spare); }
 static alias_key tex_alias_key(const tex_t *t) {
     alias_key k; memset(&k, 0, sizeof k); k.pool = (uint64_t)(uintptr_t)t->pool; k.off = t->off; k.d = t->d;
     // IMAGE permits shader writes; it does not change storage. Xenoblade Chronicles 3's depth and stencil-sampling objects differ only by this flag. Separate Metal textures
@@ -12997,6 +12805,7 @@ static int gsb_temp_dst(uint64_t tex_va, uint64_t span_lo, uint64_t span_hi, uin
     }
     g_gsb_tmp[g_gsb_tmp_n++] = (gsb_tmp_ent){a, b, f, 0, (void *)CFBridgingRetain(buf)};
     os_unfair_lock_unlock(&g_gsb_tmp_mu);
+    defer_set_post_drain_fn(gsb_tmp_drain);
     if (f <= atomic_load_explicit(&g_done, memory_order_acquire)) defer_kick();
     *gpu_out = gpu; *dst_off_out = dst_off;
     return 1;
@@ -16935,9 +16744,7 @@ static id<MTLTexture> tbuf_as_2d_ex(int tid, id<MTLTexture> t, int dpf, uint64_t
         id<MTLBuffer> ab = nvn_rows_alias(g_dev, buf, (size_t)goff, (size_t)row * h, &voff);
         if (ab) {
             int had_alias = (resource_vis() & MTL4VisibilityOptionResourceAlias) != 0;
-            NvRowsAlias *tok = [NvRowsAlias new]; tok->src = buf;
-            atomic_fetch_add(&g_rows_alias_n, 1);
-            objc_setAssociatedObject(ab, &g_tb2_src_key, tok, OBJC_ASSOCIATION_RETAIN);
+            rows_alias_attach(ab, buf);
             vb = ab; res_add(ab);
             if (!had_alias && g_cb_enc) [(id<MTL4CommandEncoder>)g_cb_enc barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:resource_vis()];
         } else {

@@ -2733,8 +2733,9 @@ static int img_atomic_ok(id<MTLTexture> t, const nvn_rbind *b) {
     return fmt && tex_atomic_capable(base) && t.textureType == (MTLTextureType)b->dtt && t.sampleCount == 1;
 }
 // Snapshot substitution for same-pass feedback sampling (registered by fb_prepare, used by encode_args; see the notes before draw)
+enum { FB_SUB_MAX = 16 };
 static uint64_t g_draw_seq, g_fb_seq, g_fb_count; static int g_fb_n; static uint8_t g_fb_stages, g_fb_rebind;
-static __unsafe_unretained id<MTLTexture> g_fb_src[4]; static __strong id<MTLTexture> g_fb_use[4]; static uint64_t g_fb_rid[4]; static uint8_t g_fb_dtt[4];
+static __unsafe_unretained id<MTLTexture> g_fb_src[FB_SUB_MAX]; static __strong id<MTLTexture> g_fb_use[FB_SUB_MAX]; static uint64_t g_fb_rid[FB_SUB_MAX]; static uint8_t g_fb_dtt[FB_SUB_MAX];
 // Tables with their depth attachment views replaced, prepared before the draw opens its pass.
 enum { FB_POOL_TABLES = 8 };
 static struct {

@@ -959,6 +959,173 @@ static void layered_clear_feedback_case(void) {
     }
     serial_del(pg.serial);
 }
+// 4 mip-chain reads (and >FB_SUB_MAX views) must not starve a later binding's pending lazy clear:
+// both binding orders (cleared target first vs fifth, and past FB_SUB_MAX) must read the red clear, never stale green.
+static void mip_exhaustion_lazy_clear_case(void) {
+    NSError *err = nil;
+    NSString *src = @"#include <metal_stdlib>\nusing namespace metal;\n"
+        "vertex float4 vm(uint i [[vertex_id]]) { return float4(i == 1 ? 3.0 : -1.0, i == 2 ? 3.0 : -1.0, 0, 1); }\n"
+        "struct A5 { texture2d<float> t0 [[id(0)]]; texture2d<float> t1 [[id(1)]]; texture2d<float> t2 [[id(2)]]; texture2d<float> t3 [[id(3)]]; texture2d<float> t4 [[id(4)]]; };\n"
+        "struct Out5 { float4 c0 [[color(0)]]; float4 c1 [[color(1)]]; float4 c2 [[color(2)]]; float4 c3 [[color(3)]]; float4 c4 [[color(4)]]; };\n"
+        "fragment Out5 fm_first(float4 p [[position]], constant A5 &a [[buffer(0)]]) {\n"
+        "  uint2 xy = uint2(p.xy); Out5 o;\n"
+        "  o.c0 = a.t1.read(xy, 0); o.c1 = a.t2.read(xy, 0); o.c2 = a.t3.read(xy, 0); o.c3 = a.t4.read(xy, 0); o.c4 = a.t0.read(xy, 0); return o;\n"
+        "}\n"
+        "fragment Out5 fm_fifth(float4 p [[position]], constant A5 &a [[buffer(0)]]) {\n"
+        "  uint2 xy = uint2(p.xy); Out5 o;\n"
+        "  o.c0 = a.t0.read(xy, 0); o.c1 = a.t1.read(xy, 0); o.c2 = a.t2.read(xy, 0); o.c3 = a.t3.read(xy, 0); o.c4 = a.t4.read(xy, 0); return o;\n"
+        "}\n"
+        "struct A17 {\n"
+        "  texture2d<float> t0 [[id(0)]]; texture2d<float> t1 [[id(1)]]; texture2d<float> t2 [[id(2)]]; texture2d<float> t3 [[id(3)]];\n"
+        "  texture2d<float> t4 [[id(4)]]; texture2d<float> t5 [[id(5)]]; texture2d<float> t6 [[id(6)]]; texture2d<float> t7 [[id(7)]];\n"
+        "  texture2d<float> t8 [[id(8)]]; texture2d<float> t9 [[id(9)]]; texture2d<float> t10 [[id(10)]]; texture2d<float> t11 [[id(11)]];\n"
+        "  texture2d<float> t12 [[id(12)]]; texture2d<float> t13 [[id(13)]]; texture2d<float> t14 [[id(14)]]; texture2d<float> t15 [[id(15)]];\n"
+        "  texture2d<float> t16 [[id(16)]];\n"
+        "};\n"
+        "struct Out6 { float4 c0 [[color(0)]]; float4 c1 [[color(1)]]; float4 c2 [[color(2)]]; float4 c3 [[color(3)]]; float4 c5 [[color(5)]]; };\n"
+        "fragment Out6 fm_over(float4 p [[position]], constant A17 &a [[buffer(0)]]) {\n"
+        "  uint2 xy = uint2(p.xy); Out6 o;\n"
+        "  o.c0 = a.t0.read(xy, 0); o.c1 = a.t1.read(xy, 0); o.c2 = a.t2.read(xy, 0); o.c3 = a.t3.read(xy, 0); o.c5 = a.t16.read(xy, 0); return o;\n"
+        "}\n";
+    id<MTLLibrary> lib = [g_dev newLibraryWithSource:src options:nil error:&err];
+    CHECK(lib != nil, "mip-exhaustion lazy clear shader library compiles");
+    if (!lib) return;
+
+    tex_t mips[4], tgt, dst;
+    id<MTLTexture> mmt[4] = {nil}, tmt = nil, dmt = nil;
+    for (int i = 0; i < 4; i++) {
+        mips[i] = (tex_t){.magic = MAGIC('T','E','X',0), .serial = 99940ull + (uint64_t)i,
+            .d = {.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 16, .height = 16, .depth = 1, .levels = 2, .samples = 1}};
+        MTLTextureDescriptor *md = tex_desc(&mips[i], 0); md.usage |= MTLTextureUsageRenderTarget;
+        mmt[i] = [g_dev newTextureWithDescriptor:md];
+        CHECK(mmt[i] != nil, "mip-chain texture allocates");
+        if (!mmt[i]) return;
+        res_add(mmt[i]); mtl_tex_init(&mips[i]); serial_put(mips[i].serial, mmt[i]);
+        mtl_reg_tex(750 + i, &mips[i], NULL);
+    }
+    tgt = (tex_t){.magic = MAGIC('T','E','X',0), .serial = 99944,
+        .d = {.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 8, .height = 8, .depth = 1, .levels = 1, .samples = 1}};
+    dst = tgt; dst.serial = 99945;
+    MTLTextureDescriptor *td = tex_desc(&tgt, 0); td.usage |= MTLTextureUsageRenderTarget;
+    tmt = [g_dev newTextureWithDescriptor:td]; dmt = [g_dev newTextureWithDescriptor:td];
+    CHECK(tmt != nil && dmt != nil, "cleared target and readback output allocate");
+    if (!tmt || !dmt) return;
+    res_add(tmt); res_add(dmt); mtl_tex_init(&tgt); mtl_tex_init(&dst);
+    serial_put(tgt.serial, tmt); serial_put(dst.serial, dmt);
+    const int tid_tgt = 754;
+    mtl_reg_tex(tid_tgt, &tgt, NULL);
+
+    // Register FB_SUB_MAX distinct mip views (4 mip textures x 4 distinct swizzles) to force FB_SUB_MAX overflow.
+    _Static_assert(FB_SUB_MAX == 16, "update fm_over / A17 if FB_SUB_MAX changes");
+    const uint8_t swz_r[4] = {NVN_TEXTURE_SWIZZLE_R, NVN_TEXTURE_SWIZZLE_G, NVN_TEXTURE_SWIZZLE_B, NVN_TEXTURE_SWIZZLE_A};
+    for (int i = 0; i < FB_SUB_MAX; i++) {
+        view_t sv = {.set_swizzle = 1, .swz = {swz_r[i >> 2], NVN_TEXTURE_SWIZZLE_G, NVN_TEXTURE_SWIZZLE_B, NVN_TEXTURE_SWIZZLE_A}};
+        mtl_reg_tex(760 + i, &mips[i & 3], &sv);
+    }
+
+    p_set_rt rt_tgt = {.n = 1, .color = {&tgt}};
+    p_set_rt rt5 = {.n = 5, .color = {&mips[0], &mips[1], &mips[2], &mips[3], &tgt}};
+    for (int i = 0; i < 4; i++) { rt5.has_cview[i] = 1; rt5.cview[i] = (view_t){.set_levels = 1, .base_level = 1, .nlevels = 1}; }
+    id<MTLBuffer> out = [g_dev newBufferWithLength:2048 options:MTLResourceStorageModeShared]; res_add(out);
+    const uint8_t red[4] = {255, 0, 0, 255};
+
+    for (int order = 0; order < 2; order++) {
+        prog_t pg = {.serial = 99946ull + (uint64_t)order};
+        NvProg *pr = [NvProg new]; pr->sh[0] = [NvShader new]; pr->sh[1] = [NvShader new];
+        pr->sh[0]->fn = [lib newFunctionWithName:@"vm"];
+        pr->sh[1]->fn = [lib newFunctionWithName:order == 0 ? @"fm_first" : @"fm_fifth"];
+        pr->sh[1]->stage = 1; snprintf(pr->sh[1]->key, sizeof pr->sh[1]->key, "1a7e2edc1ea2001%d", order);
+        pr->sh[1]->ae = [pr->sh[1]->fn newArgumentEncoderWithBufferIndex:0]; pr->sh[1]->arg_len = pr->sh[1]->ae.encodedLength;
+        pr->sh[1]->rf.nb = 5;
+        pr->sh[1]->rf.color_known = 1; pr->sh[1]->rf.color_mask = 0x1fu;
+        for (int i = 0; i < 5; i++)
+            pr->sh[1]->rf.b[i] = (nvn_rbind){.kind = NVN_RB_TEX, .reg = (uint16_t)i, .aid = (uint16_t)i, .dtt = MTLTextureType2D};
+        serial_put(pg.serial, pr);
+
+        // Seed tgt green (previous frame contents).
+        state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+        nops = 0;
+        *(p_set_rt *)op(OP_SET_RT, sizeof rt_tgt) = rt_tgt;
+        *(p_clear_color *)op(OP_CLEAR_COLOR, sizeof(p_clear_color)) = (p_clear_color){.index = 0, .mask = 0xf, .rgba = {0, 1, 0, 1}};
+        op(OP_END, 0);
+        mtl_exec(ops);
+        CHECK(mtl_wait(mtl_sub_commit(), 10000000000ull) && !mtl_last_commit_error(), "mip exhaustion seed completes");
+
+        // Queue lazy red clear on tgt, switch to 4 mip-chain attachments + tgt, and draw.
+        state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+        nops = 0;
+        *(p_set_rt *)op(OP_SET_RT, sizeof rt_tgt) = rt_tgt;
+        *(p_clear_color *)op(OP_CLEAR_COLOR, sizeof(p_clear_color)) = (p_clear_color){.index = 0, .mask = 0xf, .rgba = {1, 0, 0, 1}};
+        *(p_set_rt *)op(OP_SET_RT, sizeof rt5) = rt5;
+        *(p_bind_program *)op(OP_BIND_PROGRAM, sizeof(p_bind_program)) = (p_bind_program){.prog = &pg, .stages = 3};
+        for (int i = 0; i < 5; i++) {
+            p_bind_tex1 *bt = op(OP_BIND_TEX1, sizeof(p_bind_tex1));
+            bt->stage = 1; bt->slot = i;
+            bt->h = (uint64_t)(order == 0 ? (i == 0 ? tid_tgt : 750 + i - 1) : (i == 4 ? tid_tgt : 750 + i));
+        }
+        *(p_draw *)op(OP_DRAW, sizeof(p_draw)) = (p_draw){.prim = NVN_DRAW_PRIMITIVE_TRIANGLES, .count = 3, .instances = 1};
+        op(OP_END, 0);
+        mtl_exec(ops);
+        enc_b_copy_texture_buffer(blit(), tmt, 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(8, 8, 1), out, 0, 256, 2048);
+        CHECK(mtl_wait(mtl_sub_commit(), 10000000000ull) && !mtl_last_commit_error(), "mip exhaustion draw submission completes");
+        int bad = 0;
+        for (int y = 0; y < 8; y++) for (int x = 0; x < 8; x++)
+            bad += memcmp((const uint8_t *)out.contents + y * 256 + x * 4, red, 4) != 0;
+        CHECK(!bad, order == 0 ? "cleared target first after 4 mip-chain views reads 64 red pixels"
+                               : "cleared target fifth after 4 mip-chain views reads 64 red pixels (not stale green)");
+        serial_del(pg.serial);
+    }
+
+    // Overflow past FB_SUB_MAX: 16 distinct mip-chain views + 17th binding reading the lazy-cleared target into dst (color 5).
+    {
+        p_set_rt rt6 = rt5; rt6.n = 6; rt6.color[5] = &dst;
+        prog_t pg = {.serial = 99948};
+        NvProg *pr = [NvProg new]; pr->sh[0] = [NvShader new]; pr->sh[1] = [NvShader new];
+        pr->sh[0]->fn = [lib newFunctionWithName:@"vm"];
+        pr->sh[1]->fn = [lib newFunctionWithName:@"fm_over"];
+        pr->sh[1]->stage = 1; strcpy(pr->sh[1]->key, "1a7e2edc1ea20019");
+        pr->sh[1]->ae = [pr->sh[1]->fn newArgumentEncoderWithBufferIndex:0]; pr->sh[1]->arg_len = pr->sh[1]->ae.encodedLength;
+        pr->sh[1]->rf.nb = FB_SUB_MAX + 1;
+        pr->sh[1]->rf.color_known = 1; pr->sh[1]->rf.color_mask = 0x2fu;   // writes c0..c3 and c5 (reads c4)
+        for (int i = 0; i <= FB_SUB_MAX; i++)
+            pr->sh[1]->rf.b[i] = (nvn_rbind){.kind = NVN_RB_TEX, .reg = (uint16_t)i, .aid = (uint16_t)i, .dtt = MTLTextureType2D};
+        serial_put(pg.serial, pr);
+
+        state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+        nops = 0;
+        *(p_set_rt *)op(OP_SET_RT, sizeof rt_tgt) = rt_tgt;
+        *(p_clear_color *)op(OP_CLEAR_COLOR, sizeof(p_clear_color)) = (p_clear_color){.index = 0, .mask = 0xf, .rgba = {0, 1, 0, 1}};
+        op(OP_END, 0);
+        mtl_exec(ops);
+        CHECK(mtl_wait(mtl_sub_commit(), 10000000000ull) && !mtl_last_commit_error(), "FB_SUB_MAX overflow seed completes");
+
+        state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+        nops = 0;
+        *(p_set_rt *)op(OP_SET_RT, sizeof rt_tgt) = rt_tgt;
+        *(p_clear_color *)op(OP_CLEAR_COLOR, sizeof(p_clear_color)) = (p_clear_color){.index = 0, .mask = 0xf, .rgba = {1, 0, 0, 1}};
+        *(p_set_rt *)op(OP_SET_RT, sizeof rt6) = rt6;
+        *(p_bind_program *)op(OP_BIND_PROGRAM, sizeof(p_bind_program)) = (p_bind_program){.prog = &pg, .stages = 3};
+        for (int i = 0; i < FB_SUB_MAX; i++) {
+            p_bind_tex1 *bt = op(OP_BIND_TEX1, sizeof(p_bind_tex1));
+            bt->stage = 1; bt->slot = i; bt->h = 760ull + (uint64_t)i;
+        }
+        p_bind_tex1 *bt = op(OP_BIND_TEX1, sizeof(p_bind_tex1));
+        bt->stage = 1; bt->slot = FB_SUB_MAX; bt->h = (uint64_t)tid_tgt;
+        *(p_draw *)op(OP_DRAW, sizeof(p_draw)) = (p_draw){.prim = NVN_DRAW_PRIMITIVE_TRIANGLES, .count = 3, .instances = 1};
+        op(OP_END, 0);
+        mtl_exec(ops);
+        enc_b_copy_texture_buffer(blit(), dmt, 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(8, 8, 1), out, 0, 256, 2048);
+        CHECK(mtl_wait(mtl_sub_commit(), 10000000000ull) && !mtl_last_commit_error(), "FB_SUB_MAX overflow draw submission completes");
+        int bad = 0;
+        for (int y = 0; y < 8; y++) for (int x = 0; x < 8; x++)
+            bad += memcmp((const uint8_t *)out.contents + y * 256 + x * 4, red, 4) != 0;
+        CHECK(!bad, "binding past FB_SUB_MAX still flushes pending lazy clear and reads 64 red pixels");
+        serial_del(pg.serial);
+    }
+
+    for (int i = 0; i < 4; i++) mtl_tex_release(&mips[i]);
+    mtl_tex_release(&tgt); mtl_tex_release(&dst);
+}
 int main(void) { @autoreleasepool {
     mtl_init();
     id<MTLCommandQueue> queue = [g_dev newCommandQueue];
@@ -1100,6 +1267,7 @@ int main(void) { @autoreleasepool {
     color_clean_clear_elision();
     clear_tex_lazy_fold();
     layered_clear_feedback_case();
+    mip_exhaustion_lazy_clear_case();
 
     // Interleaved same-dimension color + depth clears batch in lc_land(), and mtl_exec_keep_lc(1) preserves
     // queued clears across OP_END so the next command buffer in a coalesced submission can adopt them.

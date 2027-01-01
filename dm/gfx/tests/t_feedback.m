@@ -848,7 +848,7 @@ static void tiled_case(const char *dir) {
 // A frame that snapshots more keys than the cache has entries, in several sizes (Tears of the Kingdom: 4-5 a frame), makes no texture once each size has one: a new key takes an entry
 // whose texture has its format and size. Taking the entries in turn made one for nearly every snapshot (GitHub #931). Entries a later draw can still reuse are taken last
 static void shape_case(void) {
-    for (int i = 0; i < 8; i++) { g_fbc[i] = (fb_cache_t){0}; } g_fbc_use = 0;
+    for (int i = 0; i < FB_CACHE_MAX; i++) { g_fbc[i] = (fb_cache_t){0}; } g_fbc_use = 0;
     static const NSUInteger size[5][2] = {{64, 32}, {32, 16}, {16, 8}, {64, 32}, {8, 4}};
     NSMutableSet *made = [NSMutableSet set]; int fresh, bad = 0;
     for (int frame = 0; frame < 6; frame++) {
@@ -867,14 +867,14 @@ static void shape_case(void) {
     CHECK(a != b, "a live snapshot is not taken for another key while a stale entry is free");
     fb_cache_t *a2 = fb_snap(1, 0, 0, MTLPixelFormatRGBA8Unorm, 64, 32, 0, &fresh);
     CHECK(a2 == a && !fresh, "the live snapshot is reused until the next barrier");
-    for (int i = 0; i < 8; i++) { g_fbc[i] = (fb_cache_t){0}; } g_fbc_use = 0;
+    for (int i = 0; i < FB_CACHE_MAX; i++) { g_fbc[i] = (fb_cache_t){0}; } g_fbc_use = 0;
 }
-// One draw samples two attachments of one format and size while every snapshot entry is live (eight keys since the last barrier, in this submission) and only one entry has that shape:
+// One draw samples two attachments of one format and size while every snapshot entry is live (FB_CACHE_MAX keys since the last barrier, in this submission) and only one entry has that shape:
 // the first attachment's, cached from an earlier draw or copied for this one. Each binding must get a snapshot of its own; the second key took the first one's entry and copied its
 // attachment over it, so both bindings sampled the second attachment (PR #813)
 static void same_draw_case(int cached_first) {
     int before = failed, tid = 760 + cached_first * 2, fresh;
-    for (int i = 0; i < 8; i++) { g_fbc[i] = (fb_cache_t){0}; } g_fbc_use = 0;
+    for (int i = 0; i < FB_CACHE_MAX; i++) { g_fbc[i] = (fb_cache_t){0}; } g_fbc_use = 0;
     NvProg *pr = [NvProg new]; NvShader *fs = [NvShader new]; pr->sh[1] = fs; fs->stage = 1; strcpy(fs->key, "fedcba9876543210");
     fs->rf.nb = 2; fs->rf.b[0] = (nvn_rbind){.kind=NVN_RB_TEX, .reg=0, .aid=0, .dtt=MTLTextureType2D}; fs->rf.b[1] = (nvn_rbind){.kind=NVN_RB_TEX, .reg=1, .aid=1, .dtt=MTLTextureType2D};
     tex_t a, b; id<MTLTexture> ta = target(&a, 99850 + cached_first * 2), tb = target(&b, 99851 + cached_first * 2);
@@ -884,7 +884,7 @@ static void same_draw_case(int cached_first) {
     R.has_rt = 1; R.rt.n = 1;
     R.rt.color[0] = &a; clear(MTLClearColorMake(1, 0, 0, 1)); rp_end();
     R.rt.color[0] = &b; clear(MTLClearColorMake(0, 1, 0, 1)); rp_end();
-    for (int i = 0; i < 8; i++) {   // earlier draws of this submission: the first attachment's snapshot (or another key's of its shape), then seven other shapes
+    for (int i = 0; i < FB_CACHE_MAX; i++) {   // earlier draws of this submission: the first attachment's snapshot (or another key's of its shape), then other shapes
         g_draw_seq++;
         fb_cache_t *e = fb_snap(i == 0 && cached_first ? a.serial : 5000 + (uint64_t)i, 0, 0, ta.pixelFormat, 4 + (NSUInteger)i, 4, 0, &fresh);
         CHECK(e && fresh, "an earlier draw takes a snapshot entry");
@@ -903,7 +903,7 @@ static void same_draw_case(int cached_first) {
     pixels(result, 1024, (const uint8_t[]){0, 255, 0, 255}, "the second attachment's snapshot holds its green");
     printf("feedback snapshots of one draw (%s first): %s\n", cached_first ? "cached" : "fresh", before == failed ? "PASS" : "FAIL");
     mtl_tex_release(&a); mtl_tex_release(&b);
-    for (int i = 0; i < 8; i++) { g_fbc[i] = (fb_cache_t){0}; } g_fbc_use = 0;
+    for (int i = 0; i < FB_CACHE_MAX; i++) { g_fbc[i] = (fb_cache_t){0}; } g_fbc_use = 0;
 }
 // A pool shader may name any registered texture, the depth attachment too, so it counts as reading the attachment (and a later draw writing depth ends the pass) only once a shader has read that
 // texture through a pool, under whichever object: Ocarina of Time keeps its depth textures in the pool every material shader reads, and read none of them there, at about 100 extra passes a frame
@@ -1647,7 +1647,7 @@ static void depth_array_snap_case(id<MTLLibrary> lib) {
         uint64_t bar0 = g_fb_bar, tbar0 = g_fb_tex_bar; exec_barrier(NVN_BARRIER_INVALIDATE_SHADER_BIT); fb_prepare(pr);
         CHECK(g_fb_bar == bar0 + 1 && g_fb_tex_bar == tbar0 && g_enc == enc1 && g_fb_n == 1 && g_fb_use[0] == view1 && g_fb_dsnaps == copies + 1,
               "a shader-cache barrier (0x20) keeps the depth snapshot and the pass");
-        fb_cache_t *live = NULL; for (int i = 0; i < 8; i++) if (g_fbc[i].ser == depth.serial && fb_live(&g_fbc[i], 0)) live = &g_fbc[i];
+        fb_cache_t *live = NULL; for (int i = 0; i < FB_CACHE_MAX; i++) if (g_fbc[i].ser == depth.serial && fb_live(&g_fbc[i], 0)) live = &g_fbc[i];
         R.rt.n = 1; CHECK(live && fb_live(live, 0), "the same barrier keeps texture-sampled snapshots in a pass with colour too"); R.rt.n = 0;
         CHECK(live && !fb_live(live, 1), "the same barrier ends shader-image snapshots (sh_cache=1)");
         uint64_t bar1 = g_fb_bar, tbar1 = g_fb_tex_bar;
@@ -1807,7 +1807,7 @@ static void depth_rect_case(NvProg *pr) {
     // Overlapping [8,0,24,16) (snaps to [0,0,32,16)) and disjoint [48,48,64,64) -> merged into 2 disjoint tile-aligned rects.
     R.sc = (p_scissor){8, 0, 16, 16}; cd.depth = 0.125f; clear_ds_tri(&cd);
     R.sc = (p_scissor){48, 48, 16, 16}; cd.depth = 0.375f; clear_ds_tri(&cd);
-    fb_cache_t *ent = NULL; for (int i = 0; i < 8; i++) if (g_fbc[i].inc && g_fbc[i].ser == depth.serial) ent = &g_fbc[i];
+    fb_cache_t *ent = NULL; for (int i = 0; i < FB_CACHE_MAX; i++) if (g_fbc[i].inc && g_fbc[i].ser == depth.serial) ent = &g_fbc[i];
     CHECK(ent && ent->nr == 2, "overlapping write snaps and merges cleanly while disjoint tile stays separate");
     uint64_t b2 = g_fbd_bytes;
     tex_bar();
@@ -2173,7 +2173,7 @@ static void aliased_feedback_case(id<MTLLibrary> lib) {
     res_add(readback);
 
     state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
-    for (int i = 0; i < 8; i++) g_fbc[i] = (fb_cache_t){0}; g_fbc_use = 0;
+    for (int i = 0; i < FB_CACHE_MAX; i++) g_fbc[i] = (fb_cache_t){0}; g_fbc_use = 0;
     R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &colour; R.rt.depth = &depth_att;
     S.ds.dt = 1; S.ds.dw = 1;
 
@@ -2308,7 +2308,7 @@ static void layered_attachment_feedback_case(id<MTLLibrary> lib) {
 
     id<MTLBuffer> out = [g_dev newBufferWithLength:2048 options:MTLResourceStorageModeShared]; res_add(out);
     state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
-    for (int i = 0; i < 8; i++) g_fbc[i] = (fb_cache_t){0}; g_fbc_use = 0;
+    for (int i = 0; i < FB_CACHE_MAX; i++) g_fbc[i] = (fb_cache_t){0}; g_fbc_use = 0;
 
     // Seed both layers green.
     R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &arr;
@@ -2369,6 +2369,90 @@ static void layered_attachment_feedback_case(id<MTLLibrary> lib) {
     mtl_tex_release(&arr);
     if (dt) mtl_tex_release(&dtex);
     (void)lib;
+}
+// Direct pending clears and open-pass writes after 4 mip-chain reads (and past FB_SUB_MAX) must never be skipped.
+static void sub_overflow_flush_case(void) {
+    int before = failed;
+    tex_t mips[4], tgt;
+    id<MTLTexture> mmt[4] = {nil}, tmt;
+    for (int i = 0; i < 4; i++) {
+        mips[i] = (tex_t){.magic = MAGIC('T','E','X',0), .serial = 99970ull + (uint64_t)i,
+            .d = {.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 8, .height = 8, .depth = 1, .levels = 2, .samples = 1}};
+        MTLTextureDescriptor *md = tex_desc(&mips[i], 0); md.storageMode = MTLStorageModeShared;
+        mmt[i] = [g_dev newTextureWithDescriptor:md];
+        CHECK(mmt[i] != nil, "mip-chain target created");
+        if (!mmt[i]) return;
+        res_add(mmt[i]); mtl_tex_init(&mips[i]); serial_put(mips[i].serial, mmt[i]);
+        mtl_reg_tex(780 + i, &mips[i], NULL);
+    }
+    tmt = target_format(&tgt, 99974, NVN_FORMAT_RGBA8, 1);
+    const int tid_tgt = 784;
+    mtl_reg_tex(tid_tgt, &tgt, NULL);
+    const uint8_t swz_r[4] = {NVN_TEXTURE_SWIZZLE_R, NVN_TEXTURE_SWIZZLE_G, NVN_TEXTURE_SWIZZLE_B, NVN_TEXTURE_SWIZZLE_A};
+    for (int i = 0; i < FB_SUB_MAX; i++) {
+        view_t sv = {.set_swizzle = 1, .swz = {swz_r[i >> 2], NVN_TEXTURE_SWIZZLE_G, NVN_TEXTURE_SWIZZLE_B, NVN_TEXTURE_SWIZZLE_A}};
+        mtl_reg_tex(790 + i, &mips[i & 3], &sv);
+    }
+    id<MTLBuffer> out = [g_dev newBufferWithLength:2048 options:MTLResourceStorageModeShared]; res_add(out);
+    for (int i = 0; i < FB_CACHE_MAX; i++) g_fbc[i] = (fb_cache_t){0}; g_fbc_use = 0;
+    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+
+    // 1. Seed tgt green, then set direct pending red clear on color[4] with 4 mip-chain reads ahead of it:
+    //    all 5 substitutions fit in FB_SUB_MAX and the 5th snapshots red (not stale green).
+    R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &tgt;
+    clear(MTLClearColorMake(0, 1, 0, 1)); rp_end();
+    R.rt.n = 5;
+    for (int i = 0; i < 4; i++) {
+        R.rt.color[i] = &mips[i]; R.rt.has_cview[i] = 1;
+        R.rt.cview[i] = (view_t){.set_levels = 1, .base_level = 1, .nlevels = 1};
+        S.tex[1][i] = 780ull + (uint64_t)i;
+    }
+    R.rt.color[4] = &tgt; R.rt.has_cview[4] = 0;
+    S.tex[1][4] = (uint64_t)tid_tgt;
+    R.clear_c[4] = 1; R.cc[4] = MTLClearColorMake(1, 0, 0, 1); g_setrt_n++;
+    NvProg *pr5 = [NvProg new]; NvShader *fs5 = [NvShader new]; pr5->sh[1] = fs5;
+    fs5->stage = 1; strcpy(fs5->key, "fb50000000000001");
+    fs5->rf.nb = 5; fs5->rf.color_known = 1; fs5->rf.color_mask = 0x1fu;
+    for (int i = 0; i < 5; i++) fs5->rf.b[i] = (nvn_rbind){.kind = NVN_RB_TEX, .reg = (uint16_t)i, .aid = (uint16_t)i, .dtt = MTLTextureType2D};
+    fb_prepare(pr5);
+    CHECK(g_fb_n == 5 && !g_enc && !R.clear_c[4] && g_fb_src[4] == tmt && g_fb_use[4] != nil,
+          "5th color binding after 4 mip-chain reads flushes direct pending clear and takes snapshot");
+    if (g_fb_n == 5 && g_fb_use[4]) readback(g_fb_use[4], out, 0);
+
+    // 2. Overflow past FB_SUB_MAX (16 distinct mip views + 17th binding reading direct-cleared color[4]):
+    //    must still flush R.clear_c[4], record g_fb_rmask for read-only slot 4, and avoid caching g_fbsc.
+    R.rt.n = 1; R.rt.color[0] = &tgt; R.rt.has_cview[0] = 0;
+    clear(MTLClearColorMake(0, 1, 0, 1)); rp_end();
+    R.rt.n = 5;
+    for (int i = 0; i < 4; i++) {
+        R.rt.color[i] = &mips[i]; R.rt.has_cview[i] = 1;
+        R.rt.cview[i] = (view_t){.set_levels = 1, .base_level = 1, .nlevels = 1};
+    }
+    R.rt.color[4] = &tgt; R.rt.has_cview[4] = 0;
+    for (int i = 0; i < FB_SUB_MAX; i++) S.tex[1][i] = 790ull + (uint64_t)i;
+    S.tex[1][FB_SUB_MAX] = (uint64_t)tid_tgt;
+    R.clear_c[4] = 1; R.cc[4] = MTLClearColorMake(0, 0, 1, 1); g_setrt_n++;
+    NvProg *pr17 = [NvProg new]; NvShader *fs17 = [NvShader new]; pr17->sh[1] = fs17;
+    fs17->stage = 1; strcpy(fs17->key, "fb17000000000002");
+    fs17->rf.nb = FB_SUB_MAX + 1; fs17->rf.color_known = 1; fs17->rf.color_mask = 0x0fu;   // read-only color[4]
+    for (int i = 0; i <= FB_SUB_MAX; i++) fs17->rf.b[i] = (nvn_rbind){.kind = NVN_RB_TEX, .reg = (uint16_t)i, .aid = (uint16_t)i, .dtt = MTLTextureType2D};
+    fb_prepare(pr17);
+    CHECK(g_fb_n == FB_SUB_MAX && !g_enc && !R.clear_c[4] && (g_fb_rmask & (1u << 4)) != 0 && g_fbsc.fs == NULL,
+          "overflow past FB_SUB_MAX still flushes direct pending clear, marks g_fb_rmask, and does not cache g_fbsc");
+    readback(tmt, out, 1024);
+
+    // 3. Open pass with earlier writes to color[4] + FB_SUB_MAX mip views + read-only 17th binding must end the pass.
+    CHECK(rp_begin() != nil, "open pass for FB_SUB_MAX overflow write test");
+    fb_pass_sync(); g_fb_wmask |= 1u << 4;
+    fb_prepare(pr17);
+    CHECK(!g_enc && (g_fb_rmask & (1u << 4)) != 0, "overflow past FB_SUB_MAX ends open pass that wrote color[4]");
+
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "sub_overflow_flush_case submission completes");
+    pixels(out, 0, (const uint8_t[]){255, 0, 0, 255}, "5th binding snapshot holds flushed red clear");
+    pixels(out, 1024, (const uint8_t[]){0, 0, 255, 255}, "overflow past FB_SUB_MAX flushes blue clear to DRAM");
+    printf("feedback substitution overflow flush: %s\n", before == failed ? "PASS" : "FAIL");
+    for (int i = 0; i < 4; i++) mtl_tex_release(&mips[i]);
+    mtl_tex_release(&tgt);
 }
 int main(int argc, char **argv) { @autoreleasepool {
     setenv("DM_NVN_GPU_TS", "segment", 1);
@@ -2448,6 +2532,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     vertex_read_draw_case();
     aliased_feedback_case(lib);
     layered_attachment_feedback_case(lib);
+    sub_overflow_flush_case();
     printf("feedback snapshot: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 } }

@@ -381,7 +381,7 @@ static void fbd_written(id t) {
     id<MTLTexture> root = (id<MTLTexture>)t;
     while (root.parentTexture) root = root.parentTexture;
     const void *b = (__bridge const void *)root, *h = (__bridge const void *)root.heap;
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < FB_CACHE_MAX; i++) {
         fb_cache_t *e = &g_fbc[i];
         if (e->inc && (e->src == b || (e->heap && h && e->heap == h))) e->dfull = 1;
     }
@@ -423,7 +423,7 @@ static void fbd_pass_begin(MTL4RenderPassDescriptor *d, uint32_t att_mask, int m
 }
 static void fbd_full_pass(void) {
     if (!g_fbd_any || !g_pass.dsrc) return;
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < FB_CACHE_MAX; i++) {
         fb_cache_t *e = &g_fbc[i];
         if (e->inc && (e->src == g_pass.dsrc || (e->heap && g_pass.dheap && e->heap == g_pass.dheap))) e->dfull = 1;
     }
@@ -437,7 +437,7 @@ static void fbd_add(long x0, long y0, long x1, long y1) {
     if (x1 <= x0 || y1 <= y0) return;
     x0 &= ~15l; y0 &= ~15l;
     x1 = MIN((x1 + 15l) & ~15l, W); y1 = MIN((y1 + 15l) & ~15l, H);
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < FB_CACHE_MAX; i++) {
         fb_cache_t *e = &g_fbc[i];
         if (!e->inc || e->dfull) continue;
         if (e->src != g_pass.dsrc) {
@@ -516,7 +516,7 @@ static id<MTLTexture> fb_depth_view(fb_cache_t *e, MTLPixelFormat pf, MTLTexture
 // This draw's texture slot b, texture tid of serial ser, the depth attachment: substitute a copy of its level and layer; 0 when that cannot be (not a single-level 2D or 1-slice 2D-array view of it).
 // reuse_only: only reuse a snapshot already live in g_fbc since the last cache-invalidating barrier (never allocate, evict, copy or end the pass).
 static int fb_depth_snap(__unsafe_unretained NvShader *fs, const nvn_rbind *b, int tid, uint64_t ser, int reuse_only) {
-    if (g_fb_n >= 4 || (b->dtt != MTLTextureType2D && b->dtt != MTLTextureType2DArray)) return 0;
+    if (g_fb_n >= FB_SUB_MAX || (b->dtt != MTLTextureType2D && b->dtt != MTLTextureType2DArray)) return 0;
     if (reuse_only && (g_fb_mode != 1 || R.clear_d || R.clear_s || (g_nlc && lc_overlaps_tex(R.rt.depth)))) return 0;
     uint64_t dser; int lv, sl; rt_sub(&R.rt, 8, &dser, &lv, &sl);
     os_unfair_lock_lock(&g_rmu); void *tv = NULL; tex_fast_rid(tid, &tv); id<MTLTexture> t = (__bridge id<MTLTexture>)tv; os_unfair_lock_unlock(&g_rmu);
@@ -531,7 +531,7 @@ static int fb_depth_snap(__unsafe_unretained NvShader *fs, const nvn_rbind *b, i
     fb_cache_t *p = NULL; __unsafe_unretained id<MTLTexture> psnap = nil; int pfull = 1, pnr = 0; uint32_t pr_[16][4];
     if (rect_on && !sparse) {
         uint64_t spg = nvn_sparse_gen();
-        for (int i = 0; i < 8; i++) {
+        for (int i = 0; i < FB_CACHE_MAX; i++) {
             fb_cache_t *c = &g_fbc[i];
             if (c->inc && c->snap && (c->ser == ser || (c->sub == g_sub_serial && c->root == bptr)) && c->lv == lv && c->sl == sl && c->src == bptr && c->sp_gen == spg) {
                 p = c; psnap = c->snap; pfull = c->dfull; pnr = c->nr; memcpy(pr_, c->r, sizeof pr_); break;
@@ -995,6 +995,16 @@ static inline __attribute__((always_inline)) void fb_prepare(__unsafe_unretained
     }
     fb_prepare_slow(pr);
 }
+// Flush any unlanded pending clear or earlier writes to color attachment k before a direct read when a feedback view or snapshot cannot be substituted.
+static void fb_color_flush_direct(int k, uint32_t wm) {
+    if (!g_enc && R.clear_c[k]) {
+        if (g_nlc && lc_overlaps_tex(R.rt.color[k])) lc_land_tex(R.rt.color[k]);
+        rp_flush(); fb_pass_sync();
+    } else if (g_enc && (g_fb_wmask >> k & 1)) {
+        g_fb_split++; rp_end(); fb_pass_sync();
+    }
+    if (!(wm >> k & 1)) g_fb_rmask |= 1u << k;
+}
 static __attribute__((noinline)) void fb_prepare_slow(__unsafe_unretained NvProg *pr) {
     const int pool_was_active = g_fb_pool_seq && g_fb_pool_seq == g_draw_seq;
     g_draw_seq++; g_fb_n = 0; g_fb_stages = 0;
@@ -1065,7 +1075,7 @@ static __attribute__((noinline)) void fb_prepare_slow(__unsafe_unretained NvProg
             }
         }
     }
-    for (int ti = 0; ti < ntexs && g_fb_n < 4; ti++) {
+    for (int ti = 0; ti < ntexs; ti++) {
         const nvn_rbind *b = &fs->rf.b[texs[ti]];
         if (b->kind == NVN_RB_TEXU && !fs->fb_texu_ok) fbc_keepable = 0;
         int image = b->kind == NVN_RB_IMG && !b->rw && !b->atom && b->reg < 32;
@@ -1080,7 +1090,7 @@ static __attribute__((noinline)) void fb_prepare_slow(__unsafe_unretained NvProg
         int ser_in = ser >= cser_min && ser <= cser_max;
         int loc_in = tloc && tloc >= cloc_min && tloc <= cloc_max;
         if (__builtin_expect((!ser_in && !loc_in) || ser == dser_cur, 1)) continue;
-        for (int k = 0; k < rtn && g_fb_n < 4; k++) {
+        for (int k = 0; k < rtn; k++) {
             if (cser[k] != ser && (!cloc[k] || tloc != cloc[k] || !fb_tid_aliases_rt(tid, R.rt.color[k], &croot[k]))) continue;
             fbc_keepable = 0;
             if (!image && !texu && (tile[b->reg >> 6] >> (b->reg & 63) & 1)) { PD("N %llu same-pass feedback sampling: slot %d reads attachment %d ser=%llu from the tile", g_stat_pass + !g_enc, b->reg, k, (unsigned long long)cser[k]); continue; }   // fb_tile_plan
@@ -1128,8 +1138,13 @@ static __attribute__((noinline)) void fb_prepare_slow(__unsafe_unretained NvProg
             int known = !image && !texu && fb_reach(fs, b->reg, (int)(handle >> 20), n, &lo, &hs, &hi);
             if (g_fb_mode == 1 && !((wm | g_fb_wmask) >> k & 1) && !R.clear_c[k]) { g_fb_rmask |= 1u << k; continue; }   // nothing in this pass has written or cleared it so far: read directly
             if (n != 1 && known && lo == hs && lo != a) {
+                if (g_fb_n >= FB_SUB_MAX) {
+                    fb_color_flush_direct(k, wm);
+                    RED_ONCE(210, "same-pass feedback sampling: more than %d substitutions in one draw (shader %s); left as is", FB_SUB_MAX, fs->key);
+                    continue;
+                }
                 id<MTLTexture> use = fb_view(tid, ser, base, t, tl + (NSUInteger)lo, 1, ts, tn);
-                if (!use) { RED_ONCE(143, "same-pass feedback sampling: cannot make the view of level %lu that the sampler pins (format %lu); left as is", (unsigned long)(tl + (NSUInteger)lo), (unsigned long)t.pixelFormat); continue; }
+                if (!use) { fb_color_flush_direct(k, wm); RED_ONCE(143, "same-pass feedback sampling: cannot make the view of level %lu that the sampler pins (format %lu); left as is", (unsigned long)(tl + (NSUInteger)lo), (unsigned long)t.pixelFormat); continue; }
                 if (g_fb_use[g_fb_n] && g_fb_use[g_fb_n] != use) defer_obj_unref(g_fb_use[g_fb_n]);
                 g_fb_src[g_fb_n] = t; g_fb_use[g_fb_n] = use; g_fb_rid[g_fb_n] = use.gpuResourceID._impl; g_fb_dtt[g_fb_n] = 0xff; g_fb_n++; g_fb_stages |= 1u << 1;
                 static int once; if (!once++) MLOG("same-pass feedback sampling: shader %s renders level %d of a view of levels %lu+%lu; its sampler pins level %lu, which it samples alone", fs->key, lv, (unsigned long)tl, (unsigned long)t.mipmapLevelCount, (unsigned long)(tl + (NSUInteger)lo));
@@ -1137,8 +1152,13 @@ static __attribute__((noinline)) void fb_prepare_slow(__unsafe_unretained NvProg
             }
             if (known && lo > a) continue;   // a range of levels above the attachment's: the view as it is
             if (a > 0 && (!known || lo < a)) {
+                if (g_fb_n >= FB_SUB_MAX) {
+                    fb_color_flush_direct(k, wm);
+                    RED_ONCE(210, "same-pass feedback sampling: more than %d substitutions in one draw (shader %s); left as is", FB_SUB_MAX, fs->key);
+                    continue;
+                }
                 id<MTLTexture> use = fb_view(tid, ser, base, t, tl, (NSUInteger)a, ts, tn);
-                if (!use) { RED_ONCE(82, "same-pass feedback sampling: cannot make the view of levels %lu+%d below the attachment (format %lu); left as is", (unsigned long)tl, a, (unsigned long)t.pixelFormat); continue; }
+                if (!use) { fb_color_flush_direct(k, wm); RED_ONCE(82, "same-pass feedback sampling: cannot make the view of levels %lu+%d below the attachment (format %lu); left as is", (unsigned long)tl, a, (unsigned long)t.pixelFormat); continue; }
                 if (g_fb_use[g_fb_n] && g_fb_use[g_fb_n] != use) defer_obj_unref(g_fb_use[g_fb_n]);
                 g_fb_src[g_fb_n] = t; g_fb_use[g_fb_n] = use; g_fb_rid[g_fb_n] = use.gpuResourceID._impl; g_fb_dtt[g_fb_n] = 0xff; g_fb_n++; g_fb_stages |= 1u << 1;
                 static int once; if (!once++) MLOG("same-pass feedback sampling: shader %s renders level %d of a view of levels %lu+%lu; it samples a view of the levels below (mip-chain pass)", fs->key, lv, (unsigned long)tl, (unsigned long)t.mipmapLevelCount);
@@ -1150,20 +1170,23 @@ static __attribute__((noinline)) void fb_prepare_slow(__unsafe_unretained NvProg
                 || ((ty == MTLTextureTypeCube || ty == MTLTextureTypeCubeArray) && vt == MTLTextureType2DArray);
             if (t.sampleCount != 1 || !fits || (single ? ty != MTLTextureType2D :
                     ty != MTLTextureType2D && ty != MTLTextureType2DArray && ty != MTLTextureTypeCube && ty != MTLTextureTypeCubeArray)) {
-                if (!g_enc && R.clear_c[k]) {
-                    if (g_nlc && lc_overlaps_tex(R.rt.color[k])) lc_land_tex(R.rt.color[k]);
-                    rp_flush(); fb_pass_sync();
-                }
+                fb_color_flush_direct(k, wm);
                 RED_ONCE(80, "same-pass feedback sampling: a sampled view the snapshot cannot stand in for (type %lu as %u, levels %lu+%d, layers %lu+%lu, attachment level %d layer %d, shader %s); left as is",
                          (unsigned long)t.textureType, (unsigned)b->dtt, (unsigned long)tl, n, (unsigned long)ts, (unsigned long)tn, lv, sl, fs->key);
                 continue; }
+            if (g_fb_n >= FB_SUB_MAX) {
+                fb_color_flush_direct(k, wm);
+                RED_ONCE(210, "same-pass feedback sampling: more than %d substitutions in one draw (shader %s); left as is", FB_SUB_MAX, fs->key);
+                continue;
+            }
             if (!known) lo = 0, hi = n - 1;   // every level the shader may name
             uint32_t need = (uint32_t)(((2ull << hi) - 1) & ~((1ull << lo) - 1));
             fb_shape_t shp = {base.pixelFormat, t.textureType, MAX(base.width >> tl, 1ul), MAX(base.height >> tl, 1ul), single ? 1 : t.arrayLength, (NSUInteger)n};
             NSUInteger w = shp.w, h = shp.h; int fresh;
-            fb_cache_t *e = fb_snap_shape(cser[k], (__bridge const void *)base, (int)tl, (int)ts, &shp, g_fb_mode == 2, image, &fresh); if (!e) continue;
+            fb_cache_t *e = fb_snap_shape(cser[k], (__bridge const void *)base, (int)tl, (int)ts, &shp, g_fb_mode == 2, image, &fresh);
+            if (!e) { fb_color_flush_direct(k, wm); continue; }
             id<MTLTexture> snap = e->snap;
-            uint32_t miss = need & ~e->lvm;   // a snapshot taken since the last barrier lacks levels an earlier draw did not reach: copy those too
+            uint32_t miss = (!g_enc && R.clear_c[k]) ? need : (need & ~e->lvm);   // a snapshot taken since the last barrier lacks levels an earlier draw did not reach: copy those too
             if (miss) {
                 if (g_nlc && lc_overlaps_tex(R.rt.color[k])) lc_land_tex(R.rt.color[k]);
                 rp_flush();   // ends the pass, or lands a clear still waiting to be its load action: the snapshot holds the cleared content (fb_snap)
@@ -1181,7 +1204,7 @@ static __attribute__((noinline)) void fb_prepare_slow(__unsafe_unretained NvProg
             MTLTextureSwizzleChannels sw = t.swizzle;
             int same = t.pixelFormat == snap.pixelFormat && (int)snap.textureType == vt && sw.red == MTLTextureSwizzleRed && sw.green == MTLTextureSwizzleGreen && sw.blue == MTLTextureSwizzleBlue && sw.alpha == MTLTextureSwizzleAlpha;
             id<MTLTexture> use = same ? snap : [snap newTextureViewWithPixelFormat:t.pixelFormat textureType:(MTLTextureType)vt levels:NSMakeRange(0, (NSUInteger)n) slices:NSMakeRange(0, tn) swizzle:sw];
-            if (!use) { RED_ONCE(81, "same-pass feedback sampling: cannot create the snapshot view (format %lu); left as is", (unsigned long)t.pixelFormat); continue; }
+            if (!use) { fb_color_flush_direct(k, wm); RED_ONCE(81, "same-pass feedback sampling: cannot create the snapshot view (format %lu); left as is", (unsigned long)t.pixelFormat); continue; }
             if (g_fb_use[g_fb_n] && g_fb_use[g_fb_n] != use) defer_obj_unref(g_fb_use[g_fb_n]);
             g_fb_src[g_fb_n] = t; g_fb_use[g_fb_n] = use; g_fb_rid[g_fb_n] = use.gpuResourceID._impl; g_fb_dtt[g_fb_n] = (uint8_t)vt; g_fb_n++; g_fb_stages |= 1u << 1;
             if (!miss) { g_fb_reuse++; PD("N %llu same-pass feedback sampling: attachment %d ser=%llu level %d layer %d: this draw samples the snapshot taken since the last barrier", g_stat_pass + !g_enc, k, (unsigned long long)cser[k], lv, sl); continue; }

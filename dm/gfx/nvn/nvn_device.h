@@ -10,7 +10,7 @@
 #include <stdint.h>
 
 // Shared RED_ONCE deduplication counter table across all NVN Metal layers (one past the highest key).
-extern _Atomic int g_red_once[210];
+extern _Atomic int g_red_once[211];
 
 // ---- Device and queues ----
 

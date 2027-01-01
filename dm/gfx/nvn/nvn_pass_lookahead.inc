@@ -1512,7 +1512,8 @@ static uint64_t g_fb_reuse, g_fb_split;   // draws that reused a snapshot; passe
 static uint64_t g_fb_pass = UINT64_MAX; static uint32_t g_fb_wmask, g_fb_rmask, g_fb_dread, g_fb_dwrote;   // color slots written and read directly; depth/stencil planes read and written
 typedef struct { uint64_t ser, bar, tbar, sub, use, draw; int lv, sl; uint32_t lvm; __strong id<MTLTexture> snap, view; uint32_t vpf; uint8_t vtt, vsw[4];
     const void *root, *src, *heap; uint64_t sp_gen; int inc, dfull, nr; uint32_t r[16][4]; } fb_cache_t;   // use: when it was last taken or reused (g_fbc_use); draw: the draw it was last handed to (g_draw_seq); lvm: the levels copied into it (fb_prepare's range snapshots); view/vpf/vtt/vsw: cached single-level view of snap (fb_depth_view); root: root MTLTexture backing the snapshot (valid within e->sub for cross-alias lookup/invalidation); src/heap/sp_gen/inc/dfull/nr/r: incremental bounded depth snapshot state (DM_NVN_FB_DEPTH_RECT)
-static fb_cache_t g_fbc[8]; static uint64_t g_fbc_use;
+enum { FB_CACHE_MAX = 16 };
+static fb_cache_t g_fbc[FB_CACHE_MAX]; static uint64_t g_fbc_use;
 static int fb_mode(void) {
     if (g_fb_mode < 0) { const char *e = getenv("DM_NVN_FB_SNAP"); g_fb_mode = e && !strcmp(e, "0") ? 0 : e && !strcmp(e, "all") ? 2 : 1;
         if (g_fb_mode != 1) MLOG("same-pass feedback sampling snapshot: %s (DM_NVN_FB_SNAP)", g_fb_mode ? "a fresh one for every draw sampling an attachment of its pass" : "off"); }
@@ -1542,7 +1543,7 @@ static inline int fb_live(const fb_cache_t *e, int sh_cache) { return e->ser && 
 // (a clear, a barrier, then a draw that samples and writes the target; from issue #1932's patch).
 // An entry handed to the current draw is never taken for another key of that draw: its snapshot is bound already, and a copy into it would replace what the earlier binding reads. With
 // every entry live, a draw sampling two attachments of one format and size found the first one's entry the only one of that shape and copied the second over it (PR #813). A draw binds
-// at most four snapshots (g_fb_n), so four entries are left unless snapshot views fail to be made (the red line below)
+// at most FB_SUB_MAX substitutions (g_fb_n), and FB_CACHE_MAX snapshot entries are sized to match so all attachments of a pass can be snapshotted simultaneously (the red line below)
 // Walk a view chain to its root MTLTexture, accumulating level and slice offsets (for sRGB/linear twins and mip-prefix views).
 static inline id<MTLTexture> fb_mtl_root_off(__unsafe_unretained id<MTLTexture> t, NSUInteger *lv_out, NSUInteger *sl_out) {
     NSUInteger tl = 0, ts = 0;
@@ -1591,7 +1592,7 @@ static int fb_tid_aliases_rt(int tid, const tex_t *rt, const void **rt_root_cach
     return t && (__bridge const void *)fb_mtl_root(t) == rroot;
 }
 static fb_cache_t *fb_snap_live(uint64_t ser, const void *root, int lv, int sl, const fb_shape_t *k) {
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < FB_CACHE_MAX; i++) {
         fb_cache_t *e = &g_fbc[i];
         if (e->snap && (e->ser == ser || (root && e->sub == g_sub_serial && e->root == root)) && e->lv == lv && e->sl == sl && fb_live(e, 0) && fb_shape(e, k)) {
             e->use = ++g_fbc_use; e->draw = g_draw_seq; return e;
@@ -1605,19 +1606,19 @@ static void fb_snap_invalidate(uint64_t ser) {
     if (!ser) return;
     if (g_fb_dsplit_ser == ser) { g_fb_dsplit_ser = 0; g_fb_dsplit_root = NULL; }
     int any_live = g_fb_dsplit_ser != 0 && g_fb_dsplit_sub == g_sub_serial && g_fb_dsplit_root != NULL;
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < FB_CACHE_MAX; i++) {
         if (g_fbc[i].ser == ser) { g_fbc[i].bar = ~0ull; g_fbc[i].tbar = ~0ull; }
         else if (g_fbc[i].ser && g_fbc[i].tbar != ~0ull && g_fbc[i].sub == g_sub_serial && g_fbc[i].root) any_live = 1;
     }
     if (!any_live) return;
     const void *root = fb_ser_root(ser);
     if (!root) return;
-    for (int i = 0; i < 8; i++) if (g_fbc[i].sub == g_sub_serial && g_fbc[i].root == root) { g_fbc[i].bar = ~0ull; g_fbc[i].tbar = ~0ull; }
+    for (int i = 0; i < FB_CACHE_MAX; i++) if (g_fbc[i].sub == g_sub_serial && g_fbc[i].root == root) { g_fbc[i].bar = ~0ull; g_fbc[i].tbar = ~0ull; }
     if (g_fb_dsplit_sub == g_sub_serial && g_fb_dsplit_root == root) { g_fb_dsplit_ser = 0; g_fb_dsplit_root = NULL; }
 }
 static fb_cache_t *fb_snap_shape(uint64_t ser, const void *root, int lv, int sl, const fb_shape_t *k, int force, int sh_cache, int *fresh) {
     fb_cache_t *e = NULL;
-    for (int i = 0; i < 8; i++) if (g_fbc[i].snap && (g_fbc[i].ser == ser || (root && g_fbc[i].sub == g_sub_serial && g_fbc[i].root == root)) && g_fbc[i].lv == lv && g_fbc[i].sl == sl) {
+    for (int i = 0; i < FB_CACHE_MAX; i++) if (g_fbc[i].snap && (g_fbc[i].ser == ser || (root && g_fbc[i].sub == g_sub_serial && g_fbc[i].root == root)) && g_fbc[i].lv == lv && g_fbc[i].sl == sl) {
         if (fb_shape(&g_fbc[i], k) && fb_live(&g_fbc[i], sh_cache)) { e = &g_fbc[i]; break; }
         if (!e && g_fbc[i].draw != g_draw_seq) e = &g_fbc[i];
     }
@@ -1625,7 +1626,7 @@ static fb_cache_t *fb_snap_shape(uint64_t ser, const void *root, int lv, int sl,
     if (e && (!force || e->draw == g_draw_seq) && fb_live(e, sh_cache)) { e->use = ++g_fbc_use; e->draw = g_draw_seq; *fresh = 0; return e; }
     if (!e) {   // by rank: same shape and not live, not live, same shape (every entry live), least recently used within a rank; none this draw holds
         int best = 1 << 30;
-        for (int i = 0; i < 8; i++) { fb_cache_t *c = &g_fbc[i]; if (c->draw && c->draw == g_draw_seq) continue;
+        for (int i = 0; i < FB_CACHE_MAX; i++) { fb_cache_t *c = &g_fbc[i]; if (c->draw && c->draw == g_draw_seq) continue;
             int r = fb_live(c, 0) ? (fb_shape(c, k) ? 2 : 3) : fb_shape(c, k) ? 0 : 1;
             if (r < best || (r == best && c->use < e->use)) { best = r; e = c; } }
         if (!e) { RED_ONCE(170, "same-pass feedback sampling: every snapshot entry is held by this draw; the attachment is read as it is"); return NULL; }

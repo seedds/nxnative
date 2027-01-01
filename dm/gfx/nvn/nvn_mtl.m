@@ -6565,7 +6565,7 @@ static int lc_prog_fb_covered(NvProg *pr) {
             if (!dmatch) { dmatch = 1; mtex[nm++] = t; }
         }
     }
-    if (!nm || __builtin_popcount(cmatch) > 4) return 0;
+    if (!nm) return 0;
     int has_storage = -1;
     int tids[64], ntids = 0;
     for (int st = 0; st < 5; st++) {

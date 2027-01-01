@@ -518,7 +518,7 @@ static int vtx_view_hits(int k, int tid) {
 }
 static void fb_prefrag_depth_stage(__unsafe_unretained NvShader *sh, int st, uint32_t dsw, uint64_t dser, uint64_t dloc, const void **droot) {
     const uint8_t *texs; int ntexs = sh_tex_list(sh, &texs);
-    for (int ti = 0; ti < ntexs && g_fb_n < 4; ti++) {
+    for (int ti = 0; ti < ntexs && g_fb_n < FB_SUB_MAX; ti++) {
         const nvn_rbind *b = &sh->rf.b[texs[ti]];
         if (b->kind != NVN_RB_TEX || b->reg >= NTEX) continue;
         int tid = bound_tex_id(bound_tex(st, b->reg));

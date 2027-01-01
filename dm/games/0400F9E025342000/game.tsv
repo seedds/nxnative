@@ -1,0 +1,40 @@
+# Bubsy 4D (Switch 2, base v0, display version 1.4.1). Plays on the Mac: see README.md
+# Unity 6000.0.62f1 IL2CPP with FMOD and statically linked NintendoSDK_movie, Nintendo SDK 20.5.29 (Ounce), NVN2.
+
+# ---- Identity ----
+title_id	0400F9E025342000
+program_id	0400F9E025342000
+
+# ---- App ----
+name	Bubsy 4D
+ipa	Bubsy4D.ipa
+app_category	public.app-category.action-games
+
+# ---- Versions ----
+build	v0	1.4.1	main=28a16c3085e309f12ba5fa98f9642bb3	sdk=d743946430d5252672cb63013b73a0ea
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+modules	main sdk
+romfs_marker	Data/resources.assets.resS
+zip_store	.assets:.bin:.bundle:.dat:.png:.resource:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource on the Switch 2's 9 GiB pool; Unity maps its own
+# alias regions and never sets a heap. Opening cutscene and spaceship hub gameplay reached alias
+# +5.12 GiB (3.38 GiB mapped at once, settling at 2.97 GiB / +4.74 GiB), so size the alias region
+# to 6 GiB (with the standard 640 MiB reserve alongside it) for headroom.
+mem_reserve	0x1a8000000
+mem_alias	0x180000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x1000000
+
+# ---- Graphics ----
+# Unity calls nvnDeviceSetDepthMode with near = 0 during startup.
+depth_mode	zero
+
+# ---- Shaders ----
+shader_groups	/Data/=data
+shader_note	Bubsy 4D shaders

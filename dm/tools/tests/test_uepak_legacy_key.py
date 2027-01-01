@@ -147,7 +147,7 @@ class EncryptedLegacyPak(unittest.TestCase):
     def test_a_job_reads_the_encrypted_files_with_its_key(self):
         jobs, _ = self.jobs(['main'])
         seen = []
-        with patch.object(ss, 'ue_inline_shaders', side_effect=lambda d, label, out: seen.append((label, d))):
+        with patch.object(ss._eng, 'ue_inline_shaders', side_effect=lambda d, label, out: seen.append((label, d))):
             for path, rel, args in jobs: ss.scan_file((path, rel, args))
         self.assertEqual(sorted(seen), [('/Helios-Switch.pak#Engine/GlobalShaderCache-GLSL_SWITCH.bin', b'global shaders'), ('/Helios-Switch.pak#Helios/M_A.uexp', b'a material')])
 

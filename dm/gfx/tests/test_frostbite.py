@@ -164,7 +164,7 @@ class FrostbiteTests(unittest.TestCase):
             (cas, 'Data/NX/superbundlelayout/installpackage_00/cas_01.cas'),
         ]
         res = {(cas, 16, 32): (64, 'shaders/bytecode/0001')}
-        with patch.object(ss, 'os', win_os), \
+        with patch.object(ss._eng, 'os', win_os), \
              patch.object(fb, 'is_frostbite', return_value=True) as is_fb, \
              patch.object(fb, 'resources', return_value=res):
             jobs, taken = ss.frostbite_jobs(files, parts=1)

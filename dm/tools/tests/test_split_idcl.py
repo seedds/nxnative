@@ -186,7 +186,7 @@ class Idcl(unittest.TestCase):
 
     def test_reflection_only_member_without_glslc_does_not_abort_batch(self):
         stub = b'reflection-only permutation stub with no compiled stages'
-        with mock.patch.object(ss, 'open', mock.mock_open(read_data=stub + self.raw)):
+        with mock.patch.object(ss._fmt, 'open', mock.mock_open(read_data=stub + self.raw)):
             entries = [('stub', 0, len(stub), len(stub)), ('program', len(stub), len(self.raw), len(self.raw))]
             found = ss.idcl_shaders('archive.resources', 'base/archive.resources', entries)
         self.assertEqual(len(found), 2)

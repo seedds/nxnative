@@ -218,7 +218,7 @@ class Yaz0(unittest.TestCase):
             ss.yaz0_native.cache_clear()
             try: self.assertIsNone(ss.yaz0_native())
             finally: ss.yaz0_native.cache_clear()
-        with mock.patch.multiple(ss, COMMON=None, TREES={}), mock.patch.multiple(ss._comp, ZDICTS={}, _ZD={}, _YAZ0_NATIVE=True):
+        with mock.patch.multiple(ss._eng, COMMON=None, TREES={}), mock.patch.multiple(ss._comp, ZDICTS={}, _ZD={}, _YAZ0_NATIVE=True):
             ss._pool_init(None, {}, {}, [], yaz0_ok=False)
             with mock.patch.object(ss._comp, 'yaz0_native', side_effect=AssertionError('worker retried native build')):
                 self.assertEqual(ss.yaz0(s), b'\x01\x02\x03\x04')

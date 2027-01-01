@@ -243,6 +243,15 @@ def split_output_tables(pkg, g, *, write_tables=True, tables_dir=None):
     return [pkg.with_name(n) for n in SPLIT_SIDE_TABLES if not g.table(n).is_file()]
 
 
+def split_has_shaders(path):
+    """Whether a generated shader_map.tsv holds at least one shader row beyond comments and the column header."""
+    try:
+        with open(path, 'rb') as f:
+            return any(row and not row.startswith((b'#', b'package\tindex\tstage\t')) for row in map(bytes.strip, f))
+    except OSError:
+        return False
+
+
 def split_outputs_complete(pkg, g, *, write_tables=True, tables_dir=None, require_all_tables=True):
     pkg = Path(pkg)
     if not pkg.is_dir():
@@ -250,7 +259,7 @@ def split_outputs_complete(pkg, g, *, write_tables=True, tables_dir=None, requir
     if write_tables:
         tdir = Path(tables_dir) if tables_dir is not None else g.dir
         required = SPLIT_GENERATED_TABLES if require_all_tables else ('shader_map.tsv',)
-        return all((tdir / n).is_file() for n in required)
+        return all((tdir / n).is_file() for n in required) and split_has_shaders(tdir / 'shader_map.tsv')
     return all(split_side_table(g, pkg, n, tables_dir=tables_dir).is_file() for n in SPLIT_SIDE_TABLES)
 
 

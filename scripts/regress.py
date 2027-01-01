@@ -418,6 +418,9 @@ class Game:
                     if not (part / 'pkg').is_dir() or not (part / 'tables/shader_map.tsv').is_file():
                         shutil.rmtree(part, ignore_errors=True)
                         raise HarnessError(f'{self.id}: shader_split.py of {tid} did not produce pkg and shader_map.tsv')
+                    if re.search(r'^shaders: 0 \(', out_text, re.M) or not tool_inputs.split_has_shaders(part / 'tables/shader_map.tsv'):
+                        shutil.rmtree(part, ignore_errors=True)
+                        raise HarnessError(f'{self.id}: shader_split.py of {tid} found no shaders in main or the RomFS')
                     shutil.rmtree(part / '_profile', ignore_errors=True)
                     out_key = tool_inputs.split_output_key(part / 'pkg', prof_obj, write_tables=True, tables_dir=part / 'tables')
                     (part / 'pkg.outputs.key').write_text(f'{out_key}\n')
@@ -430,6 +433,9 @@ class Game:
             return state, sdir / 'pkg', sdir / 'tables'
 
         outputs_ok = build_pkg.is_dir() and (own / 'shader_map.tsv').is_file()
+        if outputs_ok and not tool_inputs.split_has_shaders(own / 'shader_map.tsv'):
+            outputs_ok = False
+            reason = f'{reason}; existing build shader map contains no shaders'
         outputkf = build_pkg.with_name(build_pkg.name + '.outputs.key')
         if outputs_ok and outputkf.is_file():
             if plan.meta is not None:

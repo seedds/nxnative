@@ -2839,6 +2839,100 @@ class ShaderExtractionReuse(unittest.TestCase):
             self.assertEqual(gr_corrupt['extraction']['status'], 'untested')
             self.assertIn('failed validation', gr_corrupt['extraction']['reason'])
 
+    def test_empty_shader_splits_are_rejected_fresh_cached_and_fallback(self):
+        nsp_mod = regress.load_module('test_nsp_empty_split', REPO / 'scripts/build_ipa_from_nsp.py')
+        header_only = '# kind: evidence\npackage\tindex\tstage\tdm_ctl_sha16\tsource\n'
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            folder = root / f'EmptySplit [{self.GID}]'
+            build = folder / f'{self.GID}_build'
+            rev_ok = self._make_fake_split_tree(root, 'rev_ok', 'OK')
+            rev_empty = self._make_fake_split_tree(root, 'rev_empty', 'EMPTY')
+            (rev_empty.path / 'dm/gfx/tools/shader_split.py').write_text(textwrap.dedent('''\
+                import sys
+                from pathlib import Path
+                args = sys.argv[1:]
+                if args and args[0] == '--json-paths': args = args[1:]
+                if args and args[0] == '--sibling-roms': args = args[2:]
+                pkg, mapout, factsout, pairsout, psoout = map(Path, args[2:7])
+                pkg.mkdir(parents=True, exist_ok=True)
+                mapout.write_text('# kind: evidence\\npackage\\tindex\\tstage\\tdm_ctl_sha16\\tsource\\n')
+                factsout.write_text('# facts\\n')
+                pairsout.write_text('# pairs\\n')
+                psoout.write_text('# pso\\n')
+                pairsout.with_name('geo_pairs.tsv').write_text('# geo\\n')
+                print('shaders: 0 ()')
+            '''))
+            self._pack_build_with_packer(nsp_mod, rev_ok, build)
+
+            # 1. Fresh empty candidate split fails with ERROR, never calls chain_build, and publishes no split cache/partial dir.
+            def run_check(base_tree, cand_tree, game_obj):
+                a = NS(baseline='base', candidate='cand', no_smoke=True, rewrite=False, quick=False)
+                manifest = {'kind': 'nvn', 'ok': 1, 'total': 1, 'failed': 0, 'shaders': {'0000000000000001': {'st': 'ok'}}}
+                with ExitStack() as stack:
+                    stack.enter_context(patch.object(regress, 'REPO', base_tree.path))
+                    stack.enter_context(patch.object(regress, 'Tree', side_effect=[base_tree, cand_tree]))
+                    stack.enter_context(patch.object(regress, 'rewriter_key', return_value='same'))
+                    cb = stack.enter_context(patch.object(regress, 'chain_build', return_value=(manifest, root)))
+                    stack.enter_context(patch.object(regress, 'new_report', return_value={
+                        'command': 'chain', 'mode': 'static', 'status': 'PASS', 'baseline': None, 'candidate': None,
+                        'machine': {'chip': 'x', 'macos': 'x', 'xcode': 'x'}, 'secs': 1, 'games': {},
+                    }))
+                    finish = stack.enter_context(patch.object(regress, 'finish', return_value=2))
+                    stack.enter_context(patch.object(regress, 'say'))
+                    regress.cmd_check(a, [game_obj])
+                    return finish.call_args.args[0]['games'][game_obj.id], cb.call_count
+
+            with patch.object(regress, 'REPO', rev_ok.path):
+                g = regress.Game(folder, build)
+            gr, calls = run_check(rev_ok, rev_empty, g)
+            self.assertEqual(gr['status'], 'ERROR')
+            self.assertEqual(calls, 0)
+            self.assertTrue(any('found no shaders in main or the RomFS' in r for r in gr['reasons']), gr['reasons'])
+            split_root = regress.game_root(g) / 'split'
+            self.assertEqual([p.name for p in split_root.iterdir() if not p.name.endswith('.lock')], [])
+
+            # 2. A stale cached empty split (with valid pkg.key and pkg.outputs.key from an older run) is rejected, not reused.
+            prof_obj = regress.gamemod.Game(rev_empty.path / 'dm/games' / self.GID)
+            plan = regress.tool_inputs.discover_build_split(build, prof_obj, ver=g.ver, patched=g.patched, derived=g.derived)
+            inputs, _, _ = regress.tool_inputs.split_base_inputs(
+                rev_empty.path, plan.roms, plan.mains, prof_obj,
+                env=plan.env, provisional=plan.provisional, write_tables=plan.write_tables,
+                allow_damaged=plan.allow_damaged, dlc_roms=plan.dlc_roms, oodle=plan.oodle, modules=plan.modules,
+            )
+            skey = regress.tool_inputs.split_input_key(inputs, prof_obj, write_tables=plan.write_tables)
+            sdir = split_root / skey[:16]
+            (sdir / 'pkg').mkdir(parents=True)
+            (sdir / 'tables').mkdir(parents=True)
+            (sdir / 'tables/shader_map.tsv').write_text(header_only)
+            out_key = regress.tool_inputs.split_output_key(sdir / 'pkg', prof_obj, write_tables=True, tables_dir=sdir / 'tables')
+            (sdir / 'pkg.outputs.key').write_text(f'{out_key}\n')
+            (sdir / 'pkg.key').write_text(f'{skey}\nregenerated\n')
+            self.assertEqual(regress.tool_inputs.split_cache_valid(
+                sdir / 'pkg', prof_obj, skey, write_tables=True, tables_dir=sdir / 'tables',
+                key_file=sdir / 'pkg.key', output_key_file=sdir / 'pkg.outputs.key', require_all_tables=False,
+            ), (None, None))
+            with patch.object(regress, 'REPO', rev_ok.path):
+                g_cached = regress.Game(folder, build)
+            gr_cached, calls_cached = run_check(rev_ok, rev_empty, g_cached)
+            self.assertEqual(gr_cached['status'], 'ERROR')
+            self.assertEqual(calls_cached, 0)
+            self.assertTrue(any('found no shaders in main or the RomFS' in r for r in gr_cached['reasons']), gr_cached['reasons'])
+
+            # 3. Unreproducible fallback rejects an existing build whose shader_map.tsv has only headers (even with valid pkg.outputs.key).
+            shutil.rmtree(build / 'extract')
+            own = build / 'profile' / self.GID
+            (own / 'shader_map.tsv').write_text(header_only)
+            own_out_key = regress.tool_inputs.split_output_key(build / 'shader/pkg', regress.gamemod.Game(own), write_tables=True, tables_dir=own)
+            (build / 'shader/pkg.outputs.key').write_text(f'{own_out_key}\n')
+            with patch.object(regress, 'REPO', rev_ok.path):
+                g_fb = regress.Game(folder, build)
+            gr_fb, calls_fb = run_check(rev_ok, rev_ok, g_fb)
+            self.assertEqual(gr_fb['status'], 'ERROR')
+            self.assertEqual(calls_fb, 0)
+            self.assertEqual(gr_fb['extraction']['status'], 'untested')
+            self.assertIn('existing build shader map contains no shaders', gr_fb['extraction']['reason'])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -31,6 +31,7 @@ uint64_t nvn_dirty_now(void);                                      // Current ge
 uint64_t nvn_dirty_span_gen(const void *span);                     // Per-range generation for one kept handle (nvn_dirty_span): moves on stamps/retirement/reuse of that range and on nvn_dirty_touch; 0 when span is NULL
 int nvn_dirty_since(const void *addr, size_t len, uint64_t stamp); // Covered pages were written after the stamp -> 1
 const void *nvn_dirty_span(const void *addr, size_t len);          // The tracked range holding the span (a handle to keep; NULL = untracked)
+int nvn_dirty_span_valid(const void *span, const void *addr, size_t len, uint64_t stamp);   // 1 if span is still the same live range holding [addr, addr+len) that existed at stamp (not retired or reused for a newer pool)
 int nvn_dirty_since_cached(const void **span, const void *addr, size_t len, uint64_t stamp);   // nvn_dirty_since keeping the last range found in *span
 int nvn_dirty_since_span(const void *span, const void *addr, size_t len, uint64_t stamp);   // nvn_dirty_since through a kept handle (rechecked, scanned again only if it no longer holds the span)
 // Pages of [addr, addr+len) written after the stamp that hold no byte of the ranges ex[0..nex) (a host write the caller accounts for): how many, the first one's address in *first

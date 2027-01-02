@@ -132,9 +132,11 @@ void mtl_alias_drop_pool(const void *pool) {
             (void)serial;
             if (object_getClass(o) == pkg_cls && ((NvPkg *)o)->pool == pool) [pkgs addObject:o];
         });
+        for (id o in pkgs) if (object_getClass(o) == pkg_cls) pkg_hot_retire((NvPkg *)o);
         own_pool_finalize_locked(pool, (__bridge CFSetRef)pkgs);   // the pool's textures and every serial entry that names one (nvn_owner.m; targeted notes, treg_finalize_pool marked the pool's IDs gone)
         os_unfair_lock_unlock(&g_smu);
     } });
+    pkg_hot_drop_pool(pool);
     cpu_tex_drop_pool(pool);
     movie_tex_drop_pool(pool);
     wt_drop_pool(pool);

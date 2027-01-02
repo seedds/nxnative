@@ -36,8 +36,10 @@ void dm_gfx_addr_note(uint64_t a, char *note, size_t n);   // what the graphics 
 // memory pool Finalize: evict the textures built on this pool (pool object address) from the storage-sharing table
 void mtl_alias_drop_pool(const void *pool);
 void mtl_alias_drop_range(const void *pool, const void *base, uint64_t off, uint64_t size);
-// physical memory pool Finalize: the shared placement sparse tiles of its memory go back once no texture maps them (sp_release)
+// physical memory pool Finalize: the shared placement sparse tiles of its memory go back once no texture maps them (sp_release),
+// and hot shared-edge poll entries over its memory stop before the dirty range and backing memory go
 void mtl_sp_phys_gone(const void *mem, uint64_t size);
+void mtl_pkg_hot_drop_mem(const void *mem, uint64_t size);
 // Explicit length sentinel for lookups whose extent is not known on the CPU (indirect index buffers, address-bound storage buffers).
 // Known 0- and 1-byte lookups stay bounded and never promote a chunked large pool to a whole-pool buffer.
 #define MTL_LEN_UNKNOWN UINT64_MAX

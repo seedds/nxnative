@@ -947,6 +947,16 @@ int nvn_dirty_tracked(const void *addr, size_t len) {
 }
 // The tracked range holding [addr, addr+len), as a handle a caller keeps (packaged textures: the scan over every range ran twice per texture lookup). NULL = untracked
 const void *nvn_dirty_span(const void *addr, size_t len) { return len ? find_span((uintptr_t)addr, len) : NULL; }
+int nvn_dirty_span_valid(const void *span, const void *addr, size_t len, uint64_t stamp) {
+    if (!span || !len) return 0;
+    uintptr_t a = (uintptr_t)addr, end = a + len;
+    if (end < a) return 0;
+    range_t *r = pin_holding((range_t *)span, a, len);
+    if (!r) return 0;
+    int ok = atomic_load_explicit(&r->born, memory_order_relaxed) <= stamp;
+    unpin(r);
+    return ok;
+}
 static void mark_watch_locked(range_t *r, uintptr_t p, uintptr_t q, uint8_t bits) {
     _Atomic uint8_t *w = atomic_load(&r->watch);
     if (!w) { w = calloc(r->cap, 1); atomic_store_explicit(&r->watch, w, memory_order_release); }

@@ -212,7 +212,7 @@ static void pkg_edge_heap_sub(size_t n) {
 static void pkg_hot_del(NvPkg *pk);
 @implementation NvPkg
 - (void)nvnOwnAddParts:(void (^)(id part))add { if (tex) add(tex); if (view) add(view); if (twin) add(twin); if (spare) add(spare); }
-- (void)nvnOwnMarkRetired { retired = 1; }
+- (void)nvnOwnMarkRetired { pkg_hot_retire(self); }
 - (void)dealloc { pkg_hot_del(self); tx_vc_set_free(tex_views); tx_vc_set_free(sample_views); defer_obj_release(tex); if (view) defer_obj_unref(view); if (twin) defer_obj_unref(twin); defer_obj_release(spare); if (eb) defer_obj_release(eb); else { for (int i = 0; i < 2; i++) if (edge[i]) { pkg_edge_heap_sub(edge_n[i]); edge_free(edge[i]); } } free(ph); free(wt_t); }
 @end
 // Uploaded backing changes on the replay thread. Drop the old views before publishing a replacement.
@@ -324,7 +324,7 @@ NvPkg *pkg_shared_locked(const tex_t *t, const alias_key *ak) {
     if (pm) {
         alias_key k = pkg_share_key_from(ak);
         NvPkgRef *r = hm_get_id(pm, &k);
-        if (r) { pk = r->pkg; if (!pk || pk->retired) { pk = nil; hm_del_id(pm, &k); } }   // a dead or retired entry reads as a missing one
+        if (r) { pk = r->pkg; if (!pk || atomic_load_explicit(&pk->retired, memory_order_acquire)) { pk = nil; hm_del_id(pm, &k); } }   // a dead or retired entry reads as a missing one
     }
     return pk;
 }
@@ -415,9 +415,26 @@ static os_unfair_lock g_pkg_hot_mu = OS_UNFAIR_LOCK_INIT;
 static void **g_pkg_hot;
 static size_t g_npkg_hot, g_cpkg_hot;
 static _Atomic size_t g_pkg_hot_live;
+static void pkg_hot_remove_locked(NvPkg *pk) {
+    uint32_t pos = atomic_load_explicit(&pk->hot_pos, memory_order_relaxed);
+    if (!pos) return;
+    size_t idx = (size_t)pos - 1;
+    void *last = g_pkg_hot[--g_npkg_hot];
+    if (idx < g_npkg_hot) {
+        g_pkg_hot[idx] = last;
+        atomic_store_explicit(&((__bridge NvPkg *)last)->hot_pos, (uint32_t)(idx + 1), memory_order_release);
+    }
+    atomic_store_explicit(&pk->hot_pos, 0, memory_order_release);
+    atomic_store_explicit(&g_pkg_hot_live, g_npkg_hot, memory_order_release);
+}
 static int pkg_hot_add(NvPkg *pk) {
+    if (atomic_load_explicit(&pk->retired, memory_order_acquire)) return 0;
     os_unfair_lock_lock(&g_pkg_hot_mu);
-    if (!pk->hot_pos) {
+    if (atomic_load_explicit(&pk->retired, memory_order_acquire)) {
+        os_unfair_lock_unlock(&g_pkg_hot_mu);
+        return 0;
+    }
+    if (!atomic_load_explicit(&pk->hot_pos, memory_order_relaxed)) {
         if (g_npkg_hot == g_cpkg_hot) {
             size_t nc = g_cpkg_hot ? g_cpkg_hot * 2 : 16;
             void **nv = nc > g_cpkg_hot && nc <= SIZE_MAX / sizeof *nv
@@ -426,21 +443,51 @@ static int pkg_hot_add(NvPkg *pk) {
             g_pkg_hot = nv; g_cpkg_hot = nc;
         }
         g_pkg_hot[g_npkg_hot++] = (__bridge void *)pk;
-        pk->hot_pos = (uint32_t)g_npkg_hot;
+        atomic_store_explicit(&pk->hot_pos, (uint32_t)g_npkg_hot, memory_order_release);
         atomic_store_explicit(&g_pkg_hot_live, g_npkg_hot, memory_order_release);
     }
     os_unfair_lock_unlock(&g_pkg_hot_mu);
     return 1;
 }
 static void pkg_hot_del(NvPkg *pk) {
-    if (!pk->hot_pos && !atomic_load_explicit(&g_pkg_hot_live, memory_order_acquire)) return;
+    if (!atomic_load_explicit(&pk->hot_pos, memory_order_acquire)) return;
     os_unfair_lock_lock(&g_pkg_hot_mu);
-    if (pk->hot_pos) {
-        size_t idx = (size_t)pk->hot_pos - 1;
-        void *last = g_pkg_hot[--g_npkg_hot];
-        if (idx < g_npkg_hot) { g_pkg_hot[idx] = last; ((__bridge NvPkg *)last)->hot_pos = (uint32_t)(idx + 1); }
-        pk->hot_pos = 0;
-        atomic_store_explicit(&g_pkg_hot_live, g_npkg_hot, memory_order_release);
+    pkg_hot_remove_locked(pk);
+    os_unfair_lock_unlock(&g_pkg_hot_mu);
+}
+void pkg_hot_retire(NvPkg *pk) {
+    if (!pk) return;
+    if (atomic_load_explicit(&pk->retired, memory_order_acquire) &&
+        !atomic_load_explicit(&pk->hot_pos, memory_order_acquire)) return;
+    os_unfair_lock_lock(&g_pkg_hot_mu);
+    atomic_store_explicit(&pk->retired, 1, memory_order_release);
+    pkg_hot_remove_locked(pk);
+    os_unfair_lock_unlock(&g_pkg_hot_mu);
+}
+void pkg_hot_drop_pool(const void *pool) {
+    if (!pool || !atomic_load_explicit(&g_pkg_hot_live, memory_order_acquire)) return;
+    os_unfair_lock_lock(&g_pkg_hot_mu);
+    for (size_t k = g_npkg_hot; k-- > 0; ) {
+        __unsafe_unretained NvPkg *pk = (__bridge NvPkg *)g_pkg_hot[k];
+        if (pk->pool != pool) continue;
+        atomic_store_explicit(&pk->retired, 1, memory_order_release);
+        pkg_hot_remove_locked(pk);
+    }
+    os_unfair_lock_unlock(&g_pkg_hot_mu);
+}
+void mtl_pkg_hot_drop_mem(const void *mem, uint64_t size) {
+    if (!mem || !size || !atomic_load_explicit(&g_pkg_hot_live, memory_order_acquire)) return;
+    uintptr_t lo = (uintptr_t)mem;
+    uintptr_t hi = size > UINTPTR_MAX - lo ? UINTPTR_MAX : lo + (uintptr_t)size;
+    os_unfair_lock_lock(&g_pkg_hot_mu);
+    for (size_t k = g_npkg_hot; k-- > 0; ) {
+        __unsafe_unretained NvPkg *pk = (__bridge NvPkg *)g_pkg_hot[k];
+        if (!pk->mem || !pk->size) continue;
+        uintptr_t plo = pk->mem;
+        uintptr_t phi = pk->size > UINTPTR_MAX - plo ? UINTPTR_MAX : plo + (uintptr_t)pk->size;
+        if (plo >= hi || phi <= lo) continue;
+        atomic_store_explicit(&pk->retired, 1, memory_order_release);
+        pkg_hot_remove_locked(pk);
     }
     os_unfair_lock_unlock(&g_pkg_hot_mu);
 }
@@ -575,7 +622,7 @@ void pkg_hot_edges_poll(void) {
     for (size_t k = 0; k < g_npkg_hot; k++) {
         __unsafe_unretained NvPkg *pk = (__bridge NvPkg *)g_pkg_hot[k];
         if (!pk->hot_edge || !pk->mem || !pk->size || !pk->span) continue;
-        if (nvn_dirty_span((const void *)pk->mem, pk->size) != pk->span) continue;
+        if (!nvn_dirty_span_valid(pk->span, (const void *)pk->mem, pk->size, pk->stamp)) continue;
         uintptr_t r[2][2], ia, ie; pkg_edge_ranges_mem(pk->mem, pk->size, r, &ia, &ie);
         for (int i = 0; i < 2; i++) {
             if (!(pk->hot_edge & (1u << i)) || !pk->edge_n[i] || !r[i][0]) continue;
@@ -635,6 +682,7 @@ int pkg_edges_clean(NvPkg *pk, const tex_t *t) {   // the covered pages were wri
     }
     if (promote) {
         if (!pk->mem) { pk->mem = (uintptr_t)t->mem; pk->size = t->L.size; }
+        if (!pk->pool) pk->pool = t->pool;
         if (pkg_hot_add(pk)) pk->hot_edge |= promote;
     }
     uintptr_t plo, phi; pkg_prot_span(pk, t, &plo, &phi);

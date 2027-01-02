@@ -1,6 +1,7 @@
 // Edge-snapshot allocation failures in pkg_edges_take and pkg_edges_gpu must not copy into NULL or leave partial/stale edge snapshots behind;
 // they must drop any heap snapshot, preserve the conservative re-upload fallback, and keep edge-snapshot accounting exact.
 #import <Metal/Metal.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -57,6 +58,46 @@ static void edge_test_free(void *p) {
     return b;
 }
 @end
+
+typedef struct {
+    _Atomic int state;   // 0 = idle, 1 = run teardown, 2 = quit
+    int mode;
+    uint8_t *mem;
+    size_t len;
+    pool_t *po;
+    void *pka, *pkb;     // CFBridgingRetain'd NvPkg refs handed to teardown thread
+} hot_teardown_ctx;
+
+static void *hot_teardown_worker(void *arg) {
+    hot_teardown_ctx *c = (hot_teardown_ctx *)arg;
+    for (;;) {
+        int st = atomic_load_explicit(&c->state, memory_order_acquire);
+        if (st == 2) break;
+        if (st != 1) { sched_yield(); continue; }
+        @autoreleasepool {
+            NvPkg *a = CFBridgingRelease(c->pka);
+            NvPkg *b = CFBridgingRelease(c->pkb);
+            c->pka = c->pkb = NULL;
+            if (c->mode == 0) {
+                [a nvnOwnMarkRetired];
+                [b nvnOwnMarkRetired];
+            } else if (c->mode == 1) {
+                mtl_alias_drop_pool(c->po);
+            } else if (c->mode == 2) {
+                mtl_pkg_hot_drop_mem(c->mem, c->len);
+            } else {
+                [a nvnOwnMarkRetired];
+                mtl_pkg_hot_drop_mem(c->mem, c->len);
+            }
+            nvn_dirty_remove_range(c->mem);
+            munmap(c->mem, c->len);
+            a = nil;
+            b = nil;
+        }
+        atomic_store_explicit(&c->state, 0, memory_order_release);
+    }
+    return NULL;
+}
 
 void crash_install(void);
 
@@ -503,6 +544,215 @@ int main(void) { @autoreleasepool {
         [pks removeAllObjects];
         for (int i = 0; i < N_HOT; i++) nvn_dirty_remove_range(pool2 + (size_t)i * stride);
         munmap(pool2, pool2_len);
+    }
+
+    // 10. Retired NvPkg must leave g_pkg_hot immediately on nvnOwnMarkRetired (before dealloc) and must never
+    //     re-enter g_pkg_hot or dirty either a reused sub-range in the same pool or a replacement pool reusing
+    //     the exact same memory and dirty-range slot.
+    @autoreleasepool {
+        size_t pool3_len = pg * 3;
+        uint8_t *pool3 = mmap(NULL, pool3_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        EXPECT("sec10 pool3 mapped", 1, pool3 != MAP_FAILED);
+        memset(pool3, 0x22, pool3_len);
+        nvn_dirty_add_range(pool3, pool3_len);
+        const void *span0 = nvn_dirty_span(pool3, pool3_len);
+        EXPECT("sec10 span0 tracked", 1, span0 != NULL);
+
+        pool_t p_old; memset(&p_old, 0, sizeof p_old);
+        p_old.magic = MAGIC('P', 'O', 'O', 'L'); p_old.mem = pool3; p_old.size = pool3_len;
+        tex_t t3; memset(&t3, 0, sizeof t3);
+        t3.serial = 3000001; t3.pool = &p_old; t3.mem = pool3 + tex_off; t3.L.size = pg * 2;
+        t3.d.width = 64; t3.d.height = 64; t3.d.depth = 1; t3.d.levels = 1; t3.d.format = 0x87;
+
+        NvPkg *pk_ret = [NvPkg new];
+        pk_ret->pool = &p_old;
+        pk_ret->span = span0;
+        pk_ret->stamp = nvn_dirty_now();
+        nvn_dirty_protect(t3.mem, t3.L.size);
+        pkg_edges_take(pk_ret, &t3);
+        for (int w = 0; w < 4; w++) {
+            pool3[tex_off - 16] ^= 0x11;
+            EXPECT("sec10 warmup clean", 1, pkg_edges_clean(pk_ret, &t3));
+        }
+        EXPECT("sec10 promoted to hot", 1, (pk_ret->hot_edge & 1) != 0 && pk_ret->hot_pos != 0);
+
+        // Retire while keeping pk_ret strongly retained (as g_deferred does until GPU completion).
+        [pk_ret nvnOwnMarkRetired];
+        EXPECT("sec10 retired flag set", 1, pk_ret->retired);
+        EXPECT("sec10 removed from g_pkg_hot on retire", 0, pk_ret->hot_pos);
+
+        // Overwrite the old texture's edge bytes in the still-live pool (persistent-pool reuse) and poll.
+        pool3[tex_off + 8] ^= 0x55;
+        uint64_t rgen_same = nvn_dirty_span_gen(span0);
+        uint64_t st_same = nvn_dirty_now();
+        pkg_hot_edges_poll();
+        EXPECT("sec10 retired pkg does not dirty same pool rgen", rgen_same, nvn_dirty_span_gen(span0));
+        EXPECT("sec10 retired pkg does not dirty same pool pages", 0, nvn_dirty_since_span(span0, t3.mem, t3.L.size, st_same));
+
+        // Retired pkg must refuse re-registration into g_pkg_hot.
+        pool3[tex_off + 8] ^= 0x55;
+        pk_ret->hot_edge = 0;
+        pk_ret->edge_skips[0] = 4;
+        nvn_dirty_protect(t3.mem, t3.L.size);
+        pool3[tex_off - 16] ^= 0x11;
+        (void)pkg_edges_clean(pk_ret, &t3);
+        EXPECT("sec10 retired pkg cannot re-enter g_pkg_hot", 0, pk_ret->hot_pos);
+
+        // Finalize old pool's dirty range and register a replacement pool at the exact same address.
+        nvn_dirty_remove_range(pool3);
+        memset(pool3, 0x99, pool3_len);
+        nvn_dirty_add_range(pool3, pool3_len);
+        const void *span1 = nvn_dirty_span(pool3, pool3_len);
+        EXPECT("sec10 replacement pool reused exact range_t slot", (uintptr_t)span0, (uintptr_t)span1);
+        uint64_t rgen_rep = nvn_dirty_span_gen(span1);
+        uint64_t st_rep = nvn_dirty_now();
+        pkg_hot_edges_poll();
+        EXPECT("sec10 retired pkg does not dirty replacement pool rgen", rgen_rep, nvn_dirty_span_gen(span1));
+        EXPECT("sec10 retired pkg does not dirty replacement pool pages", 0, nvn_dirty_since_span(span1, pool3 + tex_off, pg * 2, st_rep));
+
+        pk_ret = nil;
+        nvn_dirty_remove_range(pool3);
+        munmap(pool3, pool3_len);
+    }
+
+    // 11. Pool teardown (mtl_alias_drop_pool and mtl_pkg_hot_drop_mem) must drop pinned/aliased NvPkg entries,
+    //     and nvn_dirty_span_valid must reject a recycled range_t slot even without mtl_alias_drop_pool.
+    @autoreleasepool {
+        size_t pool4_len = pg * 3;
+        uint8_t *pool4 = mmap(NULL, pool4_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        EXPECT("sec11 pool4 mapped", 1, pool4 != MAP_FAILED);
+        memset(pool4, 0x33, pool4_len);
+        nvn_dirty_add_range(pool4, pool4_len);
+        const void *span_a = nvn_dirty_span(pool4, pool4_len);
+        EXPECT("sec11 span_a tracked", 1, span_a != NULL);
+
+        // 11a: Unretired (e.g. pinned) NvPkg dropped by mtl_alias_drop_pool.
+        pool_t p_pin; memset(&p_pin, 0, sizeof p_pin);
+        p_pin.magic = MAGIC('P', 'O', 'O', 'L'); p_pin.mem = pool4; p_pin.size = pool4_len;
+        tex_t t4; memset(&t4, 0, sizeof t4);
+        t4.serial = 3000010; t4.pool = &p_pin; t4.mem = pool4 + tex_off; t4.L.size = pg * 2;
+        t4.d.width = 64; t4.d.height = 64; t4.d.depth = 1; t4.d.levels = 1; t4.d.format = 0x87;
+
+        NvPkg *pk_pin = [NvPkg new];
+        pk_pin->span = span_a;
+        pk_pin->stamp = nvn_dirty_now();
+        nvn_dirty_protect(t4.mem, t4.L.size);
+        pkg_edges_take(pk_pin, &t4);
+        for (int w = 0; w < 4; w++) {
+            pool4[tex_off - 16] ^= 0x11;
+            EXPECT("sec11a warmup clean", 1, pkg_edges_clean(pk_pin, &t4));
+        }
+        EXPECT("sec11a promoted and pool recorded", 1, pk_pin->hot_pos != 0 && pk_pin->pool == &p_pin);
+        mtl_alias_drop_pool(&p_pin);
+        EXPECT("sec11a mtl_alias_drop_pool removed pinned pkg", 0, pk_pin->hot_pos);
+        EXPECT("sec11a mtl_alias_drop_pool marked retired", 1, pk_pin->retired);
+        pk_pin = nil;
+
+        // 11b: Aliased virtual pool texture dropped by physical pool's mtl_pkg_hot_drop_mem.
+        pool_t p_virt; memset(&p_virt, 0, sizeof p_virt);
+        p_virt.magic = MAGIC('P', 'O', 'O', 'L'); p_virt.mem = pool4; p_virt.size = pool4_len;
+        t4.serial = 3000011; t4.pool = &p_virt;
+        NvPkg *pk_virt = [NvPkg new];
+        pk_virt->pool = &p_virt;
+        pk_virt->span = span_a;
+        pk_virt->stamp = nvn_dirty_now();
+        nvn_dirty_protect(t4.mem, t4.L.size);
+        pkg_edges_take(pk_virt, &t4);
+        for (int w = 0; w < 4; w++) {
+            pool4[tex_off - 16] ^= 0x11;
+            EXPECT("sec11b warmup clean", 1, pkg_edges_clean(pk_virt, &t4));
+        }
+        EXPECT("sec11b promoted", 1, pk_virt->hot_pos != 0);
+        mtl_pkg_hot_drop_mem(pool4, pool4_len);
+        EXPECT("sec11b mtl_pkg_hot_drop_mem removed aliased pkg", 0, pk_virt->hot_pos);
+        EXPECT("sec11b mtl_pkg_hot_drop_mem marked retired", 1, pk_virt->retired);
+        pk_virt = nil;
+
+        // 11c: Even if a stale NvPkg remains in g_pkg_hot without mtl_alias_drop_pool / mtl_pkg_hot_drop_mem,
+        //      nvn_dirty_span_valid rejects the recycled range_t slot so polling never dirties the replacement pool.
+        t4.serial = 3000012; t4.pool = NULL;
+        NvPkg *pk_raw = [NvPkg new];
+        pk_raw->span = span_a;
+        pk_raw->stamp = nvn_dirty_now();
+        nvn_dirty_protect(t4.mem, t4.L.size);
+        pkg_edges_take(pk_raw, &t4);
+        for (int w = 0; w < 4; w++) {
+            pool4[tex_off - 16] ^= 0x11;
+            EXPECT("sec11c warmup clean", 1, pkg_edges_clean(pk_raw, &t4));
+        }
+        EXPECT("sec11c promoted", 1, pk_raw->hot_pos != 0);
+        EXPECT("sec11c span valid while original pool live", 1, nvn_dirty_span_valid(pk_raw->span, (const void *)pk_raw->mem, pk_raw->size, pk_raw->stamp));
+
+        nvn_dirty_remove_range(pool4);
+        EXPECT("sec11c span invalid after remove", 0, nvn_dirty_span_valid(pk_raw->span, (const void *)pk_raw->mem, pk_raw->size, pk_raw->stamp));
+        memset(pool4, 0xCC, pool4_len);
+        nvn_dirty_add_range(pool4, pool4_len);
+        const void *span_b = nvn_dirty_span(pool4, pool4_len);
+        EXPECT("sec11c replacement reused exact range_t slot", (uintptr_t)span_a, (uintptr_t)span_b);
+        EXPECT("sec11c span_valid rejects recycled slot", 0, nvn_dirty_span_valid(pk_raw->span, (const void *)pk_raw->mem, pk_raw->size, pk_raw->stamp));
+
+        uint64_t rgen_b = nvn_dirty_span_gen(span_b);
+        uint64_t st_b = nvn_dirty_now();
+        pkg_hot_edges_poll();
+        EXPECT("sec11c replacement pool rgen untouched", rgen_b, nvn_dirty_span_gen(span_b));
+        EXPECT("sec11c replacement pool pages untouched", 0, nvn_dirty_since_span(span_b, pool4 + tex_off, pg * 2, st_b));
+
+        pk_raw = nil;
+        nvn_dirty_remove_range(pool4);
+        munmap(pool4, pool4_len);
+    }
+
+    // 12. Concurrent pkg_hot_edges_poll() (submit thread) vs pool teardown + munmap + dealloc (game thread).
+    //     Must neither dereference unmapped pool memory nor race on hot_pos / retired.
+    @autoreleasepool {
+        hot_teardown_ctx ctx;
+        memset(&ctx, 0, sizeof ctx);
+        pthread_t th;
+        EXPECT("sec12 teardown thread started", 0, pthread_create(&th, NULL, hot_teardown_worker, &ctx));
+        for (int iter = 0; iter < 200; iter++) {
+            @autoreleasepool {
+                size_t len = pg * 3;
+                uint8_t *m = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+                if (m == MAP_FAILED) { failed++; break; }
+                memset(m, (uint8_t)(iter + 1), len);
+                nvn_dirty_add_range(m, len);
+                const void *sp = nvn_dirty_span(m, len);
+
+                pool_t po; memset(&po, 0, sizeof po);
+                po.magic = MAGIC('P', 'O', 'O', 'L'); po.mem = m; po.size = len;
+                tex_t tx; memset(&tx, 0, sizeof tx);
+                tx.serial = 4000000 + (uint64_t)iter; tx.pool = &po; tx.mem = m + tex_off; tx.L.size = pg * 2;
+                tx.d.width = 64; tx.d.height = 64; tx.d.depth = 1; tx.d.levels = 1; tx.d.format = 0x87;
+
+                NvPkg *pka = [NvPkg new];
+                NvPkg *pkb = [NvPkg new];
+                pka->pool = &po; pka->span = sp; pka->stamp = nvn_dirty_now();
+                pkb->pool = &po; pkb->span = sp; pkb->stamp = nvn_dirty_now();
+                nvn_dirty_protect(tx.mem, tx.L.size);
+                pkg_edges_take(pka, &tx);
+                pkg_edges_take(pkb, &tx);
+                for (int w = 0; w < 4; w++) {
+                    m[tex_off - 16] ^= 0x11;
+                    (void)pkg_edges_clean(pka, &tx);
+                    m[tex_off - 16] ^= 0x22;
+                    (void)pkg_edges_clean(pkb, &tx);
+                }
+
+                ctx.mode = iter & 3;
+                ctx.mem = m;
+                ctx.len = len;
+                ctx.po = &po;
+                ctx.pka = (void *)CFBridgingRetain(pka);
+                ctx.pkb = (void *)CFBridgingRetain(pkb);
+                pka = nil;
+                pkb = nil;
+                atomic_store_explicit(&ctx.state, 1, memory_order_release);
+                while (atomic_load_explicit(&ctx.state, memory_order_acquire) == 1) pkg_hot_edges_poll();
+            }
+        }
+        atomic_store_explicit(&ctx.state, 2, memory_order_release);
+        pthread_join(th, NULL);
+        EXPECT("sec12 concurrent teardown iterations completed", 1, 1);
     }
 
     nvn_dirty_remove_range(pool);

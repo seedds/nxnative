@@ -177,7 +177,7 @@ typedef struct {
     uint32_t tess_out_cp, tess_in_bytes, tess_md, tess_mask;   // a hull / domain shader rewritten for replay (dmsh_tess.py, nvn_tess.inc); tess_md / tess_mask: declared mode bits & presence mask (dmsh_tess.mode_bits_mask)
     uint32_t cbs_runs, ab_binst, vs_dev_gen;
     uint32_t ab_mtk_dim[3], ab_cs_dim[3];
-    uint32_t ub_fix_short[16], ub_fix_need[16];   // fixed-offset CBUF bindings with 4*fixw > 256: max short byte size ((need-1)&~255) and padded byte length
+    uint16_t ub_fix_words[16];   // fixed-offset CBUF bindings with 4*fixw > 256: reflected word count (<= 16384), converted to bytes on the padding path
     uint16_t tf_stride[4];
     uint16_t mesh_threads, mesh_payload;   // an NVN2 task (1) or mesh (2) shader's workgroup threads and payload bytes (dmsh_meshstage.py)
     uint16_t dsr_ubo_mask, fb_texu_mask, ab_hu_mask, ab_cb_mask;
@@ -200,7 +200,7 @@ typedef struct {
     uint8_t ab_push_ok, ab_push_n, ab_push_sbufq_n, ab_push_sblen_aid, ab_drv0_samples;
     uint8_t ab_has_cbsize, ab_cb_other, ab_cb_direct, ab_cbs_aid, ab_gmem_aid, ab_drv0_aid, ab_drv2_aid, ab_sblen_aid, ab_sblen_ok;
     uint8_t bd_sampu, vc_tf, vc_any, depth_zero, msl_lib, noop_depth, c1_zero, geo_pso_gwide, ub_fix_init, ub_fix_n, has_mem_w;
-    uint8_t ub_fix_reg[16];
+    uint8_t ub_fix_reg[16], ub_fix_short256[16];   // slot index and max short size in 256-byte blocks ((4*words - 1) >> 8, 1..255)
     char gs_comp, lay_comp;
 }
 - (instancetype)initCompact;

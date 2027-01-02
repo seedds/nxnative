@@ -905,6 +905,24 @@ int main(void) { @autoreleasepool {
         sarg->rf.b[1] = (nvn_rbind){.kind = NVN_RB_TEXU, .reg = 1, .aid = 2, .n = 4};
         EXPECT_EQ("shader_arg_len with ae == nil computes 8 * (max_aid + 1)", 48, (long long)shader_arg_len(sarg));
         EXPECT_EQ("shader_arg_len caches into arg_len with ae still nil", 1, sarg->ae == nil && sarg->arg_len == 48);
+
+        // Compact ub_fix metadata: skips fixw <= 64, preserves full 64 KiB (16384 words) in 256 B blocks, and clamps oversized fixw.
+        NvShader *suf = [[NvShader alloc] initCompact];
+        suf->rf.b = calloc(4, sizeof(nvn_rbind));
+        suf->rf.b_cap = 4;
+        suf->rf.nb = 4;
+        suf->rf.b[0] = (nvn_rbind){.kind = NVN_RB_CBUF, .reg = 0, .fixw = 64};
+        suf->rf.b[1] = (nvn_rbind){.kind = NVN_RB_CBUF, .reg = 1, .fixw = 65};
+        suf->rf.b[2] = (nvn_rbind){.kind = NVN_RB_CBUF, .reg = 2, .fixw = 16384};
+        suf->rf.b[3] = (nvn_rbind){.kind = NVN_RB_CBUF, .reg = 3, .fixw = 20000};
+        ub_fix_init_sh(suf);
+        EXPECT_EQ("ub_fix_init_sh stores 3 entries above 256 B", 3, (long long)suf->ub_fix_n);
+        EXPECT_EQ("ub_fix_init_sh packs fixw=65 as 1x256B block", 1,
+                  suf->ub_fix_reg[0] == 1 && suf->ub_fix_short256[0] == 1 && suf->ub_fix_words[0] == 65);
+        EXPECT_EQ("ub_fix_init_sh packs 64 KiB (fixw=16384) as 255x256B blocks", 1,
+                  suf->ub_fix_reg[1] == 2 && suf->ub_fix_short256[1] == 255 && suf->ub_fix_words[1] == 16384);
+        EXPECT_EQ("ub_fix_init_sh clamps fixw > 16384 to 64 KiB", 1,
+                  suf->ub_fix_reg[2] == 3 && suf->ub_fix_short256[2] == 255 && suf->ub_fix_words[2] == 16384);
     }
 
     [NSFileManager.defaultManager removeItemAtPath:dir error:nil];

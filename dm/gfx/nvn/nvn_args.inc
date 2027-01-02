@@ -3975,10 +3975,11 @@ static __attribute__((noinline)) void ub_fix_init_sh(__unsafe_unretained NvShade
         const nvn_rbind *b = &sh->rf.b[i];
         // ub_bound(size) >= 256 for any non-zero binding, so fixw <= 64 (<= 256 bytes) can never be short-bound.
         if (b->kind == NVN_RB_CBUF && b->fixw > 64 && b->reg < 16 && n < 16) {
-            uint32_t need = 4u * b->fixw;
+            uint32_t words = b->fixw > 16384 ? 16384 : b->fixw;
+            uint32_t need = 4u * words;
             sh->ub_fix_reg[n] = (uint8_t)b->reg;
-            sh->ub_fix_short[n] = (need - 1u) & ~255u;
-            sh->ub_fix_need[n] = need;
+            sh->ub_fix_short256[n] = (uint8_t)((need - 1u) >> 8);
+            sh->ub_fix_words[n] = (uint16_t)words;
             n++;
         }
     }
@@ -4016,9 +4017,9 @@ static __attribute__((noinline)) int ub_padded_prepare_sh_slow(__unsafe_unretain
     uint64_t pgen = pool_gen_cur();
     for (uint8_t i = 0; i < n; i++) {
         int reg = sh->ub_fix_reg[i];
-        uint32_t need = sh->ub_fix_need[i];
         const p_bind_buf *u = &S.ubo[st][reg];
-        if (!u->addr || (u->size - 1u) >= sh->ub_fix_short[i]) continue;
+        if (!u->addr || ((u->size - 1u) >> 8) >= sh->ub_fix_short256[i]) continue;
+        uint32_t need = 4u * sh->ub_fix_words[i];
         if (ub_pad_cache_find(u->addr, u->size, need, pgen)) continue;
         void *mb = NULL; uint64_t mo = 0, gpu = 0;
         uint64_t ul = cb_len(sh, reg, u->size);
@@ -4043,7 +4044,7 @@ static inline __attribute__((always_inline)) int ub_padded_prepare_sh(__unsafe_u
     const p_bind_buf *ubos = S.ubo[st];
     for (uint8_t i = 0; i < n; i++) {
         const p_bind_buf *u = &ubos[sh->ub_fix_reg[i]];
-        if (__builtin_expect(u->addr && (u->size - 1u) < sh->ub_fix_short[i], 0))
+        if (__builtin_expect(u->addr && ((u->size - 1u) >> 8) < sh->ub_fix_short256[i], 0))
             return ub_padded_prepare_sh_slow(sh, st, prepare);
     }
     return 0;

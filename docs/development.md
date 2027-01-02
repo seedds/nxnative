@@ -827,6 +827,22 @@ Capture order within each file is preserved and files are read from oldest to ne
 
 During rendering, a pipeline miss compiles and caches the demanded pipeline before scanning subsequent draws for speculative work. Every draw the scan meets with its attachments as they are comes later in the same submission and its pipeline is handed to the background (`pso_pend_kick_next`); guesses with other depth / stencil attachments are admitted at most two at a time (`PSO_PREDICT_BUDGET` / `PSO_PEND_ACTIVE`). Completed predictions remain available by exact key, and a draw whose build is still queued makes it itself (`pso_pend_take`) so it never waits behind the others ([The look-ahead hands every later draw's pipeline to the background](reference/shaders.md#the-look-ahead-hands-every-later-draws-pipeline-to-the-background)). This limit does not apply to the startup warmer. `t_pso_pending` checks scheduling and ownership with a gated compiler; parallel compiles shorten a cold frame but do not remove the cost of compiling an unseen pipeline.
 
+### Render pipelines from MacNativeGames
+
+Use [import_macnativegames.py](../scripts/import_macnativegames.py) to preview the render pipelines a [MacNativeGames](https://github.com/ly05010419/MacNativeGames) list would add. Choose one or more folder names from `--help`. The script fetches only their `games/<folder>/assets/shader_list.tsv` files from `main`. Use `--revision <full commit ID>` for a repeatable comparison or `--source <checkout>` to work offline.
+
+```sh
+python3 scripts/import_macnativegames.py totk botw oot odyssey wonder
+python3 scripts/import_macnativegames.py totk --source /path/to/MacNativeGames --apply
+python3 scripts/import_macnativegames.py totk2 --games-dir /path/to/0400F2C0115B6001_build
+```
+
+Only `--apply` writes the local manifests. It preserves row order and appends new `R` rows in the 432-byte format. The tool normally shortens each shader name to its first 16 hex digits plus `_b`, drops the bind-state suffix and skips pipelines with extra `a2c` flags. It uses the same native parser as the inbox importer to compare the shared fields, so unused blend settings do not create duplicates.
+
+Some Switch 2 lists, including both Zelda editions, use `nvn2-ctl48-zero-08-20-30`. For those, point `--games-dir` at a local build with `profile/<program ID>/shader_map.tsv` and `shader/pkg`. The importer computes both names from the same shader and checks the native name against the package and map. Each stage must have one unambiguous match and the stages must occur together in at least one build. It skips unknown naming rules. Shader data stays in the build folder.
+
+Supply `--games-dir` as for the inbox importer to check shader names and stages against local maps. Without a map the preview checks the format and reports that limitation. The counts describe pipeline coverage. A larger list can increase preparation time, so check each game before distributing its manifest.
+
 ### The prepare step
 
 With a window (the Mac host with `DM_WINDOW`, the iOS app), the game waits for the prewarm before its first frame: the first submission (`mtl_sub_begin`) runs every line of both lists and goes on only when the shaders are loaded and the pipelines built (`warm_prepare` in `dm/gfx/nvn/nvn_mtl.m`). The workers are as many as the device has cores (`hw.activecpu`; `DM_PSO_PREPARE_THREADS=<n>`), at user-initiated QoS, since the game draws nothing meanwhile. Each task is a shader, a compute pipeline, or all render pipelines of one shader pair, which share their bases, so no two workers compile the same base. A vertex shader's pulling entry is loaded with it, so neither a listed draw nor its hybrid stand-in loads a library on the submit thread; the shaders and pipelines go into the caches the draws use, which keep them for the whole run. The step runs at the first submission and not before the game starts because the vertex entry each pipeline is built with follows the depth mode the game sets (`nvnDeviceSetDepthMode`).

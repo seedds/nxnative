@@ -394,6 +394,19 @@ def load_manifest(directory: Path) -> tuple[Path, bytes | None, str, bytes, Path
     return path, original, seed, raw, remove, remove_original
 
 
+def append_manifest(original: bytes | None, seed: str, tail: str) -> bytes:
+    # The generated placeholder is obsolete once the manifest contains a recording.
+    cleaned = ''.join(line for line in seed.splitlines(keepends=True)
+                      if not line.startswith('# Provisional profile: empty until recorded on the Mac'))
+    if cleaned and not cleaned.endswith('\n'):
+        cleaned += '\n'
+    if original is not None and original.startswith(GZIP_MAGIC) and cleaned == seed:
+        # A new gzip member keeps the compressed prefix intact for git deltas.
+        # The host, PrewarmUpload.swift and Python gzip read multi-member streams.
+        return original + gzip_bytes(tail)
+    return gzip_bytes(cleaned + tail)
+
+
 def iter_ordered(executor: ThreadPoolExecutor | None, func: Callable[[_T], _R],
                  items: Sequence[_T], prefetch: int = 32) -> Iterator[_R]:
     if executor is None or len(items) <= 1:
@@ -542,18 +555,8 @@ def plan_profile(parser: PipelineParser, directory: Path, specs: Sequence[Captur
             result.captures_to_delete.append((capture.path, capture.file_stat))
     if not additions:
         return
-    # The generated placeholder is obsolete once the manifest contains a recording.
-    cleaned = ''.join(line for line in seed.splitlines(keepends=True)
-                      if not line.startswith('# Provisional profile: empty until recorded on the Mac'))
-    if cleaned and not cleaned.endswith('\n'):
-        cleaned += '\n'
     tail = f'# Inbox captures from {", ".join(versions)}.\n' + ''.join(additions)
-    if original is not None and original.startswith(GZIP_MAGIC) and cleaned == seed:
-        # Append a new gzip member so existing compressed bytes stay intact for git deltas (and skip recompressing MBs).
-        # All readers (host nvn_mtl.m, PrewarmUpload.swift, Python gzip) support RFC 1952 multi-member gzip streams.
-        payload = original + gzip_bytes(tail)
-    else:
-        payload = gzip_bytes(cleaned + tail)
+    payload = append_manifest(original, seed, tail)
     name = profile.get('name', title) if profile is not None else title
     breakdown = ', '.join(f'{n:,} {kind}' for kind, n in sorted(kinds.items()))
     print(f'{display_label(name, title)}: {len(additions):,} new rows ({breakdown})')

@@ -878,6 +878,127 @@ def push(plan: ImportPlan, base: str, prune: bool = False) -> None:
     git('-c', 'pack.usePathWalk=true', 'push', 'origin', 'HEAD:main')
 
 
+MACNATIVE_URL = 'https://github.com/ly05010419/MacNativeGames.git'
+PACKED_KEY = re.compile(r'^([0-9a-f_-]{0,80}):([0-9a-f_-]{0,80}):((?:[0-9a-f]{2}|z[0-9a-f]+\.)*)$')
+MACNATIVE_KEY_SIZE = 544  # MacNativeGames pso_skey: 80-byte names, 344-byte state after a 38-byte header
+MACNATIVE_STATE = 344
+MACNATIVE_A2C = 68
+
+
+def unpack_macnative_key(text: str) -> str:
+    """A packed MacNativeGames pipeline key as hex, anything else unchanged."""
+    match = PACKED_KEY.match(text)
+    if not match:
+        return text
+    vertex, fragment, rest = match.groups()
+    key = (vertex.encode().hex().ljust(160, '0') + fragment.encode().hex().ljust(160, '0')
+           + re.sub(r'z([0-9a-f]+)\.', lambda run: '00' * int(run.group(1), 16), rest))
+    return key if len(key) == 2 * MACNATIVE_KEY_SIZE else text
+
+
+def macnative_short_name(raw: bytes) -> bytes:
+    """A variant name as the first 16 hex chars plus `_b`, NUL-padded to 24 bytes."""
+    name = raw.split(b'\0')[0].decode('ascii', 'replace').partition('-')[0]
+    return (name[:16] + '_b').encode().ljust(24, b'\0') if name else bytes(24)
+
+
+def convert_macnative_key(hex_key: str) -> str | None:
+    """One 544-byte MacNativeGames key as the 432-byte pso_skey hex, or None when a2c has extra bits."""
+    if len(hex_key) != 2 * MACNATIVE_KEY_SIZE:
+        return None
+    raw = bytes.fromhex(hex_key)
+    state = raw[200:]
+    if int.from_bytes(state[MACNATIVE_A2C:MACNATIVE_A2C + 4], 'little') & ~1:
+        return None
+    return (macnative_short_name(raw[:80]) + macnative_short_name(raw[80:160])
+            + raw[160:198] + b'\0\0' + state[:MACNATIVE_STATE]).hex()
+
+
+def convert_macnative_rows(path: Path) -> tuple[list[str], Counter[str]]:
+    """Render pipeline rows of a MacNativeGames shader_list.tsv, converted and deduplicated in file order."""
+    rows: list[str] = []
+    seen: set[str] = set()
+    counts: Counter[str] = Counter()
+    for line in path.read_text().splitlines():
+        fields = line.split('\t')
+        if not line or line.startswith('#') or fields[0] != 'R' or len(fields) < 2:
+            continue
+        converted = convert_macnative_key(unpack_macnative_key(fields[1]))
+        if converted is None:
+            counts['skipped'] += 1
+        elif f'R\t{converted}' in seen:
+            counts['duplicate'] += 1
+        else:
+            seen.add(f'R\t{converted}')
+            rows.append(f'R\t{converted}')
+            counts['converted'] += 1
+    return rows, counts
+
+
+def macnative_title(folder: Path) -> str | None:
+    """The title ID a MacNativeGames game folder names, from its README, build script or TITLE assignment."""
+    candidates = [folder / 'README.md', folder / 'build.py']
+    candidates.extend(sorted(folder.rglob('*.py')))
+    assignment = re.compile(r"^[A-Z_]*TITLE[A-Z_]*\s*=\s*['\"]([0-9A-Fa-f]{16})['\"]", re.M)
+    for candidate in candidates:
+        if not candidate.is_file():
+            continue
+        text = candidate.read_text(errors='ignore')
+        match = assignment.search(text) if candidate.suffix == '.py' else None
+        if match and valid_app_title(match.group(1).upper()):
+            return match.group(1).upper()
+        for found in re.findall(r'[0-9A-Fa-f]{16}', text):
+            if valid_app_title(found.upper()):
+                return found.upper()
+    return None
+
+
+def fetch_macnative(source: Path | str, work: Path) -> Path:
+    """A local MacNativeGames checkout, or a shallow clone of the URL under work."""
+    if isinstance(source, Path) and (source / 'games').is_dir():
+        return source
+    clone = work / 'MacNativeGames'
+    subprocess.run(['git', 'clone', '--depth', '1', str(source), str(clone)], check=True)
+    if not (clone / 'games').is_dir():
+        raise ValueError(f'{source}: no games/ folder')
+    return clone
+
+
+def plan_macnative(source: Path | str, only_games: set[str] | None, games_dirs: Sequence[Path], write: bool) -> ImportPlan:
+    """Convert MacNativeGames render rows into filtered inbox captures and plan them as usual."""
+    with TemporaryDirectory(prefix='nxnative-macnative-') as work_name:
+        work = Path(work_name)
+        root = fetch_macnative(source, work)
+        inbox = work / 'inbox'
+        inbox.mkdir()
+        for folder in sorted(root.glob('games/*/assets')):
+            if not (folder / 'shader_list.tsv').is_file():
+                continue
+            title = macnative_title(folder.parent)
+            if title is None or (only_games is not None and title not in only_games):
+                continue
+            rows, counts = convert_macnative_rows(folder / 'shader_list.tsv')
+            print(f'{folder.parent.name} ({title}): {counts["converted"]:,} converted, '
+                  f'{counts["duplicate"]:,} duplicate, {counts["skipped"]:,} skipped')
+            # Split past the inbox size limit; the chunk number only names the capture.
+            for chunk, start in enumerate(range(0, len(rows), 16384)):
+                chunk_data = ('# prewarm-filtered-v2\n' + '\n'.join(rows[start:start + 16384]) + '\n').encode()
+                (inbox / f'{title}--1.0.{chunk}--{hashlib.sha256(chunk_data).hexdigest()}.tsv').write_bytes(chunk_data)
+        if not any(inbox.iterdir()):
+            raise ValueError(f'{source}: no shader_list.tsv for the requested games')
+        result = plan(inbox, games_dirs)
+        if result.updates:
+            if write:
+                apply(result.updates)
+                print(f'Updated {len(result.updates)} manifest(s).', flush=True)
+                delete_captures(result.captures_to_delete)
+            else:
+                print(f'Preview: {len(result.updates)} manifest(s) would change.')
+        else:
+            print('No manifest updates.')
+        return result
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('folder', nargs='?', type=Path, help='folder containing downloaded inbox TSVs (omitted with --prune)')
@@ -885,7 +1006,9 @@ def main() -> int:
                         help='audit existing repository pso_manifest.tsv(.gz) files against available shader maps')
     parser.add_argument('--games-dir', action='append', type=Path, default=[],
                         help='game build or profile root to search for shader_map.tsv (repeatable; also reads DM_GAMES_DIR and REGRESS_GAMES)')
-    parser.add_argument('--games', help='comma-separated title IDs to check with --prune')
+    parser.add_argument('--macnative', type=Path, default=None,
+                        help=f'import render rows from a MacNativeGames checkout or URL (default {MACNATIVE_URL}); preview by default, write with --apply')
+    parser.add_argument('--games', help='comma-separated title IDs to check with --prune or --macnative')
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument('--apply', action='store_true', help='update local manifests and clean up the inbox')
     modes.add_argument('--push', action='store_true', help='push all manifest updates to GitHub main in one commit, then clean up the inbox')
@@ -893,17 +1016,27 @@ def main() -> int:
     if args.prune:
         if args.folder is not None:
             parser.error('folder cannot be passed with --prune')
+        if args.macnative is not None:
+            parser.error('--macnative cannot be passed with --prune')
+    elif args.macnative is not None:
+        if args.folder is not None:
+            parser.error('folder cannot be passed with --macnative')
+        if args.push:
+            parser.error('--macnative does not support --push')
     else:
         if args.folder is None:
             parser.error('the following arguments are required: folder')
         if args.games:
-            parser.error('--games requires --prune')
+            parser.error('--games requires --prune or --macnative')
         folder = args.folder.resolve()
         if not folder.is_dir():
             parser.error(f'not a folder: {folder}')
     only_games = {part.strip().upper() for part in args.games.split(',') if part.strip()} if args.games else None
     games_dirs = [path.resolve() for path in args.games_dir]
     try:
+        if args.macnative is not None:
+            plan_macnative(args.macnative, only_games, games_dirs, args.apply)
+            return 0
         base = prepare_main() if args.push else None
         result = plan_prune(games_dirs, only_games) if args.prune else plan(folder, games_dirs)
         write = args.apply or args.push

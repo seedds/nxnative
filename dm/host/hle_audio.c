@@ -40,6 +40,9 @@ typedef struct {
     uint8_t staged[STAGED_FRAMES * sizeof(int16_t) * 8]; // Up to 10 ms of PCM for at most eight channels
     size_t staged_pos, staged_size;    // Owned by the active consumer, like pos
     AudioUnit au;
+#if !TARGET_OS_IPHONE
+    AudioDeviceID pinned_dev;               // non-zero when au is a HALOutput unit bound to DM_AUDIO_DEVICE
+#endif
     int start_phase, reset_pending;         // a reset during start/stop replaces the unit after the HAL call returns
     int unit_lost;                          // a new unit (media services reset, route change) could not be made: the next route change tries again
     int closed;                             // Close returned while a start or stop was in flight: that worker frees the output
@@ -340,10 +343,13 @@ static AudioDeviceID env_out_device(void) {
     if (!want || !*want) return kAudioObjectUnknown;
     AudioObjectPropertyAddress pa = {kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
     UInt32 sz = 0; AudioDeviceID found = kAudioObjectUnknown;
-    if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &pa, 0, NULL, &sz) || !sz) return kAudioObjectUnknown;
-    AudioDeviceID *ids = malloc(sz);
+    if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &pa, 0, NULL, &sz) || sz < sizeof(AudioDeviceID)) return kAudioObjectUnknown;
+    UInt32 cap = sz;
+    AudioDeviceID *ids = malloc(cap);
     if (!ids || AudioObjectGetPropertyData(kAudioObjectSystemObject, &pa, 0, NULL, &sz, ids)) { free(ids); return kAudioObjectUnknown; }
-    for (UInt32 i = 0; i < sz / sizeof *ids && found == kAudioObjectUnknown; i++) {
+    UInt32 n = cap / sizeof *ids;
+    if (sz < cap) { UInt32 got = sz / sizeof *ids; if (got < n) n = got; }
+    for (UInt32 i = 0; i < n && found == kAudioObjectUnknown; i++) {
         AudioObjectPropertyAddress na = {kAudioObjectPropertyName, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
         CFStringRef name = NULL; UInt32 nsz = sizeof(CFStringRef); char buf[256] = {0};
         if (!AudioObjectGetPropertyData(ids[i], &na, 0, NULL, &nsz, &name) && name) {
@@ -425,9 +431,12 @@ static OSStatus route_device_changed(AudioObjectID id, UInt32 n, const AudioObje
     (void)id; (void)n; (void)pa; (void)ctx; route_queue(); return noErr;
 }
 static void route_listen(void) {
-    AudioObjectPropertyAddress pa = {kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
-    OSStatus st = AudioObjectAddPropertyListener(kAudioObjectSystemObject, &pa, route_device_changed, NULL);
-    if (st) LOG("[RED] audio: cannot listen for the default output device (status %d)", (int)st);
+    static const AudioObjectPropertySelector sys[] = {kAudioHardwarePropertyDefaultOutputDevice, kAudioHardwarePropertyDevices};
+    for (size_t i = 0; i < sizeof sys / sizeof *sys; i++) {
+        AudioObjectPropertyAddress pa = {sys[i], kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+        OSStatus st = AudioObjectAddPropertyListener(kAudioObjectSystemObject, &pa, route_device_changed, NULL);
+        if (st) LOG("[RED] audio: cannot listen for %s (status %d)", i ? "audio devices" : "the default output device", (int)st);
+    }
 }
 #endif
 static int audio_output_channels(int *moved) {
@@ -485,8 +494,30 @@ static OSStatus au_create(aout *a, int route) {   // route: dm_audio_output_chan
                                    .componentSubType = kAudioUnitSubType_DefaultOutput,
 #endif
                                    .componentManufacturer = kAudioUnitManufacturer_Apple};
-    AudioComponent c = AudioComponentFindNext(NULL, &d);
-    a->au = NULL; if (!c || AudioComponentInstanceNew(c, &a->au)) { a->au = NULL; return -1; }
+    a->au = NULL;
+#if !TARGET_OS_IPHONE
+    a->pinned_dev = kAudioObjectUnknown;
+    // DefaultOutput follows every macOS default-output change even after CurrentDevice is set (switching AirPods <-> speakers pulls a DM_AUDIO_DEVICE
+    // game off its pinned TV/device). HALOutput stays bound to the pinned AudioDeviceID; fall back to DefaultOutput only if it cannot open or bind.
+    AudioDeviceID pinned = env_out_device();
+    if (pinned != kAudioObjectUnknown) {
+        AudioComponentDescription hd = d;
+        hd.componentSubType = kAudioUnitSubType_HALOutput;
+        AudioComponent hc = AudioComponentFindNext(NULL, &hd);
+        OSStatus pst = !hc ? -1 : AudioComponentInstanceNew(hc, &a->au);
+        if (!pst) pst = AudioUnitSetProperty(a->au, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &pinned, sizeof pinned);
+        if (pst) {
+            LOG("[RED] audio: cannot use the DM_AUDIO_DEVICE output (status %d): the default output plays", (int)pst);
+            if (a->au) { AudioComponentInstanceDispose(a->au); a->au = NULL; }
+        } else {
+            a->pinned_dev = pinned;
+        }
+    }
+#endif
+    if (!a->au) {
+        AudioComponent c = AudioComponentFindNext(NULL, &d);
+        if (!c || AudioComponentInstanceNew(c, &a->au)) { a->au = NULL; return -1; }
+    }
     a->dev_ch = unit_channels(a, route);
     unsigned ch = (unsigned)a->dev_ch;
     AudioStreamBasicDescription f = {.mSampleRate = a->rate ? a->rate : RATE, .mFormatID = kAudioFormatLinearPCM,
@@ -495,11 +526,6 @@ static OSStatus au_create(aout *a, int route) {   // route: dm_audio_output_chan
                                      .mChannelsPerFrame = ch, .mBitsPerChannel = 16};
     AURenderCallbackStruct cb = {au_render, a};
 #if !TARGET_OS_IPHONE
-    AudioDeviceID pinned = env_out_device();
-    if (pinned != kAudioObjectUnknown) {
-        OSStatus st = AudioUnitSetProperty(a->au, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &pinned, sizeof pinned);
-        if (st) LOG("[RED] audio: cannot use the DM_AUDIO_DEVICE output (status %d): the default output plays", (int)st);
-    }
     const AudioUnitPropertyID props[] = {kAudioOutputUnitProperty_CurrentDevice, kAudioUnitProperty_StreamFormat};
     for (unsigned i = 0; i < sizeof props / sizeof *props; i++) {
         OSStatus st = AudioUnitAddPropertyListener(a->au, props[i], au_device_changed, NULL);
@@ -514,7 +540,12 @@ static OSStatus au_create(aout *a, int route) {   // route: dm_audio_output_chan
     }
     if (!st) st = AudioUnitSetProperty(a->au, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &cb, sizeof cb);
     if (!st) st = AudioUnitInitialize(a->au);
-    if (st) { au_dispose(a->au); a->au = NULL; }
+    if (st) {
+        au_dispose(a->au); a->au = NULL;
+#if !TARGET_OS_IPHONE
+        a->pinned_dev = kAudioObjectUnknown;
+#endif
+    }
     return st;
 }
 // OpenAudioOut runs on the game's thread, and creating the AudioUnit takes about 24 KB of stack (measured on the Mac: component lookup, instance, Initialize), more than some game threads have
@@ -1802,15 +1833,26 @@ void dm_audio_reset(void) {
 static void route_sync(int route, int moved) {
     if (g_suspended || g_paused) return;
     uint64_t settle_until = moved ? now_ns() + WD_ROUTE_SETTLE_MS * 1000000ull : 0;
+#if !TARGET_OS_IPHONE
+    AudioDeviceID target_pin = env_out_device();
+#endif
     for (int i = 0; i < AOMAX; i++) {
         aout *a = g_aos[i]; if (!a || a->reset_pending) continue;
         if (!a->au) { if (a->unit_lost) au_remake(a, route, "the route change"); continue; }
         int want = unit_channels(a, route);
-        if (want == a->dev_ch) {
+        int pin_changed = 0;
+#if !TARGET_OS_IPHONE
+        // HALOutput stays bound to its initial AudioDeviceID; reopen when the pinned device disappears, moves to a new ID, or appears after fallback.
+        pin_changed = a->pinned_dev != target_pin && (a->pinned_dev != kAudioObjectUnknown || moved);
+#endif
+        if (want == a->dev_ch && !pin_changed) {
             if (moved && atomic_load(&a->state) == STATE_STARTED) a->route_until = settle_until;
             continue;
         }
-        LOG("audio #%d: the output route takes %d channels now: the AudioUnit is replaced (%d → %d channels%s)", a->id, route, a->dev_ch, want, want == 2 && (a->sink_pcm || a->ch == 6) ? ", stereo fold by the host" : "");
+        if (want != a->dev_ch)
+            LOG("audio #%d: the output route takes %d channels now: the AudioUnit is replaced (%d → %d channels%s)", a->id, route, a->dev_ch, want, want == 2 && (a->sink_pcm || a->ch == 6) ? ", stereo fold by the host" : "");
+        else
+            LOG("audio #%d: DM_AUDIO_DEVICE changed: the AudioUnit is replaced", a->id);
         au_reopen(a, route);
     }
 }

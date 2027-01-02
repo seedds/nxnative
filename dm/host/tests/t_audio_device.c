@@ -32,10 +32,13 @@ static OSStatus mock_aogpd(AudioObjectID id, const AudioObjectPropertyAddress *p
 #define AudioObjectGetPropertyData mock_aogpd
 static OSStatus mock_aogpds(AudioObjectID, const AudioObjectPropertyAddress *, UInt32, const void *, UInt32 *);
 #define AudioObjectGetPropertyDataSize mock_aogpds
-static AudioObjectPropertyListenerProc system_route_listener, device_route_listener, layout_route_listener;
+static AudioObjectPropertyListenerProc system_route_listener, devices_route_listener, device_route_listener, layout_route_listener;
 static OSStatus mock_route_add(AudioObjectID id, const AudioObjectPropertyAddress *pa, AudioObjectPropertyListenerProc cb, void *ctx) {
     assert(!ctx);
-    if (id == kAudioObjectSystemObject) { assert(pa->mSelector == kAudioHardwarePropertyDefaultOutputDevice); system_route_listener = cb; }
+    if (id == kAudioObjectSystemObject) {
+        if (pa->mSelector == kAudioHardwarePropertyDefaultOutputDevice) system_route_listener = cb;
+        else { assert(pa->mSelector == kAudioHardwarePropertyDevices); devices_route_listener = cb; }
+    }
     else if (pa->mSelector == kAudioDevicePropertyPreferredChannelLayout) { assert(pa->mScope == kAudioObjectPropertyScopeOutput); layout_route_listener = cb; }
     else { assert(pa->mSelector == kAudioDevicePropertyStreamFormat); device_route_listener = cb; }
     return noErr;
@@ -69,7 +72,13 @@ static struct {
     _Atomic int route_ch;                // the fixture changes the device's channel count while queued route checks may read it
     int format_ch;                       // channels of the unit's input format, as last set
     AudioChannelLayoutTag layout_tag;    // the unit's input channel layout, as last set (0: none)
+    OSType subtype;                      // componentSubType requested by au_create
+    OSStatus hal_new_error;              // error returned when instantiating HALOutput
+    OSStatus pin_error;                  // error returned when setting CurrentDevice on HALOutput
 } unit;
+static const char *mock_pin_name;
+enum { PIN_OUT = 200 };
+static AudioDeviceID mock_pin_id = PIN_OUT;
 static AudioUnit fake_au(void) { return (AudioUnit)&unit; }
 static int check_open_publication;
 static void changed(AudioUnitPropertyID id, AudioUnitScope scope, AudioUnitElement el) {
@@ -77,9 +86,14 @@ static void changed(AudioUnitPropertyID id, AudioUnitScope scope, AudioUnitEleme
     if (cb) cb(&unit, fake_au(), id, scope, el);
 }
 static AudioComponent mock_find(AudioComponent c, const AudioComponentDescription *d) {
-    (void)c; assert(d->componentSubType == kAudioUnitSubType_DefaultOutput); return (AudioComponent)&unit;
+    (void)c;
+    assert(d->componentSubType == kAudioUnitSubType_DefaultOutput ||
+           (mock_pin_name && d->componentSubType == kAudioUnitSubType_HALOutput));
+    unit.subtype = d->componentSubType;
+    return (AudioComponent)&unit;
 }
 static OSStatus mock_new(AudioComponent c, AudioComponentInstance *au) {
+    if (unit.subtype == kAudioUnitSubType_HALOutput && unit.hal_new_error) return unit.hal_new_error;
     if (check_open_publication) {
         // Lifecycle/watchdog readers must never find the output while its unit is being constructed.
         aout *pending = (aout *)((char *)au - offsetof(aout, au));
@@ -121,6 +135,10 @@ static OSStatus mock_set(AudioUnit au, AudioUnitPropertyID id, AudioUnitScope sc
     } else if (id == kAudioUnitProperty_AudioChannelLayout) {
         assert(scope == kAudioUnitScope_Input && el == 0 && size == sizeof(AudioChannelLayout));
         unit.layout_tag = ((const AudioChannelLayout *)data)->mChannelLayoutTag;
+    } else if (id == kAudioOutputUnitProperty_CurrentDevice) {
+        assert(scope == kAudioUnitScope_Global && size == sizeof(AudioDeviceID));
+        if (unit.pin_error) return unit.pin_error;
+        unit.device = *(const AudioDeviceID *)data;
     } else {
         assert(id == kAudioUnitProperty_SetRenderCallback && scope == kAudioUnitScope_Input && size == sizeof(AURenderCallbackStruct));
     }
@@ -169,8 +187,17 @@ static OSStatus mock_aogpd(AudioObjectID id, const AudioObjectPropertyAddress *p
         return st;
     }
     if (pa->mSelector == kAudioDevicePropertyStreamFormat) {
-        assert((id == SYS_OUT || id == SYS_OUT + 1) && pa->mScope == kAudioObjectPropertyScopeOutput);
+        assert((id == SYS_OUT || id == SYS_OUT + 1 || id == PIN_OUT || id == PIN_OUT + 1) && pa->mScope == kAudioObjectPropertyScopeOutput);
         AudioStreamBasicDescription f = {.mChannelsPerFrame = (UInt32)unit.route_ch}; memcpy(data, &f, sizeof f); return noErr;
+    }
+    if (mock_pin_name && pa->mSelector == kAudioHardwarePropertyDevices) {
+        assert(id == kAudioObjectSystemObject && *sz >= sizeof(AudioDeviceID));
+        *(AudioDeviceID *)data = mock_pin_id; *sz = sizeof(AudioDeviceID); return noErr;
+    }
+    if (mock_pin_name && pa->mSelector == kAudioObjectPropertyName && id == mock_pin_id) {
+        assert(*sz >= sizeof(CFStringRef));
+        *(CFStringRef *)data = CFStringCreateWithCString(NULL, mock_pin_name, kCFStringEncodingUTF8);
+        return noErr;
     }
     return kAudioHardwareUnknownPropertyError;   // no device name (DM_AUDIO_DEVICE is unset in this test)
 }
@@ -182,6 +209,7 @@ static OSStatus mock_aogpds(AudioObjectID id, const AudioObjectPropertyAddress *
         pthread_mutex_unlock(&route_layout_mu);
         return st;
     }
+    if (mock_pin_name && pa->mSelector == kAudioHardwarePropertyDevices) { *sz = sizeof(AudioDeviceID); return noErr; }
     return kAudioHardwareUnknownPropertyError;   // device lists: none (DM_AUDIO_DEVICE is unset here)
 }
 static OSStatus mock_init(AudioUnit au) { assert(au == fake_au()); return unit.init_error; }
@@ -863,6 +891,78 @@ int main(void) {
     unit.init_error = 0; test_sink_route();
     blocked_stop();
     test_route_layouts();
+
+    // Pinned DM_AUDIO_DEVICE uses HALOutput so macOS default-output switches (AirPods <-> speakers) do not move the unit.
+    // Failed HALOutput instantiation or CurrentDevice bind falls back cleanly to DefaultOutput; unplugging or replugging the pinned device reopens it.
+    assert(devices_route_listener != NULL);
+    mock_pin_name = "Test TV HDMI"; mock_pin_id = PIN_OUT;
+    setenv("DM_AUDIO_DEVICE", "Test TV", 1);
+    unit.subtype = 0; unit.device = 0; unit.hal_new_error = 0; unit.pin_error = 0; unit.route_ch = 2; unit.rate = 48000;
+    unsigned disp_pin = unit.disposals;
+    aout pinned = {.ch = 2};
+    assert(au_create(&pinned, 2) == noErr && pinned.au);
+    assert(unit.subtype == kAudioUnitSubType_HALOutput && unit.device == PIN_OUT && pinned.pinned_dev == PIN_OUT && unit.disposals == disp_pin);
+    au_dispose(pinned.au); pinned.au = NULL;
+    assert(unit.disposals == disp_pin + 1);
+
+    unit.subtype = 0; unit.device = 1; unit.pin_error = kAudioHardwareBadDeviceError;
+    assert(au_create(&pinned, 2) == noErr && pinned.au);
+    assert(unit.subtype == kAudioUnitSubType_DefaultOutput && pinned.pinned_dev == kAudioObjectUnknown && unit.disposals == disp_pin + 2);
+    au_dispose(pinned.au); pinned.au = NULL;
+    assert(unit.disposals == disp_pin + 3);
+    unit.pin_error = 0;
+
+    unit.subtype = 0; unit.device = 1; unit.hal_new_error = -1;
+    assert(au_create(&pinned, 2) == noErr && pinned.au);
+    assert(unit.subtype == kAudioUnitSubType_DefaultOutput && pinned.pinned_dev == kAudioObjectUnknown && unit.disposals == disp_pin + 3);
+    au_dispose(pinned.au); pinned.au = NULL;
+    assert(unit.disposals == disp_pin + 4);
+    unit.hal_new_error = 0;
+
+    // Live stereo output pinned to Test TV: switching system default does not replace the unit; unplugging reopens to DefaultOutput; replugging on a new ID re-pins to HALOutput.
+    uint32_t outp[16] = {0};
+    assert(h_au_OpenDef0(outp, prm) == RES_OK);
+    aout *pa = ao(outp);
+    assert(unit.subtype == kAudioUnitSubType_HALOutput && unit.device == PIN_OUT && pa->pinned_dev == PIN_OUT);
+    unsigned disp_live = unit.disposals;
+    default_device = SYS_OUT + 1;
+    AudioObjectPropertyAddress dpa = {kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+    system_route_listener(kAudioObjectSystemObject, 1, &dpa, NULL);
+    usleep(50000); dm_audio_route_changed();
+    assert(unit.disposals == disp_live && unit.subtype == kAudioUnitSubType_HALOutput && pa->pinned_dev == PIN_OUT);
+
+    mock_pin_name = NULL;
+    AudioObjectPropertyAddress devpa = {kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+    devices_route_listener(kAudioObjectSystemObject, 1, &devpa, NULL);
+    for (int i = 0; i < 300; i++) {
+        pthread_mutex_lock(&g_aos_lock);
+        int done = pa->pinned_dev == kAudioObjectUnknown && unit.subtype == kAudioUnitSubType_DefaultOutput;
+        pthread_mutex_unlock(&g_aos_lock);
+        if (done) break;
+        usleep(10000);
+    }
+    assert(pa->pinned_dev == kAudioObjectUnknown && unit.subtype == kAudioUnitSubType_DefaultOutput && unit.disposals == disp_live + 1);
+
+    mock_pin_name = "Test TV HDMI"; mock_pin_id = PIN_OUT + 1;
+    devices_route_listener(kAudioObjectSystemObject, 1, &devpa, NULL);
+    for (int i = 0; i < 300; i++) {
+        pthread_mutex_lock(&g_aos_lock);
+        int done = pa->pinned_dev == PIN_OUT + 1 && unit.subtype == kAudioUnitSubType_HALOutput;
+        pthread_mutex_unlock(&g_aos_lock);
+        if (done) break;
+        usleep(10000);
+    }
+    assert(pa->pinned_dev == PIN_OUT + 1 && unit.subtype == kAudioUnitSubType_HALOutput && unit.device == PIN_OUT + 1 && unit.disposals == disp_live + 2);
+    h_au_Close(outp);
+    assert(!object.key && unit.disposals == disp_live + 3);
+
+    // Unset DM_AUDIO_DEVICE uses DefaultOutput.
+    unsetenv("DM_AUDIO_DEVICE"); mock_pin_name = NULL; mock_pin_id = PIN_OUT; default_device = SYS_OUT;
+    unit.subtype = 0; unit.device = 1;
+    assert(au_create(&pinned, 2) == noErr && pinned.au);
+    assert(unit.subtype == kAudioUnitSubType_DefaultOutput && pinned.pinned_dev == kAudioObjectUnknown);
+    au_dispose(pinned.au); pinned.au = NULL;
+
     puts("audio device: buffer configuration, blocked start/stop, callback handoff, retry and lifecycle passed");
     return 0;
 }

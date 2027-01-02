@@ -601,18 +601,101 @@ static int run_icb_fallback_sparse_mixed(const char *name, uint8_t *pool, prog_t
     return good;
 }
 
-// Regression test for big_can_drain_now() while g_blit is open (mdx_run_core opens g_blit before sib_pages_for -> mtl_gpu_addr -> big_promote).
+// Regression test for big_can_drain_now():
+//   - parked coalesced g_blit between ops (g_blit_busy == 0) MUST allow draining (gpu_read_wait closes g_blit cleanly via rp_end),
+//   - actively borrowed g_blit (g_blit_busy > 0, e.g. mdx_run_core) MUST block draining,
+//   - any non-g_blit local encoder (enc_c_begin, g_cb_enc != g_blit, e.g. ixc_run) MUST block draining.
 static int run_big_can_drain_blit(void) {
     mtl_sub_begin();
     int idle_ok = big_can_drain_now() == 1;
     id<MTL4ComputeCommandEncoder> ce = dispatch_enc();
-    int open_blocked = (ce != nil && g_blit != nil) && (big_can_drain_now() == 0);
+    int parked_ok = (ce != nil && g_blit != nil) && (big_can_drain_now() == 1);
+    g_blit_busy++;
+    int busy_blocked = big_can_drain_now() == 0;
+    g_blit_busy--;
+    int unbusy_ok = big_can_drain_now() == 1;
     enc_close_blit();
-    int closed_ok = (g_blit == nil) && (big_can_drain_now() == 1);
+    id<MTL4ComputeCommandEncoder> local_ce = enc_c_begin();
+    int local_blocked = (local_ce != nil && g_cb_enc != g_blit) && (big_can_drain_now() == 0);
+    enc_c_end(local_ce);
+    int closed_ok = (g_blit == nil && g_cb_enc == nil) && (big_can_drain_now() == 1);
     int done = mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error();
-    int good = idle_ok && open_blocked && closed_ok && done;
-    printf("%-44s idle=%d open_blocked=%d closed=%d %s\n", "big_can_drain_now blocks while g_blit open",
-           idle_ok, open_blocked, closed_ok, good ? "ok" : "FAILED");
+    int good = idle_ok && parked_ok && busy_blocked && unbusy_ok && local_blocked && closed_ok && done;
+    printf("%-44s idle=%d parked=%d busy=%d local=%d closed=%d %s\n", "big_can_drain_now parked/busy/local enc",
+           idle_ok, parked_ok, busy_blocked, local_blocked, closed_ok, good ? "ok" : "FAILED");
+    return good;
+}
+
+// End-to-end regression test for mdx_run_core() mixing nq_plain + nrq_icb over a chunked BIG_MIN index buffer:
+// mdx_run_core must promote the BIG_MIN pool cleanly before opening ce (even with parked g_blit from OP_COPY_B2B)
+// instead of closing g_blit out from under ce mid-mdx_run_core.
+static int run_mdx_big_promote(uint8_t *pool, prog_t *green, prog_t *icb_prog) {
+    const size_t BSZ = BIG_MIN;
+    uint8_t *big_mem = mmap(NULL, BSZ, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    if (big_mem == MAP_FAILED) return 0;
+    NVNmemoryPool big_pool = {0};
+    pool_builder_t bb = {.mem = big_mem, .size = BSZ, .flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+    if (!h_nvnMemoryPoolInitialize(&big_pool, (const NVNmemoryPoolBuilder *)&bb)) {
+        munmap(big_mem, BSZ);
+        return 0;
+    }
+    uint64_t big_base = (uint64_t)(uintptr_t)big_mem;
+    uint16_t *ix = (uint16_t *)(big_mem + 128);
+    ix[4] = 3; ix[5] = 4; ix[6] = 5;
+    // Create an initial chunk so big_pool has active chunks (requiring big_promote drain on MTL_LEN_UNKNOWN).
+    void *cb_tmp = NULL; uint64_t co_tmp = 0, cg_tmp = 0;
+    int chunked_before = mtl_gpu_addr(big_base, 64, &cb_tmp, &co_tmp, &cg_tmp) &&
+                         atomic_load_explicit(&g_big_chunked_n, memory_order_relaxed) > 0;
+
+    enum { N = 16, REC = 20 };
+    uint64_t base = (uint64_t)(uintptr_t)pool;
+    // Plain indirect arrays draw record (goes to nq_plain, opening ce first if not pre-promoted)
+    uint32_t *plain_rec = (uint32_t *)(pool + 256);
+    plain_rec[0] = 3; plain_rec[1] = 1; plain_rec[2] = 0; plain_rec[3] = 0;
+    // Indexed multi-draw record (goes to nrq_icb, reading index buffer from big_base + 128)
+    memset(pool + 512, 0, N * REC);
+    uint32_t *r1 = (uint32_t *)(pool + 512 + REC);
+    r1[0] = 3; r1[1] = 1; r1[2] = 4; r1[3] = (uint32_t)(int32_t)-3; r1[4] = 5;
+    *(uint32_t *)(pool + 16) = 3;
+    *(uint32_t *)pool = ~3u;
+
+    NVNcommandBuffer cb = {0};
+    CB(&cb)->cur = storage; CB(&cb)->end = storage + sizeof storage;
+    h_nvnCommandBufferBeginRecording(&cb);
+    h_nvnCommandBufferCopyBufferToBuffer(&cb, base + 16, base, sizeof(uint32_t), 0);
+    h_nvnCommandBufferBindProgram(&cb, (const NVNprogram *)green, 3);
+    h_nvnCommandBufferDrawArrays(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+    h_nvnCommandBufferMultiDrawArraysIndirectCount(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, base + 256, base, 1, 16);
+    h_nvnCommandBufferBindProgram(&cb, (const NVNprogram *)icb_prog, 3);
+    h_nvnCommandBufferMultiDrawElementsIndirectCount(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES,
+        NVN_INDEX_TYPE_UNSIGNED_SHORT, big_base + 128, base + 512, base, N, REC);
+    uint64_t handle = (uintptr_t)nvn_rec_linear(h_nvnCommandBufferEndRecording(&cb), NULL);
+
+    tex_t rt = {.magic = MAGIC('T', 'E', 'X', 0), .serial = nvn_new_serial()};
+    rt.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = PIXELS, .height = PIXELS, .depth = 1, .levels = 1, .samples = 1};
+    MTLTextureDescriptor *td = tex_desc(&rt, 0); td.storageMode = MTLStorageModeShared;
+    id<MTLTexture> out = [g_dev newTextureWithDescriptor:td]; res_add(out);
+    mtl_tex_init(&rt); serial_put(rt.serial, out);
+
+    uint8_t pixels[PIXELS * PIXELS * 4] = {0};
+    [out replaceRegion:MTLRegionMake2D(0, 0, PIXELS, PIXELS) mipmapLevel:0 withBytes:pixels bytesPerRow:PIXELS * 4];
+    state_reset(); memset(&R, 0, sizeof R); R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &rt;
+    S.ds.dt = S.ds.dw = S.ds.st = 0; S.poly.cull = 0; S.color.blend_en = 0; S.chmask.mask = 0xffff;
+    mtl_sub_begin();
+    mtl_exec((const uint8_t *)(uintptr_t)handle);
+    int done = mtl_wait(mtl_sub_commit(), 10000000000ull) && !mtl_last_commit_error();
+    int promoted = atomic_load_explicit(&g_big_chunked_n, memory_order_relaxed) == 0;
+    [out getBytes:pixels bytesPerRow:PIXELS * 4 fromRegion:MTLRegionMake2D(0, 0, PIXELS, PIXELS) mipmapLevel:0];
+    const uint8_t *c = &pixels[((PIXELS / 2) * PIXELS + PIXELS / 2) * 4];
+    int good = chunked_before && done && (!mdi_icb_on() || promoted) && g_blit_busy == 0 && c[0] == 255 && c[1] == 0 && c[2] == 255;
+    printf("%-44s chunked=%d promoted=%d pixel=%u,%u,%u %s\n", "mdx_run_core promotes BIG_MIN IB before ce",
+           chunked_before, promoted, c[0], c[1], c[2], good ? "ok" : "FAILED");
+
+    free((void *)(uintptr_t)handle);
+    mtl_tex_release(&rt);
+    h_nvnMemoryPoolFinalize(&big_pool);
+    mtl_drain();
+    munmap(big_mem, BSZ);
     return good;
 }
 
@@ -777,6 +860,7 @@ int main(void) {
         failures += !run_icb_fallback("ICB unsupported fallback + prescan", pool, &pg[0], &pg[4]);
         failures += !run_icb_fallback_sparse_mixed("ICB fallback sparse mixed pass", pool, &pg[0], &pg[1], &pg[4]);
         failures += !run_big_can_drain_blit();
+        failures += !run_mdx_big_promote(pool, &pg[0], &pg[3]);
         failures += !run_sib_chunked("chunked sib_copy u16 (>SIB_CHUNK)", pool, &pg[0], &pg[1], 0);
         failures += !run_sib_chunked("chunked sib_copy u32 (>SIB_CHUNK)", pool, &pg[0], &pg[1], 1);
         for (int k = 0; k < 5; k++) serial_del(pg[k].serial);

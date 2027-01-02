@@ -46,7 +46,7 @@ static void ixc_run(const p_draw *dw, const p_draw_idx *di) {
     if (g_enc) { g_ixc_splits++; PD("M %llu indirect draw conversion: render pass split here", g_stat_pass); rp_end(); }
     enc_close_blit();
     int n = g_ixc_n - n0, na = 0; if (n <= 0) return;
-    if (__builtin_expect(atomic_load_explicit(&g_big_chunked_n, memory_order_relaxed) != 0, 0)) {
+    if (__builtin_expect(big_or_vspan_pending(), 0)) {
         for (int i = 0; i < n; i++) if (g_ixc[n0 + i].itype >= 0) big_prepare_addr(g_ixc[n0 + i].ibuf, "indirect index buffer (ixc)");
     }
     typedef struct { uint64_t rec, args; uint32_t prim, cap; } ajob;
@@ -1953,6 +1953,14 @@ static uint64_t mdx_run_core(const p_draw *dw, const p_draw_idx *di, const p_mul
     int nq_plain = 0, nq_sib = 0, nrq_sib = 0, nrq_icb = 0;
     for (int k = 0; k < nq; k++) { if (q[k].sparse) nq_sib++; else nq_plain++; }
     for (int k = 0; k < nrq; k++) { if (rq[k].sparse) nrq_sib++; if (rq[k].use_icb) nrq_icb++; }
+    // Promote any chunked BIG_MIN index buffer or drain overlapping retired spans before opening `ce`
+    // (matches ixc_run and big_prepare_draw; avoids closing g_blit out from under a held local `ce`).
+    if (__builtin_expect(nrq_icb && big_or_vspan_pending(), 0)) {
+        for (int k = 0; k < nrq; k++) {
+            if (rq[k].use_icb && !rq[k].sparse && (rq[k].words & 7u) == 5u && rq[k].ibuf)
+                big_prepare_addr(rq[k].ibuf, "indirect index buffer (mdx)");
+        }
+    }
     sib_slot *sib = (nq_sib || nrq_sib) ? sib_acquire() : NULL;
     icb_slot *icbs = nrq_icb ? icb_acquire() : NULL;
     uint64_t sib_disp_gpu = 0;
@@ -1981,7 +1989,7 @@ static uint64_t mdx_run_core(const p_draw *dw, const p_draw_idx *di, const p_mul
             else if (bw == 0) cg = rg;
             j[pi++] = (mjob){rg, cg, out_g, q[k].i, q[k].words};
         }
-        ce = dispatch_enc(); [ce setArgumentTable:at]; at_addr(at, ab.gpuAddress + ao, 0, "multi-draw indirect table slot", 0); [ce setComputePipelineState:ps];
+        ce = dispatch_enc(); g_blit_busy++; [ce setArgumentTable:at]; at_addr(at, ab.gpuAddress + ao, 0, "multi-draw indirect table slot", 0); [ce setComputePipelineState:ps];
         enc_c_dispatch(ce, MTLSizeMake((NSUInteger)nj / 64, 1, 1), MTLSizeMake(64, 1, 1));
     }
     if (nq_sib > 0 && sib) {
@@ -2001,7 +2009,7 @@ static uint64_t mdx_run_core(const p_draw *dw, const p_draw_idx *di, const p_mul
             any = 1;
         }
         if (any) {
-            if (!ce) { ce = dispatch_enc(); [ce setArgumentTable:at]; }
+            if (!ce) { ce = dispatch_enc(); g_blit_busy++; [ce setArgumentTable:at]; }
             if (g_sib_ce_sub == g_sub_serial && g_sib_ce_last == (__bridge const void *)ce)
                 [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
             at_addr(at, ab.gpuAddress + ao, 0, "sparse indirect draw plan slot", 0);
@@ -2066,7 +2074,7 @@ static uint64_t mdx_run_core(const p_draw *dw, const p_draw_idx *di, const p_mul
             }
             if (ci > 0) {
                 pargs->jobs = rjobs_gpu; pargs->n = ci; pargs->pad = 0;
-                if (!ce) { ce = dispatch_enc(); [ce setArgumentTable:at]; }
+                if (!ce) { ce = dispatch_enc(); g_blit_busy++; [ce setArgumentTable:at]; }
                 if (icb_has_sib && !sib_dispatched && g_sib_ce_sub == g_sub_serial && g_sib_ce_last == (__bridge const void *)ce)
                     [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
                 at_addr(at, base_gpu, 0, "multi-draw ICB plan args", 0);
@@ -2096,7 +2104,7 @@ static uint64_t mdx_run_core(const p_draw *dw, const p_draw_idx *di, const p_mul
                 sib_prjob rj = {rg, cg, og, pg_gpu, sib->curs.gpuAddress, sib_disp_gpu, sib->jobs.gpuAddress, rq[k].stride, rq[k].max_n, rq[k].words, rq[k].itype == 1 ? 2u : 4u, pg_off, pg_cnt};
                 memcpy((uint8_t *)ab.contents + ao, &rj, sizeof rj);
                 rq[k].e->out = og; rq[k].e->ib_gpu = sib->ib.gpuAddress; rq[k].e->ib_len = sib->ib.length;
-                if (!ce) { ce = dispatch_enc(); [ce setArgumentTable:at]; }
+                if (!ce) { ce = dispatch_enc(); g_blit_busy++; [ce setArgumentTable:at]; }
                 if (!sib_dispatched && g_sib_ce_sub == g_sub_serial && g_sib_ce_last == (__bridge const void *)ce)
                     [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
                 at_addr(at, ab.gpuAddress + ao, 0, "sparse multi-draw indirect range slot", 0);
@@ -2109,7 +2117,7 @@ static uint64_t mdx_run_core(const p_draw *dw, const p_draw_idx *di, const p_mul
                 mrjob rj = {rg, cg, og, rq[k].stride, rq[k].max_n, rq[k].words};
                 memcpy((uint8_t *)ab.contents + ao, &rj, sizeof rj);
                 rq[k].e->out = og;
-                if (!ce) { ce = dispatch_enc(); [ce setArgumentTable:at]; }
+                if (!ce) { ce = dispatch_enc(); g_blit_busy++; [ce setArgumentTable:at]; }
                 at_addr(at, ab.gpuAddress + ao, 0, "multi-draw indirect range slot", 0);
                 [ce setComputePipelineState:ps_range];
                 enc_c_dispatch(ce, MTLSizeMake((NSUInteger)((rq[k].max_n + 63u) / 64u), 1, 1), MTLSizeMake(64, 1, 1));
@@ -2128,7 +2136,7 @@ static uint64_t mdx_run_core(const p_draw *dw, const p_draw_idx *di, const p_mul
         g_sib_ce_sub = g_sub_serial; g_sib_ce_last = (__bridge const void *)ce;
         static int once; if (!once++) MLOG("sparse indirect index buffer compaction: first run (GPU-side copy through sparse page table, %llu MB staging)", (unsigned long long)(sib->ib.length >> 20));
     }
-    if (ce) { [ce setArgumentTable:g_ct]; g_blit_ct = 1; }
+    if (ce) { [ce setArgumentTable:g_ct]; g_blit_ct = 1; g_blit_busy--; }
     args_dirty_all();
     g_mdx_draws += total_draws; if (g_mdx_wr == ~0ull) g_mdx_wr = g_vbuf_write_epoch;
     if (!g_mdx_runs++) MLOG("indirect-count multi-draw masking: first time, %llu draws (their records are copied on the GPU, zeros past the count, before the render pass)", (unsigned long long)total_draws);

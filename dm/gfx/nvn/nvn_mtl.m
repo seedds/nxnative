@@ -1570,6 +1570,9 @@ static int pend_read_at(int e, uint64_t a, uint64_t n, void *out, int *kind) {
 static int pend_read(uint64_t a, uint64_t n, void *out, int *kind) { return pend_read_at(pend_last(a, n), a, n, out, kind); }
 static id g_cb;
 static id<MTL4ComputeCommandEncoder> g_blit;
+// Non-zero while a caller actively holds a local reference to g_blit across address lookups (e.g. mdx_run_core);
+// parked coalesced g_blit between ops has g_blit_busy == 0 and can be closed cleanly by gpu_read_wait.
+static int g_blit_busy;
 // Buffer operations may use distinct Metal GPU addresses for one allocation
 // (overlapping pools or sparse mappings). Their encoder barriers need alias cache visibility.
 static int g_blit_alias;

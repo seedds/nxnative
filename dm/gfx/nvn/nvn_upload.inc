@@ -753,7 +753,7 @@ static id<MTLBuffer> up_alloc(size_t n, size_t *off) {
 enum { PKG_IDLE_DS = 300, PKG_IDLE_CRIT_DS = 50, PKG_SWEEP_DS = 100, BUDGET_TRIM_CRIT_DS = 10,
        TU_IDLE_WARN_DS = 5, TU_IDLE_CRIT_DS = 2, TU_ALIAS_IDLE_CRIT = 2 };   // deciseconds: 30 s normal/warn, 5 s critical uploaded-texture cutoffs; 10 s warn / 1 s critical budget-trim cooldowns; 0.5 s warn / 0.2 s critical (2-frame) drawn-over render-target cutoffs
 static const uint64_t CRIT_DRAIN_MIN_BYTES = 32ull << 20;   // minimum pending deferred GPU bytes to justify a bounded GPU wait inside critical mem_trim
-static const uint64_t CRIT_DRAIN_WAIT_NS = 250000000ull;    // 250 ms cap on critical mem_trim GPU drain so a gated/external event cannot hang
+static const uint64_t CRIT_DRAIN_WAIT_NS = 2000000000ull;   // 2 s cap on critical mem_trim GPU drain so a swap-slowed submission completes before the next alloc OOMs, while a gated/external event cannot hang
 static uint64_t pkg_evict_idle(uint32_t idle_ds, unsigned *n_out);
 static uint64_t gmem_pool_trim(uint64_t idle, unsigned *n_out);
 static own_dead_stats tu_pass_pressure(int critical);
@@ -879,7 +879,16 @@ static void mem_trim(void) {
     if (seen_heaps) CFRelease(seen_heaps);
     if (wait_f && pend_bytes >= CRIT_DRAIN_MIN_BYTES) {
         if (on_sub_thread()) rec_publish();
-        (void)mtl_wait_at(wait_f, CRIT_DRAIN_WAIT_NS, WS_DIAG);
+        int waited = mtl_wait_at(wait_f, CRIT_DRAIN_WAIT_NS, WS_DIAG);
+        if (waited && !g_cb) {
+            if (atomic_load_explicit(&g_dead_span_n, memory_order_acquire))
+                vspan_drain_ex(0, 0, 1);
+            else if (atomic_load_explicit(&g_big_retire_n, memory_order_acquire) &&
+                     atomic_load_explicit(&g_done, memory_order_acquire) >= atomic_load_explicit(&g_fence, memory_order_acquire)) {
+                up_wait_zero(&g_up_pending, WS_DIAG);
+                big_retired_chunks_flush_ex(1);
+            }
+        }
         mem_trim_reclaim(&rn, &rb);
         pthread_mutex_lock(&g_deferred_mu); d1 = (unsigned long)g_deferred.count; pthread_mutex_unlock(&g_deferred_mu);
     }

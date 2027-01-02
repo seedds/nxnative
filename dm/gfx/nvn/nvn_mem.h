@@ -56,7 +56,7 @@ extern void (*g_pool_gone_between)(void);   // test hook (t_pool_retire): runs b
 //   REACH_SPAN   a cross-segment zero-copy buffer over contiguous sparse segments
 enum { REACH_WHOLE, REACH_END, REACH_SHORT, REACH_SPAN };
 enum { GMEM_VTEX_HOLE_MIN = 128u << 10, GMEM_VTEX_RECARVE_MIN = 256u << 10, GMEM_MAX_SUBS = 16 };
-enum { VSPAN_DRAIN_MIN = 16u << 20 };
+enum { VSPAN_DRAIN_MIN = 16u << 20, VSPAN_COALESCE_MAX = 16u << 20, VSPAN_SUB_DRAIN_MIN = 64u << 20 };
 typedef struct {
     uintptr_t lo, hi, base;
     __unsafe_unretained id<MTLBuffer> buf;
@@ -78,8 +78,10 @@ typedef struct {
     int gmem_skip;
     uint8_t shcode;
     uint8_t gsubs_dirty;
+    uint8_t span_has_buf;
     int ngsubs;
     pool_gsub *gsubs;
+    const char *span_why;
 } pool_ent;
 
 extern pool_ent *g_pools;
@@ -203,6 +205,7 @@ int vrange_drop_range(vrange_tab *t, uintptr_t lo, uintptr_t hi);
 int vrange_overlaps(vrange_tab *t, uintptr_t lo, uintptr_t hi);
 int vrange_find_max(vrange_tab *t, uintptr_t addr, uintptr_t *out_lo, uintptr_t *out_hi);
 int vtouch_overlaps(uintptr_t lo, uintptr_t hi);
+uint64_t vtex_overlap_bytes_locked(uintptr_t lo, uintptr_t hi);
 void vtex_add(uint64_t serial, const void *pool, uintptr_t lo, uintptr_t hi, int sparse);
 void vtex_del(uint64_t serial);
 static inline int pidx_less_ent(const pool_ent *a, const pool_ent *b) {

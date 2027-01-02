@@ -1445,7 +1445,151 @@ int main(void) { @autoreleasepool {
         CHECK("advancing back to seq_n1 re-carves [0, 1 MiB)",
               !in_table(va + 512 * 1024) && in_table(va + 2 * MB));
         h_nvnTextureFinalize(&t_future);
-        mtl_sub_set_vtex_seq(mtl_vtex_publish_seq());
+        mtl_sub_set_vtex_seq(UINT64_MAX);
+        CHECK("unmap seg0 after 7e", map_req1(&virt, NULL, 0, 0, SEG));
+        mtl_sub_commit(); mtl_drain(); defer_drain(); mtl_sub_begin();
+
+        // 7f & 7g. Giant (> 16 MiB) virtual-pool NVNbuffer must NOT blow up small known-length cross-segment
+        //          lookups or MTL_LEN_UNKNOWN tail lookups into full [clo, chi) REACH_SPANs (#4800 follow-up).
+        {
+            enum { NSEG6 = 6 };   // 24 MiB > VSPAN_COALESCE_MAX (16 MiB)
+            uint8_t *pm6[NSEG6];
+            pool_t ph6[NSEG6], v6;
+            for (int i = 0; i < NSEG6; i++) {
+                pm6[i] = mmap(NULL, SEG, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+                CHECK("alloc phys pool for 7f/7g", pm6[i] != MAP_FAILED);
+                memset(pm6[i], 0x40 + i, SEG);
+                pool_init_sz(&ph6[i], pm6[i], SEG, NVN_MEMORY_POOL_FLAGS_PHYSICAL | NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS);
+            }
+            pool_init_sz(&v6, NULL, (size_t)NSEG6 * SEG, NVN_MEMORY_POOL_FLAGS_VIRTUAL);
+            h_nvnMemoryPoolGetBufferAddress((NVNmemoryPool *)&v6);
+            uint64_t va6 = (uint64_t)(uintptr_t)v6.mem;
+            for (int i = 0; i < NSEG6; i++) CHECK("map seg for 7f/7g", map_req1(&v6, &ph6[i], (uint64_t)i * SEG, 0, SEG));
+            NVNbuffer mega_buf;
+            buf_builder_t bb_mega = {.pool = &v6, .off = 0, .size = (size_t)NSEG6 * SEG};
+            CHECK("init 24 MiB mega NVNbuffer over 6 segments", h_nvnBufferInitialize(&mega_buf, (const NVNbufferBuilder *)&bb_mega));
+
+            // 7f: Known-length 128 KiB lookup straddling seg0/seg1 creates a ~128 KiB span (NOT 24 MiB!)
+            void *xb = NULL; uint64_t xo = 0, xg = 0, xlen = 0;
+            CHECK("known-length 128 KiB cross-segment lookup inside 24 MiB NVNbuffer stays compact",
+                  mtl_gpu_addr_len_why(va6 + SEG - 65536, 131072, &xb, &xo, &xg, &xlen, "test-7f") &&
+                  xb && xlen <= 262144 && count_span_entries() == 1);
+            char note7f[160] = "";
+            CHECK("pool_res_note tags compact explicit span with reason",
+                  pool_res_note((__bridge id<MTLBuffer>)xb, note7f, sizeof note7f) && strstr(note7f, ", span(test-7f)") != NULL);
+            os_unfair_lock_lock(&g_mu);
+            int i_s3 = pool_peek(va6 + 3 * SEG);
+            CHECK("unrelated downstream seg3 stays unmaterialized after compact cross-segment lookup",
+                  i_s3 >= 0 && !g_pools[i_s3].buf && !g_pools[i_s3].res);
+            os_unfair_lock_unlock(&g_mu);
+
+            // 7g: MTL_LEN_UNKNOWN in last segment (seg5) stays in 4 MiB base segment (no 24 MiB span);
+            //     MTL_LEN_UNKNOWN in seg4 creates an ~8 MiB span [seg4+0x1000, seg6), NOT 24 MiB!
+            void *tb5 = NULL; uint64_t to5 = 0, tg5 = 0, tlen5 = 0;
+            CHECK("MTL_LEN_UNKNOWN in tail seg5 of 24 MiB NVNbuffer stays in 4 MiB seg5 (no new span)",
+                  mtl_gpu_addr_len_why(va6 + 5 * SEG + 4096, MTL_LEN_UNKNOWN, &tb5, &to5, &tg5, &tlen5, "SBUFQ") &&
+                  tb5 && tlen5 == SEG && count_span_entries() == 1);
+            void *tb4 = NULL; uint64_t to4 = 0, tg4 = 0, tlen4 = 0;
+            CHECK("MTL_LEN_UNKNOWN in seg4 of 24 MiB NVNbuffer creates ~8 MiB span (not 24 MiB)",
+                  mtl_gpu_addr_len_why(va6 + 4 * SEG + 4096, MTL_LEN_UNKNOWN, &tb4, &to4, &tg4, &tlen4, "SBUFQ") &&
+                  tb4 && tlen4 <= 2 * SEG && tlen4 >= 2 * SEG - 65536 && count_span_entries() == 2);
+            char note7g[160] = "";
+            CHECK("pool_res_note tags SBUFQ vbuf-bounded span",
+                  pool_res_note((__bridge id<MTLBuffer>)tb4, note7g, sizeof note7g) && strstr(note7g, ", span(SBUFQ, vbuf)") != NULL);
+
+            h_nvnBufferFinalize(&mega_buf);
+            h_nvnMemoryPoolFinalize((NVNmemoryPool *)&v6);
+            for (int i = 0; i < NSEG6; i++) {
+                h_nvnMemoryPoolFinalize((NVNmemoryPool *)&ph6[i]);
+                munmap(pm6[i], SEG);
+            }
+            mtl_sub_commit(); mtl_drain(); defer_drain(); mtl_sub_begin();
+        }
+
+        // 7h. Mixed vbuf / vtouch + disjoint block-linear texture in one 4 MiB segment:
+        //     carve out the disjoint texture interior while keeping the buffer/vtouch mapped,
+        //     and immediately restore the full segment if a buffer overlaps the texture.
+        {
+            CHECK("map seg0 for 7h", map_req1(&virt, &ph[0], 0, 0, SEG));
+            NVNtexture t_mix;
+            NVNtextureBuilder tb_mix;
+            h_nvnTextureBuilderSetDefaults(&tb_mix);
+            h_nvnTextureBuilderSetTarget(&tb_mix, NVN_TEXTURE_TARGET_2D);
+            h_nvnTextureBuilderSetWidth(&tb_mix, 1024); h_nvnTextureBuilderSetHeight(&tb_mix, 512);
+            h_nvnTextureBuilderSetFormat(&tb_mix, NVN_FORMAT_RGBA8);   // 2 MiB block-linear at [0, 2 MiB)
+            h_nvnTextureBuilderSetStorage(&tb_mix, (NVNmemoryPool *)&virt, 0);
+            CHECK("init 2 MiB block-linear tex at seg0+0 for 7h", h_nvnTextureInitialize(&t_mix, &tb_mix));
+            NVNbuffer b_disj;
+            buf_builder_t bb_disj = {.pool = &virt, .off = 3 * MB, .size = 65536};
+            CHECK("init disjoint 64 KiB NVNbuffer at seg0+3 MiB", h_nvnBufferInitialize(&b_disj, (const NVNbufferBuilder *)&bb_disj));
+            mtl_vtouch_add((const void *)(va + 3 * MB + 131072), 65536);
+            CHECK("mixed vbuf/vtouch segment carves disjoint 2 MiB texture while keeping 3 MiB buffer/vtouch mapped",
+                  !in_table(va + 1 * MB) && in_table(va + 3 * MB + 4096) && in_table(va + 3 * MB + 135168));
+            os_unfair_lock_lock(&g_mu);
+            int imix = pool_peek(va);
+            CHECK("mixed vbuf/vtouch segment wires only 2 MiB sub-buffer (saved 2 MiB)",
+                  imix >= 0 && !g_pools[imix].res && g_pools[imix].ngsubs == 1 && pool_gsubs_bytes_locked(&g_pools[imix]) == 2 * MB);
+            os_unfair_lock_unlock(&g_mu);
+
+            // Overlapping NVNbuffer over the 2 MiB texture immediately restores the full 4 MiB segment
+            NVNbuffer b_ov;
+            buf_builder_t bb_ov = {.pool = &virt, .off = 1 * MB, .size = 65536};
+            CHECK("init overlapping 64 KiB NVNbuffer inside 2 MiB texture", h_nvnBufferInitialize(&b_ov, (const NVNbufferBuilder *)&bb_ov));
+            CHECK("overlapping NVNbuffer restores entire 4 MiB segment in gmem_map",
+                  in_table(va + 4096) && in_table(va + 1 * MB + 4096) && in_table(va + 3 * MB + 4096));
+
+            h_nvnBufferFinalize(&b_ov);
+            h_nvnBufferFinalize(&b_disj);
+            h_nvnTextureFinalize(&t_mix);
+            CHECK("unmap seg0 after 7h", map_req1(&virt, NULL, 0, 0, SEG));
+            mtl_sub_commit(); mtl_drain(); defer_drain(); mtl_sub_begin();
+        }
+
+        // 7i. Proactive submission-boundary drain in mtl_sub_begin() reclaims large (>= 64 MiB) retired REACH_SPANs
+        //     (and drops their buffer-backed views) even without an explicit big_prepare_addr call.
+        {
+            const int NSEG16 = 16;   // 64 MiB == VSPAN_SUB_DRAIN_MIN (reuses ph[0] 16 times, only 4 MiB physical RAM)
+            pool_t v16;
+            pool_init_sz(&v16, NULL, (size_t)NSEG16 * SEG, NVN_MEMORY_POOL_FLAGS_VIRTUAL);
+            h_nvnMemoryPoolGetBufferAddress((NVNmemoryPool *)&v16);
+            uint64_t va16 = (uint64_t)(uintptr_t)v16.mem;
+            for (int i = 0; i < NSEG16; i++) CHECK("map seg for 7i", map_req1(&v16, &ph[0], (uint64_t)i * SEG, 0, SEG));
+            void *sp7i = NULL; uint64_t so7i = 0, sg7i = 0, sl7i = 0;
+            CHECK("create 64 MiB REACH_SPAN for 7i",
+                  mtl_gpu_addr_len_why(va16, MTL_LEN_UNKNOWN, &sp7i, &so7i, &sg7i, &sl7i, "SBUFQ") &&
+                  sp7i && sl7i == (uint64_t)NSEG16 * SEG);
+            NVNtexture t7i;
+            NVNtextureBuilder tb7i;
+            h_nvnTextureBuilderSetDefaults(&tb7i);
+            h_nvnTextureBuilderSetTarget(&tb7i, NVN_TEXTURE_TARGET_BUFFER);
+            h_nvnTextureBuilderSetWidth(&tb7i, 1024);
+            h_nvnTextureBuilderSetFormat(&tb7i, NVN_FORMAT_R32F);
+            h_nvnTextureBuilderSetStorage(&tb7i, (NVNmemoryPool *)&v16, 8192);
+            CHECK("init TARGET_BUFFER view over 64 MiB span for 7i", h_nvnTextureInitialize(&t7i, &tb7i));
+            mtl_reg_tex(18, (const tex_t *)&t7i, NULL);
+            @autoreleasepool {
+                os_unfair_lock_lock(&g_rmu);
+                id<MTLTexture> mt7i = tex_by_id(18);
+                CHECK("7i TARGET_BUFFER views the 64 MiB span", mt7i != nil && (__bridge void *)mt7i.buffer == sp7i);
+                os_unfair_lock_unlock(&g_rmu);
+            }
+            __weak id<MTLBuffer> weak7i = (__bridge id<MTLBuffer>)sp7i;
+            mtl_sub_commit();
+            CHECK("tail-unmap retires 64 MiB span for 7i", map_req1(&v16, NULL, (uint64_t)NSEG16 * SEG - 65536, 0, 65536));
+            CHECK("dead span queued before mtl_sub_begin", atomic_load(&g_dead_span_n) > 0);
+            mtl_sub_begin();
+            id<MTLBuffer> strong7i = weak7i;
+            int ov7i = 0, und7i = 0;
+            os_unfair_lock_lock(&g_mu);
+            vspan_dead_query_locked(va16, va16 + (uintptr_t)NSEG16 * SEG, &ov7i, NULL, &und7i);
+            os_unfair_lock_unlock(&g_mu);
+            CHECK("mtl_sub_begin proactively drained and freed 64 MiB retired span + view",
+                  !strong7i && !ov7i && !und7i);
+            strong7i = nil;
+            mtl_reg_tex(18, NULL, NULL);
+            h_nvnTextureFinalize(&t7i);
+            h_nvnMemoryPoolFinalize((NVNmemoryPool *)&v16);
+        }
 
         h_nvnMemoryPoolFinalize((NVNmemoryPool *)&virt);
         for (int i = 0; i < 5; i++) {

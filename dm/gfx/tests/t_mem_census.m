@@ -11,9 +11,9 @@ uint64_t now_ns(void) { return bp_now(); }
 static int checks, failed;
 #define CHECK(c, label) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s (line %d)\n", label, __LINE__); } } while (0)
 
-static char g_census_sum[1024], g_census_dh[1024], g_census_ss[1024], g_census_he[1024], g_census_rp[1024], g_census_gm[1024], g_restop_line[1024], g_restop_bufs[4096];
+static char g_census_sum[1024], g_census_dh[1024], g_census_ss[1024], g_census_he[1024], g_census_rp[1024], g_census_gm[1024], g_census_sp[1024], g_restop_line[1024], g_restop_bufs[4096];
 static int census_capture(const char *why, void (^action)(void)) {
-    g_census_sum[0] = g_census_dh[0] = g_census_ss[0] = g_census_he[0] = g_census_rp[0] = g_census_gm[0] = g_restop_line[0] = g_restop_bufs[0] = 0;
+    g_census_sum[0] = g_census_dh[0] = g_census_ss[0] = g_census_he[0] = g_census_rp[0] = g_census_gm[0] = g_census_sp[0] = g_restop_line[0] = g_restop_bufs[0] = 0;
     if (fflush(stderr)) return -1;
     int saved = dup(2); if (saved < 0) return -1;
     FILE *tmp = tmpfile(); if (!tmp) { close(saved); return -1; }
@@ -40,6 +40,7 @@ static int census_capture(const char *why, void (^action)(void)) {
         const char *he = strstr(at, "host extras: "); if (he) snprintf(g_census_he, sizeof g_census_he, "%s", he + strlen("host extras: "));
         const char *rp = strstr(at, "resident memory pools: "); if (rp) snprintf(g_census_rp, sizeof g_census_rp, "%s", rp + strlen("resident memory pools: "));
         const char *gm = strstr(at, "gmem_map-only pools: "); if (gm) snprintf(g_census_gm, sizeof g_census_gm, "%s", gm + strlen("gmem_map-only pools: "));
+        const char *sp = strstr(at, "direct REACH_SPAN pools: "); if (sp) snprintf(g_census_sp, sizeof g_census_sp, "%s", sp + strlen("direct REACH_SPAN pools: "));
     }
     if (ferror(tmp)) n = -1;
     if (fclose(tmp)) n = -1;
@@ -339,6 +340,35 @@ int main(void) { @autoreleasepool {
     mtl_pool_del(p_carve);
     settle();
     free(p_carve);
+
+    // 8. Direct REACH_SPAN census attribution (count, MB, vbuf/unbuffered split, overlapping g_vtex MB)
+    {
+        void *sp_mem = NULL;
+        if (posix_memalign(&sp_mem, 16384, 8 << 20)) abort();
+        memset(sp_mem, 0, 8 << 20);
+        const void *adds[2] = {sp_mem, (uint8_t *)sp_mem + (4 << 20)};
+        const uint64_t szs[2] = {4 << 20, 4 << 20};
+        mtl_pool_replace(NULL, 0, adds, szs, 2);
+        pool_t sp_vpool = {.magic = MAGIC('P','O','O','L'), .flags = NVN_MEMORY_POOL_FLAGS_VIRTUAL, .mem = sp_mem, .size = 8 << 20};
+        tex_t sp_tex = {.magic = MAGIC('T','E','X',0), .serial = 96301, .pool = &sp_vpool, .mem = (uint8_t *)sp_mem + (4 << 20), .off = 4 << 20};
+        sp_tex.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 1024, .height = 1024, .depth = 1, .levels = 1, .samples = 1};
+        nvn_tex_layout(&sp_tex.d, &sp_tex.L); mtl_tex_init(&sp_tex);
+        void *sb = NULL; uint64_t so = 0, sg = 0, sl = 0;
+        CHECK(mtl_gpu_addr_len_why((uint64_t)(uintptr_t)sp_mem, MTL_LEN_UNKNOWN, &sb, &so, &sg, &sl, "SBUFQ") && sb && sl == (8 << 20),
+              "unbuffered MTL_LEN_UNKNOWN creates 8 MiB REACH_SPAN over two virtual segments");
+        nlines = census_capture("t_span", ^{ res_top("t_span"); mem_census("t_span"); });
+        unsigned long long sp_cnt = 0, sp_mb = 0, sp_vb = 0, sp_ub = 0, sp_vt = 0;
+        int parsed_sp = sscanf(g_census_sp, "%llu (%llu MB; vbuf-bounded %llu MB, unbuffered %llu MB, overlapping live g_vtex %llu MB)",
+                               &sp_cnt, &sp_mb, &sp_vb, &sp_ub, &sp_vt);
+        CHECK(nlines >= 9 && parsed_sp == 5 && sp_cnt == 1 && sp_mb == 8 && sp_vb == 0 && sp_ub == 8 && sp_vt == 4,
+              "direct REACH_SPAN census reports count, unbuffered MB, and overlapping g_vtex MB");
+        CHECK(strstr(g_restop_bufs, ", span(SBUFQ)]") != NULL, "res_top annotates REACH_SPAN with ', span(SBUFQ)'");
+        if (failed) { fprintf(stderr, "  sp: %s", g_census_sp); fprintf(stderr, "  bufs:\n%s", g_restop_bufs); }
+        mtl_tex_release(&sp_tex);
+        mtl_pool_replace(adds, 2, NULL, NULL, 0);
+        settle();
+        free(sp_mem);
+    }
 
     mtl_sub_commit(); mtl_drain(); free(na_mem); free(cv_mem);
     printf("t_mem_census: %d checks, %d failed\n", checks, failed);

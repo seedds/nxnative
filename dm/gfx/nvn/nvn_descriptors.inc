@@ -896,54 +896,76 @@ static void big_retired_chunks_flush_ex(int gpu_drained) {
     if (bufs.count) big_drop_chunk_textures(bufs, gpu_drained);
 }
 static void big_retired_chunks_flush(void) { big_retired_chunks_flush_ex(0); }
-static void vspan_drain_ex(uintptr_t lo, uintptr_t hi, int allow_gpu_wait) { @autoreleasepool {
+static void vspan_drain_ex(uintptr_t lo, uintptr_t hi, int allow_gpu_wait) {
     if (!atomic_load_explicit(&g_dead_span_n, memory_order_acquire)) return;
-    int can_drain = big_can_drain_now();
-    if (can_drain) big_retired_chunks_flush();
-    defer_drain();
-    res_commit();
-    int ov = 0, und = 0; uint64_t bytes = 0;
-    os_unfair_lock_lock(&g_mu);
-    int alive = vspan_dead_query_locked(lo, hi, &ov, &bytes, &und);
-    os_unfair_lock_unlock(&g_mu);
-    if (!alive || !und || !can_drain || !allow_gpu_wait) return;
-    uint64_t ws = g_dev ? (uint64_t)g_dev.recommendedMaxWorkingSetSize : 0;
-    if (!ov && bytes < (32ull << 20) && res_budget_pressure(res_alloc_bytes_total(), ws) < 1) return;
-    int drained = 1;
-    if (g_cb && on_sub_thread()) {
-        drained = gpu_read_wait(WS_DIAG);
-        up_wait_zero(&g_up_pending, WS_DIAG);
-        args_dirty_all();
-    } else if (!g_cb) {
-        mtl_finish_gpu();
-    } else {
-        drained = 0;
-    }
-    if (drained) {
-        @autoreleasepool {
-            NSMutableArray<id<MTLBuffer>> *dead_bufs = [NSMutableArray array];
-            os_unfair_lock_lock(&g_big_retire_lk);
-            if (g_big_retire.count) { [dead_bufs addObjectsFromArray:g_big_retire]; [g_big_retire removeAllObjects]; }
-            atomic_store_explicit(&g_big_retire_n, 0, memory_order_release);
-            os_unfair_lock_unlock(&g_big_retire_lk);
-            os_unfair_lock_lock(&g_mu);
-            vspan_dead_snapshot_locked(dead_bufs);
-            os_unfair_lock_unlock(&g_mu);
-            if (dead_bufs.count) big_drop_chunk_textures(dead_bufs, 1);
-            dead_bufs = nil;
-        }
-        defer_drain_wait();
+    int drained = 0;
+    @autoreleasepool {
+        int can_drain = big_can_drain_now();
+        if (can_drain) big_retired_chunks_flush();
+        defer_drain();
         res_commit();
+        int ov = 0, und = 0; uint64_t bytes = 0;
+        os_unfair_lock_lock(&g_mu);
+        int alive = vspan_dead_query_locked(lo, hi, &ov, &bytes, &und);
+        os_unfair_lock_unlock(&g_mu);
+        if (alive && und && can_drain && allow_gpu_wait) {
+            uint64_t ws = g_dev ? (uint64_t)g_dev.recommendedMaxWorkingSetSize : 0;
+            if (ov || bytes >= (32ull << 20) || res_budget_pressure(res_alloc_bytes_total(), ws) >= 1) {
+                drained = 1;
+                if (g_cb && on_sub_thread()) {
+                    drained = gpu_read_wait(WS_DIAG);
+                    up_wait_zero(&g_up_pending, WS_DIAG);
+                    args_dirty_all();
+                } else if (!g_cb) {
+                    mtl_finish_gpu();
+                } else {
+                    drained = 0;
+                }
+                if (drained) {
+                    @autoreleasepool {
+                        NSMutableArray<id<MTLBuffer>> *dead_bufs = [NSMutableArray array];
+                        os_unfair_lock_lock(&g_big_retire_lk);
+                        if (g_big_retire.count) { [dead_bufs addObjectsFromArray:g_big_retire]; [g_big_retire removeAllObjects]; }
+                        atomic_store_explicit(&g_big_retire_n, 0, memory_order_release);
+                        os_unfair_lock_unlock(&g_big_retire_lk);
+                        os_unfair_lock_lock(&g_mu);
+                        vspan_dead_snapshot_locked(dead_bufs);
+                        os_unfair_lock_unlock(&g_mu);
+                        if (dead_bufs.count) big_drop_chunk_textures(dead_bufs, 1);
+                        dead_bufs = nil;
+                    }
+                    defer_drain_wait();
+                    res_commit();
+                }
+            }
+        }
     }
     os_unfair_lock_lock(&g_mu);
     vspan_dead_refresh_locked();
     if (drained) vspan_dead_mark_drained_locked();
     os_unfair_lock_unlock(&g_mu);
-} }
+}
 static void vspan_drain(uintptr_t lo, uintptr_t hi) { vspan_drain_ex(lo, hi, 1); }
 // Called from mtl_lookup_why_ex retry: never call gpu_read_wait while g_cb is open (callers such as
 // encode_args_, dispatch_, sib_pages_for, ixc_run, and copy_buf hold live encoding state and pointers).
 static void vspan_drain_lookup(uintptr_t lo, uintptr_t hi) { vspan_drain_ex(lo, hi, !g_cb); }
+// Proactive drain of accumulated retired REACH_SPANs at safe boundaries (mtl_sub_begin when g_cb == nil,
+// or pre-pass big_prepare_gmem when gmem_map is about to rebuild over a retired span): prevents virtual
+// pool remap bursts from piling up GBs of retired spans in g_deferred across submissions.
+static int vspan_dead_over_threshold(void) {
+    if (!atomic_load_explicit(&g_dead_span_n, memory_order_acquire)) return 0;
+    uint64_t bytes = 0; int und = 0;
+    os_unfair_lock_lock(&g_mu);
+    vspan_dead_query_locked(0, 0, NULL, &bytes, &und);
+    os_unfair_lock_unlock(&g_mu);
+    if (!und || !bytes) return 0;
+    uint64_t ws = g_dev ? (uint64_t)g_dev.recommendedMaxWorkingSetSize : 0;
+    uint64_t thresh = res_budget_pressure(res_alloc_bytes_total(), ws) >= 1 ? (uint64_t)VSPAN_DRAIN_MIN : (uint64_t)VSPAN_SUB_DRAIN_MIN;
+    return bytes >= thresh;
+}
+static void vspan_drain_sub_begin(void) {
+    if (vspan_dead_over_threshold()) vspan_drain_ex(0, 0, 1);
+}
 // Promote a large chunked pool (`mem`) to a single whole-pool buffer without double-wiring prior chunks alongside it:
 // drain in-flight GPU work, drop buffer-backed textures viewing the old chunks, remove and release the old chunks via res_commit(), and only then allocate and commit the whole-pool buffer.
 // Caller holds no locks and no active command encoder (outside rp_begin / dispatch_enc / enc_c_begin).
@@ -1066,6 +1088,9 @@ static int big_ind_should_resolve(uint64_t ibuf) {
     return need;
 }
 static int big_gmem_needs_promote(void) {
+    if (atomic_load_explicit(&g_dead_span_n, memory_order_relaxed) &&
+        atomic_load_explicit(&g_pool_gen, memory_order_relaxed) != g_gmem_gen &&
+        vspan_dead_over_threshold()) return 1;
     if (!atomic_load_explicit(&g_big_chunked_n, memory_order_relaxed)) return 0;
     int hit = 0;
     os_unfair_lock_lock(&g_mu);
@@ -1075,6 +1100,9 @@ static int big_gmem_needs_promote(void) {
     return hit;
 }
 static void big_prepare_gmem(void) {
+    if (atomic_load_explicit(&g_dead_span_n, memory_order_relaxed) &&
+        atomic_load_explicit(&g_pool_gen, memory_order_relaxed) != g_gmem_gen &&
+        vspan_dead_over_threshold()) vspan_drain(0, 0);
     if (!atomic_load_explicit(&g_big_chunked_n, memory_order_relaxed)) return;
     const void *mems[BIG_MAX]; int nm = 0;
     os_unfair_lock_lock(&g_mu);

@@ -871,9 +871,13 @@ static int reg_read(uint64_t g, int *id_, int *samp) {   // → 0 when note g is
 }
 static int big_can_drain_now(void);
 static void big_promote(const void *mem, const char *why);
+static void vspan_drain_ex(uintptr_t lo, uintptr_t hi, int allow_gpu_wait);
 static void vspan_drain(uintptr_t lo, uintptr_t hi);
 static void vspan_drain_lookup(uintptr_t lo, uintptr_t hi);
+static void vspan_drain_sub_begin(void);
 static void big_retired_chunks_flush(void);
+static void big_retired_chunks_flush_ex(int gpu_drained);
+static uint64_t g_gmem_gen;
 static void mtl_mem_reg_pool_bump(void) { reg_bump(-1, REG_POOL); }
 static uint64_t mtl_sub_serial(void);
 static uint64_t mtl_tex_sub_serial(void);
@@ -1716,11 +1720,7 @@ void mtl_sub_begin(void) {
     movie_kept_flush();
     sub_cut_begin();
     defer_drain();
-    if (__builtin_expect(atomic_load_explicit(&g_dead_span_n, memory_order_relaxed) != 0, 0)) {
-        os_unfair_lock_lock(&g_mu);
-        vspan_dead_refresh_locked();
-        os_unfair_lock_unlock(&g_mu);
-    }
+    vspan_drain_sub_begin();
     rh_trim();
     pm_probe_sync();   // advance g_pm_probe_tu only once a complete mark-ON frame has finished on the GPU
     tu_clock_tick();   // advance g_tu_now before mem_trim and periodic sweeps
@@ -8145,6 +8145,7 @@ void mem_census(const char *why) { @autoreleasepool {
          (unsigned long long)small_n[1][1], (unsigned long long)(small_b[1][1] >> 10), (unsigned long long)small_n[1][0], (unsigned long long)(small_b[1][0] >> 10));
     { uint64_t nb[4] = {0}, bb[4] = {0};   // 0: only texture uploads looked it up, 1: anything else did, 2: nothing did, 3: both
       uint64_t r_dir_n = 0, r_dir_b = 0, r_gm_n = 0, r_gm_b = 0, r_oth_n = 0, r_oth_b = 0, nr_n = 0, nr_b = 0;
+      uint64_t sp_n = 0, sp_b = 0, sp_vbuf_b = 0, sp_unbuf_b = 0, sp_vtex_b = 0;
       uint64_t gm_v_n = 0, gm_v_b = 0, gm_o_n = 0, gm_o_b = 0;
       uint64_t gm_vbuf_n = 0, gm_vbuf_b = 0, gm_vtouch_n = 0, gm_vtouch_b = 0, gm_vtex_n = 0, gm_vtex_b = 0, gm_empty_n = 0, gm_empty_b = 0;
       uint64_t gm_cna_n = 0, gm_cna_b = 0, gm_comp_n = 0, gm_comp_b = 0;
@@ -8156,7 +8157,14 @@ void mem_census(const char *why) { @autoreleasepool {
           nb[c]++; bb[c] += span;
           if (!p->res && !p->ngsubs) { nr_n++; nr_b += span; continue; }
           uint64_t rb = p->res ? (p->blen ? p->blen : span) : pool_gsubs_bytes_locked(p);
-          if (p->n_other) { r_dir_n++; r_dir_b += rb; }
+          if (p->n_other) {
+              r_dir_n++; r_dir_b += rb;
+              if (p->reach == REACH_SPAN) {
+                  sp_n++; sp_b += rb;
+                  if (p->span_has_buf) sp_vbuf_b += rb; else sp_unbuf_b += rb;
+                  sp_vtex_b += vtex_overlap_bytes_locked(p->lo, p->hi);
+              }
+          }
           else if (pool_in_gmem(p)) {
               r_gm_n++; r_gm_b += rb;
               if (p->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) { gm_v_n++; gm_v_b += rb; } else { gm_o_n++; gm_o_b += rb; }
@@ -8176,6 +8184,11 @@ void mem_census(const char *why) { @autoreleasepool {
       MLOG("%s census: resident memory pools: direct %llu (%llu MB); gmem_map-only %llu (%llu MB); other %llu (%llu MB); non-resident %llu (%llu MB)", why,
            (unsigned long long)r_dir_n, (unsigned long long)(r_dir_b >> 20), (unsigned long long)r_gm_n, (unsigned long long)(r_gm_b >> 20),
            (unsigned long long)r_oth_n, (unsigned long long)(r_oth_b >> 20), (unsigned long long)nr_n, (unsigned long long)(nr_b >> 20));
+      if (sp_n) {
+          MLOG("%s census: direct REACH_SPAN pools: %llu (%llu MB; vbuf-bounded %llu MB, unbuffered %llu MB, overlapping live g_vtex %llu MB)", why,
+               (unsigned long long)sp_n, (unsigned long long)(sp_b >> 20), (unsigned long long)(sp_vbuf_b >> 20),
+               (unsigned long long)(sp_unbuf_b >> 20), (unsigned long long)(sp_vtex_b >> 20));
+      }
       if (r_gm_n) {
           MLOG("%s census: gmem_map-only pools: virtual %llu (%llu MB), ordinary %llu (%llu MB); by reason: vbuf %llu (%llu MB), vtouch %llu (%llu MB), partial-vtex %llu (%llu MB), no-vtex %llu (%llu MB); flags: CPU_NO_ACCESS %llu (%llu MB), COMPRESSIBLE %llu (%llu MB)", why,
                (unsigned long long)gm_v_n, (unsigned long long)(gm_v_b >> 20), (unsigned long long)gm_o_n, (unsigned long long)(gm_o_b >> 20),

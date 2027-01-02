@@ -2878,7 +2878,7 @@ static uint64_t gmem_pool_trim(uint64_t idle, unsigned *n_out) {
     return freed;
 }
 static id<MTLBuffer> gmem_map_ex(int commit_res) {
-    if (big_can_drain_now()) big_prepare_gmem();
+    if (commit_res && big_can_drain_now()) big_prepare_gmem();
     uint64_t gen = atomic_load(&g_pool_gen);
     if (g_gmem_buf && g_gmem_gen == gen) return g_gmem_buf;
     if (!g_gmem_zero_buf) {

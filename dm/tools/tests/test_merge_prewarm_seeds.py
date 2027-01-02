@@ -848,6 +848,32 @@ class ImportSeeds(unittest.TestCase):
         self.assertIn('kept 2, removed 0, normalized 1', pruned)
         self.assertEqual(self.read_manifest(), f'# Original header\n{new_r_norm}\n{new_m_sparse2}\n')
 
+    def test_macnative_import_truncates_names_and_skips_a2c(self):
+        def mac_key(hex_key, shader=VERTEX, a2c=0):
+            raw = bytes.fromhex(hex_key)
+            header = raw[48:86]
+            state = bytearray(raw[88:88 + 344])
+            state[68:72] = a2c.to_bytes(4, 'little')
+            vertex = f'{shader[:-2]}-{"a" * 12}_b'.encode().ljust(80, b'\0')
+            return (vertex + bytes(80) + header + b'\0\0' + bytes(state)).hex()
+
+        source = self.root / 'MacNativeGames' / 'games' / 'example' / 'assets'
+        source.mkdir(parents=True)
+        (source.parent / 'README.md').write_text(f'# Example (title `{TITLE}`)\n')
+        new, dup, bad = mac_key(key(SECOND_VERTEX), SECOND_VERTEX), mac_key(key(VERTEX)), mac_key(key(SECOND_VERTEX), SECOND_VERTEX, a2c=2)
+        (source / 'shader_list.tsv').write_text(f'# list\nR\t{new}\nR\t{dup}\nR\t{bad}\nR\t{new}\n')
+        preview = subprocess.run([sys.executable, self.repo / SCRIPT, '--macnative', str(self.root / 'MacNativeGames'),
+                                  '--games', TITLE], env=self.env, text=True, capture_output=True, check=True).stdout
+        self.assertIn('2 converted, 1 duplicate, 1 skipped', preview)
+        self.assertIn('Preview:', preview)
+        self.assertEqual(self.read_manifest(), self.original)
+        applied = subprocess.run([sys.executable, self.repo / SCRIPT, '--macnative', str(self.root / 'MacNativeGames'),
+                                  '--games', TITLE, '--apply'], env=self.env, text=True, capture_output=True, check=True).stdout
+        self.assertIn('1 added, 1 duplicate', applied)
+        raw = bytes.fromhex(key(SECOND_VERTEX))
+        expected = (SECOND_VERTEX.encode().ljust(24, b'\0') + bytes(24) + raw[48:86] + b'\0\0' + raw[88:88 + 344]).hex()
+        self.assertEqual(self.read_manifest(), self.original + '# Inbox captures from 1.0.0.\n' + f'R\t{expected}\n')
+
     def test_storage_check_count_deduplicates_and_is_rewritten(self):
         # sb_checked=1 says that a storage binding did not fit, not which: the row is the one with 0. Hosts before that reading get 0, too.
         norm_r, norm_m = f'R\t{key(SECOND_VERTEX)}', f'M\t{TASK}\t{key(MESH, 4)}'

@@ -6,13 +6,16 @@
 #include <poll.h>
 #include <pthread.h>
 #include <sys/socket.h>
+static int gate_bind(int fd, const struct sockaddr *addr, socklen_t len);
 static ssize_t gate_recv(int fd, void *buf, size_t n, int flags);
 static int gate_poll(struct pollfd *fds, nfds_t n, int ms);
 static int gate_timedwait(pthread_cond_t *cond, pthread_mutex_t *mu, const struct timespec *until);
+#define bind(fd, addr, len) gate_bind(fd, addr, len)
 #define recv(fd, buf, n, flags) gate_recv(fd, buf, n, flags)
 #define poll(fds, n, ms) gate_poll(fds, n, ms)
 #define pthread_cond_timedwait(cond, mu, until) gate_timedwait(cond, mu, until)
 #include "../hle_ldn.c"
+#undef bind
 #undef recv
 #undef poll
 #undef pthread_cond_timedwait
@@ -25,6 +28,17 @@ static dm_net_mode_t g_test_mode = DM_NET_OFF;
 static int g_unexpected;
 static _Atomic int g_ap_signals, g_sta1_signals, g_sta2_signals;
 static uint8_t g_ev_ap[0x40], g_ev_sta1[0x40], g_ev_sta2[0x40];
+
+// The AP binds TCP to port zero, then asks for that same port on UDP. Make the first UDP port busy.
+static int g_busy_udp;
+static int gate_bind(int fd, const struct sockaddr *addr, socklen_t len) {
+    if (g_busy_udp && addr->sa_family == AF_INET && ((const struct sockaddr_in *)addr)->sin_port) {
+        g_busy_udp = 0;
+        errno = EADDRINUSE;
+        return -1;
+    }
+    return bind(fd, addr, len);
+}
 
 // The late SyncNetwork: while the gate is armed, the station thread stops with the next Sync just read from its socket, as if another thread had
 // its core, and goes on once a guest thread waits for it to end (ldn_stop_sta_locked, which has let go of the lock by then).
@@ -104,6 +118,8 @@ void hle_signal_system_event(void *ev) {
 extern const struct mach_header_64 _mh_execute_header;
 static int checks, fails;
 #define CHECK(c, msg) do { checks++; if (!(c)) { fails++; fprintf(stderr, "FAIL: %s\n", msg); } } while (0)
+// Without the room or its players, later waits cannot succeed and a short-circuited join leaves uninitialized contexts.
+#define REQUIRE(c, msg) do { int ok_ = !!(c); CHECK(ok_, msg); if (!ok_) exit(EXIT_FAILURE); } while (0)
 
 static void *hook(const char *name) {
     unsigned long bytes = 0;
@@ -319,8 +335,10 @@ static void check_loopback_room(void) {
     ldn_seccfg sec = {.security_mode = 0, .passphrase_size = 4, .passphrase = "1234"};   // Any (0) -> normalized to Product (1)
     ldn_usercfg host_user = {.user_name = "HostIsland"};
 
-    CHECK(ldn_create_network(&ap, &cfg, &sec, NULL, &host_user) == RES_OK && ldn_get_state(&ap) == LDN_AP_CREATED && ap.bound_port != 0,
-          "CreateNetwork binds ephemeral loopback port and enters LDN_AP_CREATED");
+    g_busy_udp = 1;
+    REQUIRE(ldn_create_network(&ap, &cfg, &sec, NULL, &host_user) == RES_OK && ldn_get_state(&ap) == LDN_AP_CREATED && ap.bound_port != 0,
+            "CreateNetwork binds ephemeral loopback port and enters LDN_AP_CREATED");
+    CHECK(!g_busy_udp, "CreateNetwork handled the UDP port collision before Scan and Connect");
 
     uint32_t ip = 0, mask = 0;
     CHECK(ldn_get_ipv4(&ap, &ip, &mask) == RES_OK && ip == 0x7f000001u && mask == 0xff000000u, "GetIpv4Address returns host byte order");
@@ -464,8 +482,8 @@ static void check_loopback_room(void) {
         .data = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
         .session = {0x1122334455667788ull, 0x99aabbccddeeff00ull},
     };
-    CHECK(ldn_create_network(&ap, &cfg, &sec, &explicit_sp, &host_user) == RES_OK && ldn_get_state(&ap) == LDN_AP_CREATED &&
-          ap.bound_port != 0, "CreateNetworkPrivate binds loopback port with explicit SecurityParameter");
+    REQUIRE(ldn_create_network(&ap, &cfg, &sec, &explicit_sp, &host_user) == RES_OK && ldn_get_state(&ap) == LDN_AP_CREATED &&
+            ap.bound_port != 0, "CreateNetworkPrivate binds loopback port with explicit SecurityParameter");
     sta1.test_port = ap.bound_port;
     CHECK(ldn_connect_private(&sta1, &cfg, &sec, &explicit_sp, &u1, 3) == RES_OK && ldn_get_state(&sta1) == LDN_STA_CONNECTED,
           "Station 1 joins CreateNetworkPrivate room with matching explicit SecurityParameter");
@@ -495,14 +513,14 @@ static void check_late_sync(void) {
     ldn_seccfg sec = {.security_mode = 1};
     ldn_usercfg host_user = {.user_name = "Host"}, user = {.user_name = "Late"};
     ldn_netinfo room = {0}, ni;
-    CHECK(ldn_init(&ap) == RES_OK && ldn_open_ap(&ap) == RES_OK && ldn_create_network(&ap, &cfg, &sec, NULL, &host_user) == RES_OK &&
-          ldn_get_netinfo(&ap, &room, NULL, 0) == RES_OK, "late Sync: the host has a room");
+    REQUIRE(ldn_init(&ap) == RES_OK && ldn_open_ap(&ap) == RES_OK && ldn_create_network(&ap, &cfg, &sec, NULL, &host_user) == RES_OK &&
+            ldn_get_netinfo(&ap, &room, NULL, 0) == RES_OK, "late Sync: the host has a room");
     init_loopback_ctx(&sta, ap.bound_port, 0x7f000002u);
     sta.state_ev = g_ev_sta1;
     CHECK(ldn_init(&sta) == RES_OK && ldn_open_sta(&sta) == RES_OK, "late Sync: the station is open");
 
     // Disconnect, with the Sync of new advertise data
-    CHECK(ldn_connect(&sta, &room, &user, 1) == RES_OK && wait_for_nodes(&sta, 2), "late Sync: the station joins the room");
+    REQUIRE(ldn_connect(&sta, &room, &user, 1) == RES_OK && wait_for_nodes(&sta, 2), "late Sync: the station joins the room");
     atomic_store(&g_gate, GATE_ARMED);
     CHECK(ldn_set_adv(&ap, "new", 3) == RES_OK && gate_reached(), "late Sync: the station thread has the next Sync");
     int signals = atomic_load(&g_sta1_signals);
@@ -574,11 +592,11 @@ static void check_stuck_players(void) {
     ldn_usercfg host_user = {.user_name = "Host"}, user = {.user_name = "Player"};
     ldn_netinfo room = {0}, ni;
     ldn_node_update upd[8];
-    CHECK(ldn_init(&ap) == RES_OK && ldn_open_ap(&ap) == RES_OK && ldn_create_network(&ap, &cfg, &sec, NULL, &host_user) == RES_OK &&
-          ldn_get_netinfo(&ap, &room, NULL, 0) == RES_OK, "stuck player: the host has a room");
+    REQUIRE(ldn_init(&ap) == RES_OK && ldn_open_ap(&ap) == RES_OK && ldn_create_network(&ap, &cfg, &sec, NULL, &host_user) == RES_OK &&
+            ldn_get_netinfo(&ap, &room, NULL, 0) == RES_OK, "stuck player: the host has a room");
     // The host serves its players in the order they joined, so the good one waits for both others.
-    CHECK(join_room(&stuck[0], &ap, 0x7f000002u, &room) && join_room(&stuck[1], &ap, 0x7f000003u, &room) && join_room(&good, &ap, 0x7f000004u, &room),
-          "stuck player: three players join, and the room is full");
+    REQUIRE(join_room(&stuck[0], &ap, 0x7f000002u, &room) && join_room(&stuck[1], &ap, 0x7f000003u, &room) && join_room(&good, &ap, 0x7f000004u, &room),
+            "stuck player: three players join, and the room is full");
 
     // Only slow: one reads nothing until the host waits for room in its socket, then goes on.
     put_to_sleep(0, &stuck[0]);
@@ -684,7 +702,7 @@ static void check_nacp_lcid(void) {
     cfg.node_count_max = 2;
     ldn_seccfg sec = {.security_mode = 1};
     ldn_usercfg u = {.user_name = "Scarlet"};
-    CHECK(ldn_create_network(&ap, &cfg, &sec, NULL, &u) == RES_OK && ap.bound_port != 0, "NACP AP CreateNetwork succeeds");
+    REQUIRE(ldn_create_network(&ap, &cfg, &sec, NULL, &u) == RES_OK && ap.bound_port != 0, "NACP AP CreateNetwork succeeds");
     ldn_netcfg got_cfg = {0};
     CHECK(ldn_get_netcfg(&ap, &got_cfg) == RES_OK && got_cfg.intent.lcid == shared_lcid,
           "NACP AP advertises control.nacp LocalCommunicationId[0]");

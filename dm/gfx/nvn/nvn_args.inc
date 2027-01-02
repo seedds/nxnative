@@ -4381,13 +4381,15 @@ static uint64_t sbuf_sparse(uint32_t *t, const nvn_rbind *b, uint64_t addr, uint
                 if (!source[i]) { page[i++] = 0; continue; }
                 uint64_t end = i + 1;
                 while (end < count && (uintptr_t)source[end] == (uintptr_t)source[end - 1] + 0x1000) end++;
-                void *buf; uint64_t off, gpu;
-                if (mtl_gpu_addr((uintptr_t)source[i], (end - i) << 12, &buf, &off, &gpu)) {
-                    for (uint64_t j = i; j < end; j++) page[j] = gpu + ((j - i) << 12);
-                    i = end;
-                } else {
-                    if (!mtl_gpu_addr((uintptr_t)source[i], 0x1000, &buf, &off, &page[i])) page[i] = 0;
-                    i++;
+                // Resolve per backing buffer (one 4 KiB page at a time, stepping to the buffer's end) so a
+                // page table never forces a cross-segment REACH_SPAN allocation or advances g_pool_gen.
+                while (i < end) {
+                    void *buf; uint64_t off, gpu, blen = 0;
+                    if (!mtl_gpu_addr_len((uintptr_t)source[i], 0x1000, &buf, &off, &gpu, &blen)) { page[i++] = 0; continue; }
+                    uint64_t avail = blen > off ? (blen - off) >> 12 : 1;
+                    uint64_t step = avail ? MIN(end - i, avail) : 1;
+                    for (uint64_t j = 0; j < step; j++) page[i + j] = gpu + (j << 12);
+                    i += step;
                 }
             }
             free(source);

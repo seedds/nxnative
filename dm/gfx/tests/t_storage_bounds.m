@@ -54,6 +54,13 @@ static const char *kSource =
     "    out[i] = uint2(old, atomic_fetch_add_explicit((device atomic_uint *)word, 2u, memory_order_relaxed));\n"
     "}\n";
 
+static int count_span_entries(void) {
+    int c = 0;
+    os_unfair_lock_lock(&g_mu);
+    for (int i = 0; i < g_npool; i++) if (g_pools[i].reach == REACH_SPAN) c++;
+    os_unfair_lock_unlock(&g_mu);
+    return c;
+}
 static id<MTLLibrary> g_lib;
 static id<MTLComputePipelineState> kernel_named(NSString *name) {
     NSError *error = nil; id<MTLFunction> fn = [g_lib newFunctionWithName:name];
@@ -61,13 +68,15 @@ static id<MTLComputePipelineState> kernel_named(NSString *name) {
     if (!pso) fprintf(stderr, "%s: %s\n", name.UTF8String, error.localizedDescription.UTF8String);
     return pso;
 }
-// The binding of an address as the replay makes it (encode_args, NVN_RB_SBUFQ): the buffer that holds it and the offset there, or none, with its length table
-typedef struct { id<MTLBuffer> buf; uint64_t off; id<MTLBuffer> table, pages, later; uint32_t before, total; } binding;
+// As in encode_args, an address alone asks for unknown length. A sized binding across a hole binds the contiguous prefix directly.
+typedef struct { id<MTLBuffer> buf; uint64_t off; id<MTLBuffer> table, pages, later, later2; uint32_t before, total; } binding;
 static binding bind_span(uint64_t addr, uint64_t size, uint64_t later) {
     binding b = {0}; void *mb; uint64_t mo, gpu;
     uint32_t t[DMSH_SBLEN_BYTES / sizeof(uint32_t)] = {0};
     nvn_rbind rb = {.kind = size ? NVN_RB_SBUFP : NVN_RB_SBUFQ, .sbx = SLOT + 1};
-    if (addr && mtl_gpu_addr(addr, 1, &mb, &mo, &gpu)) { b.buf = (__bridge id<MTLBuffer>)mb; b.off = mo; sblen_put(t, &rb, b.buf, mo); }
+    uint64_t len = size ? size : MTL_LEN_UNKNOWN, lo, hi;
+    if (size && mtl_pool_span(addr, &lo, &hi)) len = MIN(size, hi - addr);
+    if (addr && mtl_gpu_addr(addr, len, &mb, &mo, &gpu)) { b.buf = (__bridge id<MTLBuffer>)mb; b.off = mo; sblen_put(t, &rb, b.buf, mo); }
     else { b.buf = dummy_buf(); b.off = 0; sblen_put(t, &rb, nil, 0); }
     b.before = t[2 * SLOT]; b.total = t[2 * SLOT + 1];
     if (sbuf_sparse(t, &rb, addr, size, (b.total - b.before) * 4ull)) {
@@ -88,6 +97,7 @@ static id<MTLBuffer> run_kernel(NSString *name, const binding *b, const void *ar
     if (out) [enc setBuffer:out offset:0 atIndex:3];
     if (b->pages) [enc useResource:b->pages usage:MTLResourceUsageRead];
     if (b->later) [enc useResource:b->later usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+    if (b->later2) [enc useResource:b->later2 usage:MTLResourceUsageRead | MTLResourceUsageWrite];
     [enc dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
     [enc endEncoding]; [cmd commit]; [cmd waitUntilCompleted];
     CHECK("kernel completed", cmd.status == MTLCommandBufferStatusCompleted);
@@ -155,7 +165,10 @@ int main(void) { @autoreleasepool {
     NVNbufferAddress base = h_nvnMemoryPoolGetBufferAddress((const NVNmemoryPool *)&vp);   // an address taken first: the pool stays sparse
     map_req r = {.phys = (NVNmemoryPool *)&pp, .poff = 0, .voff = 0, .size = RUN};
     CHECK("map the run", h_nvnMemoryPoolMapVirtual((NVNmemoryPool *)&vp, 1, (const NVNmappingRequest *)&r));
-    CHECK("sparse, one run", vp.vmode == 2 && vp.vp && vp.vp->nrun == 1);
+    // This 1 MiB reservation can straddle a 4 MiB segment boundary. Both pieces still form one mapped range.
+    int segments = 1 + (int)(vrun_seg_of(base, RUN - 1) - vrun_seg_of(base, 0));
+    uint64_t lo, hi;
+    CHECK("sparse, one contiguous run", vp.vmode == 2 && vp.vp && vp.vp->nrun == segments && mtl_pool_span(base, &lo, &hi) && lo == base && hi == base + RUN);
     binding s = bind_addr(base);
     CHECK("the run's buffer, from its start", s.buf && s.off == 0 && s.buf.length == RUN);
     CHECK("nothing before; the run's words in all", s.before == 0 && s.total == RUN / 4);
@@ -244,6 +257,57 @@ int main(void) { @autoreleasepool {
         CHECK("the initial store to a hole changes nothing", backing[RUN / 4] == gap);
     }
     h_nvnMemoryPoolFinalize((NVNmemoryPool *)&vp); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&pp);
+
+    // 2b. Deterministic cross-4 MiB-boundary case: sbuf_sparse must resolve each 4 MiB segment directly without
+    //     creating a REACH_SPAN or advancing g_pool_gen, so unchanged mappings immediately reuse the page table.
+    {   enum { SEG = VRUN_SEG, VPOOL8 = 2 * SEG, CROSS_OFF = SEG - 0x10000, CROSS_LEN = 0x20000 };
+        uint8_t *phys8 = mmap(NULL, VPOOL8, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        CHECK("cross-segment physical storage", phys8 != MAP_FAILED);
+        uint32_t *backing8 = (uint32_t *)(void *)phys8;
+        for (uint32_t i = 0; i < VPOOL8 / 4; i++) backing8[i] = 0x27d4eb2du * (i + 3);
+        pool_t pp8, vp8;
+        pool_builder_t pb8 = {.mem = phys8, .size = VPOOL8, .flags = 0x18c};
+        pool_builder_t vb8 = {.size = VPOOL8, .flags = 0x2a1};
+        CHECK("cross-segment pools initialize", h_nvnMemoryPoolInitialize((NVNmemoryPool *)&pp8, (const NVNmemoryPoolBuilder *)&pb8) &&
+              h_nvnMemoryPoolInitialize((NVNmemoryPool *)&vp8, (const NVNmemoryPoolBuilder *)&vb8));
+        NVNbufferAddress base8 = h_nvnMemoryPoolGetBufferAddress((const NVNmemoryPool *)&vp8);
+        CHECK("8 MiB virtual reservation aligns to 4 MiB segment", base8 && !(base8 & (SEG - 1)));
+        map_req m0 = {.phys = (NVNmemoryPool *)&pp8, .poff = 0, .voff = 0, .size = RUN};
+        map_req m1 = {.phys = (NVNmemoryPool *)&pp8, .poff = CROSS_OFF, .voff = CROSS_OFF, .size = CROSS_LEN};
+        CHECK("map initial and cross-segment later runs", h_nvnMemoryPoolMapVirtual((NVNmemoryPool *)&vp8, 1, (const NVNmappingRequest *)&m0) &&
+              h_nvnMemoryPoolMapVirtual((NVNmemoryPool *)&vp8, 1, (const NVNmappingRequest *)&m1));
+        uint64_t clo = 0, chi = 0;
+        CHECK("cross-segment later run splits into two segments with one contiguous span",
+              vp8.vp && vp8.vp->nrun == 3 && mtl_pool_span(base8 + CROSS_OFF, &clo, &chi) &&
+              clo == base8 + CROSS_OFF && chi == base8 + CROSS_OFF + CROSS_LEN);
+        uint64_t pg0 = pool_gen_cur();
+        int spans0 = count_span_entries();
+        binding cross = bind_span(base8, VPOOL8, base8 + CROSS_OFF);
+        void *mb2 = NULL; uint64_t mo2 = 0;
+        if (mtl_addr(base8 + SEG, 4, &mb2, &mo2)) cross.later2 = (__bridge id<MTLBuffer>)mb2;
+        CHECK("cross-segment page table keeps pool_gen and avoids REACH_SPAN",
+              cross.pages && cross.later && cross.later2 && cross.later != cross.later2 &&
+              pool_gen_cur() == pg0 && count_span_entries() == spans0);
+        CHECK("cross-segment page table reuses immediately on next bind",
+              bind_span(base8, VPOOL8, base8 + CROSS_OFF).pages == cross.pages);
+        const uint32_t cidxs[] = {CROSS_OFF / 4, (SEG + 0x1000) / 4};
+        uint32_t pre = backing8[CROSS_OFF / 4], post = backing8[(SEG + 0x1000) / 4];
+        id<MTLBuffer> cres = run_kernel(@"sparse", &cross, cidxs, sizeof cidxs, 2, 4 * 4);
+        const uint32_t *cv = cres.contents;
+        CHECK("cross-segment page table reaches words on both sides of 4 MiB boundary",
+              cv && cv[0] == pre && cv[1] == pre + 1 && backing8[CROSS_OFF / 4] == pre + 3 &&
+              cv[2] == post && cv[3] == post + 1 && backing8[(SEG + 0x1000) / 4] == post + 3);
+        binding dir = bind_addr(base8 + CROSS_OFF);
+        CHECK("raw address at cross-segment run spans both segments",
+              dir.buf && dir.off == 0 && dir.buf.length == CROSS_LEN && dir.before == 0 && dir.total == CROSS_LEN / 4);
+        int first = 0;
+        id<MTLBuffer> drd = run_kernel(@"rd", &dir, &first, sizeof first, CROSS_LEN / 4, CROSS_LEN);
+        const uint32_t *do_w = drd.contents; int cross_rd_ok = 1;
+        for (uint32_t i = 0; i < CROSS_LEN / 4; i++) cross_rd_ok &= do_w[i] == backing8[CROSS_OFF / 4 + i];
+        CHECK("direct read across 4 MiB boundary matches physical pages", cross_rd_ok);
+        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&vp8); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&pp8);
+        munmap(phys8, VPOOL8);
+    }
 
     // 3. An address in no pool: the dummy, nothing readable
     binding d = bind_addr(0x7000000000ull);

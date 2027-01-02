@@ -255,6 +255,19 @@ static void lifecycle_and_finalize(void) {
     CHECK(h_nssl_CtxCreate(g_ctx, 32) == 0 && h_ssl_CtxDestroy(g_ctx) == 0, "context address can be reused after Finalize");
 }
 
+static void tls_eof_poll_before_fin(void) {
+    int s = open_tls(1, "localhost");
+    CHECK(handshake(0) == 0 && greeting(), "handshake and greeting");
+    CHECK(say("HALF"), "ask the server to send close_notify and hold TCP open briefly");
+    char b[16]; int n = 99;
+    CHECK(read_some(b, &n, sizeof b, 0) == 0 && n == 0, "close_notify while TCP stays open is orderly EOF");
+    unsigned want = 1 | 4, ready = 99;
+    CHECK(h_nssl_CnPoll(g_conn, &ready, &want, 20) == 0 && (ready & 1) && !(ready & 4), "Poll reports Read (not Except) on TLS EOF before TCP FIN");
+    n = 99;
+    CHECK(h_nssl_CnReadN(g_conn, b, &n, sizeof b) == 0 && n == 0, "subsequent Read after close_notify still reports orderly EOF");
+    close_tls(s, 0);
+}
+
 static void truncated(void) {
     int s = open_tls(1, "localhost");
     CHECK(handshake(0) == 0 && greeting(), "handshake and greeting");
@@ -406,6 +419,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     rejected(1, "wrong.invalid", "a trusted chain with the wrong name is rejected");
     ownership();
     lifecycle_and_finalize();
+    tls_eof_poll_before_fin();
     truncated();
     destroy_while_reading();
     backpressure(1);

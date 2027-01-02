@@ -61,7 +61,7 @@
 @property(nonatomic) DmTlsContext *context;
 @property(nonatomic) NSString *hostname;
 @property(nonatomic) unsigned ioMode, verifyOptions, sessionCache, timeout;
-@property(nonatomic) BOOL certificateChain, enableAlpn, handshaking, established, verified, rejected;
+@property(nonatomic) BOOL certificateChain, enableAlpn, handshaking, established, verified, rejected, peerClosed;
 @property(nonatomic) NSMutableData *lookahead;
 @property(nonatomic) NSData *pendingWrite;
 @property(nonatomic) NSArray<NSString *> *alpn;
@@ -765,6 +765,7 @@ uint32_t dm_ssl_read(void *object, void *buffer, int *out, unsigned capacity, bo
             size_t n = 0;
             OSStatus status = SSLRead(c->tls, destination, request, &n);
             if (n || !status || status == errSSLClosedGraceful) {
+                if (status == errSSLClosedGraceful) c.peerClosed = YES;
                 *out = (int)n;
                 if (peek && n) {
                     [c.lookahead appendBytes:destination length:n];
@@ -842,7 +843,7 @@ uint32_t dm_ssl_poll(void *object, unsigned *out, const unsigned *events, unsign
     if (atomic_load(&c->descriptor) < 0) { pthread_mutex_unlock(&c->lock); return error(c, DM_SSL_NO_SOCKET); }
     size_t pending = 0;
     if (c->tls) SSLGetBufferedReadSize(c->tls, &pending);
-    if ((requested & 1) && (pending || c.lookahead.length)) *out |= 1;
+    if ((requested & 1) && (pending || c.lookahead.length || c.peerClosed)) *out |= 1;
     uint64_t deadline = clock_ms() + timeout_ms;
     uint32_t result = 0;
     for (;;) {

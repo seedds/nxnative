@@ -13,8 +13,8 @@ HERE = Path(__file__).resolve().parent
 
 class GotoConditions(unittest.TestCase):
     @classmethod
-    def run_checked(cls, command):
-        result = subprocess.run(command, capture_output=True, text=True, timeout=90)
+    def run_checked(cls, command, timeout=90):
+        result = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
         if result.returncode:
             raise AssertionError(f'{command!r}\n{result.stdout}\n{result.stderr}')
         return result.stdout
@@ -40,7 +40,7 @@ class GotoConditions(unittest.TestCase):
                    '--artifacts-path', str(cls.work / 'artifacts'), '-o', str(cls.work / 'bin')]
         if os.environ.get('DMSH_TEST_RYU_SRC'):
             command.append('-p:RyuSrc=' + str(Path(os.environ['DMSH_TEST_RYU_SRC']).resolve()))
-        cls.run_checked(command)
+        cls.run_checked(command, timeout=240)
         cls.validation = cls.run_checked([cls.dotnet, str(cls.work / 'bin/Conditions.dll'), str(cls.work)])
         for mode in ('optimized', 'debug'):
             source = cls.work / f'{mode}.spv'

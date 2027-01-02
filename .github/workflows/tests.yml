@@ -462,6 +462,22 @@ jobs:
       - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
         with:
           dotnet-version: '10.0.x'   # the committed translator and nx_extract are native (no .NET); test_pfs0_storage and test_romfs_read build nx_extract's own code
+      - name: Cache NuGet packages for .NET tests
+        id: nuget-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.nuget/packages
+          key: nuget-tool-tests-${{ hashFiles('dm/third_party/ryujinx/Directory.Packages.props', 'dm/third_party/ryujinx/src/Ryujinx.Common/Ryujinx.Common.csproj', 'dm/tools/nx_extract/nx_extract.csproj') }}
+          restore-keys: |
+            nuget-tool-tests-
+      - name: Pre-restore Ryujinx NuGet packages on cache miss
+        if: steps.nuget-cache.outputs.cache-hit != 'true'
+        env:
+          MSBUILDDISABLENODEREUSE: '1'
+          DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER: '1'
+        run: |
+          # Avoid three parallel cold NuGet restores contending on ~/.nuget/packages when run_tool_tests.py dispatches the C# shader tests.
+          dotnet restore dm/gfx/tests/goto_conditions/Conditions.csproj --disable-build-servers --artifacts-path "$RUNNER_TEMP/nuget-restore"
       - name: Install spirv-val and glslangValidator   # spirv-cross is the in-repo build (dm/gfx/tools/spirv_cross_bin)
         env:
           HOMEBREW_NO_AUTO_UPDATE: 1

@@ -44,7 +44,7 @@ class RayTracingSurfaces(unittest.TestCase):
                    '--artifacts-path', str(cls.work / 'artifacts'), '-o', str(cls.work / 'bin')]
         if os.environ.get('DMSH_TEST_RYU_SRC'):
             command.append('-p:RyuSrc=' + str(Path(os.environ['DMSH_TEST_RYU_SRC']).resolve()))
-        cls.run_checked(command)
+        cls.run_checked(command, timeout=240)
         cls.validation = cls.run_checked([cls.dotnet, str(cls.work / 'bin/RtSurfaces.dll'), str(cls.work)])
 
     def test_class_control_flow_native_surface_forms_and_slot_bounds(self):

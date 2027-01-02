@@ -80,6 +80,9 @@ def main():
                         if tail == b"":
                             with lock:
                                 clean_closes.append(True)
+                    elif message == b"HALF":
+                        stream.unwrap()  # Send close_notify while keeping TCP open briefly so Poll must see TLS EOF without waiting for TCP FIN.
+                        time.sleep(0.15)
                     elif message == b"WAIT":
                         time.sleep(1)
                     elif message == b"ABRT":

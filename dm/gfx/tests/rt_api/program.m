@@ -89,7 +89,7 @@ static void unchanged_failure(NVNshaderData *modules, int count, uint32_t trace,
 }
 static void invalid_inputs(void) {
     unchanged_failure(NULL,3,1,0,0); unchanged_failure(inputs,0,1,0,0); unchanged_failure(inputs,-1,1,0,0);
-    unchanged_failure(inputs,3,2,0,0); unchanged_failure(inputs,3,1,32,0); unchanged_failure(inputs,3,1,0,1);
+    unchanged_failure(inputs,3,0,0,0); unchanged_failure(inputs,3,32,0,0); unchanged_failure(inputs,3,1,32,0); unchanged_failure(inputs,3,1,0,1);
     NVNshaderData bad[3]; memcpy(bad,inputs,sizeof bad); bad[0].control=(void *)1; unchanged_failure(bad,3,1,0,0);
     memcpy(bad,inputs,sizeof bad); bad[0].data=1; unchanged_failure(bad,3,1,0,0);
     uint8_t *control = controls[0].mutableBytes; uint8_t stage = control[0x56]; control[0x56]=5;
@@ -110,7 +110,7 @@ static void invalid_catalogs(void) {
     m[@"module_as_slots"][key]=@[@32];load_catalog(m);unchanged_failure(inputs,3,1,0,0);
     m=mutable_metadata();m[@"module_as_slots"][key]=@[@3,@4];load_catalog(m);unchanged_failure(inputs,3,1,0,0);
     m=mutable_metadata();for(NSString *k in [m[@"module_as_slots"] allKeys])m[@"module_as_slots"][k]=@[];
-    load_catalog(m);unchanged_failure(inputs,3,1,0,0);
+    load_catalog(m);prog_t p=fresh();CHECK(mtl_rt_program_set(&p,3,inputs,1,0,0));CHECK(p.serial && serial_get(p.serial)->raytracing->asSlot==-1); // the scene's address is in a uniform buffer
     load_catalog(base_metadata);pipeline_failure=1;unchanged_failure(inputs,3,1,0,0);pipeline_failure=0;
     missing_shader=1;unchanged_failure(inputs,3,1,0,0);missing_shader=0;
 }
@@ -140,6 +140,7 @@ static void success_and_handles(void) {
         @try {mtl_rt_group_handle(&p,invalid[i],token);}@catch(NSException *e){(void)e;caught=1;}
         CHECK(caught);for(unsigned j=0;j<32;j++)CHECK(token[j]==0x9d);
     }
+    prog_t defaults=fresh();CHECK(mtl_rt_program_set(&defaults,3,inputs,2,2,0));CHECK(defaults.serial && defaults.serial!=p.serial); // ProgramBuilderSetDefaults' depths
     prog_t p2=fresh();CHECK(mtl_rt_program_set(&p2,1,&inputs[1],1,0,0));CHECK(p2.serial!=p.serial);
     NvRayProgram *subset=serial_get(p2.serial)->raytracing;CHECK(subset->asSlot==3 && subset->modules.count==1);
     unsigned primary=[fixture[@"primary"][1][@"id"] unsignedIntValue];const uint32_t *subset_mask=subset->membership.bytes;

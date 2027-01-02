@@ -194,6 +194,17 @@ uint64_t mtl_as_resource_id(uint64_t address) {
     return a.object.gpuResourceID._impl;
 }
 uint64_t mtl_as_bound_address(unsigned stage, unsigned slot) { return stage < 9 && slot < 32 ? S.acceleration[stage][slot] : 0; }
+// The built top-level structure whose address the n bytes at words hold (8-byte aligned), 0 for none; *found counts the different ones across calls
+static uint64_t as_tlas_in(const uint64_t *words, size_t n, uint64_t root, int *found) {
+    pthread_mutex_lock(&g_as_mu);
+    for (NSNumber *key in g_as) {
+        uint64_t address = key.unsignedLongLongValue;
+        if (!g_as[key].instances || address == root) continue;
+        for (size_t i = 0; i < n / 8; i++) if (words[i] == address) { root = address; ++*found; break; }
+    }
+    pthread_mutex_unlock(&g_as_mu);
+    return root;
+}
 int mtl_as_acquire(uint64_t address,nvn_as_binding *binding) {
     if(!binding)MDIE("[RED] AS dispatch binding output is null");
     memset(binding,0,sizeof *binding);if(!address)return 0;

@@ -106,6 +106,22 @@ static void check_probes(void) {
     outputs=nil;
 }
 
+// A ray program with no AS slot: its scene is the built TLAS whose address its uniform buffers hold. Each case binds a block of its own: a block read once in a submission is not read again
+static void check_scene_root(uint64_t constants,uint64_t top,uint64_t other,uint64_t bottom) {
+    uint64_t *w=(uint64_t *)(uintptr_t)constants;memset(w,0,1280);
+    p_bind_buf saved[16],*u=S.ubo[NVN_RT_RESOURCE_STAGE];memcpy(saved,u,sizeof saved);memset(u,0,sizeof saved);
+    w[1]=bottom;w[2]=top+8;w[32]=top;w[64+8]=top;w[64+9]=other;w[96+8]=other;
+    int found=-1;CHECK(!rtd_scene_root(&found)&&found==0,"no uniform buffer names no scene");
+    u[13].addr=constants;u[13].size=256;CHECK(!rtd_scene_root(&found)&&found==0,"a BLAS, an inner address and a word past the binding are not the scene");
+    u[13].addr=constants+256;CHECK(rtd_scene_root(&found)==top&&found==1,"the scene's address is found in the bound uniform buffer");
+    u[2]=u[13];CHECK(rtd_scene_root(&found)==top&&found==1,"the same scene in two buffers is one scene");
+    memset(&u[2],0,sizeof u[2]);u[13].addr=constants+512;rtd_scene_root(&found);CHECK(found==2,"two scenes are ambiguous");
+    begin();h_nvnCommandBufferUpdateUniformBuffer(&commands,constants+768,256,64,sizeof top,&top);h_nvnCommandBufferUpdateUniformBuffer(&commands,constants+1024,256,64,sizeof top,&top);append_recording();
+    memset(u,0,sizeof saved);u[13].size=256;   // a replayed recording starts with its own bindings
+    u[13].addr=constants+768;CHECK(w[96+8]==other&&rtd_scene_root(&found)==top&&found==1,"a queued update replaces the scene still in memory");
+    u[13].addr=constants+1024;CHECK(!w[128+8]&&rtd_scene_root(&found)==top&&found==1,"a scene only a queued update holds is found");
+    memcpy(u,saved,sizeof saved);
+}
 static int sbt_run(void) { @autoreleasepool {
     crash_install();mtl_init();CHECK(g_dev.supportsRaytracing,"device supports actual ray queries");if(!g_dev.supportsRaytracing)return 1;
     calculate=as_proc("nvnDeviceCalculateAccelerationStructureMemoryRequirements");build_as=as_proc("nvnCommandBufferBuildAccelerationStructures");
@@ -155,6 +171,8 @@ static int sbt_run(void) { @autoreleasepool {
     begin();h_nvnCommandBufferUpdateUniformBuffer(&commands,instances,sizeof wrong,0,sizeof wrong,wrong);copy_as(&commands,top.destination,copied);compact_as(&commands,top.destination,compacted);append_recording();
     nvn_as_binding copy=acquire(copied),compact=acquire(compacted);CHECK(copy.instance_sbt_offsets==third.instance_sbt_offsets&&compact.instance_sbt_offsets==third.instance_sbt_offsets,"copy/compaction share the actual immutable source snapshot");
     probe(copy,input[2]);probe(compact,input[2]);
+    uint64_t blocks=guest_buffer(0x20000);   // the first page also holds AS writes of this submission (ubp_shadow refuses it), the last 64 KB none
+    check_scene_root(blocks,top.destination,copied,blas.destination);check_scene_root(blocks+0x10000,top.destination,copied,blas.destination);
     begin();h_nvnCommandBufferUpdateUniformBuffer(&commands,instances,sizeof input[0],0,sizeof input[0],input[0]);record_build(&refit,NULL);append_recording();nvn_as_binding fourth=acquire(top.destination);
     CHECK(fourth.instance_sbt_offsets!=third.instance_sbt_offsets,"refitting original does not overwrite copy/compact snapshots");probe(fourth,input[0]);probe(acquire(copied),input[2]);
 

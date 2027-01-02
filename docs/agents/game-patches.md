@@ -39,6 +39,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 |---|---|---|---|---|---|---|---|---|
 | `game` → `engine` | `structural` | Pokémon Sword and Shield interned path lifetime | race | blocked: only Sword 1.3.2 verified so far; Shield, Sword 1.0.0 and other Game Freak titles remain unchecked | checked: Sword 1.3.2 on Mac, including the path vtables, shared reference count, final release and both removal paths | 2 | [Pokémon Shield](../../dm/games/01008DB008C2C000/README.md); [Pokémon Sword](../../dm/games/0100ABF008968000/README.md) | The file loader can acquire a path whose last owner has already started destruction. Treat an expired entry as a miss and preserve any replacement. |
 | `game` → `engine` | `structural` | SORA allocator reservation multiplier for the iPhone alias region | address space | blocked: sharing the cut requires checking the resulting address layout on other SORA titles | checked: 1st Chapter 1.0.0/1.0.6 and 2nd Chapter 1.0.0/1.0.4 match offline; 1.0.6 iPhone-layout boot on Mac; Asian 1.0.6.1 (01001E9023920000, main 6656ba1b…) Mac region check and iPhone 18 Pro Max playtest through Rolent and beyond (2026-12-02) | 2 | [Trails in the Sky 1st Chapter](../../dm/games/01002C9022770000/README.md); [Trails in the Sky 1st Chapter (Asia)](../../dm/games/01001E9023920000/README.md) | the import-anchored SORA initializer computes both the SDK reservation and its tail free range from this multiplier |
+| `build` → `engine` | `fixed` | bound shader cache: its flag is ordered after the shaders (#1424) | race | blocked: no second Unreal Engine 5.6 build verified to establish an engine match; main+0x15d43c4 also lies in the 82 MB FDE-less stretch | checked: 1.0.1 main+0x15d43c4 four-thread ordering test (12,362 null pixel shaders in 1.505B calls -> 0 in 637M with ldarb/stlrb) and 86 minutes of Mac play (PR #4811) | 1 | [FINAL FANTASY RESONANCE](../../dm/games/0100606026F12000/README.md) | the engine publishes lazily created shaders to other threads with plain stores; no host service is on the path |
 | `game` → `engine` | `structural` | DXVK D3D11 feature-level predicates | runtime | blocked: only Trails from Zero 1.5.8 verified so far (1.0.2 predates this DXVK checker); moving to engine_patches.py requires checking another DXVK title | checked: disassembled the DXVK 1.9.1 feature checker and compared its requested and reported features for 1.5.8; 1.5.8 structural match and rewrite parity verified offline | 1 | [The Legend of Heroes: Trails from Zero](../../dm/games/01001920156C2000/README.md) | DXVK requests whole feature levels, including features absent from the Metal backend and unused on the checked route; structural matching skips unsupported predicates without hardcoding main offsets |
 | `game` → `engine` | `fingerprint` (2 fns, 2 variants) | Hedgehog Engine 2 texture mip unmap offsets | rendering | blocked: the tested Sonic Frontiers build lacks both instruction sequences | checked: both NVN unmap callers disassembled on Shadow v1.00 and v1.10 | 1 | [SONIC X SHADOW GENERATIONS](../../dm/games/01005EA01C0FC000/README.md) | the two engine functions supply page indices where NVN requires byte offsets |
 | `game` → `engine` | `fingerprint` | Hedgehog Engine frame wait for 60 Hz | frame rate | blocked: no other supported Hedgehog Engine 1 game with this loop has been identified | checked: frame wait loop and NVN present interval on Sonic Generations 1.01 | 1 | [Sonic Generations](../../dm/games/01005EA01C0FC001/README.md) | the engine compares its measured time with an immediate wait threshold and updates using elapsed time |
@@ -57,7 +58,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
 ## Fingerprint watch list
 
-High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 5 `fixed` (`build`-bound) patches, 46 `fingerprint` / `fingerprint + find` groups (20 already carrying multiple variants), and 99 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
+High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 6 `fixed` (`build`-bound) patches, 46 `fingerprint` / `fingerprint + find` groups (20 already carrying multiple variants), and 99 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
 
 | Locator | Functions | Variants | Patch | Where |
 |---|---:|---:|---|---|
@@ -82,6 +83,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 | [Digimon Story Time Stranger](#digimon-story-time-stranger) | 0 | 0 | 0 | 2 | 0 | `game` ×2 | `structural` |
 | [DRAGON BALL XENOVERSE 2 FOR NINTENDO SWITCH](#dragon-ball-xenoverse-2-for-nintendo-switch) | 0 | 0 | 0 | 3 | 0 | `game` ×2 | `fingerprint` (2 variants) |
 | [FINAL FANTASY CRYSTAL CHRONICLES Remastered Edition](#final-fantasy-crystal-chronicles-remastered-edition) | 0 | 0 | 3 | 0 | 0 | `game` | `structural` |
+| [FINAL FANTASY RESONANCE](#final-fantasy-resonance) | 0 | 0 | 2 | 0 | 0 | `build` → `engine` | `fixed` |
 | [FINAL FANTASY TACTICS - The Ivalice Chronicles](#final-fantasy-tactics---the-ivalice-chronicles) | 0 | 0 | 1 | 0 | 0 | `game` | `structural` |
 | [FINAL FANTASY VII](#final-fantasy-vii) | 0 | 0 | 1 | 0 | 0 | `game` | `fingerprint` (2 variants) |
 | [FINAL FANTASY XII THE ZODIAC AGE](#final-fantasy-xii-the-zodiac-age) | 0 | 0 | 0 | 2 | 0 | `game` | `fingerprint` (2 variants) |
@@ -424,6 +426,16 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 - **`game`**, frame rate, at goal, checked: structural locator verified against Switch 1.0.0 and 1.0.3 (CFlat callbacks, Unity timing code and pad status layout): CFlat gameplay ticks under the Unity 60 fps target. Crystal Chronicles sets a 30 Hz capture clock and advances its CFlat gameplay and fades in two per-draw callbacks. Give Unity elapsed time, keep the paired callbacks on 30 Hz ticks and expire input edges between them.
 
 - **anchored stub** (`structural`, `main` of builds without STUBS): CFlat gameplay ticks under the Unity 60 fps target: CFlatEngine.Update/LateUpdate + PadController.UpdatePad + Unity TimeManager, on the reviewed builds `+0x0` in it (CFlatEngine.LateUpdate: `+0x0`; Unity TimeManager frame update: `+0x50`)
+
+### FINAL FANTASY RESONANCE
+
+[FINAL FANTASY RESONANCE](../../dm/games/0100606026F12000/README.md), `0100606026F12000`, [patches.py](../../dm/games/0100606026F12000/patches.py).
+
+- **`build` → `engine`**, race, blocked: no second Unreal Engine 5.6 build verified to establish an engine match; main+0x15d43c4 also lies in the 82 MB FDE-less stretch, checked: 1.0.1 main+0x15d43c4 four-thread ordering test (12,362 null pixel shaders in 1.505B calls -> 0 in 637M with ldarb/stlrb) and 86 minutes of Mac play (PR #4811): bound shader cache: its flag is ordered after the shaders (#1424). The engine publishes lazily created shaders to other threads with plain stores; no host service is on the path
+
+- **1.0.1 `main`** `84e182f7…` ([patches.py:8](../../dm/games/0100606026F12000/patches.py#L8))
+  - stub `+0x15d43ec`: bound shader cache: its flag is ordered after the shaders (#1424)
+  - stub `+0x15d4494`: bound shader cache: its flag is ordered after the shaders (#1424)
 
 ### FINAL FANTASY TACTICS - The Ivalice Chronicles
 

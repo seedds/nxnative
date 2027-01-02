@@ -873,6 +873,7 @@ static int big_can_drain_now(void);
 static void big_promote(const void *mem, const char *why);
 static void big_retired_chunks_flush(void);
 static void mtl_mem_reg_pool_bump(void) { reg_bump(-1, REG_POOL); }
+static uint64_t mtl_sub_serial(void);
 static uint64_t mtl_tex_sub_serial(void);
 static int on_sub_thread(void);
 static int mtl_tex_in_pool_walk(void);
@@ -978,7 +979,7 @@ static __attribute__((constructor)) void mtl_mem_hooks_register(void) {
     static const nvn_pso_hooks pso_hooks = {
         .sw_mode = mtl_sw_mode,
         .sw_on = mtl_sw_on,
-        .sub_serial = mtl_tex_sub_serial,
+        .sub_serial = mtl_sub_serial,
         .mp_count = mtl_pso_mp_count,
         .vin_on = vin_on,
         .vin_ct = vin_ct,
@@ -1617,7 +1618,8 @@ void *objc_autoreleasePoolPush(void); void objc_autoreleasePoolPop(void *);
 static void *g_sub_pool;
 static void treg_finish_submission(void);
 
-static uint64_t g_sub_serial;   // Submission index (used by the parallel precompile's 'predict only once per submission')
+static uint64_t g_sub_serial;   // Metal submission index (used by the parallel precompile's 'predict only once per submission' and Metal-CB lifetimes)
+static uint64_t g_pkg_sub_serial;   // Guest submission index for packaged/movie texture per-submission reuse (advances at mtl_sub_begin and coalesced new_job)
 static _Atomic uint64_t g_sub_serial_pub;   // atomic copy for completion-thread readers (gml_read)
 static int g_pkg_kept;   // a texture written during this submission kept its texture (tex_mtl_): noted at next mtl_sub_begin
 static uint64_t g_pkg_kept_sers[64];
@@ -1677,7 +1679,7 @@ static int g_last_end_relaxed, g_game_barrier;   // the last encoder ended was a
 static int g_prim_pend, g_rp_wrote_buf;   // deferred ORDER_PRIMITIVES pre-fragment barrier; any draw pass since the last full barrier wrote a storage buffer/image, global memory, transform feedback or buffer-backed/sparse attachment
 static int g_fb_tiled_bar;   // the last fragment-ordering barrier in this pass's target sequence had ORDER_FRAGMENTS_TILED without ORDER_FRAGMENTS or ORDER_PRIMITIVES (fb_tile_plan 'tiled' calls)
 void mtl_sub_begin(void) {
-    mtl_init(); g_sub_serial++; atomic_store_explicit(&g_sub_serial_pub, g_sub_serial, memory_order_relaxed); g_seg = 0; g_seg_work = 0; g_vis_need = 1; g_fb_tiled_bar = 0;   // until its first samples-passed reset or report (vis_need_scan)
+    mtl_init(); g_sub_serial++; g_pkg_sub_serial++; atomic_store_explicit(&g_sub_serial_pub, g_sub_serial, memory_order_relaxed); g_seg = 0; g_seg_work = 0; g_vis_need = 1; g_fb_tiled_bar = 0;   // until its first samples-passed reset or report (vis_need_scan)
     big_retired_chunks_flush();   // buffer-backed textures over chunks retired by lengthening or fallback promotion
     { void nvn_shadow_sync(void); void nvn_shadow_sub_begin(uint64_t, uint64_t); uint64_t nvn_shadow_trim(uint64_t, uint64_t, uint64_t);
       nvn_shadow_sync();   // CPU writes behind per-run shadowed sparse mappings, before any texture or shader read of this submission
@@ -6995,8 +6997,13 @@ int mtl_sub_can_coalesce(int has_write) {
     { int nvn_shadow_pending(void); if (nvn_shadow_pending()) return 0; }
     return 1;
 }
-void mtl_sub_coalesce_step(int sync_barrier, int ub_changed, int queue_switch) {
+void mtl_sub_coalesce_step(int sync_barrier, int ub_changed, int queue_switch, int new_job) {
     if (ub_changed) { g_ubs_gen++; g_ubo_rc_gen++; }
+    if (new_job) {
+        g_pkg_sub_serial++;
+        pkg_hot_edges_poll();
+        treg_sampled_pkg_notes(0);
+    }
     g_mdx_epoch++; g_mdx_stop = NULL; g_trst_scan_gen++;
     if (sync_barrier) {
         sub_flush_passes();
@@ -7964,7 +7971,8 @@ void mem_census(const char *why) { @autoreleasepool {
 #include "nvn_ndve.inc"      // DM_NDVE_ENGINE (nn::ndve's movie network)
 
 // ---------- Layer 2 nvn_tex_mtl.m downward hook adapters ----------
-static uint64_t mtl_tex_sub_serial(void) { return g_sub_serial; }
+static uint64_t mtl_sub_serial(void) { return g_sub_serial; }
+static uint64_t mtl_tex_sub_serial(void) { return g_pkg_sub_serial; }
 static int mtl_tex_in_pool_walk(void) { return g_pool_walk; }
 static uint32_t mtl_tex_tu_now(void) { return g_tu_now; }
 static int mtl_pkg_edge_gpu_busy(const tex_t *t, uint64_t lo, uint64_t hi) {

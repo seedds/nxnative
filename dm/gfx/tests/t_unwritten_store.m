@@ -363,7 +363,7 @@ int main(int argc,char **argv) { @autoreleasepool {
 
                 mtl_exec((const uint8_t *)&list1);
                 CHECK(g_enc != nil && mtl_sub_can_coalesce(0), "list1 leaves pass open and coalescable");
-                mtl_sub_coalesce_step(0, 1, 0);
+                mtl_sub_coalesce_step(0, 1, 0, 1);
                 mtl_exec((const uint8_t *)&list2);
             } else {
                 // Single list with a zero-sized direct OP_DISPATCH mid-pass (no-op that leaves g_enc open).

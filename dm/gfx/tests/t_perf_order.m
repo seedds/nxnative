@@ -170,6 +170,61 @@ static int check_solid_2d_layers(const tex_t *t, int level, int lo, int hi, cons
     for(NSUInteger i=0;i<(NSUInteger)n*w*h;i++) if(memcmp(bytes+4*i,want,4)) return 1;
     return 0;
 }
+// A filter changes layers after each draw, overwriting the same fragment constants for the next face.
+static void slice_copies(id<MTLLibrary> lib) {
+    tex_t target=texture(NVN_TEXTURE_TARGET_2D_ARRAY,NVN_FORMAT_RGBA8,6);
+    prog_t program={0}; NvProg *shader=make_program(lib,&program,"layer_color");
+    NvShader *fragment=shader->sh[1];
+    fragment->ae=[fragment->fn newArgumentEncoderWithBufferIndex:0]; fragment->arg_len=fragment->ae.encodedLength;
+    fragment->rf.nb=1; fragment->rf.b[0]=(nvn_rbind){.kind=NVN_RB_CBUF,.reg=0,.aid=0,.fixw=36};
+    uint8_t *memory=NULL; size_t size=64u<<10;
+    if(posix_memalign((void **)&memory,getpagesize(),size)) abort();
+    memset(memory,0,size); mtl_pool_add(memory,size);
+    uint64_t uniform=(uintptr_t)memory+4096;
+    enum { INDEPENDENT, UNRELATED_SPARSE, INDIRECT_BARRIER, GPU_SOURCE, ATTACHMENT_DEST };
+    for(int mode=INDEPENDENT;mode<=ATTACHMENT_DEST;mode++) {
+        uint64_t saved_vp_gen=0;
+        if(mode==UNRELATED_SPARSE || mode==ATTACHMENT_DEST) {
+            target=texture(NVN_TEXTURE_TARGET_2D_ARRAY,NVN_FORMAT_RGBA8,6);
+            target.mem=memory+16384;
+        }
+        if(mode==UNRELATED_SPARSE) saved_vp_gen=atomic_exchange(&g_vp_gen,1);
+        chain commands={0};
+        for(int layer=0;layer<6;layer++) {
+            uint8_t *color=memory+layer*512;
+            memset(color,32+layer*16,144);
+            rt(&commands,&target,layer,NULL);
+            uint64_t source=(uintptr_t)color;
+            if(mode==ATTACHMENT_DEST)
+                emit(&commands,OP_COPY_B2B,(uint64_t[]){source,(uintptr_t)target.mem+64,144},24);
+            if(mode==GPU_SOURCE) {
+                uint64_t staging=(uintptr_t)memory+8192;
+                emit(&commands,OP_COPY_B2B,(uint64_t[]){source,staging,144},24);
+                source=staging;
+            }
+            emit(&commands,OP_COPY_B2B,(uint64_t[]){source,uniform,144},24);
+            bind(&commands,&program,3);
+            emit(&commands,OP_RAST_DISCARD,&(p_rast_discard){0},sizeof(p_rast_discard));
+            p_bind_ubo_small binding={1,0,144,uniform};
+            emit(&commands,OP_BIND_UBO_SMALL,&binding,sizeof binding); triangle(&commands);
+            uint32_t order=mode==INDIRECT_BARRIER?NVN_BARRIER_ORDER_INDIRECT_DATA_BIT:NVN_BARRIER_ORDER_PRIMITIVES_BIT;
+            emit(&commands,OP_BARRIER,&order,sizeof order);
+            emit(&commands,OP_BARRIER,&(uint32_t){NVN_BARRIER_INVALIDATE_TEXTURE_BIT},4);
+        }
+        if(mode==INDEPENDENT) { execute(&commands); wait_sm_amp(); commands.n-=8; }
+        layers_zero(&target,1,6);
+        uint64_t passes=g_stat_pass; execute(&commands);
+        if(mode==UNRELATED_SPARSE) atomic_store(&g_vp_gen,saved_vp_gen);
+        int merge=(mode==INDEPENDENT || mode==UNRELATED_SPARSE) && sm_on() && ubd_on() && barrier_game() && barrier_prim_on();
+        CHECK(merge?"independent uniform copies keep six layers in one pass":"barrier policy or copy hazards keep separate passes",
+              g_stat_pass-passes==(uint64_t)(merge?1:6));
+        int bad=0;
+        for(int layer=0;layer<6;layer++) bad|=check_solid_2d_layers(&target,0,layer,layer,memory+layer*512);
+        CHECK("each layer uses its own copied constants",!bad);
+        CHECK("the last copy reaches guest memory",!memcmp((void *)uniform,memory+5*512,144));
+    }
+    mtl_pool_del(memory); free(memory);
+}
 static int check_solid_3d_planes(const tex_t *t, int level, int lo, int hi, const uint8_t want[4]) {
     id<MTLTexture> mt=tex_mtl(t); NSUInteger w=MAX(t->d.width>>level,1u), h=MAX(t->d.height>>level,1u), img=w*h*4;
     int n=hi-lo+1; id<MTLBuffer> out=[g_dev newBufferWithLength:(NSUInteger)n*img options:MTLResourceStorageModeShared]; if(!out) return 1;
@@ -1029,6 +1084,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         "struct ReadArgs { texture2d<float> t [[id(0)]]; };\n"
         "fragment Six six_read(constant ReadArgs &a [[buffer(0)]]) { float4 c=a.t.read(uint2(0)); return {c,c,c,c,c,c}; }\n"
         "struct UboArgs { constant uint *u [[id(0)]]; };\n"
+        "fragment float4 layer_color(constant UboArgs &a [[buffer(0)]]) { return float4(a.u[35]&255u)/255.0; }\n"
         "fragment Six six_ubo(constant UboArgs &a [[buffer(0)]]) { uint v=*a.u; float4 c=float4(v&255u,(v>>8)&255u,(v>>16)&255u,(v>>24)&255u)/255.0; return {c,c,c,c,c,c}; }\n"
         "struct SbLen { uint4 _m0[1]; };\n"
         "struct SbUboArgs { constant uint *u [[id(0)]]; constant SbLen *c27 [[id(1)]]; };\n"
@@ -1040,6 +1096,6 @@ int main(int argc, char **argv) { @autoreleasepool {
         "struct CopyArgs { device const uint *src [[id(0)]]; device uint *dst [[id(1)]]; };\n"
         "kernel void compute_copy(constant CopyArgs &a [[buffer(0)]]) { *a.dst=*a.src; }\n", (unsigned)DMSH_SB_FITS_FC] options:nil error:&error];
     if(!lib) { fprintf(stderr,"%s\n",error.localizedDescription.UTF8String); return 2; }
-    slices(lib); slices_mrt(lib); level_group(lib); faces(lib); faces_sb_fits(lib); merges(lib); merge_read_order(lib); merges_cpu_visible(lib); hoists(lib); posts();
+    slices(lib); slice_copies(lib); slices_mrt(lib); level_group(lib); faces(lib); faces_sb_fits(lib); merges(lib); merge_read_order(lib); merges_cpu_visible(lib); hoists(lib); posts();
     printf("performance ordering: %d checks, %d failed\n",checks,failed); return failed!=0;
 } }

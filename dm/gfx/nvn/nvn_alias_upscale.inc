@@ -2587,9 +2587,14 @@ static int sub_copy_defer_ub(uint64_t src, uint64_t dst, uint64_t n) {
         draw_copy_hit(src, n, 0) || draw_copy_hit(dst, n, 1) ||
         nvn_sparse_read_alias(src, src + n) || !nvn_host_readable(src, n)) return 0;
     const p_set_rt *cur_rt = g_rp.rt_sub ? &g_rp.rt_super : &R.rt;
+    int dst_sparse = g_rp.sm_pass && nvn_sparse_read_alias(dst, dst + n);
     for (int i = -1; i < cur_rt->n; i++) {
         const tex_t *t = i < 0 ? cur_rt->depth : cur_rt->color[i];
         if (t && t->mem && (!t->L.size || draw_copy_overlap(src, n, (uintptr_t)t->mem, t->L.size))) return 0;
+        // A later layer may still load its attachment. A copy into that storage must land first.
+        if (g_rp.sm_pass && t && t->mem && (draw_copy_overlap(dst, n, (uintptr_t)t->mem, t->L.size) ||
+            (dst_sparse && (t->L.size > UINT64_MAX - (uintptr_t)t->mem ||
+                            nvn_sparse_read_alias((uintptr_t)t->mem, (uintptr_t)t->mem + t->L.size))))) return 0;
     }
     uint64_t plo = 0, phi = 0; uint32_t pflags = 0;
     if (!mtl_pool_span_flags(src, &plo, &phi, &pflags) || (pflags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) || src + n > phi) return 0;

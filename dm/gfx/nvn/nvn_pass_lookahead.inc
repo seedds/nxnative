@@ -634,7 +634,16 @@ static int sm_rt_slice(const p_set_rt *a, const p_set_rt *b, int *slice) {
     }
     *slice = b->cview[0].min_layer; return 1;
 }
-// From the op after the draw that opens a pass: the layers the following targets switch to while nothing but state, uniform updates (deferred in the pass: ubd_on) and draws comes between.
+// A layer change can keep the same ordering as two draws inside a pass. OP_BARRIER still records
+// primitive order and invalidates feedback snapshots. Shader writes and attachment reads still
+// split at replay (order_draw, draw_samples_rt), and the next pass retains g_game_barrier.
+static int sm_barrier_ok(uint32_t bits) {
+    if (!bits) return 1;
+    if (!barrier_game() || (bits & ~(NVN_BARRIER_ORDER_PRIMITIVES_BIT | NVN_BARRIER_INVALIDATE_TEXTURE_BIT))) return 0;
+    return !(bits & NVN_BARRIER_ORDER_PRIMITIVES_BIT) || barrier_prim_on();
+}
+// From the op after the draw that opens a pass: look ahead through state, draws and potentially
+// deferred uploads. A copy that sub_copy_defer_ub cannot defer ends the pass at its original op.
 // Returns the number of switches; lo..hi and the mask of layers drawn into
 static int sm_scan(const uint8_t *p, const p_set_rt *rt, int cur, int *lo, int *hi, uint64_t *mask) {
     int n = 0; *lo = *hi = cur; *mask = cur < 64 ? 1ull << cur : 0;
@@ -644,7 +653,12 @@ static int sm_scan(const uint8_t *p, const p_set_rt *rt, int cur, int *lo, int *
             case OP_JUMP: { const uint8_t *t; memcpy(&t, a, 8); p = t; continue; }
             case OP_SET_RT: { int sl; if (!sm_rt_slice(rt, a, &sl) || sl >= 64) return n;
                 if (sl != cur) { n++; cur = sl; if (sl < *lo) *lo = sl; if (sl > *hi) *hi = sl; *mask |= 1ull << sl; } break; }
-            case OP_BARRIER: { int32_t bits; memcpy(&bits, a, 4); if (bits) return n; break; }
+            case OP_BARRIER: { uint32_t bits; memcpy(&bits, a, 4); if (!sm_barrier_ok(bits)) return n; break; }
+            case OP_RAST_DISCARD: if (((const p_rast_discard *)a)->on) return n; break;
+            case OP_COPY_B2B: {
+                uint64_t bytes; memcpy(&bytes, (const uint8_t *)a + 16, 8);
+                if (!ubd_on() || bytes > UBQ_MAX) return n;
+                break; }
             case OP_UPDATE_UB: if (!ubd_on()) return n; break;
             case OP_DRAW: case OP_DRAW_IDX: case OP_VIEWPORTS: case OP_SCISSOR: case OP_DEPTH_RANGE: case OP_BIND_PROGRAM: case OP_BIND_STATE: case OP_BIND_VATTR: case OP_BIND_VSTREAM:
             case OP_BIND_VBUF: case OP_BIND_VBUF1: case OP_BIND_UBO: case OP_BIND_UBO_SMALL: case OP_BIND_SSBO: case OP_BIND_TEX: case OP_BIND_TEX1: case OP_BIND_SAMP: case OP_BIND_IMG: case OP_STENCIL: case OP_POLY_OFFSET:

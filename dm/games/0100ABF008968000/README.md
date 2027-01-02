@@ -28,6 +28,9 @@ On an Apple M6 Mac mini with macOS 27.2.1, Sword 1.3.2 reached Postwick from a f
 
 ## Performance and memory
 
+- **Wild Area snow by the lake (1.3.2, Mac).** Four 16×16 single-level and four 128×128 eight-level R11G11B10F arrays each draw six faces per level. Each draw copies 144 bytes to the same fragment uniform slot for its array, then orders primitives and invalidates textures. [Layer switches with ordering barriers and uniform copies](../../../docs/reference/rendering.md#layer-switches-with-ordering-barriers-and-uniform-copies) took these 216 passes to 36 without changing draw order. All 216 faces at their respective levels matched byte for byte in the 30 and 60 fps comparisons.
+- **Measured on M2 Pro.** With the same save, native 60 fps, 1920×1080 to 3840×2160 fullscreen through MetalFX, BT.2446 HDR and 16× anisotropy, display intervals for frames 901–2400 averaged 43.77 fps on `7c79f27fe` and 59.68 fps with the change. Median GPU time went from 22.88 to 13.48 ms and median total render passes from 261 to 81. The longer 3,900-frame window averaged 59.80 fps with 11 late frames. With timing output buffered in memory, a repeat held 60 fps for 2,700 visible frames and a separate camera pan averaged 59.98 fps with one late frame in 3,600. Other weather, Shield and iPhone remain unchecked.
+
 - On the Mac at the original 30 fps target, frame time p50 was 33.3 ms and p95 was 35–36 ms. With sound, GPU time was 4–9 ms a frame on an M6 and CPU use was 42% of a core at 0.15 W. Resident memory was 1.8 GB after the title and 2.4 GB after 17 minutes of new areas, with 1.9 GB of Metal allocations. No red line on the route below. The prewarm list covers it (3,273 lines).
 
 ## Services
@@ -76,6 +79,7 @@ On Sword 1.3.2 the structural matcher produced the same patch as the tested buil
 
 General host changes first needed here; each applies to every game:
 
+- **Six-face uniform updates:** [Layer switches with ordering barriers and uniform copies](../../../docs/reference/rendering.md#layer-switches-with-ordering-barriers-and-uniform-copies).
 - **The Poké Ball Plus answered as absent** (`hle_hid.c`), **play statistics as never played** (`hle_offline.c`), `err::ShowNetworkServiceError`, `nvnDeviceGetWindowOriginMode` / `nvnDeviceGetDepthMode`: [Poké Ball Plus (Palma)](../../../docs/reference/services.md#poké-ball-plus-palma), [Account, friends, play data and Nintendo Account calls](../../../docs/reference/services.md#account-friends-play-data-and-nintendo-account-calls), [System applets opened by `Show…` calls](../../../docs/reference/services.md#system-applets-opened-by-show-calls), [Device getters that were red stubs](../../../docs/reference/nvn-objects.md#device-getters-that-were-red-stubs).
 - **The GFPAK reader** (`gfpak_members`) and **`.tfxo` streams in `main`** (`tfxo_streams`, `tfxo_shaders`): [BNSH entries of GFPAK archives](../../../docs/reference/shaders.md#bnsh-entries-of-gfpak-archives), [Shaders in a zlib stream in main (YEBIS .tfxo)](../../../docs/reference/shaders.md#shaders-in-a-zlib-stream-in-main-yebis-tfxo), [01, Compressed RomFS content](../../../docs/agents/01-extract.md#compressed-romfs-content).
 - **A mixed float / integer pixel shader entry point** (`fs_uint`, `main0_u` switched per colour, `pso_uint_mask`, `uint_fn`), **cube views counted in cubes** (`tex_by_id`) and **packaged textures whose shared edge pages are written but whose own bytes are not, protected again instead of re-uploaded** (`pkg_edges_take`, `pkg_edges_clean`; `t_nvn` 6c1): same section.

@@ -517,8 +517,10 @@ $(B)/t_front_hdr: t_front_hdr.m ../front_hdr_apple.h ../front_mac_prefs.h | $(B)
 	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -I.. -o $@ t_front_hdr.m -framework Foundation -framework QuartzCore -framework Metal -framework CoreGraphics -framework CoreFoundation
 $(B)/t_haptics: t_haptics.c ../hle_haptics.c ../hle_haptics.h ../dm_input.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -I.. -o $@ t_haptics.c ../hle_haptics.c
-$(B)/t_haptics_apple: t_haptics_apple.m ../haptics_apple.m ../haptics_apple.h ../hle_haptics.c ../hle_haptics.h ../pad_jc1.h ../pad_pro.h | $(B)
-	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -I.. -o $@ t_haptics_apple.m ../hle_haptics.c -framework Cocoa -framework GameController -framework CoreHaptics -framework IOKit
+$(B)/t_haptics_apple: t_haptics_apple.m ../haptics_apple.m ../haptics_apple.h ../haptics_dualsense_mac.h \
+        ../audio_input_dualsense_mac.m ../audio_input_dualsense.h ../dualsense_mic_mac.c ../dualsense_mic.h \
+        ../../third_party/macnativegames/haptics_synth.h ../../third_party/macnativegames/dualsense_bluetooth.h ../hle_haptics.c ../hle_haptics.h ../pad_jc1.h ../pad_pro.h | $(B)
+	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -I.. -o $@ t_haptics_apple.m ../hle_haptics.c ../audio_input_dualsense_mac.m ../dualsense_mic_mac.c -framework CoreAudio -framework Cocoa -framework GameController -framework CoreHaptics -framework IOKit
 $(B)/t_time: t_time.c ../hle_time.c ../hle_table.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_time.c ../hle_table.c -framework CoreFoundation
 $(B)/t_oe: t_oe.c ../hle_oe.c ../hle_touch.c ../front.h ../hle.h ../dm.h $(GAME_H) | $(B)

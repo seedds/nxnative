@@ -97,6 +97,72 @@ class FullscreenTri(unittest.TestCase):
         src = C1_SRC_TMPL.format(z_expr='(*spvDescriptorSet0.vp_c2)._m0[0].z', remap='')
         self.assertEqual(dmsh_reflect.fullscreen_tri_info(src, C1_FS_TRI), (0, None))
 
+    def test_bool_ternary_base_vertex_fs_tri(self):
+        src = """#include <metal_stdlib>
+using namespace metal;
+struct _16 { float4 _m0[4096]; };
+struct spvDescriptorSetBuffer0 { constant _16* vp_c0 [[id(0)]]; };
+struct main0_out { float4 gl_Position [[position]]; };
+vertex main0_out main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]], uint gl_VertexIndex [[vertex_id]])
+{
+    main0_out out = {};
+    out.gl_Position.x = 0.0;
+    out.gl_Position.y = 0.0;
+    out.gl_Position.z = 0.0;
+    out.gl_Position.w = 1.0;
+    float _36 = as_type<float>(int(gl_VertexIndex));
+    int _39 = ~as_type<int>((*spvDescriptorSet0.vp_c0)._m0[100].x);
+    int _41 = as_type<int>(_36) + _39;
+    int _43 = _41 + 1;
+    int _45 = _43 & 1;
+    bool _49 = _45 != 0;
+    int _51 = _43 & 2;
+    bool _53 = _51 != 0;
+    bool _55 = !_53;
+    int _57 = _55 ? 1 : (-3);
+    bool _59 = !_49;
+    int _61 = _59 ? (-1) : 3;
+    out.gl_Position.x = float(_61);
+    out.gl_Position.y = float(_57);
+    out.gl_Position.z = fma(out.gl_Position.z, 0.5, out.gl_Position.w * 0.5);
+    return out;
+}
+"""
+        bits, z_ubo = dmsh_reflect.fullscreen_tri_info(src)
+        self.assertEqual(bits, 1 | 4 | 8)
+        self.assertIsNone(z_ubo)
+
+    def test_bool_unary_precedence_with_binary_ops(self):
+        env = {'a': ('b', True), 'b': ('b', False)}
+        # !a && !b must parse as (!a) && (!b) == False, not !(a && !b) == False;
+        # !b && a must parse as (!b) && a == True, whereas !(b && a) would also be True;
+        # !a || b must parse as (!a) || b == False, whereas !(a || b) is also False;
+        # !b || b is True, and !a == b must parse as (!a) == b == True (whereas !(a == b) is True too);
+        # !a == a must parse as (!a) == a == False (whereas !(a == a) is False);
+        # !b && !a is False, and !a || !b is True (whereas !(a || !b) would be False!).
+        self.assertEqual(dmsh_reflect._eval_fs_expr('!a || !b', env, 0), ('b', True))
+        self.assertEqual(dmsh_reflect._eval_fs_expr('!a && b', env, 0), ('b', False))
+        self.assertEqual(dmsh_reflect._eval_fs_expr('!b && a', env, 0), ('b', True))
+
+    def test_layered_or_viewport_array_rejected(self):
+        layered = """#include <metal_stdlib>
+using namespace metal;
+struct main0_out { float4 gl_Position [[position]]; uint gl_Layer [[render_target_array_index]]; };
+vertex main0_out main0(uint gl_VertexIndex [[vertex_id]])
+{
+    main0_out out = {};
+    bool a = (int(gl_VertexIndex) & 1) != 0;
+    bool b = (int(gl_VertexIndex) & 2) != 0;
+    out.gl_Position.x = !a ? (-1.0) : 3.0;
+    out.gl_Position.y = !b ? 1.0 : (-3.0);
+    out.gl_Position.z = 0.0;
+    out.gl_Position.w = 1.0;
+    out.gl_Layer = 0u;
+    return out;
+}
+"""
+        self.assertEqual(dmsh_reflect.fullscreen_tri_info(layered), (0, None))
+
 
 if __name__ == '__main__':
     unittest.main()

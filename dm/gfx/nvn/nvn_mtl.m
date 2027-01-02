@@ -6192,15 +6192,15 @@ static int lc_groups_overlap(const lc_group *a, const lc_group *b) {
     }
     return 0;
 }
-// Land every waiting clear, oldest first, batching compatible non-overlapping color and depth/stencil clears of matching size/samples into one render pass
-static void lc_land(void) {
-    if (!g_nlc) return;
-    int n = g_nlc; g_nlc = 0; g_lc_gen++;
+// Batch-land an array of lc_group entries, oldest first, merging compatible non-overlapping color and depth/stencil clears of matching size/samples into one render pass.
+static void lc_land_batch(lc_group *groups, int n) {
+    if (!n) return;
     uint8_t done[LC_MAX]; memset(done, 0, (size_t)n);
+    for (int gi = 0; gi < n; gi++) lc_fixup_ptrs(&groups[gi]);
     for (int gi = 0; gi < n; gi++) {
         if (done[gi]) continue;
         done[gi] = 1;
-        lc_group cur = g_lc[gi]; lc_fixup_ptrs(&cur);
+        lc_group cur = groups[gi]; lc_fixup_ptrs(&cur);
         uint32_t bw = 0, bh = 0, bsmp = 0; size_t pixel_bytes = 0;
         if (lc_group_dim(&cur, &bw, &bh, &bsmp, &pixel_bytes)) {
             int cur_has_ds = cur.clear_d || cur.clear_s || cur.rt.depth != NULL;
@@ -6220,7 +6220,7 @@ static void lc_land(void) {
             cur.rt.n = nc;
             for (int k = gi + 1; k < n && (cur.rt.n < 8 || !cur_has_ds); k++) {
                 if (done[k]) continue;
-                const lc_group *nx = &g_lc[k];
+                const lc_group *nx = &groups[k];
                 int nx_has_ds = nx->clear_d || nx->clear_s;
                 if (nx_has_ds && cur_has_ds) continue;
                 int nx_nc = 0;
@@ -6232,7 +6232,7 @@ static void lc_land(void) {
                 if (lc_groups_overlap(&cur, nx)) continue;
                 int blocked = 0;
                 for (int m = gi + 1; m < k && !blocked; m++)
-                    if (!done[m] && lc_groups_overlap(&g_lc[m], nx)) blocked = 1;
+                    if (!done[m] && lc_groups_overlap(&groups[m], nx)) blocked = 1;
                 if (blocked) continue;
                 for (int j = 0; j < nx->rt.n && j < 8; j++) {
                     if (!nx->clear_c[j] || !nx->rt.color[j]) continue;
@@ -6257,6 +6257,14 @@ static void lc_land(void) {
         lc_land_group(&cur);
     }
 }
+// Land every waiting clear, oldest first, batching compatible non-overlapping color and depth/stencil clears of matching size/samples into one render pass
+static void lc_land(void) {
+    if (!g_nlc) return;
+    int n = g_nlc; g_nlc = 0; g_lc_gen++;
+    lc_group arr[LC_MAX];
+    memcpy(arr, g_lc, (size_t)n * sizeof arr[0]);
+    lc_land_batch(arr, n);
+}
 static int lc_overlaps_tex(const tex_t *t) {
     if (!g_nlc || !t) return 0;
     for (int gi = 0; gi < g_nlc; gi++) {
@@ -6278,20 +6286,43 @@ static void lc_land_tex(const tex_t *t) {
     }
     if (any) lc_compact();
 }
-static void lc_land_before_bar(void) {
-    if (!g_nlc) return;
-    int any = 0;
+static int lc_has_before_bar(void) {
     for (int gi = 0; gi < g_nlc; gi++) {
         const lc_group *g = &g_lc[gi];
+        for (int i = 0; i < 8; i++) if (g->clear_c[i]) {
+            uint64_t b = g->clear_c_bar[i] ? g->clear_c_bar[i] - 1 : g->bar;
+            if (b != g_fb_bar) return 1;
+        }
+        if ((g->clear_d || g->clear_s) && g->bar != g_fb_bar) return 1;
+    }
+    return 0;
+}
+static void lc_land_before_bar(void) {
+    if (!g_nlc) return;
+    lc_group arr[LC_MAX]; int nb = 0;
+    for (int gi = 0; gi < g_nlc; gi++) {
+        lc_group *g = &g_lc[gi];
         uint8_t cm = 0; int lds = 0;
         for (int i = 0; i < 8; i++) if (g->clear_c[i]) {
             uint64_t b = g->clear_c_bar[i] ? g->clear_c_bar[i] - 1 : g->bar;
             if (b != g_fb_bar) cm |= (uint8_t)(1u << i);
         }
         if ((g->clear_d || g->clear_s) && g->bar != g_fb_bar) lds = 1;
-        if (cm || lds) { lc_land_sub(gi, cm, lds); any = 1; }
+        if (!cm && !lds) continue;
+        lc_group sub = *g;
+        for (int i = 0; i < 8; i++) {
+            if (cm & (1u << i)) g->clear_c[i] = 0;
+            else sub.clear_c[i] = 0;
+        }
+        if (lds) { g->clear_d = 0; g->clear_s = 0; }
+        else { sub.clear_d = 0; sub.clear_s = 0; }
+        lc_fixup_ptrs(g);
+        if (nb < LC_MAX) arr[nb++] = sub;
     }
-    if (any) lc_compact();
+    if (nb) {
+        lc_compact();
+        lc_land_batch(arr, nb);
+    }
 }
 static int lc_storage_backed(const tex_t *t) {
     return t && (tex_from_storage(t) || gsb_target(t) ||
@@ -6761,6 +6792,44 @@ static int lc_prog_fb_covered(NvProg *pr) {
     }
     return 1;
 }
+// Bounded lookahead at pass opening: if any later draw in this pass binds a shader with unknown bindless
+// texture reads (rf.pool / rf.dyn / rf.htab), landing remaining before-barrier lazy clears before opening
+// g_enc avoids splitting the active render pass mid-way (extra TBDR store + load of all attachments).
+static int lc_pass_has_unknown_tex(void) {
+    if (!g_exec_next || g_ret_n > 8) return 0;
+    op_cursor cur = {.p = g_exec_next, .ret_n = g_ret_n, .pass_multi = 1};
+    memcpy(cur.ret, g_ret, sizeof(*g_ret) * (size_t)g_ret_n);
+    const prog_t *bst[5]; memcpy(bst, S.bst, sizeof bst);
+    const uint8_t *q; op_hdr h; const void *a;
+    int draws = 0;
+    for (int guard = 0; guard < 512 && draws < 64 && op_next(&cur, &q, &h, &a); guard++) {
+        switch (h.op) {
+            case OP_BIND_PROGRAM: {
+                const p_bind_program *bp = a;
+                int gb = gfx_stage_bits(bp->stages);
+                if (gb) for (int s = 0; s < 5; s++) if (gb >> s & 1) bst[s] = bp->prog;
+                break;
+            }
+            case OP_DRAW: case OP_DRAW_IDX: case OP_MULTI_DRAW: {
+                draws++;
+                for (int s = 0; s < 5; s++) {
+                    if (!bst[s]) continue;
+                    __unsafe_unretained NvProg *p = PROG_GET(bst[s]);
+                    __unsafe_unretained NvShader *sh = p ? p->sh[s] : nil;
+                    if (sh && (sh->rf.pool || sh->rf.dyn || sh->rf.htab)) return 1;
+                }
+                break;
+            }
+            case OP_SET_RT: case OP_CLEAR_COLOR: case OP_CLEAR_DS: case OP_CLEAR_TEX:
+            case OP_DISPATCH: case OP_RT_DISPATCH: case OP_AS_BUILD: case OP_AS_COPY:
+            case OP_COPY_T2T: case OP_COPY_B2T: case OP_COPY_T2B: case OP_DRAW_TEX:
+            case OP_DLSS: case OP_BARRIER: case OP_SIGNAL_EVENT: case OP_FENCE_SYNC:
+                return 0;
+            default: break;
+        }
+    }
+    return 0;
+}
 // The draw about to open a pass: land any waiting clears its program explicitly names, take matching clears for this pass's attachments, then land any remaining before-barrier clears for bindless/pool shaders
 static void lc_take(NvProg *pr) {
     if (!pr) { lc_land(); return; }
@@ -6769,6 +6838,7 @@ static void lc_take(NvProg *pr) {
         // do not split into a separate clear-only pass + load pass; true same-level feedback is still flushed by fb_prepare / vtx_feedback_split.
         lc_take_rt(0xff);
         for (int st = 0; st < 5 && g_nlc; st++) lc_resolve_stage(pr->sh[st], st);
+        if (g_nlc && lc_has_before_bar() && lc_pass_has_unknown_tex()) lc_land_before_bar();
         return;
     }
     int deferred_unknown = 0;
@@ -6781,7 +6851,7 @@ static void lc_take(NvProg *pr) {
         cmask = (uint8_t)((chm | (chm >> 12)) & 0xffu);
     }
     lc_take_rt(cmask);
-    if (deferred_unknown && g_nlc) lc_land_before_bar();
+    if (g_nlc && (deferred_unknown || (lc_has_before_bar() && lc_pass_has_unknown_tex()))) lc_land_before_bar();
 }
 // The operations a waiting clear can wait across: they neither read nor write textures (dispatch and copy_t2t resolve their own conflicting clears)
 static int lc_keeps(uint32_t op) {

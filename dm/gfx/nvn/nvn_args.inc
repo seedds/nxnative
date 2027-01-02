@@ -638,6 +638,8 @@ static void pool_first_read(int id_, uint64_t f) {
              (unsigned long long)(pool_tex_size(t) >> 10), (unsigned long long)(f - r->reg_frame), r->has_v, r->v.set_format, r->v.format, r->v.set_levels, r->v.base_level, r->v.nlevels, r->v.set_layers, r->v.min_layer, r->v.nlayers, r->v.set_target, r->v.target, r->v.set_swizzle);
 }
 static int g_seen_todo_any;
+static uint32_t g_seen_stamp_tu;
+static uint64_t g_seen_ghost_frame = ~0ull;
 static void pool_seen_scan(void) {
     if (!g_seen_buf || g_seen_sub == g_sub_serial) return;
     g_seen_sub = g_sub_serial;
@@ -652,6 +654,14 @@ static void pool_seen_scan(void) {
     const uint32_t *w = (const uint32_t *)g_seen_buf.contents; unsigned words = MIN((unsigned)g_ntreg / 32 + 1, (unsigned)POOL_SEEN_WORDS);
     unsigned words64 = (words + 1u) >> 1;
     int touch_ghost = own_ghost_any();
+    // g_tu_now ticks at 10 Hz (deciseconds) and ghost_trim checks frame age only above NGHOST.
+    // Within the same decisecond (and same frame when ghosts exceed NGHOST), bits already folded into
+    // g_seen_typed have already stamped g_treg[id].used and ghost LRU, so skip unchanged 64-bit words.
+    int stamp_all = (g_tu_now != g_seen_stamp_tu) || (touch_ghost && own_ghost_over_cap() && f != g_seen_ghost_frame);
+    if (stamp_all) {
+        g_seen_stamp_tu = g_tu_now;
+        if (touch_ghost) g_seen_ghost_frame = f;
+    }
     uint64_t gtouch_stack[64], *gtouch = gtouch_stack;
     size_t ngtouch = 0, gtouch_cap = sizeof gtouch_stack / sizeof gtouch_stack[0];
     // Scan each type section sequentially in 64-bit chunks so empty words skip 64 IDs at a time with no 64 KB cross-section L1 set aliasing.
@@ -659,15 +669,18 @@ static void pool_seen_scan(void) {
     size_t nfresh_w = 0, fresh_w_cap = sizeof fresh_words_stack / sizeof fresh_words_stack[0];
     for (unsigned s_ = 0; s_ < POOL_SEEN_TYPES; s_++) {
         const uint64_t *w64 = (const uint64_t *)(const void *)(w + s_ * POOL_SEEN_WORDS);
+        const uint64_t *t64 = (const uint64_t *)(const void *)g_seen_typed[s_];
         for (unsigned j = 0; j < words64; j++) {
             uint64_t v = w64[j];
             if (!v) continue;
+            if (!stamp_all && !(v & ~t64[j])) continue;
             for (unsigned h = 0; h < 2; h++) {
                 unsigned i = j * 2u + h;
                 if (i >= words) break;
                 uint32_t g = (uint32_t)(h ? (v >> 32) : v);
                 if (!g) continue;
                 uint32_t typed_new = g & ~g_seen_typed[s_][i];
+                if (!stamp_all && !typed_new) continue;
                 if (typed_new) {
                     g_seen_typed[s_][i] |= typed_new;
                     uint32_t retype = typed_new & g_seen_done[i];
@@ -687,7 +700,8 @@ static void pool_seen_scan(void) {
                     }
                     if (nfresh_w < fresh_w_cap) fresh_words[nfresh_w++] = i;
                 }
-                for (uint32_t bits = g; bits; bits &= bits - 1) {
+                uint32_t stamp = stamp_all ? g : (typed_new | fresh);
+                for (uint32_t bits = stamp; bits; bits &= bits - 1) {
                     int id_ = (int)i * 32 + __builtin_ctz(bits);
                     if (id_ >= g_ntreg) continue;
                     g_treg[id_].used = g_tu_now;

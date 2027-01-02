@@ -214,6 +214,7 @@ static _Atomic size_t g_vtex_n;
 static _Atomic uint64_t g_vtex_submit_seq;
 static _Atomic uint64_t g_sub_vtex_seq;
 static _Atomic uint64_t g_vtex_pend_min = UINT64_MAX;
+static _Atomic uint64_t g_vtex_max_born;
 static os_unfair_lock g_bbuf_lk = OS_UNFAIR_LOCK_INIT;
 vrange_tab g_bbuf = {.map = {.klen = 8}, .cells = {.klen = 8}};
 _Atomic size_t g_bbuf_n;
@@ -221,7 +222,7 @@ addr_range *g_vtouch;
 static size_t g_nvtouch, g_vtouch_cap;
 
 static inline uint64_t vtex_vis_seq(void) {
-    return atomic_load_explicit(&g_sub_vtex_seq, memory_order_acquire);
+    return atomic_load_explicit(&g_sub_vtex_seq, memory_order_seq_cst);
 }
 static void vrange_index_add(vrange_tab *t, uint64_t key, uintptr_t lo, uintptr_t hi, uint64_t born, uint8_t flags) {
     uint64_t c0 = (uint64_t)lo >> VRANGE_SHIFT, c1 = (uint64_t)(hi - 1) >> VRANGE_SHIFT;
@@ -921,28 +922,28 @@ uint64_t mtl_vtex_publish_seq(void) {
     return atomic_fetch_add_explicit(&g_vtex_submit_seq, 1, memory_order_acq_rel);
 }
 void mtl_sub_set_vtex_seq(uint64_t seq) {
-    uint64_t prev = atomic_exchange_explicit(&g_sub_vtex_seq, seq, memory_order_acq_rel);
-    if (seq >= prev && seq < atomic_load_explicit(&g_vtex_pend_min, memory_order_acquire)) return;
+    uint64_t prev = atomic_exchange_explicit(&g_sub_vtex_seq, seq, memory_order_seq_cst);
+    int need_wake = seq < prev && seq < atomic_load_explicit(&g_vtex_max_born, memory_order_seq_cst);
+    int need_reclaim = seq >= atomic_load_explicit(&g_vtex_pend_min, memory_order_acquire);
+    if (!need_wake && !need_reclaim) return;
     @autoreleasepool {
     NSMutableArray<id<MTLBuffer>> *gone = nil;
     os_unfair_lock_lock(&g_mu);
     int changed = 0;
-    if (seq < prev) {
-        // Replaying an earlier-submitted queue: wake any pools whose skip/carve relied on newer textures
+    if (need_wake) {
+        // Replaying an earlier-submitted queue: wake only pools overlapping newer textures
         // and re-arm deferred reclaim for those newer entries when the sequence advances again.
         uint64_t next_min = atomic_load_explicit(&g_vtex_pend_min, memory_order_relaxed);
         for (size_t i = 0; i < g_vtex.n; i++) {
-            if (g_vtex.ent[i].born > seq && (g_vtex.ent[i].flags & VRANGE_F_RECLAIMED)) {
-                g_vtex.ent[i].flags &= (uint8_t)~VRANGE_F_RECLAIMED;
-                if (g_vtex.ent[i].born < next_min) next_min = g_vtex.ent[i].born;
+            if (g_vtex.ent[i].born > seq) {
+                if (g_vtex.ent[i].flags & VRANGE_F_RECLAIMED) {
+                    g_vtex.ent[i].flags &= (uint8_t)~VRANGE_F_RECLAIMED;
+                    if (g_vtex.ent[i].born < next_min) next_min = g_vtex.ent[i].born;
+                }
+                if (vseg_clear_skip_locked(g_vtex.ent[i].lo, g_vtex.ent[i].hi, 1)) changed = 1;
             }
         }
         atomic_store_explicit(&g_vtex_pend_min, next_min, memory_order_release);
-        for (int i = 0; i < g_npool; i++) {
-            pool_ent *p = &g_pools[i];
-            if (p->gmem_skip && !pool_gmem_skippable_locked(p)) { p->gmem_skip = 0; changed = 1; }
-            else if (p->ngsubs && !p->gsubs_dirty && pool_gsubs_hole_exposed_locked(p, p->lo, p->hi)) { p->gsubs_dirty = 1; changed = 1; }
-        }
     }
     if (seq >= atomic_load_explicit(&g_vtex_pend_min, memory_order_relaxed)) {
         uint64_t next_min = UINT64_MAX;
@@ -977,6 +978,11 @@ void vtex_add(uint64_t serial, const void *pool, uintptr_t lo, uintptr_t hi, int
     NSMutableArray<id<MTLBuffer>> *gone = nil;
     os_unfair_lock_lock(&g_mu);
     uint64_t born = atomic_load_explicit(&g_vtex_submit_seq, memory_order_acquire);
+    // Publish g_vtex_max_born before reading vtex_vis_seq() with seq_cst so a concurrent
+    // mtl_sub_set_vtex_seq(seq) either observes max_born >= born (waking pools) or executes
+    // before vis is read here (so born > vis and no pool is reclaimed/skipped for it).
+    if (born > atomic_load_explicit(&g_vtex_max_born, memory_order_relaxed))
+        atomic_store_explicit(&g_vtex_max_born, born, memory_order_seq_cst);
     uint64_t vis = vtex_vis_seq();
     uint8_t flags = (uint8_t)((sparse ? VRANGE_F_SPARSE : 0) | (born <= vis ? VRANGE_F_RECLAIMED : 0));
     if (vrange_put_ex(&g_vtex, serial, pool, lo, hi, born, flags)) {

@@ -37,8 +37,13 @@ Measured windowed (`1920 × 1080` NVN swapchain, `2560 × 1440` drawable, MetalF
 | Logo / intro video (`1920 × 1080` H.264) | Frames 300–600 | 29.9 (native 30 fps) | 33.33 / 33.42 | 0.51 / 1.37 | 6.65 / 7.81 |
 | Title screen & 3D Main Menu | Frames 6,600–9,000 | 60.0 | 16.66–16.67 / 16.71–16.74 | 0.53–0.55 / 0.61–0.64 | 5.24–6.21 / 7.64–9.98 |
 | Rendaino opening cutscene (3D) | Frames 12,300–12,600 | 60.0 | 16.63 / 18.23 | 2.16 / 4.00 | 16.11 / 17.61 |
-| Rendaino controllable 3D gameplay (Continue reload) | Frames 5,700–6,600 | 60.0 | 16.67 / 16.85–16.87 | 2.45–2.52 / 3.00–3.25 | 9.75–9.78 / 10.99–11.19 |
+| Rendaino controllable 3D gameplay (Continue reload, baseline `6fb7777ce1a5`) | Frames 5,700–6,600 | 60.0 | 16.67 / 16.85–16.87 | 2.45–2.52 / 3.00–3.25 | 9.75–9.78 / 10.99–11.19 |
+| Rendaino controllable 3D gameplay (Continue reload, chain `3b1e5fc405ec`) | Frames 6,300–6,900 | 60.0 | 16.66–16.67 / 16.82–16.83 | 2.58–2.76 / 3.12–3.28 (`7.84–8.17 M` cycles at `2.98–3.27 GHz`, `1.51–1.65 W`) | 9.25–9.29 / 10.11–10.61 |
 | Rendaino controllable 3D gameplay (fresh-save run) | Frames 18,000–19,500 | 60.0 | 16.66–16.67 / 16.83–17.13 | 2.32–2.46 / 2.87–5.05 | 9.79–11.39 / 11.70–13.61 |
+
+## Found on this game
+
+- [Out-of-order `vtex` sequence fast path, `pool_seen_scan` delta skipping, sparse slot caches, boolean/ternary fullscreen-triangle reflection, and pre-pass lazy-clear batching](../../../docs/reference/frame-rate.md#out-of-order-vtex-sequence-fast-path-pool_seen_scan-delta-skipping-sparse-slot-caches-booleanternary-fullscreen-triangle-reflection-and-pre-pass-lazy-clear-batching) — cut Rendaino attachment loads `233–234 → 190 MB/frame`, GPU p50 `9.74–9.78 → 9.25–9.29 ms`, `NVN queue replay` `9.69–9.89 M → 7.84–8.17 M` cycles/frame (`−19%`), and CPU energy `2.03–2.30 W → 1.51–1.65 W` (`−25%`).
 
 ## Open
 

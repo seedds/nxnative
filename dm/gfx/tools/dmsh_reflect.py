@@ -71,6 +71,8 @@ def _u32(x): return int(x) & _U32_MASK
 def _eval_fs_expr(expr, env, vid, c1=b''):
     expr = expr.strip()
     if expr in env: return env[expr]
+    if expr == 'true': return ('b', True)
+    if expr == 'false': return ('b', False)
     if expr == 'gl_VertexIndex': return ('u', _u32(vid))
     if expr == '(*spvDescriptorSet0.vp_c0)._m0[100].x': return ('f', 0.0)   # baseVertex (0 when draw first == 0)
     if c1 and expr.startswith('(*spvDescriptorSet0.vp_c1)._m0['):
@@ -106,6 +108,28 @@ def _eval_fs_expr(expr, env, vid, c1=b''):
             if d == 0: break
         else:
             return _eval_fs_expr(expr[1:-1], env, vid, c1)
+    # Ternary cond ? a : b (lowest precedence, right-associative).
+    d, q_idx = 0, -1
+    for i, ch in enumerate(expr):
+        if ch == '(': d += 1
+        elif ch == ')': d -= 1
+        elif d == 0 and ch == '?' and i > 0 and expr[i - 1] == ' ' and i + 1 < len(expr) and expr[i + 1] == ' ':
+            q_idx = i; break
+    if q_idx > 0:
+        d, qd, c_idx = 0, 0, -1
+        for i in range(q_idx + 1, len(expr)):
+            ch = expr[i]
+            if ch == '(': d += 1
+            elif ch == ')': d -= 1
+            elif d == 0:
+                if ch == '?': qd += 1
+                elif ch == ':':
+                    if qd == 0: c_idx = i; break
+                    qd -= 1
+        if c_idx > q_idx:
+            cond = _eval_fs_expr(expr[:q_idx], env, vid, c1)
+            if not cond: return None
+            return _eval_fs_expr(expr[q_idx + 1:c_idx] if bool(cond[1]) else expr[c_idx + 1:], env, vid, c1)
     if expr.startswith('~'):
         r = _eval_fs_expr(expr[1:], env, vid, c1)
         if not r or r[0] == 'f': return None
@@ -130,9 +154,9 @@ def _eval_fs_expr(expr, env, vid, c1=b''):
                 if fn == 'as_type<float>': return ('f', _i2f(v) if t != 'f' else v)
                 if fn == 'as_type<int>': return ('i', _f2i(v) if t == 'f' else _i32(v))
                 if fn == 'as_type<uint>': return ('u', _u32(_f2i(v)) if t == 'f' else _u32(v))
-                if fn == 'float': return ('f', _f32(v))
-                if fn == 'int': return ('i', _i32(int(v))) if math.isfinite(v) else None
-                if fn == 'uint': return ('u', _u32(int(v))) if math.isfinite(v) else None
+                if fn == 'float': return ('f', _f32(float(v)))
+                if fn == 'int': return ('i', _i32(int(v))) if (t == 'b' or math.isfinite(v)) else None
+                if fn == 'uint': return ('u', _u32(int(v))) if (t == 'b' or math.isfinite(v)) else None
     if expr.startswith('fma(') and expr.endswith(')'):
         args, cur, d = [], [], 0
         for c in expr[4:-1]:
@@ -145,7 +169,7 @@ def _eval_fs_expr(expr, env, vid, c1=b''):
         if len(args) == 3:
             rs = [_eval_fs_expr(a, env, vid, c1) for a in args]
             if all(rs): return ('f', _f32(rs[0][1] * rs[1][1] + rs[2][1]))
-    for ops in (('|',), ('^',), ('&',), ('<<', '>>'), ('+', '-'), ('*', '/')):
+    for ops in (('||',), ('&&',), ('|',), ('^',), ('&',), ('==', '!='), ('<=', '>=', '<', '>'), ('<<', '>>'), ('+', '-'), ('*', '/')):
         d = 0
         for i in range(len(expr) - 1, 0, -1):
             c = expr[i]
@@ -157,8 +181,17 @@ def _eval_fs_expr(expr, env, vid, c1=b''):
                         L = _eval_fs_expr(expr[:i], env, vid, c1)
                         R = _eval_fs_expr(expr[i + len(op):], env, vid, c1)
                         if not L or not R: return None
-                        t = 'f' if L[0] == 'f' or R[0] == 'f' else L[0]
                         a, b = L[1], R[1]
+                        if op == '||': return ('b', bool(a) or bool(b))
+                        if op == '&&': return ('b', bool(a) and bool(b))
+                        if op == '==': return ('b', a == b)
+                        if op == '!=': return ('b', a != b)
+                        if op == '<': return ('b', a < b)
+                        if op == '<=': return ('b', a <= b)
+                        if op == '>': return ('b', a > b)
+                        if op == '>=': return ('b', a >= b)
+                        if L[0] == 'b' or R[0] == 'b': return None
+                        t = 'f' if L[0] == 'f' or R[0] == 'f' else L[0]
                         if op == '+': return (t, _f32(a + b) if t == 'f' else (_i32(a + b) if t == 'i' else _u32(a + b)))
                         if op == '-': return (t, _f32(a - b) if t == 'f' else (_i32(a - b) if t == 'i' else _u32(a - b)))
                         if op == '*': return (t, _f32(a * b) if t == 'f' else (_i32(a * b) if t == 'i' else _u32(a * b)))
@@ -171,13 +204,17 @@ def _eval_fs_expr(expr, env, vid, c1=b''):
                         if op == '^': return (t, _i32(a ^ b) if t == 'i' else _u32(a ^ b))
                         if op == '<<': return (t, _i32(a << (b & 31)) if t == 'i' else _u32(a << (b & 31)))
                         if op == '>>': return (t, _i32(a >> (b & 31)) if t == 'i' else _u32(_u32(a) >> (b & 31)))
+    if expr.startswith('!'):
+        r = _eval_fs_expr(expr[1:], env, vid, c1)
+        if not r: return None
+        return ('b', not bool(r[1]))
     return None
 
 def fullscreen_tri_info(src, c1=b''):
     """Whether a vertex shader's main0 deterministically produces a single clip-space triangle covering [-1, 1]^2 from gl_VertexIndex 0..2 (with baseVertex = 0, optional shader-owned c1
     constant-table lookups, and optional single-UBO float for gl_Position.z; no attributes or branches affecting gl_Position, and no clip distances). Returns (bits, z_ubo) where bits is
     the fs_tri bitmask (bit 0 = proven, bit 1 = CCW in NDC, bit 2 = 0 <= z/w <= 1 for GL main0, bit 3 = 0 <= z/w <= 1 for main0_z) and z_ubo is [slot, off, w, z_remap] or None."""
-    if '[[vertex_id]]' not in src or 'clip_distance' in src or 'ClipDistance' in src: return 0, None
+    if '[[vertex_id]]' not in src or 'clip_distance' in src or 'ClipDistance' in src or 'viewport_array_index' in src or 'render_target_array_index' in src: return 0, None
     m = re.search(r'\bvertex\s+\w+\s+main0\s*\(.*?\)\s*\{', src, re.S)
     if not m: return 0, None
     i, d = m.end(), 1
@@ -214,7 +251,7 @@ def fullscreen_tri_info(src, c1=b''):
                 else:
                     return 0, None
                 continue
-            am = re.match(r'(?:(?:const\s+)?(?:float|int|uint)\s+)?(out\.gl_Position\.[xyzw]|_\w+)\s*=\s*(.+)', s)
+            am = re.match(r'(?:(?:const\s+)?(?:float|int|uint|bool)\s+)?(out\.gl_Position\.[xyzw]|_\w+)\s*=\s*(.+)', s)
             if not am:
                 if 'out.gl_Position' in s and '=' in s and not s.startswith('main0_out'): return 0, None
                 continue

@@ -1437,6 +1437,37 @@ int main(void) { @autoreleasepool {
             rp_end();
             mtl_lc_stats(&t1, &l1);
             CHECK(g_nlc == 0 && t1 - t0 == 1 && l1 == l0, "retained clear is adopted with zero clear-only passes");
+
+            // Before-barrier same-dimension clears batch in lc_land_before_bar() and are landed ahead of
+            // pass opening when lc_take() sees an upcoming bindless draw in the same pass (avoiding a mid-pass split).
+            tex_t tgt = {.magic = MAGIC('T','E','X',0), .serial = 99924,
+                .d = {.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 8, .height = 8, .depth = 1, .levels = 1, .samples = 1}};
+            MTLTextureDescriptor *dtgt = tex_desc(&tgt, 0); dtgt.usage |= MTLTextureUsageRenderTarget;
+            id<MTLTexture> mtgt = [g_dev newTextureWithDescriptor:dtgt];
+            CHECK(mtgt != nil, "prescan target allocates");
+            if (mtgt) {
+                res_add(mtgt); mtl_tex_init(&tgt); serial_put(tgt.serial, mtgt);
+                R.rt = (p_set_rt){.n = 1, .color = {&c[0]}}; R.has_rt = 1; R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(1, 0, 0, 1); lc_push();
+                R.rt = (p_set_rt){.n = 1, .color = {&c[1]}}; R.has_rt = 1; R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 1, 0, 1); lc_push();
+                g_fb_bar++;   // mark both clears as before-barrier
+                NvProg *pr_clean = [NvProg new]; pr_clean->sh[0] = [NvShader new]; pr_clean->sh[0]->stage = 0; pr_clean->sh[1] = [NvShader new]; pr_clean->sh[1]->stage = 1;
+                NvProg *pr_pool = [NvProg new]; pr_pool->sh[0] = [NvShader new]; pr_pool->sh[0]->stage = 0; pr_pool->sh[1] = [NvShader new]; pr_pool->sh[1]->stage = 1; pr_pool->sh[1]->rf.pool = 1;
+                prog_t gp_pool = {.magic = MAGIC('P','R','G',0), .serial = 99925, .nstage = 2};
+                serial_put(gp_pool.serial, pr_pool);
+                nops = 0;
+                *(p_bind_program *)op(OP_BIND_PROGRAM, sizeof(p_bind_program)) = (p_bind_program){.prog = &gp_pool, .stages = 0x3};
+                *(p_draw *)op(OP_DRAW, sizeof(p_draw)) = (p_draw){.prim = 4, .count = 3, .instances = 1};
+                op(OP_END, 0);
+                g_exec_next = ops; g_ret_n = 0;
+                R.rt = (p_set_rt){.n = 1, .color = {&tgt}}; R.has_rt = 1;
+                mtl_lc_stats(&t0, &l0);
+                lc_take(pr_clean);
+                g_exec_next = NULL;
+                mtl_lc_stats(&t1, &l1);
+                CHECK(g_nlc == 0 && l1 - l0 == 1,
+                      "lc_take prescan batches two before-barrier clears into 1 pass ahead of upcoming bindless draw");
+                mtl_tex_release(&tgt);
+            }
             mtl_sub_commit(); mtl_drain();
             for (int i = 0; i < 2; i++) { mtl_tex_release(&c[i]); mtl_tex_release(&d[i]); }
         }

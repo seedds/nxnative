@@ -260,6 +260,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Dungeons 4 - Nintendo Switch™ Edition](0100F7901971C000/README.md) | `0100F7901971C000` | v1.11 (Mac opening verified) | 17.5.8 | Unity 2022.3.31f1 IL2CPP, FMOD | NVN | [60 fps target](0100F7901971C000/README.md#frame-rate) |
 | [Dungeons of Dreadrock - The Dead King's Secret](0100DC601B96E000/README.md) | `0100DC601B96E000` | 1.07 (Mac opening verified) | 22.2.10 | Unity 6000.3.24f1 IL2CPP, FMOD | NVN | — |
 | [DUSK](01007740160D4000/README.md) | `01007740160D4000` | 1.02 (Mac opening verified) | 10.4.1 | Unity 2020.2.0f1 IL2CPP, FMOD | NVN | — |
+| [DYNASTY WARRIORS 3: Complete Edition Remastered](040081702541E000/README.md) | `040081702541E000` | 1.1.1 (Switch 2, Mac Stage 1 verified) | 20.5.15 (Ounce) | Unreal Engine 5.6.1, KTSR, Oodle, DLSS, NintendoSDK_movie | NVN2 | — |
 | [DYNASTY WARRIORS: ORIGINS](0400617024E42000/README.md) | `0400617024E42000` | 1.0.6 (Switch 2, Mac opening verified) | 20.5.14 (Ounce) | Koei Tecmo's Katana Engine / KTGL, DLSS, NintendoSDK_movie | NVN2 | 60 fps target, 120 fps option |
 | [EA SPORTS FC 25](010054E01D878000/README.md) | `010054E01D878000` | 1.7e.e73a (Mac match tested) | 17.5.0 | Frostbite (its NVN renderer in an NRO) | NVN | [60 fps target](010054E01D878000/README.md#frame-rate) |
 | [EA SPORTS FC 26](01004FF021942000/README.md) | `01004FF021942000` | 1.8b.4f9e (Mac match tested) | 19.3.3 | Frostbite 2024.1.2 (its NVN renderer in an NRO) | NVN | [60 fps target](01004FF021942000/README.md#frame-rate) |

@@ -1,0 +1,41 @@
+# DYNASTY WARRIORS 3: Complete Edition Remastered (Switch 2, base v0, display version 1.1.1). Plays on the Mac: see README.md
+# Unreal Engine 5.6.1, KTSR audio, Oodle, DLSS, NintendoSDK_movie, Nintendo SDK 20.5.15 (Ounce), NVN2. Format: see dm/games/README.md.
+
+# ---- Identity ----
+title_id	040081702541E000
+program_id	040081702541E000
+
+# ---- App ----
+name	DYNASTY WARRIORS 3: Complete Edition Remastered
+ipa	DynastyWarriors3CompleteEditionRemastered.ipa
+app_category	public.app-category.action-games
+
+# ---- Versions ----
+build	v0	1.1.1	main=40803322798ebeea8f17e17a028fa483	subsdk0=2f1ad4154aecbb0c128030906af67685	sdk=820cd7d096aac448693f504400cc2375
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# The host supplies DLSS (subsdk1) via MetalFX and CUDA (subsdk2) is unused; subsdk0 is NintendoSDK_movie.
+# RomFS also holds 5 NROs (EOSSDK and kitt*) registered by 6 NRR files, collected and rewritten automatically.
+modules	main subsdk0 sdk
+romfs_marker	DW3CE_RE/Content/Paks/DW3CE_RE-Switch2.ucas
+zip_store	.nro:.pak:.ttf:.txt:.ubulk:.ucas:.utoc:.metallib
+
+# ---- Memory ----
+# The NPDM declares 40 MiB of system resource on the Switch 2's 9 GiB pool; Unreal's 62 GiB
+# engine reservation and FMallocBinned3 are handled by the shared Unreal matchers, and the game
+# never sets a heap. Unclamped Mac runs reached alias +4.34 GiB (2.75 GiB mapped at once) in
+# Stage 1 (Battle of Chang Ban), exceeding the provisional 4.375 GiB layout's 4.06 GiB engine
+# region, so size the alias region to 5.375 GiB (6.00 GiB total reserve; 5.06 GiB engine region).
+mem_reserve	0x180000000
+mem_alias	0x158000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x2800000
+
+# ---- Graphics ----
+# The game selects near-zero depth through nvnDeviceSetDepthMode at boot and runs natively at 60 fps.
+depth_mode	zero
+shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
+shader_note	DYNASTY WARRIORS 3: Complete Edition Remastered shaders

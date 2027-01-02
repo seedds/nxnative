@@ -30,6 +30,7 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [Donkey Kong Bananza](dm/games/040074A01BF12000/README.md)
 - [Drag x Drive](dm/games/040041601D83A000/README.md) — title, 3D arena flyover and opening Practice tutorial tested with the Mac development build (dual-mouse rolling requires Joy-Con 2 controllers)
 - [Dragon’s Dogma 2: Dark Arisen](dm/games/0400BB80271AE000/README.md) — title, Character Creator, and opening Gaol gameplay tested with the Mac development build
+- [DYNASTY WARRIORS 3: Complete Edition Remastered](dm/games/040081702541E000/README.md) — opening movie, menus, and Stage 1 (Battle of Chang Ban) gameplay tested with the Mac development build
 - [DYNASTY WARRIORS: ORIGINS](dm/games/0400617024E42000/README.md) — opening cutscene and playable village sequence tested with the Mac development build
 - [EA SPORTS FC 26](dm/games/0400C460219B2000/README.md)
 - [EA SPORTS FC 27](dm/games/0400CE0025D42000/README.md) — opening, 3D menus and Kick Off Classic Match tested with the Mac development build

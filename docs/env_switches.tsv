@@ -495,6 +495,8 @@ DM_THR	diagnostic	`=1` logs each SVC (except `SleepThread`) with its first four 
 DM_THRCPU	diagnostic	`=<tsv path>[,<seconds>]` writes each thread's CPU time (100% = one core) and the total every interval (default 10 s); on iOS a relative path is under `Documents`, and `Documents/env.txt` can set it
 DM_TOUCH_HAPTICS	player	`0` turns off the light haptic tap when a touch control is pressed (on by default); launcher setting
 DM_TOUCH_LOG	diagnostic	`=1` logs each touch-screen sample with touch points (sample, finger, position, attributes) and each gesture entry, up to 500 lines
+DM_TOUCH_SWIPE	player	`1` drives the iOS virtual right stick by swipe velocity and centres it when the finger stops (off by default)
+DM_TOUCH_SWIPE_GAIN	player	iOS swipe sensitivity in percent (`50`, `75`, `100` (default), `125`, `150`, `200`) with `DM_TOUCH_SWIPE=1`
 DM_T_DUMP	test	`tests/t_blend_zero.m` prints the red channel each draw stored, row by row
 DM_UE_SHADERS	path	Folder of the Unreal shader code archives decoded by `uepak.py`, for `shader_split.py` (default `ue_shaders` beside the RomFS); needed when the RomFS has Unreal paks
 DM_UE_TEXTURE_POOL	switch	Megabytes Unreal's texture streaming pool (`r.Streaming.PoolSize`) is raised to, overriding the profile's `ue_texture_pool`; `0` keeps the game's own pool. On iOS only this switch turns it on (`Documents/env.txt`)

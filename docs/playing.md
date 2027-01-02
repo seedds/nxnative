@@ -14,7 +14,9 @@ At the top of the same menu, **Take Screenshot** saves the next presented frame 
 
 At the bottom of the same menu, **Quit Game** closes the game cleanly: if the game holds Horizon's exit lock to flush in-memory saves on close (such as *The Wolf Among Us Remastered* or *KINGDOM HEARTS II FINAL MIX*), the app sends Horizon's exit request and waits up to 15 seconds for the game to finish saving before flushing cloud saves and exiting. Swiping the app away in the iOS app switcher kills it immediately without delivering that exit request.
 
-The right stick (the camera in most games) is not drawn: swipe on the right third of the screen, starting anywhere off the buttons. In Super Mario Galaxy and Super Mario Galaxy 2, other touches outside the controls move the pointer; in Captain Toad: Treasure Tracker they touch the game's screen (touch blocks, stun enemies), and in Big Brain Academy: Brain vs. Brain too (its menus and activities).
+The right stick (the camera in most games) is not drawn: swipe on the right third of the screen, starting anywhere off the buttons. By default, holding a drag keeps the stick tilted. To centre it when your finger stops moving, turn on [Swipe camera](settings.md#swipe-camera) under **Controls** before starting the game.
+
+In Super Mario Galaxy and Super Mario Galaxy 2, other touches outside the controls move the pointer; in Captain Toad: Treasure Tracker they touch the game's screen (touch blocks, stun enemies), and in Big Brain Academy: Brain vs. Brain too (its menus and activities).
 
 A connected game controller hides the touch controls. The gear follows the [Menu button](settings.md#menu-button) setting.
 

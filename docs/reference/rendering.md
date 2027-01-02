@@ -4022,6 +4022,14 @@ Digimon Story Cyber Sleuth: Complete Edition (Media.Vision's MVGL engine, SDK 6.
 - **Check:** the [Duo harness](../../dm/ios/tests/duo/README.md) tests layout, hit targets, touches, the in-game menu's live settings and the drawable cap in the Simulator with synthetic host state. A physical Duo was tested by the PR #683 author on their fork; full-game tests on a physical iPad and a Duo with this repository's build are open.
 - **Found on:** [Pokémon Brilliant Diamond](../../dm/games/0100000011D90000/README.md).
 
+### Swipe camera on the virtual right stick
+
+- **Symptom:** after a drag, holding a finger still keeps turning the camera. A short drag back can keep turning it in the original direction.
+- **Cause:** the floating stick measures displacement from its centre. The finger can still be on the same side of the centre after reversing.
+- **Fix:** the optional [Swipe camera](../settings.md#swipe-camera) in `DmGamepad.m` measures travel over recent touch timestamps. A reversal or pause discards older motion. Only movement of the right stick's finger rearms the idle timer, so holding another control cannot keep the camera turning.
+- **Check:** the [Duo harness](../../dm/ios/tests/duo/README.md) covers a held drag with both modes, reversal, uneven sample intervals, sensitivity and cancellation.
+- **Found on:** iPhone Duo with the touch gamepad.
+
 ### Swipes across the picture's edge
 
 - **Symptom:** a swipe that starts beside the picture and crosses it does nothing when the viewport is custom or the layout splits the picture from the controls; a fast swipe off an edge ends short of it.

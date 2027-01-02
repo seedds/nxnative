@@ -1,0 +1,34 @@
+# Game profile of Teenage Mutant Ninja Turtles: Splintered Fate – Nintendo Switch 2 Edition (Switch 2, 1.14.0 = v0). Plays on the Mac: see README.md
+# Super Evil Megacorp's engine, FMOD, NintendoSDK_movie, Nintendo SDK 20.5.17 (Ounce), NVN2.
+
+# ---- Identity ----
+title_id	04005CF01E784001
+program_id	04005CF01E784001
+
+# ---- App ----
+name	Teenage Mutant Ninja Turtles: Splintered Fate – Nintendo Switch 2 Edition
+ipa	TeenageMutantNinjaTurtlesSplinteredFateSwitch2.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v0	1.14.0	main=7ddfaa907311b62b5feb648f30648c4e	subsdk0=5cc1f9acaf624d2a13b3cb69d8132d05	sdk=32a9ac1480a6f0e9e2e8a813ae9cd731
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	PackData/dupes.pak2
+zip_store	.pak2:.metallib
+
+# ---- Memory ----
+# The NPDM declares zero system resource on the Switch 2's 9 GiB pool; main's 514.4 MB bss is
+# counted as used memory and the game opens an 8.43 GiB heap in the 8.50 GiB heap region.
+mem_reserve	0x250000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/PackData/=packdata
+shader_note	Teenage Mutant Ninja Turtles: Splintered Fate – Nintendo Switch 2 Edition shaders

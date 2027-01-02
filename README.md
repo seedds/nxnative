@@ -96,6 +96,7 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [Super Mario Odyssey](dm/games/0400000000010000/README.md)
 - [Super Mario Party Jamboree – Nintendo Switch 2 Edition + Jamboree TV](dm/games/0400965017338001/README.md)
 - [Super Meat Boy 3D](dm/games/040062C02722A000/README.md) — title, World 1 overworld and Level 1 gameplay tested with the Mac development build
+- [Teenage Mutant Ninja Turtles: Splintered Fate – Nintendo Switch 2 Edition](dm/games/04005CF01E784001/README.md) — opening movies, title screen and Chapter One: The Sewers opening tested with the Mac development build
 - [The Adventures of Elliot: The Millennium Tales](dm/games/0400B6302227E000/README.md)
 - [The Elder Scrolls IV: Oblivion Remastered](dm/games/0400A71024D16000/README.md)
 - [The Elder Scrolls V: Skyrim Anniversary Edition](dm/games/04008C6024BB4000/README.md)

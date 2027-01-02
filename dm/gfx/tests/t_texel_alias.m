@@ -184,7 +184,8 @@ int main(void) { @autoreleasepool {
     { tex_t pair; CHECK(bcp_find(&bc_u32, &pair) && pair.serial == bc.serial, "bcp_find preserves compressed partner over newer uncompressed alias"); }
     id<MTLBuffer> pbc = buffer(BSIZE);
     for (NSUInteger i = 0; i < BSIZE; i++) ((uint8_t *)pbc.contents)[i] = (uint8_t)(19 + i * 11);
-    { id<MTLCommandBuffer> cb = [g_q commandBuffer]; id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+    // Wait for the upload queue's initial zero-fill before seeding the source on the old queue.
+    { id<MTLCommandBuffer> cb = q_cb(); id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
       [be copyFromBuffer:pbc sourceOffset:0 sourceBytesPerRow:BLOCKS * BLK sourceBytesPerImage:BSIZE sourceSize:MTLSizeMake(BLOCKS, BLOCKS, 1)
                toTexture:mbc_src destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
       [be endEncoding]; [cb commit]; [cb waitUntilCompleted]; }

@@ -1,0 +1,36 @@
+# Mary Skelter 2 1.0.4, Nintendo SDK 6.5.0, NVN.
+
+# ---- Identity ----
+title_id	01003DE00C95E000
+program_id	01003DE00C95E000
+
+# ---- App ----
+name	Mary Skelter 2
+ipa	MarySkelter2.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v262144	1.0.4	main=c16e154e683d7eb814b0ab840cbfbe36	subsdk1=b9c00c0216af9b5b7f958ddbd25271c8	sdk=b2872a7bcc589969fb7afb8e372414e4
+package	v262144
+shader_versions	v262144
+
+# ---- Files ----
+# subsdk0 (GLSLC) is not loaded: main takes nothing from it that the host does not supply.
+modules	main subsdk1 sdk
+romfs_marker	finalizedNX64/VOICE_EN_JP.cpk
+zip_store	.acb:.cpk:.dat:.usm:.metallib
+
+# ---- Memory ----
+# main sets a heap of at most the pool - 64 MB: a 3328 MB heap region.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# The NPDM requests no system resource.
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/masterNX64/=masternx64 /finalizedNX64/=finalizednx64 /original/=original
+shader_note	Mary Skelter 2 shaders
+# The game sets NVN's near = 0 depth mode: pipelines built ahead of the run need the same vertex entry point.
+depth_mode	zero

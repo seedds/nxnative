@@ -1,0 +1,38 @@
+# Onimusha: Way of the Sword (Switch 2), Capcom's RE Engine on SDK 21.4.3 and NVN2.
+
+# ---- Identity ----
+title_id	0400D940263CC000
+program_id	0400D940263CC000
+
+# ---- App ----
+name	Onimusha: Way of the Sword
+ipa	OnimushaWayOfTheSword.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v0	1.0.1	main=c66f43819c4d6dc2021a07e6dc9c6ac4	subsdk2=5e5107c33c2dbda3f55deb1e455e33ec	sdk=1352b5ec49905e356da6c711ff55d9a9
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# main uses the Nintendo movie library in subsdk2. The host supplies the imports it needs from subsdk0 (C / libc) and subsdk1 (NintendoSDK_DLSS).
+modules	main subsdk2 sdk
+romfs_marker	re_chunk_000.pak
+zip_store	.pak:.metallib
+
+# ---- Memory ----
+# Startup reservations reach 37.79 GiB into the alias region (32.00 GiB at main+0x1961a64 and 5.65 GiB at main+0xc98af4), and Rendaino gameplay maps up to 4.00 GiB of physical alias memory.
+# Testing DM_ALIAS_SIZE=0x118000000 with OBS_RE_ENGINE_REGION (1.25 GiB VA / 2.75 GiB GPU cap) reached the Title Screen at 60.0 fps, then aborted in nn::diag::Abort at main+0x743f14c
+# while loading Rendaino once mapped alias memory reached 3.50 GiB. Keep 640 MiB outside the 40 GiB alias region for stack and heap (heap check measured 0.12 GiB).
+mem_reserve	0xA28000000
+mem_alias	0xA00000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x2800000
+
+# ---- Shader split ----
+shader_groups	re_chunk=sdf
+shader_note	Onimusha: Way of the Sword shaders
+
+# ---- Graphics ----
+depth_mode	zero

@@ -1,0 +1,34 @@
+# NAMCO MUSEUM 1.0.2 (v131072), SDK 3.5.3.
+
+# ---- Identity ----
+title_id	010002F001220000
+program_id	010002F001220000
+
+# ---- App ----
+name	NAMCO MUSEUM
+ipa	NamcoMuseum.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v131072	1.0.2	main=7c008c5a1226a34e800ba27680731b71	subsdk0=225be3a4639db98621854fdc80b6e3cb	sdk=435b58ac7339d369e5c2307efeb3cd1f
+package	v131072
+shader_versions	v131072
+
+# ---- Files ----
+# every module main imports from
+modules	main subsdk0 sdk
+romfs_marker	Data/resources.assets.resS
+zip_store	.assets:.dat:.mp4:.resource:.ress:.metallib
+
+# ---- Memory ----
+# main sets a heap of at most the pool − 64 MB: a 3328 MB heap region
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# the NPDM declares 0 MB of system resource: IsVirtualAddressMemoryEnabled is false, as on Horizon (Big Brain Academy: Brain vs. Brain sets a heap only then)
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	NAMCO MUSEUM shaders

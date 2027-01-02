@@ -1574,7 +1574,9 @@ int big_lookup(big_pool *b, uint64_t addr, uint64_t len, const char *why, const 
     if (span > UINT64_MAX - addr || addr + span > b->hi) return -1;
     if (b->full) return b->full - 1;
     uintptr_t k = (addr - b->a) >> 24, lo = b->a + (k << 24);
-    uintptr_t end = (addr + span + BIG_S - 1) & ~(uintptr_t)(BIG_S - 1); end += BIG_S; if (end > b->b || end < lo) end = b->b;
+    uintptr_t off = (uintptr_t)(addr + span) - b->a;
+    uintptr_t end_off = ((off + BIG_S - 1) & ~(uintptr_t)(BIG_S - 1)) + BIG_S;
+    uintptr_t end = (end_off < off || end_off > b->b - b->a) ? b->b : b->a + end_off;
     int i = b->chunk[k] - 1;
     uintptr_t have = i >= 0 ? g_pools[i].end : 0;
     if (i >= 0 && (have >= b->hi || have >= addr + span)) return i;

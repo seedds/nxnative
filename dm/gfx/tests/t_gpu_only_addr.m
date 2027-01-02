@@ -94,16 +94,22 @@ int main(void) { @autoreleasepool {
         CHECK("an uncompressed IMAGE texture in CPU_CACHED does not put its pool in gmem_map", !in_table((uint64_t)(uintptr_t)b + 4096));
         h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p1); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p2);
     }
-    {   // 305 MB GPU-only physical pool (as Ocarina of Time's render-target pool): >= BIG_MIN (256 MB), so a 200 KB lookup wires only its chunk, not the whole pool
-        const size_t sz = 305u << 20;
-        uint8_t *m = pages(sz); pool_t phys; pool_init_sz(&phys, m, sz, PHYS);
-        uint64_t base = (uint64_t)(uintptr_t)m;
+    {   // 305 MB GPU-only physical pool (as Ocarina of Time's render-target pool): >= BIG_MIN (256 MB), so a 200 KB lookup wires only its chunk, not the whole pool.
+        // Place the pool 64 KB before an absolute 16 MB boundary so a 200 KB lookup at a pool-relative stride crosses it.
+        const size_t sz = 305u << 20, pre = 64u << 10;
+        uint8_t *raw = pages(sz + BIG_S);
+        uintptr_t aligned = ((uintptr_t)raw + pre + BIG_S - 1) & ~(uintptr_t)(BIG_S - 1);
+        uint8_t *m = (uint8_t *)(aligned - pre);
+        pool_t phys; pool_init_sz(&phys, m, sz, PHYS);
+        uint64_t base = (uint64_t)(uintptr_t)m, addr = base + (64u << 20), len = 200u << 10;
         CHECK("a 305 MB pool is tracked in chunks (BIG_MIN <= 256 MB)", big_of(base) >= 0);
         void *mb = NULL; uint64_t mo = 0;
-        CHECK("a 200 KB lookup resolves in one chunk", mtl_addr(base + (64u << 20), 200u << 10, &mb, &mo));
-        CHECK("that chunk is smaller than the whole 305 MB pool", mb && ((__bridge id<MTLBuffer>)mb).length <= 2u * BIG_S);
+        CHECK("a 200 KB lookup resolves in one chunk", mtl_addr(addr, len, &mb, &mo));
+        id<MTLBuffer> chunk = (__bridge id<MTLBuffer>)mb;
+        CHECK("that chunk covers the lookup and stays within two strides despite crossing an absolute 16 MB boundary",
+              chunk && mo == 0 && (uintptr_t)chunk.contents == addr && chunk.length >= len && chunk.length <= 2u * BIG_S);
         h_nvnMemoryPoolFinalize((NVNmemoryPool *)&phys);
-        munmap(m, sz);
+        munmap(raw, sz + BIG_S);
     }
     {   // gsb_temp_dst deduplicates interleaved textures and sub-range swz writes exact bytes at non-zero dst_off
         const size_t sz = 4u << 20;

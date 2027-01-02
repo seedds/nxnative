@@ -84,6 +84,8 @@ typedef struct thr {
     uint64_t nsvc;             // SVC count (for the state dump)
     struct lspin { uint32_t owner; uint8_t lost, skip; uint64_t epoch; } lspin[8][2];   // ArbitrateLock: owners this thread may wait out without sleeping (lock_spin), 2-way set-associative by owner handle
     uint8_t lspin_next[8];
+    uint64_t lspin_addr, lspin_svc, lspin_ret;   // Last lock polled free by lock_spin: address, nsvc, and return time
+    uint8_t lspin_streak;                        // Consecutive polls on lspin_addr with no intervening SVC within SPIN_GAP_NS (caps barge-loss spin-storms)
     _Atomic uint64_t nlspin, nlspin_lost; uint64_t nlspin_seen, nlspin_lost_seen;   // lock waits that ended while the thread polled the word and those that went on to sleep, with both counts at the last power report (dm_yield_top)
     uint64_t nyield, nyield_seen, nbackoff, nbackoff_seen;   // Yields (SleepThread 0/-1/-2) and those the back-off turned into short sleeps, with both counts at the last power report (dm_yield_top)
     uint64_t nclkyield, nclkyield_seen;       // Yields of clock waits (thr_yield), and their count at the last power report
@@ -162,11 +164,15 @@ static uint64_t g_next_id = 0x51;
 static thr_t *g_wait;          // All waiting threads (lock / condition / address / synchronization; doubly-linked)
 enum { WAIT_BUCKETS = 64, WAIT_MASK = WAIT_BUCKETS - 1 };
 static thr_t *g_wait_b[WAIT_BUCKETS];   // Bucketed by lock/address/condvar key (kinds 1/2/3)
+static _Atomic uint32_t g_wait_lock_cnt[WAIT_BUCKETS];   // Active kind-1 (ArbitrateLock) waiters per bucket (updated under G, read lock-free in ArbitrateLock)
 static thr_t *g_wait_sync;              // Synchronization object waiters (kind 4)
+static inline unsigned wait_bucket(uint64_t a) {
+    uint64_t x = a >> 2;
+    return (unsigned)((x ^ (x >> 6) ^ (x >> 12)) & WAIT_MASK);
+}
 static inline thr_t **wait_head(int kind, uint64_t a) {
     if (kind == 4) return &g_wait_sync;
-    uint64_t x = a >> 2;
-    return &g_wait_b[(x ^ (x >> 6) ^ (x >> 12)) & WAIT_MASK];
+    return &g_wait_b[wait_bucket(a)];
 }
 
 // Counted up, G held, when a thread handle is made or closed or a thread's priority, core, affinity or exit state changes: what a thread noted about another without G holds while it stands (lock_spin_note)
@@ -352,9 +358,17 @@ static inline void wait_link(thr_t *t) {
     t->whead = h; t->wb_prev = NULL; t->wb_next = *h;
     if (*h) (*h)->wb_prev = t;
     *h = t;
+    if (t->wkind == 1) {
+        unsigned b = wait_bucket(t->waddr);
+        atomic_store_explicit(&g_wait_lock_cnt[b], atomic_load_explicit(&g_wait_lock_cnt[b], memory_order_relaxed) + 1, memory_order_relaxed);
+    }
 }
 static inline void wait_unlink(thr_t *t) {
     if (t->whead) {
+        if (t->wkind == 1) {
+            unsigned b = wait_bucket(t->waddr);
+            atomic_store_explicit(&g_wait_lock_cnt[b], atomic_load_explicit(&g_wait_lock_cnt[b], memory_order_relaxed) - 1, memory_order_relaxed);
+        }
         if (t->wb_prev) t->wb_prev->wb_next = t->wb_next; else *t->whead = t->wb_next;
         if (t->wb_next) t->wb_next->wb_prev = t->wb_prev;
         t->whead = NULL; t->wb_prev = t->wb_next = NULL;
@@ -1136,6 +1150,12 @@ static void yield_spin_init(void) {
 // - Under DM_QOS_MAP, a waiter of higher QoS class than the owner: waiting lets block() lend the waiter's QoS class to the owner right away.
 // - core_preempt games: every thread SVC there is a scheduling point for all the threads of a core.
 // - An owner that keeps the lock for longer than the poll (it sleeps holding it, or lost its core): after two polls in a row that ran out, the next eight waits on that owner sleep at once.
+// - A lock bucket that already has a waiter queued in g_wait (g_wait_lock_cnt): lock_handoff will hand ownership to that waiter rather than clearing the word, so spinning cannot win
+//   and queueing preserves Horizon's priority-ordered FIFO handoff.
+// - A burst of repeated polls on the same lock address with no intervening SVC within SPIN_GAP_NS (lspin_addr / lspin_svc / lspin_ret / lspin_streak): when a caller keeps
+//   polling the word free, losing the user-space CAS to a barging owner or peer, and coming right back, sleeping after LSPIN_MAX_STREAK polls puts it into g_wait (raising
+//   g_wait_lock_cnt for other contenders too) so repeated short holds cannot starve it or trap waiters in a multi-core spin-storm (#4817), while occasional back-to-back short
+//   jobs keep polling.
 // DM_LOCK_SPIN=<µs> sets the poll's length (default 20), 0 turns it off; ab alternates it with the DM_AB phases (mtl_sw_mode / mtl_sw_on)
 static uint64_t g_lock_spin_ns = 20000;
 static int g_lock_spin_ab;
@@ -1159,6 +1179,7 @@ static void lock_spin_init(void) {
 #else
 #define CPU_RELAX() __asm__ volatile("pause")
 #endif
+#define LSPIN_MAX_STREAK 3
 // Poll the lock word at addr while it is `want`: 1 once it is not, 0 when the poll's time ran out. The clock is read every 16 passes, and not at all in the first 16
 static int lock_spin(uint64_t addr, uint32_t want) {
     uint64_t t0 = 0;
@@ -1743,16 +1764,28 @@ static int svc_thread_impl(int num, uint64_t *regs, thr_t *me) {
         thr_t *t = me ? me : cur(); uint64_t addr = regs[1]; uint32_t owner = (uint32_t)regs[0];
         struct lspin *ls = owner ? lock_spin_find(t, owner) : NULL;
         if (g_lock_spin_ns && ls && ls->epoch == atomic_load_explicit(&g_thr_epoch, memory_order_acquire) && (!g_lock_spin_ab || mtl_sw_on(g_lock_spin_ab))) {
-            if (ls->skip) ls->skip--;
-            else if (lock_spin(addr, owner | WAITERS_BIT)) {
-                ls->lost = 0;
-                atomic_store_explicit(&t->nlspin, atomic_load_explicit(&t->nlspin, memory_order_relaxed) + 1, memory_order_relaxed);
-                regs[0] = 0; return 1;   // the word changed: success, as Horizon answers a tag that does not match
-            } else {
-                atomic_store_explicit(&t->nlspin_lost, atomic_load_explicit(&t->nlspin_lost, memory_order_relaxed) + 1, memory_order_relaxed);
-                if (++ls->lost >= 2) { ls->lost = 0; ls->skip = 8; }
+            // Skip polling when a waiter is already queued in this lock's wait bucket (lock_handoff will hand ownership to it, not clear the word)
+            // or when this thread just polled this same lock and immediately re-entered ArbitrateLock without another SVC (it lost the user-space CAS to a barging thread):
+            // falling into g_wait restores Horizon's priority-ordered FIFO handoff and collapses multi-thread spin-storms.
+            int queued = atomic_load_explicit(&g_wait_lock_cnt[wait_bucket(addr)], memory_order_relaxed) != 0;
+            uint64_t now;
+            int same_burst = !queued && t->lspin_addr == addr && t->lspin_svc + 1 == t->nsvc && (now = now_ns()) >= t->lspin_ret && now - t->lspin_ret <= SPIN_GAP_NS;
+            int retry = same_burst && t->lspin_streak >= LSPIN_MAX_STREAK;
+            if (!queued && !retry) {
+                if (ls->skip) ls->skip--;
+                else if (lock_spin(addr, owner | WAITERS_BIT)) {
+                    ls->lost = 0;
+                    t->lspin_streak = same_burst ? t->lspin_streak + 1 : 1;
+                    t->lspin_addr = addr; t->lspin_svc = t->nsvc; t->lspin_ret = now_ns();
+                    atomic_store_explicit(&t->nlspin, atomic_load_explicit(&t->nlspin, memory_order_relaxed) + 1, memory_order_relaxed);
+                    regs[0] = 0; return 1;   // the word changed: success, as Horizon answers a tag that does not match
+                } else {
+                    atomic_store_explicit(&t->nlspin_lost, atomic_load_explicit(&t->nlspin_lost, memory_order_relaxed) + 1, memory_order_relaxed);
+                    if (++ls->lost >= 2) { ls->lost = 0; ls->skip = 8; }
+                }
             }
         }
+        t->lspin_addr = 0; t->lspin_streak = 0;
         g_lock();
         int64_t r = 0; int no_owner = 0;
         if (ld32(addr) == (owner | WAITERS_BIT)) {

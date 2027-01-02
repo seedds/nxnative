@@ -130,6 +130,27 @@ static int lock_round(thr_t *caller, uint32_t owner, int expect_wait) {
     return now_polled == polled && v == caller->handle ? 0 : -1;
 }
 
+typedef struct { thr_t *c; uint32_t own; _Atomic uint32_t *w; _Atomic int phase; _Atomic uint64_t p_burst; uint64_t r_ok; } retry_arg_t;
+static void *retry_body(void *p) {
+    retry_arg_t *a = p;
+    pthread_setspecific(g_keythr, a->c);
+    a->r_ok = 1;
+    // LSPIN_MAX_STREAK consecutive polls on the same lock address without another SVC all return free; the next immediate retry must sleep in g_wait
+    for (int i = 0; i < LSPIN_MAX_STREAK; i++) {
+        uint64_t r[31] = {a->own, (uint64_t)a->w, a->c->handle};
+        svc_thread(0x1A, r);
+        if (r[0]) a->r_ok = 0;
+    }
+    atomic_store_explicit(&a->p_burst, atomic_load_explicit(&a->c->nlspin, memory_order_relaxed), memory_order_relaxed);
+    atomic_store(a->w, a->own | WAITERS_BIT);
+    atomic_store_explicit(&a->phase, 1, memory_order_release);
+    uint64_t r2[31] = {a->own, (uint64_t)a->w, a->c->handle};
+    svc_thread(0x1A, r2);
+    if (r2[0]) a->r_ok = 0;
+    atomic_store_explicit(&a->phase, 2, memory_order_release);
+    return NULL;
+}
+
 int main(void) {
     alarm(60);
     assert(!pthread_key_create(&g_key18, NULL) && !pthread_key_create(&g_keytls, NULL) && !pthread_key_create(&g_keytlr, NULL) && !pthread_key_create(&g_keygate, NULL));
@@ -335,6 +356,62 @@ int main(void) {
         uint64_t lost_after = atomic_load_explicit(&b->nlspin_lost, memory_order_relaxed);
         CHECK(n0 == 0 && r1 == 0 && r2 == 0 && lost == 2, "lock poll: two polls of 2 ms run out and the caller sleeps (%d, %d, %d; %llu ran out)", n0, r1, r2, (unsigned long long)lost);
         CHECK(skipped && lost_after == 2 && back == 1, "lock poll: the next eight waits sleep without a poll, the ninth polls again (%d, %llu, %d)", skipped, (unsigned long long)lost_after, back);
+
+        // a lock whose wait bucket already has a queued waiter: a warmed-up caller sleeps in g_wait instead of spinning, so lock_handoff preserves priority/FIFO order
+        {
+            thr_t *own = new_thread(), *w1 = new_thread(), *w2 = new_thread();
+            assert(lock_round(w2, own->handle, 1) == 0 && lock_round(w2, own->handle, 0) == 1);   // w2 is warmed up behind own
+            _Atomic uint32_t *w = word_new(own->handle | WAITERS_BIT);
+            uint64_t p_before = atomic_load_explicit(&w2->nlspin, memory_order_relaxed);
+            call_t *c1 = call_start(w1, 0x1A, own->handle, (uint64_t)w, w1->handle, 0);
+            assert(call_settle(c1, 1) == 0);   // w1 is now queued in g_wait for w
+            call_t *c2 = call_start(w2, 0x1A, own->handle, (uint64_t)w, w2->handle, 0);
+            int s2 = call_settle(c2, 1);
+            uint64_t p_after = atomic_load_explicit(&w2->nlspin, memory_order_relaxed);
+            uint64_t u1[31] = {(uint64_t)w};
+            svc_thread(0x1B, u1);
+            int r_c1 = call_settle(c1, 0);
+            uint32_t after_u1 = atomic_load(w);
+            uint64_t u2[31] = {(uint64_t)w};
+            svc_thread(0x1B, u2);
+            int r_c2 = call_settle(c2, 0);
+            uint32_t after_u2 = atomic_load(w);
+            CHECK(s2 == 0 && p_after == p_before && r_c1 == 1 && after_u1 == (w1->handle | WAITERS_BIT) && r_c2 == 1 && after_u2 == w2->handle,
+                  "lock poll: queued waiter makes second caller sleep without polling (wait=%d, polled=%llu->%llu, u1=%#x, u2=%#x)",
+                  s2, (unsigned long long)p_before, (unsigned long long)p_after, after_u1, after_u2);
+        }
+
+        // immediate retry on the same lock address after a successful poll (lost user-space CAS to a barging owner): sleeps in g_wait instead of spinning again
+        {
+            thr_t *own = new_thread(), *c = new_thread();
+            assert(lock_round(c, own->handle, 1) == 0);   // warm up c behind own
+            _Atomic uint32_t *w = word_new(0);
+            uint64_t p0 = atomic_load_explicit(&c->nlspin, memory_order_relaxed);
+            retry_arg_t ra = {.c = c, .own = own->handle, .w = w};
+            pthread_t pt; assert(!pthread_create(&pt, NULL, retry_body, &ra));
+            int s_retry = -1;
+            for (int i = 0; i < 2000; i++) {
+                if (atomic_load_explicit(&ra.phase, memory_order_acquire) >= 1 && wait_kind(c) == 1) { s_retry = 0; break; }
+                if (atomic_load_explicit(&ra.phase, memory_order_acquire) == 2) { s_retry = 1; break; }
+                usleep(1000);
+            }
+            uint64_t p1 = atomic_load_explicit(&ra.p_burst, memory_order_relaxed);
+            uint64_t p2 = atomic_load_explicit(&c->nlspin, memory_order_relaxed);
+            uint64_t u1[31] = {(uint64_t)w}; svc_thread(0x1B, u1);
+            pthread_join(pt, NULL);
+            uint32_t handed = atomic_load(w);
+            // After a sleep (lspin_addr / lspin_streak cleared), polling on w works again on the next fresh wait
+            usleep(1000);
+            atomic_store(w, own->handle | WAITERS_BIT);
+            call_t *fresh_c = call_start(c, 0x1A, own->handle, (uint64_t)w, c->handle, 0);
+            usleep(20000);
+            uint64_t u2[31] = {(uint64_t)w}; svc_thread(0x1B, u2);
+            int r_fresh = call_settle(fresh_c, 0);
+            uint64_t p3 = atomic_load_explicit(&c->nlspin, memory_order_relaxed);
+            CHECK(ra.r_ok && p1 == p0 + LSPIN_MAX_STREAK && s_retry == 0 && p2 == p1 && handed == c->handle && r_fresh == 1 && p3 == p2 + 1,
+                  "lock poll: burst of %d polls on same address makes next retry sleep and get handoff, then resumes polling (p=%llu->%llu->%llu->%llu, retry_wait=%d, handed=%#x)",
+                  LSPIN_MAX_STREAK, (unsigned long long)p0, (unsigned long long)p1, (unsigned long long)p2, (unsigned long long)p3, s_retry, handed);
+        }
         g_lock_spin_ns = spin; g_lock_spin_ab = ab;
     }
 

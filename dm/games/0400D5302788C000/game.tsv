@@ -1,0 +1,42 @@
+# It Takes Two (Switch 2, base v0 / NUP v131072, display version 1.0.1)
+# Hazelight Studios, Unreal Engine 4.26/4.27 (AngelScript gameplay scripts, 5,645 .as files in RomFS),
+# Wwise, NintendoSDK_movie (subsdk0), Nintendo SDK 21.4.1 (Ounce), NVN2. Format: see dm/games/README.md.
+
+# ---- Identity ----
+title_id	0400D5302788C000
+program_id	0400D5302788C000
+
+# ---- App ----
+name	It Takes Two
+ipa	ItTakesTwo.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v0	1.0.1	main=a7bca90087034dcdccec7c45191517b5	subsdk0=8e9e9f32249edaf6b703613ed15e2992	sdk=31945f745022d0232d2562252641b3d3
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie; the host supplies libc (subsdk2) and offline Metal RT (subsdk1 is not loaded).
+modules	main subsdk0 sdk
+romfs_marker	Nuts/Content/Paks/pakchunk1-Sage.pak
+zip_store	.cache:.mp4:.pak:.ttf:.metallib
+
+# ---- Memory ----
+# The NPDM declares 80 MiB of system resource (IsVirtualAddressMemoryEnabled) on the Switch 2's 9 GiB pool,
+# and main asks for a 0.25 GiB C library heap (0.375 GiB heap region). Unreal's 62 GiB engine reservation
+# and FMallocBinned3 are handled by the shared Unreal matchers. Loading into The Shed overflowed the
+# provisional 4.125 GiB alias region (3.81 GiB clamped engine region, FMemory::OnOutOfMemory at
+# main+0x37458a4 after mapping 3.00 GiB up to +3.75 GiB); unclamped Mac runs reached +4.00 GiB (3.00 GiB
+# mapped simultaneously), so size the alias region to 5.125 GiB (6.00 GiB total reserve; 4.81 GiB engine region).
+mem_reserve	0x180000000
+mem_alias	0x148000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x5000000
+
+# ---- Graphics ----
+# The game calls nvnDeviceSetDepthMode with near = 0 at boot and runs natively at 60 fps (present interval 1).
+depth_mode	zero
+shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
+shader_note	It Takes Two shaders

@@ -89,7 +89,7 @@ static void unchanged_failure(NVNshaderData *modules, int count, uint32_t trace,
 }
 static void invalid_inputs(void) {
     unchanged_failure(NULL,3,1,0,0); unchanged_failure(inputs,0,1,0,0); unchanged_failure(inputs,-1,1,0,0);
-    unchanged_failure(inputs,3,2,0,0); unchanged_failure(inputs,3,1,32,0); unchanged_failure(inputs,3,1,0,1);
+    unchanged_failure(inputs,3,0,0,0); unchanged_failure(inputs,3,32,0,0); unchanged_failure(inputs,3,1,32,0); unchanged_failure(inputs,3,1,0,1);
     NVNshaderData bad[3]; memcpy(bad,inputs,sizeof bad); bad[0].control=(void *)1; unchanged_failure(bad,3,1,0,0);
     memcpy(bad,inputs,sizeof bad); bad[0].data=1; unchanged_failure(bad,3,1,0,0);
     uint8_t *control = controls[0].mutableBytes; uint8_t stage = control[0x56]; control[0x56]=5;
@@ -110,7 +110,9 @@ static void invalid_catalogs(void) {
     m[@"module_as_slots"][key]=@[@32];load_catalog(m);unchanged_failure(inputs,3,1,0,0);
     m=mutable_metadata();m[@"module_as_slots"][key]=@[@3,@4];load_catalog(m);unchanged_failure(inputs,3,1,0,0);
     m=mutable_metadata();for(NSString *k in [m[@"module_as_slots"] allKeys])m[@"module_as_slots"][k]=@[];
-    load_catalog(m);unchanged_failure(inputs,3,1,0,0);
+    load_catalog(m);
+    { prog_t p0=fresh(); CHECK(mtl_rt_program_set(&p0,3,inputs,2,2,0));
+      CHECK(p0.serial && serial_get(p0.serial)->raytracing->asSlot == -1); }
     load_catalog(base_metadata);pipeline_failure=1;unchanged_failure(inputs,3,1,0,0);pipeline_failure=0;
     missing_shader=1;unchanged_failure(inputs,3,1,0,0);missing_shader=0;
 }

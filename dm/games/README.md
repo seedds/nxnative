@@ -360,6 +360,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [ISLANDERS: New Shores](0100522020894000/README.md) | `0100522020894000` | 1.0.7 (Mac tutorial verified) | 18.3.7 | Unity 2022.3.51f1 IL2CPP, FMOD | NVN | [60 fps target](0100522020894000/README.md#frame-rate) |
 | [Istanbul: Digital Edition](01008E700CAAC000/README.md) | `01008E700CAAC000` | 1.2.6 (Mac tutorial verified) | 20.5.19 | Unity 6000.0.58f2 IL2CPP, FMOD | NVN | — |
 | [It Takes Two](010092A0172E4000/README.md) | `010092A0172E4000` | 1.0.3, 1.0.5 (Mac tested) | 13.3.5 | Unreal Engine 4 (Hazelight, AngelScript), Wwise | NVN | [60 fps target](010092A0172E4000/README.md#frame-rate) |
+| [It Takes Two](0400D5302788C000/README.md) | `0400D5302788C000` | 1.0.1 (Switch 2, Mac Shed split-screen verified) | 21.4.1 (Ounce) | Unreal Engine 4 (Hazelight, AngelScript), Wwise, NintendoSDK_movie | NVN2 | — |
 | [Jack Jeanne](010036D01937E000/README.md) | `010036D01937E000` | 1.0.2 (Mac opening verified) | 14.3.0 | Unity 2020.3.36f1 IL2CPP, FMOD | NVN | — |
 | [JoJo's Bizarre Adventure: All-Star Battle R](010017A0128C4000/README.md) | `010017A0128C4000` | 2.3.3 (Mac tested) | 13.3.2 | CyberConnect2, CRIWARE | NVN | <!-- frame-rate-note --> [60 fps patch](010017A0128C4000/README.md#frame-rate) |
 | [JUMP FORCE Deluxe Edition](0100183010F12000/README.md) | `0100183010F12000` | 1.08 (Mac opening verified) | 9.3.1 | Unreal Engine 4.22.3, CRIWARE | NVN | [60 fps target](0100183010F12000/README.md#frame-rate) |

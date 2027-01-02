@@ -91,6 +91,8 @@ static void dispatch_rays(const p_rt_dispatch *dp) {
     // attachment clears must land before the descriptor table is consumed.
     sub_flush_passes();
     image_prepare_shader(shader, NVN_RT_RESOURCE_STAGE);
+    if (rt->asSlot < 0)
+        MDIE("[RED] ray-tracing dispatch requires a statically bound top-level AS slot");
     uint64_t root = mtl_as_bound_address(8, (unsigned)rt->asSlot);
     nvn_as_binding scene;
     if (!mtl_as_acquire(root, &scene) || scene.type != NVN_AS_BINDING_TLAS || !scene.resource_id || !scene.instance_sbt_offsets)

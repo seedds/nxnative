@@ -239,8 +239,10 @@ int mtl_rt_program_set(prog_t *program, int count, const NVNshaderData *modules,
         return rtp_error("initialization requires a fresh program");
     if (count <= 0 || !modules) return rtp_error("initialization requires a nonempty module array");
     if ((uint64_t)count > (UINT64_MAX - (uintptr_t)modules) / sizeof *modules) return rtp_error("module descriptor array overflows its address range");
-    // NVN2 ProgramBuilderSetDefaults sets callableDepth=2; programs with no callable shaders never invoke it (and dispatch rejects non-empty callable SBTs).
-    if (traceDepth != 1 || callableDepth > 31 || flags) return rtp_error("unsupported trace/callable depth or flags (%u/%u/%#x)", traceDepth, callableDepth, flags);
+    // NVN2 ProgramBuilderSetDefaults sets traceDepth=2 and callableDepth=2 (NVN2 max is 31).
+    // The catalog only admits non-recursive raygen continuations (kind 0, depth 1) and dispatch passes
+    // trace depth 1 in core +0x36 (rejecting callable SBTs and faulting on runtime depth > 1), so accept 1..31.
+    if (!traceDepth || traceDepth > 31 || callableDepth > 31 || flags) return rtp_error("unsupported trace/callable depth or flags (%u/%u/%#x)", traceDepth, callableDepth, flags);
     NvRayLibrary *library = nil; NSString *libraryName = nil;
     NSMutableArray *snapshots = [NSMutableArray array]; NSMutableSet<NSNumber *> *asSlots = [NSMutableSet set];
     NSMutableDictionary<NSString *, NSNumber *> *moduleDataByKey = [NSMutableDictionary dictionary];
@@ -281,7 +283,7 @@ int mtl_rt_program_set(prog_t *program, int count, const NVNshaderData *modules,
         [snapshots addObject:@{@"key":key, @"entries":entries, @"metadata_sha256":metadataSha}];
     }
     if (!library) return 0;
-    if (asSlots.count != 1) return rtp_error("program requires %lu AS slots; the current kernel supports exactly one", (unsigned long)asSlots.count);
+    if (asSlots.count > 1) return rtp_error("program requires %lu AS slots; the current kernel supports at most one", (unsigned long)asSlots.count);
     if (library->visNames.count) {
         NSMutableIndexSet *want = [NSMutableIndexSet indexSet];
         const uint32_t *mask = membership.bytes;
@@ -323,7 +325,7 @@ int mtl_rt_program_set(prog_t *program, int count, const NVNshaderData *modules,
         rodataAddrs = [ro copy];
     }
     NvRayProgram *rt = [NvRayProgram new]; rt->library = library; rt->membership = [membership copy]; rt->rodataAddrs = rodataAddrs;
-    rt->modules = [snapshots copy]; rt->asSlot = asSlots.anyObject.intValue;
+    rt->modules = [snapshots copy]; rt->asSlot = asSlots.count ? asSlots.anyObject.intValue : -1;
     NvProg *object = [NvProg new]; object->raytracing = rt;
     uint64_t serial = nvn_new_serial(); rt->tag = serial;
     if (!g_rtp_recipes) g_rtp_recipes = [NSMutableDictionary dictionary];

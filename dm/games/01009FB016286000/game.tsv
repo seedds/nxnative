@@ -1,0 +1,34 @@
+# Sonic Origins 2.0.2 (v393216), SDK 13.3.0.
+
+# ---- Identity ----
+title_id	01009FB016286000
+program_id	01009FB016286000
+
+# ---- App ----
+name	Sonic Origins
+ipa	SonicOrigins.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v393216	2.0.2	main=f57db1fa410fd9ddc25e614e0ac59577	subsdk0=7e9f31f59e001cf5d9b546ffb233f480	sdk=2bf3519216f5b9d3e8ce26863c2e98b6
+package	v393216
+shader_versions	v393216
+
+# ---- Files ----
+# every module main imports from
+modules	main subsdk0 sdk
+romfs_marker	raw/sound/SCD_music.awb
+zip_store	.acb:.awb:.pac:.rsdk:.usm:.metallib
+
+# ---- Memory ----
+# main sets a heap of at most the pool − 64 MB: a 3328 MB heap region
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# the NPDM declares 0 MB of system resource: IsVirtualAddressMemoryEnabled is false, as on Horizon (Big Brain Academy: Brain vs. Brain sets a heap only then)
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/raw/=raw
+shader_note	Sonic Origins shaders

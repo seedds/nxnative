@@ -1,0 +1,39 @@
+# Dome Keeper 1.0.1 (Switch v65536). Godot 4.3.1 (Seaven), Nintendo SDK 21.4.7, NVN.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	0100316025376000
+program_id	0100316025376000
+
+# ---- App ----
+name	Dome Keeper
+ipa	DomeKeeper.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v65536	1.0.1	main=f7892fe25ad0ba348ba8d98f766a0615	sdk=ab3835b2a37b1916e296f27e82dd4e36
+package	v65536
+shader_versions	v65536
+
+# ---- Files ----
+modules	main sdk
+romfs_marker	sound.hvp
+zip_store	.hvp:.nro:.metallib
+
+# ---- Memory ----
+# No system resource in main.npdm; main uses the standard Switch application pool.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/nx/=nx /.nrr/=nrr
+shader_note	Dome Keeper shaders
+
+# ---- Frame rate ----
+# Godot 4 steps by elapsed time (sets target fps 250) and caps Switch 1 via nvnWindowSetPresentInterval(2).
+# Verified 1.0x movement speed at 60 fps against native 30 fps over identical wall-clock inputs.
+present_interval	display
+fps_target	60

@@ -1238,6 +1238,83 @@ static void mip_exhaustion_lazy_clear_case(void) {
     for (int i = 0; i < 4; i++) mtl_tex_release(&mips[i]);
     mtl_tex_release(&tgt); mtl_tex_release(&dst);
 }
+// Re-entrant lazy-clear landing via attach -> tex_cpu_content -> gpu_read_wait -> lc_land_storage_backed:
+// 1. Inner lc_land_storage_backed must defer lc_compact() while the outer lc_land_tex loop is active so later
+//    matching entries in g_lc[] are not shifted past gi and skipped.
+// 2. g_lc_landing must stay nested (> 0) across the inner lc_land_group and return to 0 afterward.
+// 3. Running this nested chain on a 512 KB thread stack must not overflow (issue #4822).
+static void *reentrant_gpu_read_wait_lazy_clear_run(void *arg) {
+    (void)arg;
+    @autoreleasepool {
+        void *smem = mmap(NULL, 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        CHECK(smem != MAP_FAILED, "re-entrant lazy clear pool allocates");
+        if (smem == MAP_FAILED) return NULL;
+        pool_t spool = {.magic = MAGIC('P','O','O','L'), .mem = smem, .size = 0x10000,
+                        .flags = NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+        mtl_pool_add(smem, 0x10000);
+        tex_t a0 = {.magic = MAGIC('T','E','X',0), .serial = 99940, .mem = (uint8_t *)smem + 0x0000, .pool = &spool, .off = 0x0000,
+            .d = {.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 8, .height = 8, .depth = 1, .levels = 1, .samples = 1}};
+        tex_t a1 = {.magic = MAGIC('T','E','X',0), .serial = 99941, .mem = (uint8_t *)smem + 0x2000, .pool = &spool, .off = 0x2000,
+            .d = {.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 8, .height = 8, .depth = 1, .levels = 1, .samples = 1}};
+        tex_t sb = {.magic = MAGIC('T','E','X',0), .serial = 99942, .mem = (uint8_t *)smem + 0x8000, .pool = &spool, .off = 0x8000,
+            .d = {.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 8, .height = 8, .depth = 1, .levels = 1, .samples = 1,
+                  .flags = NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET, .stride = 256}};
+        tex_t probe = {.magic = MAGIC('T','E','X',0), .serial = 99943, .mem = (uint8_t *)smem + 0x0000, .pool = &spool, .off = 0x0000,
+            .d = {.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 64, .height = 64, .depth = 1, .levels = 1, .samples = 1}};
+        nvn_tex_layout(&a0.d, &a0.L); nvn_tex_layout(&a1.d, &a1.L);
+        nvn_tex_layout(&sb.d, &sb.L); nvn_tex_layout(&probe.d, &probe.L);
+        mtl_tex_init(&a0); mtl_tex_init(&a1); mtl_tex_init(&sb);
+
+        state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+        R.rt = (p_set_rt){.n = 1, .color = {&a0}}; R.has_rt = 1; R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(1, 0, 0, 1);
+        lc_push();
+        R.rt = (p_set_rt){.n = 1, .color = {&a1}}; R.has_rt = 1; R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 1, 0, 1);
+        lc_push();
+        R.rt = (p_set_rt){.n = 1, .color = {&sb}}; R.has_rt = 1; R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 0, 1, 1);
+        lc_push();
+        CHECK(g_nlc == 3, "re-entrant test queues a0, a1 and storage-backed sb");
+
+        // Trigger tex_cpu_content -> mtl_gpu_write_wait_tex -> gpu_read_wait(WS_UPALLOC) -> lc_land_storage_backed when landing a0.
+        pend_add((uint64_t)(uintptr_t)a0.mem, a0.L.size, 0);
+        uint64_t t0, l0, t1, l1; mtl_lc_stats(&t0, &l0);
+        lc_land_tex(&probe);
+        mtl_lc_stats(&t1, &l1);
+        CHECK(g_nlc == 0 && g_lc_landing == 0 && g_lc_iter == 0 && g_lc_need_compact == 0,
+              "re-entrant gpu_read_wait -> lc_land_storage_backed lands a0, sb and a1 without skipping a1");
+        CHECK(l1 - l0 == 3, "all three clears landed across nested gpu_read_wait");
+
+        id<MTLTexture> ma0 = tex_get(a0.serial), ma1 = tex_get(a1.serial), msb = tex_get(sb.serial);
+        CHECK(ma0 != nil && ma1 != nil && msb != nil, "re-entrant test textures materialized");
+        if (ma0 && ma1 && msb) {
+            id<MTLBuffer> out = [g_dev newBufferWithLength:3 * 2048 options:MTLResourceStorageModeShared]; res_add(out);
+            id<MTLTexture> mts[3] = {ma0, ma1, msb};
+            for (int i = 0; i < 3; i++)
+                enc_b_copy_texture_buffer(blit(), mts[i], 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(8, 8, 1), out, (NSUInteger)i * 2048, 256, 2048);
+            CHECK(mtl_wait(mtl_sub_commit(), 10000000000ull) && !mtl_last_commit_error(), "re-entrant lazy clear submission completes cleanly");
+            const uint8_t want[3][4] = {{255, 0, 0, 255}, {0, 255, 0, 255}, {0, 0, 255, 255}};
+            CHECK(!memcmp((const uint8_t *)out.contents + 0 * 2048, want[0], 4) &&
+                  !memcmp((const uint8_t *)out.contents + 1 * 2048, want[1], 4) &&
+                  !memcmp((const uint8_t *)out.contents + 2 * 2048, want[2], 4),
+                  "re-entrant lazy clears wrote exact red, green and blue pixels");
+        } else {
+            mtl_sub_commit();
+        }
+        mtl_drain();
+        mtl_tex_release(&a0); mtl_tex_release(&a1); mtl_tex_release(&sb);
+        mtl_pool_del(smem);
+        munmap(smem, 0x10000);
+    }
+    return NULL;
+}
+static void reentrant_gpu_read_wait_lazy_clear_case(void) {
+    pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 512u << 10);
+    pthread_t th;
+    int rc = pthread_create(&th, &a, reentrant_gpu_read_wait_lazy_clear_run, NULL);
+    pthread_attr_destroy(&a);
+    CHECK(rc == 0, "512 KB stack thread starts for re-entrant lazy clear test");
+    if (rc == 0) pthread_join(th, NULL);
+}
+
 int main(void) { @autoreleasepool {
     mtl_init();
     id<MTLCommandQueue> queue = [g_dev newCommandQueue];
@@ -1381,6 +1458,7 @@ int main(void) { @autoreleasepool {
     clear_tex_lazy_fold();
     layered_clear_feedback_case();
     mip_exhaustion_lazy_clear_case();
+    reentrant_gpu_read_wait_lazy_clear_case();
 
     // Interleaved same-dimension color + depth clears batch in lc_land(), and mtl_exec_keep_lc(1) preserves
     // queued clears across OP_END so the next command buffer in a coalesced submission can adopt them.

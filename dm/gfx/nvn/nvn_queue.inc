@@ -640,7 +640,13 @@ static void *nq_worker(void *unused) {
     }
     return NULL;
 }
-static void nq_start(void) { pthread_t t; if(pthread_create(&t,NULL,nq_worker,NULL)) die("NVN queue worker failed"); pthread_detach(t); }
+static void nq_start(void) {
+    pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 2u << 20);
+    pthread_t t;
+    if (pthread_create(&t, &a, nq_worker, NULL)) die("NVN queue worker failed");
+    pthread_attr_destroy(&a);
+    pthread_detach(t);
+}
 // Only the producer touches the staged list. The worker takes nodes from first / last.
 static nq_node *nq_append(nq_job *j,unsigned kind) {
     nq_node *n=calloc(1,sizeof *n); if(!n) die("queue continuation allocation failed");

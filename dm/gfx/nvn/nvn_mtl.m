@@ -4737,12 +4737,14 @@ static void rt_mirror_drain(void) {
     if (g_enc) rp_end();
     int n = g_nrtmd;
     if (!n) return;
-    rtmd_ent tmp[RTMD_MAX];
+    // Submit-thread-only and guarded against re-entry by g_rtmd_flushing; keep the ~77 KB scratch tables off the thread stack.
+    static rtmd_ent tmp[RTMD_MAX];
     memcpy(tmp, g_rtmd, (size_t)n * sizeof tmp[0]);
     g_nrtmd = 0; g_rtmd_env_lo = UINT64_MAX; g_rtmd_env_hi = 0;
     g_rtmd_flushing = 1;
-    rtmd_plan plan[RTMD_MAX];
-    int valid[RTMD_MAX], nv = 0;
+    static rtmd_plan plan[RTMD_MAX];
+    static int valid[RTMD_MAX];
+    int nv = 0;
     for (int i = 0; i < n; i++) {
         rtmd_plan p = {0};
         id<MTLTexture> mt = (__bridge id<MTLTexture>)tmp[i].tex;
@@ -4763,7 +4765,8 @@ static void rt_mirror_drain(void) {
     }
     id<MTLComputePipelineState> ps = nv ? gsb_swz_pso() : nil;
     for (int s = 0; s < nv; ) {
-        size_t offs[RTMD_MAX], total = 0;
+        static size_t offs[RTMD_MAX];
+        size_t total = 0;
         int e = s;
         while (e < nv) {
             size_t padded = (plan[valid[e]].need + 255u) & ~(size_t)255u;
@@ -6037,7 +6040,10 @@ static int lc_group_any(const lc_group *g) {
     for (int i = 0; i < 8; i++) if (g->clear_c[i]) return 1;
     return 0;
 }
+static int g_lc_iter, g_lc_need_compact;   // active g_lc[] loops defer compaction until the outermost loop ends so re-entrant landing (gpu_read_wait) cannot shift indices mid-scan
 static void lc_compact(void) {
+    if (g_lc_iter) { g_lc_need_compact = 1; g_lc_gen++; return; }
+    g_lc_need_compact = 0;
     int w = 0;
     for (int r = 0; r < g_nlc; r++) if (lc_group_any(&g_lc[r])) {
         if (w != r) g_lc[w] = g_lc[r];
@@ -6046,6 +6052,10 @@ static void lc_compact(void) {
     }
     g_nlc = w;
     g_lc_gen++;
+}
+static inline void lc_iter_end(int any) {
+    g_lc_iter--;
+    if (!g_lc_iter && (any || g_lc_need_compact)) lc_compact();
 }
 static uint32_t rt_view_layers(const tex_t *t, const view_t *v, int has_v, int lv, int sl) {
     uint32_t all = t->d.target == NVN_TEXTURE_TARGET_3D ? MAX(t->d.depth >> lv, 1u)
@@ -6124,12 +6134,12 @@ static void lc_land_group(const lc_group *g) {
     if (!g_cb || !lc_group_any(g) || lc_group_clean_noop(g)) return;
     if (g_enc) rp_end();
     typeof(R) save = R;
-    g_lc_landing = 1;
+    g_lc_landing++;
     R.rt = g->rt; R.has_rt = 1; R.dup_prefer = 0; memcpy(R.clear_c, g->clear_c, sizeof R.clear_c); memcpy(R.cc, g->cc, sizeof R.cc);
     for (int i = 0; i < 8; i++) R.clear_c_bar[i] = g->clear_c[i] ? (g->clear_c_bar[i] ? g->clear_c_bar[i] : g->bar + 1) : 0;
     R.clear_d = g->clear_d; R.clear_s = g->clear_s; R.cd = g->cd; R.cs = g->cs;
     rp_begin_ex(1); rp_end(); g_lc_landed++;
-    g_lc_landing = 0;
+    g_lc_landing--;
     R = save;
 }
 static void lc_land_sub(int gi, uint8_t cmask, int land_ds) {
@@ -6268,12 +6278,16 @@ static void lc_land_batch(lc_group *groups, int n) {
     }
 }
 // Land every waiting clear, oldest first, batching compatible non-overlapping color and depth/stencil clears of matching size/samples into one render pass
-static void lc_land(void) {
+static __attribute__((noinline)) void lc_land(void) {
     if (!g_nlc) return;
-    int n = g_nlc; g_nlc = 0; g_lc_gen++;
-    lc_group arr[LC_MAX];
-    memcpy(arr, g_lc, (size_t)n * sizeof arr[0]);
-    lc_land_batch(arr, n);
+    int n = g_nlc;
+    lc_group *arr = malloc((size_t)n * sizeof *arr);
+    if (!arr) MDIE("lazy clear: out of memory");
+    int nb = 0;
+    for (int gi = 0; gi < n; gi++) if (lc_group_any(&g_lc[gi])) arr[nb++] = g_lc[gi];
+    g_nlc = 0; g_lc_need_compact = 0; g_lc_gen++;
+    if (nb) lc_land_batch(arr, nb);
+    free(arr);
 }
 static int lc_overlaps_tex(const tex_t *t) {
     if (!g_nlc || !t) return 0;
@@ -6287,6 +6301,7 @@ static int lc_overlaps_tex(const tex_t *t) {
 static void lc_land_tex(const tex_t *t) {
     if (!g_nlc || !t) return;
     int any = 0;
+    g_lc_iter++;
     for (int gi = 0; gi < g_nlc; gi++) {
         const lc_group *g = &g_lc[gi];
         uint8_t cm = 0; int lds = 0;
@@ -6294,7 +6309,7 @@ static void lc_land_tex(const tex_t *t) {
         if ((g->clear_d || g->clear_s) && tex_storage_overlap(g->rt.depth, t)) lds = 1;
         if (cm || lds) { lc_land_sub(gi, cm, lds); any = 1; }
     }
-    if (any) lc_compact();
+    lc_iter_end(any);
 }
 static int lc_has_before_bar(void) {
     for (int gi = 0; gi < g_nlc; gi++) {
@@ -6307,9 +6322,9 @@ static int lc_has_before_bar(void) {
     }
     return 0;
 }
-static void lc_land_before_bar(void) {
+static __attribute__((noinline)) void lc_land_before_bar(void) {
     if (!g_nlc) return;
-    lc_group arr[LC_MAX]; int nb = 0;
+    lc_group *arr = NULL; int nb = 0, cap = g_nlc;
     for (int gi = 0; gi < g_nlc; gi++) {
         lc_group *g = &g_lc[gi];
         uint8_t cm = 0; int lds = 0;
@@ -6319,6 +6334,7 @@ static void lc_land_before_bar(void) {
         }
         if ((g->clear_d || g->clear_s) && g->bar != g_fb_bar) lds = 1;
         if (!cm && !lds) continue;
+        if (!arr) { arr = malloc((size_t)cap * sizeof *arr); if (!arr) MDIE("lazy clear: out of memory"); }
         lc_group sub = *g;
         for (int i = 0; i < 8; i++) {
             if (cm & (1u << i)) g->clear_c[i] = 0;
@@ -6327,12 +6343,13 @@ static void lc_land_before_bar(void) {
         if (lds) { g->clear_d = 0; g->clear_s = 0; }
         else { sub.clear_d = 0; sub.clear_s = 0; }
         lc_fixup_ptrs(g);
-        if (nb < LC_MAX) arr[nb++] = sub;
+        if (nb < cap) arr[nb++] = sub;
     }
     if (nb) {
         lc_compact();
         lc_land_batch(arr, nb);
     }
+    free(arr);
 }
 static int lc_storage_backed(const tex_t *t) {
     return t && (tex_from_storage(t) || gsb_target(t) ||
@@ -6341,6 +6358,7 @@ static int lc_storage_backed(const tex_t *t) {
 static void lc_land_storage_backed(void) {
     if (!g_nlc) return;
     int any = 0;
+    g_lc_iter++;
     for (int gi = 0; gi < g_nlc; gi++) {
         const lc_group *g = &g_lc[gi];
         uint8_t cm = 0; int lds = 0;
@@ -6348,7 +6366,7 @@ static void lc_land_storage_backed(void) {
         if ((g->clear_d || g->clear_s) && lc_storage_backed(g->rt.depth)) lds = 1;
         if (cm || lds) { lc_land_sub(gi, cm, lds); any = 1; }
     }
-    if (any) lc_compact();
+    lc_iter_end(any);
 }
 static int lc_tex_hits_range(const tex_t *t, uint64_t lo, uint64_t hi) {
     if (!lc_storage_backed(t)) return 0;
@@ -6360,6 +6378,7 @@ static int lc_tex_hits_range(const tex_t *t, uint64_t lo, uint64_t hi) {
 static void lc_land_storage_range(uint64_t lo, uint64_t hi) {
     if (!g_nlc || hi <= lo) return;
     int any = 0;
+    g_lc_iter++;
     for (int gi = 0; gi < g_nlc; gi++) {
         const lc_group *g = &g_lc[gi];
         uint8_t cm = 0; int lds = 0;
@@ -6367,12 +6386,13 @@ static void lc_land_storage_range(uint64_t lo, uint64_t hi) {
         if ((g->clear_d || g->clear_s) && lc_tex_hits_range(g->rt.depth, lo, hi)) lds = 1;
         if (cm || lds) { lc_land_sub(gi, cm, lds); any = 1; }
     }
-    if (any) lc_compact();
+    lc_iter_end(any);
 }
 static void lc_push_group(lc_group *ng) {
     if (!lc_group_any(ng)) return;
     if (g_nlc >= LC_MAX) { lc_land_sub(0, 0xff, 1); lc_compact(); }
     int compacted = 0;
+    g_lc_iter++;
     for (int gi = 0; gi < g_nlc; gi++) { lc_group *o = &g_lc[gi];   // older clears of the same subresources are overwritten; partial/aliased overlaps land first in order
         uint8_t land_c = 0; int land_ds = 0;
         for (int i = 0; i < 8; i++) if (o->clear_c[i]) {
@@ -6405,7 +6425,7 @@ static void lc_push_group(lc_group *ng) {
         }
         if (land_c || land_ds) { lc_land_sub(gi, land_c, land_ds); compacted = 1; }
     }
-    if (compacted) lc_compact();
+    lc_iter_end(compacted);
     g_lc[g_nlc] = *ng;
     lc_fixup_ptrs(&g_lc[g_nlc]);
     g_nlc++;
@@ -6700,6 +6720,7 @@ static void lc_take_rt(uint8_t cmask) {
             if (g->clear_s) { if (!R.clear_s) { R.clear_s = 1; R.cs = g->cs; } g->clear_s = 0; }
             g_lc_taken++; any_taken = 1; } }
     int any_landed = 0;
+    g_lc_iter++;
     for (int gi = 0; gi < g_nlc; gi++) {
         const lc_group *g = &g_lc[gi];
         uint8_t cm = 0; int lds = 0;
@@ -6713,7 +6734,7 @@ static void lc_take_rt(uint8_t cmask) {
         }
         if (cm || lds) { lc_land_sub(gi, cm, lds); any_landed = 1; }
     }
-    if (any_taken || any_landed) lc_compact();
+    lc_iter_end(any_taken || any_landed);
 }
 // Whether fb_prepare / vtx_feedback_split provably covers every texture/image/storage hazard of pr for the single-layer
 // matching R.rt clears in g_lc so those clears can be absorbed into R.clear_* before stage resolution (letting mip-chain

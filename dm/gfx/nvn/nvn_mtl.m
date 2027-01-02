@@ -2093,10 +2093,11 @@ static inline id<MTL4RenderCommandEncoder> enc_r_begin_pass_ex(MTL4RenderPassDes
     id<MTL4RenderCommandEncoder> e = rec_re_begin_owned(g_cb, d); g_cb_enc = e; cm_enc_mark(0);
     int bg = barrier_game();
     if (clear_only) g_rp.clear_relaxed = g_last_end_relaxed;
-    // Defer ORDER_PRIMITIVES when only plain render targets were written since the last full barrier (!g_rp_wrote_buf):
-    // enc_r_end_pass already ordered all prior render-pass writes before Fragment/Dispatch/Blit, so a full MTLStageAll entry
-    // barrier is unnecessary unless a draw's pre-fragment stage actually reads a texture/image or performs shader/TF writes (ad_draw).
-    int defer_prim = !clear_only && !g_rp_wrote_buf && (g_game_barrier & GAME_BARRIER_FULL) == NVN_BARRIER_ORDER_PRIMITIVES_BIT && barrier_prim_on();
+    // Defer ORDER_PRIMITIVES / ORDER_INDIRECT_DATA when only plain render targets were written since the last full barrier (!g_rp_wrote_buf):
+    // enc_r_end_pass already ordered all prior render-pass writes before Fragment/Dispatch/Blit, and plain render targets
+    // cannot alias indirect draw buffers, so a full MTLStageAll entry barrier is unnecessary unless a draw's pre-fragment
+    // stage actually reads a texture/image, performs shader/TF writes, or reads indirect draw arguments (ad_draw_ex).
+    int defer_prim = !clear_only && !g_rp_wrote_buf && (g_game_barrier & GAME_BARRIER_FULL) != 0 && barrier_prim_on();
     if (g_last_end_relaxed && (clear_only || !(g_game_barrier & GAME_BARRIER_FULL) || defer_prim) && bg) { g_bar_skip++;   // ordered by the relaxed end barrier; the alias flush, when aliases exist, is a consumer barrier before this pass's fragments (see m4_end)
         if (defer_prim) g_prim_pend = 1;
         MTL4VisibilityOptions vis = resource_vis(); int need = ad_pass(d, att_mask), sc = alias_scope(), on = sc && sw_on(sc);   // see ad_pass
@@ -5976,6 +5977,36 @@ typedef struct {
 } lc_group;
 enum { LC_MAX = 64 };
 static lc_group g_lc[LC_MAX];   // g_nlc of them wait
+static uint64_t g_lc_gen = 1;   // bumped on every mutation to g_lc (negative cache key for lc_resolve_stage_ex)
+static uint64_t g_lc_meta_gen, g_lc_ser_min, g_lc_ser_max, g_lc_lo, g_lc_hi;
+static int g_lc_any_mem, g_lc_bad_mem;
+static void lc_meta_sync(void) {
+    if (g_lc_meta_gen == g_lc_gen) return;
+    g_lc_meta_gen = g_lc_gen;
+    uint64_t smin = UINT64_MAX, smax = 0, lo = UINT64_MAX, hi = 0;
+    int any_mem = 0, bad_mem = 0;
+    for (int gi = 0; gi < g_nlc; gi++) {
+        const lc_group *g = &g_lc[gi];
+        for (int i = 0; i < 9; i++) {
+            const tex_t *t = i < 8 ? (g->clear_c[i] ? g->rt.color[i] : NULL) : ((g->clear_d || g->clear_s) ? g->rt.depth : NULL);
+            if (!t) continue;
+            if (t->serial < smin) smin = t->serial;
+            if (t->serial > smax) smax = t->serial;
+            if (t->mem) {
+                any_mem = 1;
+                uint64_t x = (uint64_t)t->mem;
+                if (!t->L.size || t->L.size > UINT64_MAX - x) bad_mem = 1;
+                else {
+                    if (x < lo) lo = x;
+                    if (x + t->L.size > hi) hi = x + t->L.size;
+                }
+            }
+        }
+    }
+    g_lc_ser_min = smin; g_lc_ser_max = smax;
+    g_lc_lo = lo; g_lc_hi = hi;
+    g_lc_any_mem = any_mem; g_lc_bad_mem = bad_mem;
+}
 static uint64_t g_lc_taken, g_lc_landed;   // clears a later pass took as its load action / clear-only passes still opened for them (the residency set line)
 void mtl_lc_stats(uint64_t *taken, uint64_t *landed) { *taken = g_lc_taken; *landed = g_lc_landed; }
 static int lc_on(void) {
@@ -6004,6 +6035,7 @@ static void lc_compact(void) {
         w++;
     }
     g_nlc = w;
+    g_lc_gen++;
 }
 static uint32_t rt_view_layers(const tex_t *t, const view_t *v, int has_v, int lv, int sl) {
     uint32_t all = t->d.target == NVN_TEXTURE_TARGET_3D ? MAX(t->d.depth >> lv, 1u)
@@ -6105,6 +6137,7 @@ static void lc_land_sub(int gi, uint8_t cmask, int land_ds) {
     if (ls) g->clear_s = 0; else sub.clear_s = 0;
     lc_fixup_ptrs(&sub);
     lc_fixup_ptrs(g);
+    g_lc_gen++;
     lc_land_group(&sub);
 }
 static size_t lc_color_bpp(const lc_group *g, int j) {
@@ -6162,7 +6195,7 @@ static int lc_groups_overlap(const lc_group *a, const lc_group *b) {
 // Land every waiting clear, oldest first, batching compatible non-overlapping color and depth/stencil clears of matching size/samples into one render pass
 static void lc_land(void) {
     if (!g_nlc) return;
-    int n = g_nlc; g_nlc = 0;
+    int n = g_nlc; g_nlc = 0; g_lc_gen++;
     uint8_t done[LC_MAX]; memset(done, 0, (size_t)n);
     for (int gi = 0; gi < n; gi++) {
         if (done[gi]) continue;
@@ -6335,6 +6368,7 @@ static void lc_push_group(lc_group *ng) {
     g_lc[g_nlc] = *ng;
     lc_fixup_ptrs(&g_lc[g_nlc]);
     g_nlc++;
+    g_lc_gen++;
 }
 // SetRenderTargets with clears pending and no draw since: the clears wait instead of opening a pass
 static void lc_push(void) {
@@ -6428,22 +6462,46 @@ static int lc_stage_conflicts(NvShader *sh, int st) {
 }
 // Land only the waiting clears that stage st of shader sh can observe (or all before-barrier clears for pool/dyn shaders).
 // When defer_unknown_tex is set (lc_take opening a pass), unknown_tex landing is deferred until after lc_take_rt takes matching clears for writable attachments of R.rt.
-static int lc_resolve_stage_ex(NvShader *sh, int st, int defer_unknown_tex) {
-    if (!g_nlc || !sh || sh->stage >= 6) return 0;
+static int lc_resolve_stage_ex(__unsafe_unretained NvShader *sh, int st, int defer_unknown_tex) {
+    if (!g_nlc || !sh || sh->stage >= 6 || (unsigned)st >= 6) return 0;
+    sh_lists(sh);
     int unknown_tex = sh->rf.dyn || sh->rf.pool || (sh->rf.bindless && !sh->rf.nb);
+    if (!sh->dsr_n && !unknown_tex) return 0;
+    int can_cache = !unknown_tex && sh->fb_texu_ok && !sh->dsr_ubo_bad && !sh->has_unk_buf &&
+                    (!sh->fb_texu_mask || (!g_pend_over && !g_sbw_over));
+    uint64_t cur_lcg = g_lc_gen, cur_rg = 0, cur_agen = 0, cur_sgen = 0;
+    if (can_cache) {
+        cur_rg = atomic_load_explicit(&g_reg_gen, memory_order_acquire);
+        cur_agen = g_args_gen[sh->stage];
+        cur_sgen = nvn_sparse_gen_fast();
+        if (sh->lc_c_gen == cur_lcg && sh->lc_c_rg == cur_rg && sh->lc_c_agen == cur_agen &&
+            sh->lc_c_sgen == cur_sgen && sh->lc_c_tb == S.tex_base && sh->lc_c_st == (uint8_t)st) {
+            if (!sh->fb_texu_mask) return 0;
+            if (st == 1) {
+                if (fb_texu_clean(sh, &sh->lc_c_ugen, &sh->lc_c_huid, sh->lc_c_rcg, sh->lc_c_ubdv, sh->lc_c_pgen, sh->lc_c_np, sh->lc_c_tb)) return 0;
+            } else if (sh->lc_c_rcg == g_ubo_rc_gen && sh->lc_c_ubdv == g_ubd_ver && sh->lc_c_pgen == pool_gen_cur() && sh->lc_c_np == g_npend) {
+                if (sh->lc_c_ugen == g_args_ugen[st]) return 0;
+                int dirty = 0;
+                for (unsigned m = sh->fb_texu_mask; m; m &= m - 1)
+                    if (g_ubo_sgen[st][__builtin_ctz(m)] > sh->lc_c_ugen) { dirty = 1; break; }
+                if (!dirty) { sh->lc_c_ugen = g_args_ugen[st]; return 0; }
+            }
+        }
+    }
     int unknown_img = 0, sbuf_any = 0, has_storage = -1;
     int tids[64], ntids = 0, tids_over = 0;
+    ubo_local_rc urc; urc.probed = 0;
     #define LC_ADD_TID(x) do { int _tid = (x); if (_tid >= 0) { if (ntids < 64) tids[ntids++] = _tid; else tids_over = 1; } } while (0)
     #define LC_NEED_STORAGE() (has_storage < 0 ? (has_storage = lc_has_storage_backed()) : has_storage)
-    for (int i = 0; i < sh->rf.nb && g_nlc; i++) {
-        const nvn_rbind *b = &sh->rf.b[i];
+    for (int i = 0; i < sh->dsr_n && g_nlc; i++) {
+        const nvn_rbind *b = &sh->rf.b[sh->dsr_idx[i]];
         switch (b->kind) {
             case NVN_RB_TEXD: case NVN_RB_TEXA: case NVN_RB_TEXP: case NVN_RB_TBUFU:
                 unknown_tex = 1; break;
             case NVN_RB_IMGU: case NVN_RB_IMGQ: {
                 int n = (b->kind == NVN_RB_IMGU && b->n) ? b->n : 1;
                 for (int k = 0; k < n; k++)
-                    LC_ADD_TID(b->kind == NVN_RB_IMGU ? ubo_tex_id(ubo_handle(st, b->reg, b->off + 8 * k)) : ubo_tex_id(push_handle(st, b->off)));
+                    LC_ADD_TID(b->kind == NVN_RB_IMGU ? ubo_tex_id(ubo_local_handle(&urc, st, b->reg, b->off + 8 * k)) : ubo_tex_id(push_handle(st, b->off)));
                 break;
             }
             case NVN_RB_IMGP:
@@ -6518,7 +6576,7 @@ static int lc_resolve_stage_ex(NvShader *sh, int st, int defer_unknown_tex) {
             case NVN_RB_TEXU: {
                 int n = b->n ? b->n : 1;
                 for (int k = 0; k < n; k++)
-                    LC_ADD_TID(ubo_tex_id(b->n ? ubo_handle(st, b->reg, b->off + 8 * k) : ubo_bind_handle(st, b)));
+                    LC_ADD_TID(ubo_tex_id(b->n ? ubo_local_handle(&urc, st, b->reg, b->off + 8 * k) : ubo_local_bind_handle(&urc, st, b)));
                 break;
             }
             case NVN_RB_IMG: case NVN_RB_TEX: case NVN_RB_TBUF: {
@@ -6532,27 +6590,55 @@ static int lc_resolve_stage_ex(NvShader *sh, int st, int defer_unknown_tex) {
     #undef LC_ADD_TID
     #undef LC_NEED_STORAGE
     if (unknown_img || tids_over) { lc_land(); return 0; }
+    int nh = 0;
     if (ntids && g_nlc) {
-        tex_t hits[16]; int nh = 0, over = 0;
-        os_unfair_lock_lock(&g_rmu);
-        for (int k = 0; k < ntids; k++) {
-            int tid = tids[k];
-            if (tid >= g_ntreg || !g_treg[tid].ok) continue;
-            if (lc_overlaps_tex(&g_treg[tid].t)) {
-                if (nh < 16) hits[nh++] = g_treg[tid].t;
-                else { over = 1; break; }
+        lc_meta_sync();
+        int need_lock = g_lc_any_mem;
+        if (!need_lock) {
+            for (int k = 0; k < ntids; k++) {
+                uint64_t ser = tid_ser(tids[k]);
+                if (ser && ser >= g_lc_ser_min && ser <= g_lc_ser_max) { need_lock = 1; break; }
             }
         }
-        os_unfair_lock_unlock(&g_rmu);
-        if (over) { lc_land(); return 0; }
-        for (int k = 0; k < nh && g_nlc; k++) lc_land_tex(&hits[k]);
+        if (need_lock) {
+            tex_t hits[16]; int over = 0;
+            int fast_range = !g_lc_bad_mem && !nvn_sparse_gen_fast();
+            os_unfair_lock_lock(&g_rmu);
+            for (int k = 0; k < ntids; k++) {
+                int tid = tids[k];
+                if (tid >= g_ntreg || !g_treg[tid].ok) continue;
+                const tex_t *t = &g_treg[tid].t;
+                if (fast_range && (t->serial < g_lc_ser_min || t->serial > g_lc_ser_max)) {
+                    if (!g_lc_any_mem || !t->mem) continue;
+                    uint64_t x = (uint64_t)t->mem;
+                    if (t->L.size && t->L.size <= UINT64_MAX - x && (x >= g_lc_hi || x + t->L.size <= g_lc_lo)) continue;
+                }
+                if (lc_overlaps_tex(t)) {
+                    if (nh < 16) hits[nh++] = *t;
+                    else { over = 1; break; }
+                }
+            }
+            os_unfair_lock_unlock(&g_rmu);
+            if (over) { lc_land(); return 0; }
+            for (int k = 0; k < nh && g_nlc; k++) lc_land_tex(&hits[k]);
+        }
+    }
+    if (can_cache && !unknown_tex && !unknown_img && !tids_over && !sbuf_any && !nh && g_nlc && g_lc_gen == cur_lcg &&
+        (!sh->fb_texu_mask || (!g_pend_over && !g_sbw_over))) {
+        sh->lc_c_gen = cur_lcg; sh->lc_c_rg = cur_rg; sh->lc_c_agen = cur_agen;
+        sh->lc_c_sgen = cur_sgen; sh->lc_c_tb = S.tex_base; sh->lc_c_st = (uint8_t)st;
+        if (sh->fb_texu_mask) {
+            sh->lc_c_ugen = g_args_ugen[st]; sh->lc_c_huid = st == 1 ? fb_cur_huid(sh) : 0;
+            sh->lc_c_rcg = g_ubo_rc_gen; sh->lc_c_ubdv = g_ubd_ver; sh->lc_c_pgen = pool_gen_cur();
+            sh->lc_c_np = g_npend;
+        }
     }
     if (unknown_tex && !defer_unknown_tex && g_nlc) lc_land_before_bar();
     if (sbuf_any && g_nlc) lc_land_storage_backed();
     return unknown_tex && defer_unknown_tex;
 }
-static void lc_resolve_stage(NvShader *sh, int st) { (void)lc_resolve_stage_ex(sh, st, 0); }
-static void lc_resolve_prog(NvProg *pr) {
+static void lc_resolve_stage(__unsafe_unretained NvShader *sh, int st) { (void)lc_resolve_stage_ex(sh, st, 0); }
+static void lc_resolve_prog(__unsafe_unretained NvProg *pr) {
     if (!g_nlc) return;
     if (!pr) { lc_land(); return; }
     for (int st = 0; st < 5 && g_nlc; st++) lc_resolve_stage(pr->sh[st], st);

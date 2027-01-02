@@ -161,6 +161,7 @@ typedef struct {
     uint64_t ubsc_ver, ubsc_sgen, ubsc_agen, ubsc_ugen, ubsc_fgen;   // per-shader negative cache for ubd_conflict_sh (no deferred-update hit at g_ubd_ver and sparse gen)
     uint64_t fbd_agen, fbd_fgen, fbd_dser, fbd_ugen, fbd_rcg, fbd_ubdv, fbd_pgen, fbd_huid; int fbd_np, fbd_tb;   // per-shader negative cache for fb_depth_rule (no depth-attachment read at g_args_gen[1], g_fbc_gen, R.rt.depth->serial, and TEXU UBOs)
     uint64_t fb_c_pass, fb_c_setrt, fb_c_agen, fb_c_fgen, fb_c_spass, fb_c_ugen, fb_c_rcg, fb_c_ubdv, fb_c_pgen, fb_c_huid; int fb_c_np, fb_c_tb;   // per-shader negative fast path for fb_prepare within an open pass
+    uint64_t lc_c_gen, lc_c_rg, lc_c_agen, lc_c_ugen, lc_c_huid, lc_c_rcg, lc_c_ubdv, lc_c_pgen, lc_c_sgen; int lc_c_np, lc_c_tb; uint8_t lc_c_st;   // per-shader negative cache for lc_resolve_stage_ex (no overlap with g_lc)
     uint64_t cbs_seen;   // the command buffer that listed this shader last (cbs_note)
     sh_ab_rw *ab_rw;     // lazily allocated only for shaders that record writable SBUFU/SBUFQ/SBUFP/linear-IMG ranges for sbw_note replay
     sh_hu_snap *ab_hu_snap;   // lazily allocated handle-UBO word snapshot for content-verified reuse when handle-bearing UBOs move addresses

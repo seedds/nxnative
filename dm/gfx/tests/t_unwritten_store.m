@@ -858,6 +858,49 @@ int main(int argc,char **argv) { @autoreleasepool {
             CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "full-range depth-bounds draw completes");
             CHECK(loaded == 256, "full-range [0, 1] depth bounds elides depth+stencil load when dt=0 dw=0 (only 256 B color loaded)");
         }
+        // Binding a VS+FS program with ALL_GRAPHICS_BITS (0x1f) or Switch 2 graphics bits (0xdf) fills S.bst[2..4]
+        // with the same prog_t even though it has no tess/geo/mesh stages: pass_unused_load_mask must inspect the
+        // resolved NvProg stages and still elide untouched depth+stencil loads, while keeping loads when sh[2] exists.
+        {
+            const uint32_t stage_masks[2] = {0x1fu, 0xdfu};
+            for (int mi = 0; mi < 2; mi++) {
+                static uint64_t f_ag = 4200; mtl_set_frame(++f_ag);
+                state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin(); seed();
+                S.ds = (ds_st){0};
+                struct { op_hdr rt_h; p_set_rt rt; op_hdr pr_h; p_bind_program pr; op_hdr draw_h; p_draw draw; op_hdr end; } code = {0};
+                code.rt_h = (op_hdr){OP_SET_RT, sizeof(op_hdr) + sizeof(p_set_rt)};
+                code.rt = (p_set_rt){.n = 1, .depth = &depth}; code.rt.color[0] = &color;
+                code.pr_h = (op_hdr){OP_BIND_PROGRAM, sizeof(op_hdr) + sizeof(p_bind_program)};
+                code.pr = (p_bind_program){&program, stage_masks[mi]};
+                code.draw_h = (op_hdr){OP_DRAW, sizeof(op_hdr) + sizeof(p_draw)};
+                code.draw = (p_draw){NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3, 1, 0, 0};
+                code.end = (op_hdr){OP_END, sizeof(op_hdr)};
+                uint64_t l0 = g_bw_load;
+                mtl_exec((const uint8_t *)&code);
+                rp_end();
+                uint64_t loaded = g_bw_load - l0;
+                id<MTLBuffer> db = [g_dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+                [blit() copyFromTexture:tex_mtl(&depth) sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(8,8,1) toBuffer:db destinationOffset:0 destinationBytesPerRow:32 destinationBytesPerImage:256 options:MTLBlitOptionDepthFromDepthStencil];
+                CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "ALL_GRAPHICS_BITS bind draw completes");
+                CHECK(loaded == 256 && ((const float *)db.contents)[0] == 0.75f,
+                      mi == 0 ? "ALL_GRAPHICS_BITS (0x1f) VS+FS bind elides untouched depth+stencil load and preserves DRAM depth"
+                              : "Switch 2 graphics stage mask (0xdf) VS+FS bind elides untouched depth+stencil load and preserves DRAM depth");
+            }
+            // Verify pass_draw_used_mask_cached stays conservative when bst[2..4] actually carries a stage.
+            pulm_pc_ent pc[16] = {{0}};
+            NvProg *pr_geo = [NvProg new];
+            NvProg *pr_base = serial_get(program.serial);
+            pr_geo->sh[0] = pr_base->sh[0]; pr_geo->sh[1] = pr_base->sh[1];
+            pr_geo->sh[2] = [NvShader new]; pr_geo->stages = (1u << 0) | (1u << 1) | (1u << 2);
+            prog_t geo_prog = {.serial = 999888};
+            serial_put(geo_prog.serial, pr_geo);
+            const prog_t *bst_geo[5] = {&geo_prog, &geo_prog, &geo_prog, &geo_prog, &geo_prog};
+            ds_st ds0 = {0}; chmask_st cm0 = {.mask = 0xffffffffu}; color_st col0 = {0}; p_depth_bounds dbnd0 = {0};
+            uint32_t lm = (1u << 0) | (1u << 8) | (1u << 9);
+            uint32_t used_geo = pass_draw_used_mask_cached(bst_geo, &cm0, &col0, &ds0, &dbnd0, 0, lm, pc);
+            CHECK(used_geo == lm, "pass_draw_used_mask_cached stays conservative when bst[2] carries a geometry stage");
+            serial_del(geo_prog.serial);
+        }
     }
     printf("UNWRITTEN_STORE %d checks, %d failed\n",checks,failed); return failed!=0;
 } }

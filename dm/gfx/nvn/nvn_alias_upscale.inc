@@ -3199,11 +3199,51 @@ static int fd_pos_expr_covers(NvShader *vs, const p_draw *dw, const p_draw_idx *
     const uint8_t *vsrc = [(__bridge id<MTLBuffer>)mb contents];
     if (!vsrc) return 0;
     vsrc += mo;
+    // Resolve each referenced UBO slot's accessed range once instead of repeating hazard/pool lookups per element.
+    uint32_t u_min[16], u_max[16], u_boff[16] = {0};
+    uint16_t u_mask = 0;
+    for (int c = 0; c < 4; c++) {
+        for (int j = 0; j < pe->nops[c]; j++) {
+            const nvn_pe_op *op = &pe->ops[c][j];
+            if (op->op != NVN_PE_UBO) continue;
+            if ((unsigned)op->reg >= 16) return 0;
+            uint32_t lo = op->off, hi = lo + 4;
+            if (hi < lo) return 0;
+            if (!(u_mask >> op->reg & 1u)) { u_mask |= (uint16_t)(1u << op->reg); u_min[op->reg] = lo; u_max[op->reg] = hi; }
+            else { if (lo < u_min[op->reg]) u_min[op->reg] = lo; if (hi > u_max[op->reg]) u_max[op->reg] = hi; }
+        }
+    }
+    const uint8_t *u_base[16] = {0};
+    for (unsigned m = u_mask; m; m &= m - 1) {
+        int r = __builtin_ctz(m);
+        const p_bind_buf *u = &S.ubo[0][r];
+        uint64_t lo = u_min[r], hi = u_max[r], len = hi - lo;
+        if (!u->addr || hi > u->size || u->addr > UINT64_MAX - hi) return 0;
+        uint64_t a = u->addr + lo;
+        if (g_nubd && ubd_hits(a, a + len)) continue;
+        int pe_idx = pend_last(a, len);
+        if (pe_idx == -2) return 0;
+        if (pe_idx >= 0) continue;
+        if (g_sbw_over || sbw_hits(a, a + len) || hw_sub_hits(a, a + len)) return 0;
+        if (g_ubq_cur_tab && mtl_ub_snap_mode() >= 2 && u->size <= UBQ_MAX) {
+            ubq_slot *qs = ubq_find_clean(u->addr, hi);
+            if (qs) { u_base[r] = qs->cpu; u_boff[r] = 0; continue; }
+        }
+        if (gw_live(a, a + len) || nvn_sparse_read_alias(a, a + len)) return 0;
+        void *mb; uint64_t mo;
+        if (!mtl_addr(a, len, &mb, &mo) || !nvn_host_readable(a, len)) return 0;
+        const uint8_t *src = [(__bridge id<MTLBuffer>)mb contents];
+        if (!src) return 0;
+        u_base[r] = src + mo; u_boff[r] = (uint32_t)lo;
+    }
     float uvals[4][NVN_PE_MAX_OPS];
     for (int c = 0; c < 4; c++) {
         for (int j = 0; j < pe->nops[c]; j++) {
             const nvn_pe_op *op = &pe->ops[c][j];
-            if (op->op == NVN_PE_UBO && !fd_read_ubo_f32(op->reg, op->off, &uvals[c][j])) return 0;
+            if (op->op == NVN_PE_UBO) {
+                if (u_base[op->reg]) memcpy(&uvals[c][j], u_base[op->reg] + (op->off - u_boff[op->reg]), 4);
+                else if (!fd_read_ubo_f32(op->reg, op->off, &uvals[c][j])) return 0;
+            }
         }
     }
     double ndc[6][2];
@@ -3295,6 +3335,31 @@ static uint32_t pass_first_draw_cover_mask(MTL4RenderPassDescriptor *pd, uint32_
         if (!th || dh_ < th) th = dh_;
     }
     if (!tw || !th) return 0;
+    // Check whether the first draw can actually overwrite any loaded attachment before paying for viewport, UBO, and vertex-buffer evaluation.
+    uint32_t cover = 0;
+    if (fs) {
+        for (int i = 0; i < R.rt.n && i < 8; i++) {
+            if (!(load_mask >> i & 1)) continue;
+            MTLRenderPassColorAttachmentDescriptor *c = pd.colorAttachments[i];
+            id<MTLTexture> t = c.texture;
+            if (!t || t.sampleCount != 1 || t.textureType == MTLTextureType3D) continue;
+            if (mip_extent(t.width, c.level) > tw || mip_extent(t.height, c.level) > th) continue;
+            if (!(fs->rf.color_mask >> i & 1)) continue;
+            uint32_t pfb = pf_chan_bits(t.pixelFormat);
+            if ((S.color.blend_en >> i & 1) || (pfb & ~((S.chmask.mask >> (4 * i)) & 0xfu))) continue;
+            if (fs->rf.omap_known && (pfb & ~(fs->rf.omap >> (4 * i)))) continue;
+            cover |= 1u << i;
+        }
+    }
+    if (load_mask & (1u << 8)) {
+        id<MTLTexture> dt = pd.depthAttachment.texture;
+        if (dt && dt.sampleCount == 1 && dt.textureType != MTLTextureType3D &&
+            mip_extent(dt.width, pd.depthAttachment.level) <= tw &&
+            mip_extent(dt.height, pd.depthAttachment.level) <= th &&
+            S.ds.dt && S.ds.dw && S.ds.df == NVN_DEPTH_FUNC_ALWAYS && !S.ds.st && !dbnd_reads_depth(&S.dbnd))
+            cover |= 1u << 8;
+    }
+    if (!cover) return 0;
     MTLViewport v = S.has_vp ? (MTLViewport){S.vp[0][0], S.vp[0][1], S.vp[0][2], S.vp[0][3], S.dr[0], S.dr[1]} : (MTLViewport){0, 0, (double)tw, (double)th, 0, 1};
     int vp_oll = vp_origin_ll();
     if (vp_oll) { v.originY += v.height; v.height = -v.height; }
@@ -3325,29 +3390,6 @@ static uint32_t pass_first_draw_cover_mask(MTL4RenderPassDescriptor *pd, uint32_
     } else if (!fd_pos_expr_covers(vs, g_fd_dw, g_fd_di, yflip)) {
         return 0;
     }
-    uint32_t cover = 0;
-    if (fs) {
-        for (int i = 0; i < R.rt.n && i < 8; i++) {
-            if (!(load_mask >> i & 1)) continue;
-            MTLRenderPassColorAttachmentDescriptor *c = pd.colorAttachments[i];
-            id<MTLTexture> t = c.texture;
-            if (!t || t.sampleCount != 1 || t.textureType == MTLTextureType3D) continue;
-            if (mip_extent(t.width, c.level) > tw || mip_extent(t.height, c.level) > th) continue;
-            if (!(fs->rf.color_mask >> i & 1)) continue;
-            uint32_t pfb = pf_chan_bits(t.pixelFormat);
-            if ((S.color.blend_en >> i & 1) || (pfb & ~((S.chmask.mask >> (4 * i)) & 0xfu))) continue;
-            if (fs->rf.omap_known && (pfb & ~(fs->rf.omap >> (4 * i)))) continue;
-            cover |= 1u << i;
-        }
-    }
-    if (load_mask & (1u << 8)) {
-        id<MTLTexture> dt = pd.depthAttachment.texture;
-        if (dt && dt.sampleCount == 1 && dt.textureType != MTLTextureType3D &&
-            mip_extent(dt.width, pd.depthAttachment.level) <= tw &&
-            mip_extent(dt.height, pd.depthAttachment.level) <= th &&
-            S.ds.dt && S.ds.dw && S.ds.df == NVN_DEPTH_FUNC_ALWAYS && !S.ds.st && !dbnd_reads_depth(&S.dbnd))
-            cover |= 1u << 8;
-    }
     return cover;
 }
 // Bounded, zero-malloc scan of the pass about to open: returns the subset of load_mask (bits 0..7 color, 8 depth, 9 stencil)
@@ -3356,30 +3398,41 @@ static uint32_t pass_first_draw_cover_mask(MTL4RenderPassDescriptor *pd, uint32_
 // Accurate within the current command list (scanning past ops that can no-op and comparing leading target prefixes by targets
 // alone), and backed by g_rp.unused_dc so a later draw or mid-pass clear from a coalesced submission splits the pass cleanly.
 typedef struct { uint64_t ser; __strong NvProg *p; } pulm_pc_ent;
+static inline void *pulm_prog_ref(const prog_t *pr, pulm_pc_ent pc[16]) {
+    uint64_t s = pr->serial;
+    if (!s) return NULL;
+    uint32_t i = (uint32_t)((s * 11400714819323198485ull) >> 60);
+    if (pc[i].ser != s) { pc[i].ser = s; pc[i].p = serial_get(s); }
+    return (__bridge void *)pc[i].p;
+}
+#define pulm_prog(pr, pc) ((__bridge NvProg *)pulm_prog_ref((pr), (pc)))
 static uint32_t pass_draw_used_mask_cached(const prog_t *const bst[5], const chmask_st *cm, const color_st *col,
                                            const ds_st *ds, const p_depth_bounds *dbnd, int rast_discard,
                                            uint32_t load_mask, pulm_pc_ent pc[16]) {
-    if (bst[2] || bst[3] || bst[4]) return load_mask;
-    if (!bst[0]) return 0;
+    // Games commonly bind VS+FS programs with ALL_GRAPHICS_BITS (0x1f / 0xdf / 0xff), placing the
+    // same prog_t in bst[2..4] even though it carries no tessellation, geometry, task, or mesh stage.
+    // Check the resolved NvProg's actual stages rather than bailing on non-NULL bst[2..4] pointers.
+    if (!bst[0]) {
+        if (bst[4]) {
+            __unsafe_unretained NvProg *p4 = pulm_prog(bst[4], pc);
+            if (!p4 || p4->sh[4] || (p4->stages & (PROG_ST_MESH | (1u << 4) | PROG_ST_UNKNOWN))) return load_mask;
+        }
+        return 0;
+    }
     uint64_t s0 = bst[0]->serial;
-    if (!s0) return load_mask;
-    uint32_t i0 = (uint32_t)((s0 * 11400714819323198485ull) >> 60);
-    if (pc[i0].ser != s0) { pc[i0].ser = s0; pc[i0].p = serial_get(s0); }
-    __unsafe_unretained NvProg *p0 = pc[i0].p;
-    if (!p0) return load_mask;
+    __unsafe_unretained NvProg *p0 = pulm_prog(bst[0], pc);
+    if (!p0 || (p0->stages & (PROG_ST_UNKNOWN | PROG_ST_MESH))) return load_mask;
+    for (int st = 2; st < 5; st++) {
+        if (!bst[st]) continue;
+        __unsafe_unretained NvProg *pst = (bst[st] == bst[0] || bst[st]->serial == s0) ? p0 : pulm_prog(bst[st], pc);
+        if (!pst || pst->sh[st] || (pst->stages & ((1u << st) | PROG_ST_UNKNOWN | (st == 4 ? PROG_ST_MESH : 0u)))) return load_mask;
+    }
     __unsafe_unretained NvShader *vs = p0->sh[0];
     if (!vs) return 0;
     __unsafe_unretained NvProg *p1 = nil;
     if (bst[1]) {
-        uint64_t s1 = bst[1]->serial;
-        if (s1 == s0) p1 = p0;
-        else if (!s1) return load_mask;
-        else {
-            uint32_t i1 = (uint32_t)((s1 * 11400714819323198485ull) >> 60);
-            if (pc[i1].ser != s1) { pc[i1].ser = s1; pc[i1].p = serial_get(s1); }
-            p1 = pc[i1].p;
-        }
-        if (!p1) return load_mask;
+        p1 = (bst[1] == bst[0] || bst[1]->serial == s0) ? p0 : pulm_prog(bst[1], pc);
+        if (!p1 || (p1->stages & PROG_ST_UNKNOWN)) return load_mask;
     }
     __unsafe_unretained NvShader *fs = p1 ? p1->sh[1] : nil;
     return pass_draw_used_mask_shaders(vs, fs, cm, col, ds, dbnd, rast_discard, load_mask);

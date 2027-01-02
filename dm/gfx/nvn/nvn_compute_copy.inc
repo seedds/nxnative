@@ -611,7 +611,7 @@ static __attribute__((noinline)) void vtx_feedback_split(__unsafe_unretained NvP
     if (g_geo_mesh.on && g_geo_mesh.lean) vtx_split_stage(g_geo_mesh.lean, 2, color, ds);
 }
 // Before each draw of a draw pass (after encode_args and any pass-reopen recovery): the writer kinds of the draw's program, and, in a relaxed pass whose flush is not encoded yet, any active stage's texture reads
-static void ad_draw(__unsafe_unretained NvProg *pr) {
+static void ad_draw_ex(__unsafe_unretained NvProg *pr, int indirect) {
     if (!pr || !barrier_game()) return;
     ad_sync_ext();
     if (__builtin_expect(!pr->ad_built, 0)) ad_prog_build(pr);
@@ -650,13 +650,14 @@ static void ad_draw(__unsafe_unretained NvProg *pr) {
         if (!hit && (ltex >> 8 & 1u) && lean && lean != pr->sh[2]) hit = rpw_scan(lean, 2);
         if (hit) { g_prim_pend = 1; g_rpw_bar++; PD("A %llu a pre-fragment stage samples an earlier pass's target: barrier before the draw", (unsigned long long)g_stat_pass); }
     }
-    if (g_enc && g_prim_pend && (lw || S.tf_on || (lbl & 1) || (ltex & ~(1u << 1)))) {
+    if (g_enc && g_prim_pend && (indirect || lw || S.tf_on || (lbl & 1) || (ltex & ~(1u << 1)))) {
         [g_enc barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageVertex | MTLStageObject | MTLStageMesh visibilityOptions:MTL4VisibilityOptionDevice];
         g_prim_pend = 0; g_prim_mid++; rpw_clear();
     }
     if (lw) g_ad_all = 1;   // and its own writes stay in the set past that flush (ad_clear emptied it)
     if (lw || S.tf_on) g_rp_wrote_buf = 1;
 }
+static void ad_draw(__unsafe_unretained NvProg *pr) { ad_draw_ex(pr, 0); }
 static void draw_(const p_draw *dw, const p_draw_idx *di) {
     draw_body(dw, di);
     if (__builtin_expect(g_ks_armed, 0)) ks_finish();
@@ -1419,7 +1420,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
             }
         }
     }
-    ad_draw(pr);   // alias writers of this draw, and its alias flush when it reads what the pass's entry did not cover (see g_ad)
+    ad_draw_ex(pr, (dw && dw->ind) || (di && di->ind) || g_mdx_icb != nil);   // alias writers of this draw, and its alias flush when it reads what the pass's entry did not cover (see g_ad)
     if (__builtin_expect(ks_w, 0)) ks_check_match(pr, dw, di);
     // The fragment state the translated pixel shader reads beside its bindings (also for a shader without any): the alpha test, the blend words under the draw's map, the logic
     // operation. Bound here, on the encoder the draw goes to, rather than in encode_args, which only binds the shader's own resources and does not know the draw's map

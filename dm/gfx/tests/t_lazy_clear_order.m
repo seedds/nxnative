@@ -454,15 +454,46 @@ static void clear_only_barrier_transparency(void) {
               "draw pass after buffer write + lc_land takes immediate full entry barrier even with DM_NVN_BARRIER_PRIM");
     }
 
-    // 2. rp_flush (rp_begin_ex(1)) with ORDER_INDIRECT_DATA pending must also preserve GAME_BARRIER_FULL.
+    // 2. rp_flush (rp_begin_ex(1)) with ORDER_INDIRECT_DATA pending must preserve GAME_BARRIER_FULL.
+    //    With !g_rp_wrote_buf and DM_NVN_BARRIER_PRIM on, the follow-up draw pass defers ORDER_INDIRECT_DATA into
+    //    g_prim_pend (flushed before any indirect draw via ad_draw_ex(pr, 1), not by a plain direct draw); when
+    //    g_rp_wrote_buf is set or DM_NVN_BARRIER_PRIM is off, it takes an immediate full entry barrier.
     R.rt = rt_t; R.has_rt = 1; R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 0, 1, 1);
     g_game_barrier = NVN_BARRIER_ORDER_INDIRECT_DATA_BIT;
-    full0 = g_bar_full; skip0 = g_bar_skip;
+    full0 = g_bar_full; skip0 = g_bar_skip; mid0 = g_prim_mid;
     rp_flush();
     CHECK(g_bar_full == full0 && g_bar_skip == skip0 + 1 && g_game_barrier == NVN_BARRIER_ORDER_INDIRECT_DATA_BIT, "rp_flush preserves ORDER_INDIRECT_DATA");
     R.rt = rt_o; R.has_rt = 1;
-    rp_begin(); rp_end();
-    CHECK(g_bar_full == full0 + 1 && g_game_barrier == 0, "draw pass after rp_flush takes the full consumer barrier");
+    rp_begin();
+    if (prim_defer) {
+        CHECK(g_bar_full == full0 && g_bar_skip == skip0 + 2 && g_game_barrier == 0 && g_prim_pend == !entry_alias_flush,
+              "draw pass after rp_flush + ORDER_INDIRECT_DATA (!g_rp_wrote_buf) defers into g_prim_pend");
+        NvProg *pr_plain = [NvProg new]; pr_plain->sh[0] = [NvShader new]; pr_plain->sh[0]->stage = 0; pr_plain->sh[1] = [NvShader new]; pr_plain->sh[1]->stage = 1;
+        ad_draw_ex(pr_plain, 0);
+        CHECK(g_prim_mid == mid0 && g_prim_pend == !entry_alias_flush,
+              "plain direct draw does not flush deferred ORDER_INDIRECT_DATA");
+        ad_draw_ex(pr_plain, 1);
+        CHECK(g_prim_mid == mid0 + (uint64_t)!entry_alias_flush && g_prim_pend == 0,
+              "indirect draw flushes deferred ORDER_INDIRECT_DATA");
+    } else {
+        CHECK(g_bar_full == full0 + 1 && g_game_barrier == 0 && g_prim_pend == 0,
+              "draw pass after rp_flush takes the full consumer barrier");
+    }
+    rp_end();
+    if (!entry_alias_flush) {
+        g_rp_wrote_buf = 1;
+        R.rt = rt_t; R.has_rt = 1; R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 0.5, 1, 1);
+        g_game_barrier = NVN_BARRIER_ORDER_PRIMITIVES_BIT | NVN_BARRIER_ORDER_INDIRECT_DATA_BIT;
+        full0 = g_bar_full; skip0 = g_bar_skip;
+        rp_flush();
+        CHECK(g_bar_full == full0 && g_bar_skip == skip0 + 1 && g_rp_wrote_buf == 1 &&
+              (g_game_barrier & GAME_BARRIER_FULL) == (NVN_BARRIER_ORDER_PRIMITIVES_BIT | NVN_BARRIER_ORDER_INDIRECT_DATA_BIT),
+              "rp_flush preserves g_rp_wrote_buf and combined ORDER_PRIMITIVES|ORDER_INDIRECT_DATA");
+        R.rt = rt_o; R.has_rt = 1;
+        rp_begin(); rp_end();
+        CHECK(g_bar_full == full0 + 1 && g_game_barrier == 0 && g_rp_wrote_buf == 0 && g_prim_pend == 0,
+              "draw pass after buffer write + ORDER_INDIRECT_DATA takes immediate full entry barrier");
+    }
 
     // 3. Relaxed clear-only pass with no GAME_BARRIER_FULL adds zero extra full barriers.
     R.rt = rt_t; R.has_rt = 1; R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0.5, 0.5, 0, 1);
@@ -487,6 +518,87 @@ static void clear_only_barrier_transparency(void) {
 
     CHECK(mtl_wait(mtl_sub_commit(), 10000000000ull) && !mtl_last_commit_error(), "barrier transparency submission completes cleanly");
     mtl_tex_release(&a); mtl_tex_release(&t); mtl_tex_release(&out);
+}
+
+static void lc_resolve_negative_cache_invalidation(void) {
+    tex_t a = {.magic = MAGIC('T','E','X',0), .serial = 99940, .d = {.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 8, .height = 8, .depth = 1, .levels = 1, .samples = 1}};
+    tex_t b = a; b.serial = 99941;
+    MTLTextureDescriptor *d = tex_desc(&a, 0); d.usage |= MTLTextureUsageRenderTarget;
+    id<MTLTexture> ma = [g_dev newTextureWithDescriptor:d], mb = [g_dev newTextureWithDescriptor:d];
+    CHECK(ma && mb, "lc_resolve cache test targets allocate"); if (!ma || !mb) return;
+    res_add(ma); res_add(mb);
+    mtl_tex_init(&a); mtl_tex_init(&b);
+    serial_put(a.serial, ma); serial_put(b.serial, mb);
+    const int tid_a = 760, tid_b = 761;
+    mtl_reg_tex(tid_a, &a, NULL);
+    mtl_reg_tex(tid_b, &b, NULL);
+    uint8_t *ub_mem = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    CHECK(ub_mem != MAP_FAILED, "lc_resolve cache test UBO allocates"); if (ub_mem == MAP_FAILED) return;
+    mtl_pool_add(ub_mem, 4096);
+
+    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+    // 1. Static NVN_RB_TEX negative cache hit + invalidations (g_args_gen, g_lc_gen, g_reg_gen).
+    R.rt = (p_set_rt){.n = 1, .color = {&a}}; R.has_rt = 1; R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(1, 0, 0, 1);
+    lc_push();
+    S.tex[1][0] = (uint64_t)tid_b;
+    g_args_gen[1]++;
+    NvShader *fs_slot = [NvShader new]; fs_slot->stage = 1; fs_slot->rf.nb = 1;
+    fs_slot->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEX, .reg = 0};
+    lc_resolve_stage(fs_slot, 1);
+    CHECK(g_nlc == 1 && fs_slot->lc_c_gen == g_lc_gen, "static-slot shader populates lc_resolve negative cache when disjoint");
+    lc_resolve_stage(fs_slot, 1);
+    CHECK(g_nlc == 1, "static-slot shader negative cache hit keeps disjoint clear queued");
+    S.tex[1][0] = (uint64_t)tid_a;
+    g_args_gen[1]++;
+    lc_resolve_stage(fs_slot, 1);
+    CHECK(g_nlc == 0, "bumping g_args_gen invalidates lc_resolve negative cache and lands conflicting clear");
+
+    R.rt = (p_set_rt){.n = 1, .color = {&a}}; R.has_rt = 1; R.clear_c[0] = 1;
+    lc_push();
+    S.tex[1][0] = (uint64_t)tid_b;
+    g_args_gen[1]++;
+    lc_resolve_stage(fs_slot, 1);
+    CHECK(g_nlc == 1 && fs_slot->lc_c_gen == g_lc_gen, "re-populates negative cache for tid_b");
+    mtl_reg_tex(tid_b, &a, NULL);
+    lc_resolve_stage(fs_slot, 1);
+    CHECK(g_nlc == 0, "re-registering texture ID bumps g_reg_gen and invalidates lc_resolve negative cache");
+    mtl_reg_tex(tid_b, &b, NULL);
+
+    // 2. NVN_RB_TEXU negative cache hit + invalidations (g_lc_gen and UBO slot change).
+    uint32_t h_b = (uint32_t)tid_b, h_a = (uint32_t)tid_a;
+    memcpy(ub_mem, &h_b, 4);
+    memcpy(ub_mem + 256, &h_a, 4);
+    S.ubo[1][0] = (p_bind_buf){.addr = (uint64_t)(uintptr_t)ub_mem, .size = 256};
+    g_args_ugen[1]++; g_ubo_sgen[1][0] = g_args_ugen[1];
+    R.rt = (p_set_rt){.n = 1, .color = {&a}}; R.has_rt = 1; R.clear_c[0] = 1;
+    lc_push();
+    NvShader *fs_texu = [NvShader new]; fs_texu->stage = 1; fs_texu->rf.nb = 1; fs_texu->rf.bindless = 1;
+    fs_texu->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEXU, .reg = 0, .off = 0};
+    lc_resolve_stage(fs_texu, 1);
+    CHECK(g_nlc == 1 && fs_texu->lc_c_gen == g_lc_gen, "NVN_RB_TEXU shader populates lc_resolve negative cache when disjoint");
+    g_args_ugen[1]++; g_ubo_sgen[1][1] = g_args_ugen[1];
+    lc_resolve_stage(fs_texu, 1);
+    CHECK(g_nlc == 1 && fs_texu->lc_c_ugen == g_args_ugen[1], "unrelated UBO slot change preserves NVN_RB_TEXU lc_resolve negative cache");
+    S.ubo[1][0] = (p_bind_buf){.addr = (uint64_t)(uintptr_t)(ub_mem + 256), .size = 256};
+    g_args_ugen[1]++; g_ubo_sgen[1][0] = g_args_ugen[1];
+    lc_resolve_stage(fs_texu, 1);
+    CHECK(g_nlc == 0, "binding a conflicting NVN_RB_TEXU UBO invalidates lc_resolve negative cache and lands clear");
+
+    S.ubo[1][0] = (p_bind_buf){.addr = (uint64_t)(uintptr_t)ub_mem, .size = 256};
+    g_args_ugen[1]++; g_ubo_sgen[1][0] = g_args_ugen[1];
+    R.rt = (p_set_rt){.n = 1, .color = {&a}}; R.has_rt = 1; R.clear_c[0] = 1;
+    lc_push();
+    lc_resolve_stage(fs_texu, 1);
+    CHECK(g_nlc == 1 && fs_texu->lc_c_gen == g_lc_gen, "NVN_RB_TEXU shader caches disjoint state against a");
+    R.rt = (p_set_rt){.n = 1, .color = {&b}}; R.has_rt = 1; R.clear_c[0] = 1;
+    lc_push();
+    lc_resolve_stage(fs_texu, 1);
+    CHECK(g_nlc == 1, "pushing conflicting clear for b bumps g_lc_gen, invalidates cache, and lands only b");
+
+    lc_land();
+    CHECK(mtl_wait(mtl_sub_commit(), 10000000000ull) && !mtl_last_commit_error(), "lc_resolve negative cache test submission completes cleanly");
+    mtl_pool_del(ub_mem); munmap(ub_mem, 4096);
+    mtl_tex_release(&a); mtl_tex_release(&b);
 }
 
 static void selective_img_ubo_and_pool_take(void) {
@@ -1261,6 +1373,7 @@ int main(void) { @autoreleasepool {
     selective_img_ubo_and_pool_take();
     pass_split_tail_lookahead();
     clear_only_barrier_transparency();
+    lc_resolve_negative_cache_invalidation();
     storage_buffer_op_hazards();
     pending_clear_before_clear_tex_and_b2t();
     rt_dims_defers_materialization();

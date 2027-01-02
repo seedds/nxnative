@@ -152,6 +152,44 @@ int main(void) { @autoreleasepool {
     was_n = g_evict_n; mtl_sub_begin(); finish();
     CHECK("sustained critical sweep evicts 10 s-idle texture using 5 s critical cutoff", g_evict_n == was_n + 1 && tex_get(t[0].serial) == nil && tex_get(t[1].serial) != nil);
     mem_pressure_event(0);
+
+    // Pause / unfocus gap clamping in tu_clock_advance(): a multi-minute submission gap must not advance g_tu_now
+    // past PKG_IDLE_DS or TU_IDLE_WARN_DS and evict live scene textures on the first resumed submission,
+    // while active submissions at normal cadence advance exact wall-clock deciseconds and still evict idle textures.
+    {
+        ((uint32_t *)g_seen_buf.contents)[ID0 / 32] |= 1u << (ID0 % 32);
+        CHECK("reloaded for pause-clamp check", entry(ID0, NULL) != dummy && [tex_get(t[0].serial) isKindOfClass:[NvPkg class]]);
+        os_unfair_lock_lock(&g_rmu); seen_stamp_used(g_tu_now, 1); os_unfair_lock_unlock(&g_rmu);
+        g_tu_last_ns = 0; g_tu_active_ns = 0;
+        uint64_t tns = 1000000000ull;
+        tu_clock_advance(tns);
+        CHECK("tu_clock_advance initializes g_tu_now to 1", g_tu_now == 1);
+        tns += 100000000ull; tu_clock_advance(tns);
+        tns += 300000000ull; tu_clock_advance(tns);
+        CHECK("normal <=400 ms submission gaps advance exact deciseconds", g_tu_now == 5);
+        g_treg[ID0].used = g_tu_now; { NvPkg *p = tex_get(t[0].serial); if (p) p->used_tu = g_tu_now; }
+        g_sweep_last = g_tu_now;
+        g_sweep_on = 1;
+        // Three long unfocus/suspend pauses (62 s, 140 s, 384 s): each clamps to 400 ms (4 ds < TU_IDLE_WARN_DS = 5).
+        tns += 62000000000ull; tu_clock_advance(tns);
+        CHECK("62 s gap clamps to 4 ds (below 5 ds warn cutoff)", g_tu_now == 9);
+        tns += 140000000000ull; tu_clock_advance(tns);
+        tns += 384000000000ull; tu_clock_advance(tns);
+        CHECK("three multi-minute pauses advance only 12 ds total", g_tu_now == 17);
+        was_n = g_evict_n;
+        g_sweep_last = 0;
+        pkg_sweep();
+        CHECK("live scene texture survives pkg_sweep after multi-minute unfocus pauses", g_evict_n == was_n && tex_get(t[0].serial) != nil);
+        // Active play (305 steps of 100 ms = 30.5 s >= PKG_IDLE_DS) still ages out an idle texture normally.
+        for (int s = 0; s < 305; s++) { tns += 100000000ull; tu_clock_advance(tns); }
+        CHECK("active 100 ms submissions advance 305 ds", g_tu_now == 322);
+        g_treg[ID0 + 1].used = g_tu_now; { NvPkg *p = tex_get(t[1].serial); if (p) p->used_tu = g_tu_now; }
+        was_n = g_evict_n;
+        pkg_sweep();
+        CHECK("idle texture still evicts after 30 s of active submissions", g_evict_n == was_n + 1 && tex_get(t[0].serial) == nil && tex_get(t[1].serial) != nil);
+        g_sweep_on = 0;
+    }
+
     os_unfair_lock_lock(&g_smu); char why[256] = ""; int ok = own_check_locked(why, sizeof why); os_unfair_lock_unlock(&g_smu);
     CHECK("resource owner invariants hold", ok);
     if (!ok) fprintf(stderr, "own_check_locked: %s\n", why);

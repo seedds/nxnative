@@ -432,6 +432,15 @@ static int pool_ds_read(const tex_t *t) {
 enum { STAND_LEVEL = 1024, STAND_PICK = 4096, STAND_LAYERS = 8, STAND_HEAP = 4u << 20, STAND_HEAPS = 32, STAND_FRAME = 512 };
 static __strong id<MTLHeap> g_stand_heap[STAND_HEAPS]; static int g_nstand_heap, g_stand_heap_at;
 static uint32_t g_stand_todo[POOL_SEEN_WORDS]; static unsigned g_stand_todo_n, g_stand_frame_n; static uint64_t g_stand_frame = ~0ull;
+static uint64_t g_stand_frame_ns;
+static uint64_t g_stand_budget_ns = 4000000ull;   // 4 ms per frame: bounds submit-thread stand-in work when swapped guest pages slow deswizzling
+static inline void stand_frame_sync(void) {
+    uint64_t f = atomic_load(&g_cur_frame);
+    if (f != g_stand_frame) { g_stand_frame = f; g_stand_frame_n = 0; g_stand_frame_ns = 0; }
+}
+static inline int stand_budget_ok(void) {
+    return g_stand_frame_n < STAND_FRAME && (!g_stand_budget_ns || g_stand_frame_ns < g_stand_budget_ns);
+}
 static uint64_t g_stand_made, g_stand_picked, g_stand_full, g_stand_ns, g_first_stand, g_first_dummy, g_first_dummy_big, g_first_stale;   // first reads of a texture not made: those that found a stand-in, the dummy (and of 256 KB or more), a stand-in whose levels the game has written since
 static int stand_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_POOL_STANDIN"); v = !(e && !strcmp(e, "0")); } return v; }
 static id<MTLTexture> stand_alloc(MTLTextureDescriptor *d) {
@@ -515,7 +524,9 @@ static int stand_fill(const tex_t *t, const stand_shape *s, unsigned s0, unsigne
 static int pool_first_log(void) { static int v = -1; if (v < 0) v = getenv("DM_NVN_POOL_FIRST") != NULL; return v; }
 static int stand_make_(int id_);
 static int stand_make(int id_) {   // Caller holds g_rmu
-    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); int made = stand_make_(id_); g_stand_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0;
+    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); int made = stand_make_(id_);
+    uint64_t dt = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0;
+    g_stand_ns += dt; g_stand_frame_ns += dt;
     return made;
 }
 static int stand_make_(int id_) {
@@ -556,8 +567,8 @@ static int stand_make_(int id_) {
 static uint64_t pool_stand(int id_, int dtt) {
     treg_t *r = &g_treg[id_];
     if (!r->stand && !r->stand_no && g_walk_over && stand_on()) {
-        uint64_t f = atomic_load(&g_cur_frame); if (f != g_stand_frame) { g_stand_frame = f; g_stand_frame_n = 0; }
-        if (g_stand_frame_n < STAND_FRAME) g_stand_frame_n += (unsigned)stand_make(id_);
+        stand_frame_sync();
+        if (stand_budget_ok()) g_stand_frame_n += (unsigned)stand_make(id_);
         else if (id_ < (int)(POOL_SEEN_WORDS * 32) && !(g_stand_todo[id_ >> 5] >> (id_ & 31) & 1)) { g_stand_todo[id_ >> 5] |= 1u << (id_ & 31); g_stand_todo_n++; }
     }
     return r->stand && r->stand_tt1 - 1 == dtt ? r->stand_rid : 0;
@@ -594,10 +605,10 @@ static inline void pool_snap_set(pool_snap *q, uint32_t at, uint64_t val, uint32
 }
 // The stand-ins that waited (pool_stand), into the tables via copy-on-write where the entry is still the dummy. Once a submission; caller holds g_rmu
 static void pool_stand_scan(uint32_t *forked) {
-    uint64_t f = atomic_load(&g_cur_frame); if (f != g_stand_frame) { g_stand_frame = f; g_stand_frame_n = 0; }
+    stand_frame_sync();
     unsigned words = MIN((unsigned)g_ntreg / 32 + 1, (unsigned)POOL_SEEN_WORDS);
-    for (unsigned i = 0; i < words && g_stand_todo_n && g_stand_frame_n < STAND_FRAME; i++)
-        for (uint32_t bits = g_stand_todo[i]; bits && g_stand_frame_n < STAND_FRAME; bits &= bits - 1) {
+    for (unsigned i = 0; i < words && g_stand_todo_n && stand_budget_ok(); i++)
+        for (uint32_t bits = g_stand_todo[i]; bits && stand_budget_ok(); bits &= bits - 1) {
             int b = __builtin_ctz(bits), id_ = (int)i * 32 + b;
             g_stand_todo[i] &= ~(1u << b); g_stand_todo_n--;   // NOLINT(clang-analyzer-core.BitwiseShift): bits is nonzero, so ctz returns 0..31
             if (id_ < 0 || id_ >= g_ntreg) continue;
@@ -1716,10 +1727,24 @@ static void tu_tick_step(void) {
         }
     }
 }
+// Active-submission decisecond clock (1 unit = 100 ms, starting at 1): advances by elapsed monotonic time between submissions,
+// capped at TU_TICK_MAX_NS (400 ms = 4 ds, below TU_IDLE_WARN_DS = 5 ds) per submission gap so pausing, unfocusing
+// (oe focus state -> 2), or sleeping past PKG_IDLE_DS (30 s) does not jump g_tu_now ahead and make pkg_sweep() or tu_tick()
+// evict the live scene's textures on the first resumed frame. OS memory pressure still triggers mem_trim() via g_mp_want.
+static const uint64_t TU_TICK_MAX_NS = 400000000ull;
+static uint64_t g_tu_last_ns, g_tu_active_ns;
+static void tu_clock_advance(uint64_t now_ns) {
+    if (g_tu_last_ns && now_ns > g_tu_last_ns) {
+        uint64_t dt = now_ns - g_tu_last_ns;
+        if (dt > TU_TICK_MAX_NS) dt = TU_TICK_MAX_NS;
+        g_tu_active_ns += dt;
+    }
+    g_tu_last_ns = now_ns;
+    g_tu_now = (uint32_t)(g_tu_active_ns / 100000000ull) + 1;
+}
 static void tu_clock_tick(void) {
     if (g_tu_manual) return;
-    static uint64_t t0; uint64_t ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); if (!t0) t0 = ns;
-    g_tu_now = (uint32_t)((ns - t0) / 100000000ull) + 1;
+    tu_clock_advance(clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
 }
 static void tu_tick(void) {   // when a submission begins; DM_NVN_RT_DEAD=0 keeps them all (the stamps go on), ab alternates it with the DM_AB phases
     if (g_tu_manual) return;

@@ -925,6 +925,66 @@ int main(void) { @autoreleasepool {
         munmap(mf, LEN); munmap(mg, LEN);
     }
 
+    // Stand-in creation time budget (g_stand_budget_ns): when stand_make() exhausts the per-frame time budget
+    // (e.g. paging swapped guest textures on an 8 GB Mac), pool_stand() defers remaining IDs to g_stand_todo
+    // and pool_stand_scan() drains them on subsequent frames while guaranteeing at least one stand-in per frame.
+    {
+        pool_t pstand = {0};
+        void *ms = mmap(NULL, LEN, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        memset(ms, 0x33, LEN);
+        pool_builder_t pbs = {.mem = ms, .size = LEN, .flags = NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+        CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&pstand, (const NVNmemoryPoolBuilder *)&pbs), "stand-in budget pool initialized");
+        NVNtexture st[4] = {0};
+        for (int i = 0; i < 4; i++) {
+            h_nvnTextureBuilderSetDefaults(&tb);
+            h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA8);
+            h_nvnTextureBuilderSetWidth(&tb, 16); h_nvnTextureBuilderSetHeight(&tb, 16);
+            h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&pstand, (ptrdiff_t)i * 4096);
+            CHECK(h_nvnTextureInitialize(&st[i], &tb), "stand-in budget texture initialized");
+            mtl_reg_tex(20 + i, (const tex_t *)&st[i], NULL);
+        }
+        uint64_t saved_budget = g_stand_budget_ns;
+        int saved_over = g_walk_over;
+        g_walk_over = 1;
+        g_stand_budget_ns = 1;   // 1 ns: first stand_make() exhausts budget on this frame
+        atomic_fetch_add(&g_cur_frame, 1);
+        os_unfair_lock_lock(&g_rmu);
+        uint64_t r0 = pool_stand(20, MTLTextureType2D);
+        uint64_t r1 = pool_stand(21, MTLTextureType2D);
+        uint64_t r2 = pool_stand(22, MTLTextureType2D);
+        uint64_t r3 = pool_stand(23, MTLTextureType2D);
+        uint32_t todo_after_walk = g_stand_todo_n;
+        uint32_t forked = 0;
+        pool_stand_scan(&forked);   // same frame: budget still exhausted, must not make more
+        uint32_t todo_same_frame = g_stand_todo_n;
+        int s21_same = g_treg[21].stand != NULL;
+        os_unfair_lock_unlock(&g_rmu);
+        CHECK(r0 != 0 && r1 == 0 && r2 == 0 && r3 == 0 && todo_after_walk >= 3,
+              "pool_stand makes first stand-in and defers remaining IDs once time budget is hit");
+        CHECK(todo_same_frame == todo_after_walk && !s21_same,
+              "pool_stand_scan stops on same frame when stand-in time budget is exhausted");
+
+        atomic_fetch_add(&g_cur_frame, 1);
+        os_unfair_lock_lock(&g_rmu);
+        pool_stand_scan(&forked);   // next frame: resets budget, makes 1 more (ID 21), defers 22..23
+        int s21_next = g_treg[21].stand != NULL, s22_next = g_treg[22].stand != NULL;
+        os_unfair_lock_unlock(&g_rmu);
+        CHECK(s21_next && !s22_next, "next frame advances one stand-in under 1 ns budget and keeps rest deferred");
+
+        g_stand_budget_ns = saved_budget;
+        atomic_fetch_add(&g_cur_frame, 1);
+        os_unfair_lock_lock(&g_rmu);
+        pool_stand_scan(&forked);   // restored 4 ms budget drains remaining IDs 22..23
+        int s22_done = g_treg[22].stand != NULL, s23_done = g_treg[23].stand != NULL;
+        os_unfair_lock_unlock(&g_rmu);
+        CHECK(s22_done && s23_done, "restored 4 ms stand-in budget drains remaining deferred IDs");
+
+        g_walk_over = saved_over;
+        for (int i = 0; i < 4; i++) { mtl_reg_tex(20 + i, NULL, NULL); h_nvnTextureFinalize(&st[i]); }
+        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&pstand);
+        munmap(ms, LEN);
+    }
+
     defer_drain(); munmap(ma, LEN); munmap(mb, LEN); munmap(mc, LEN); munmap(md, LEN); munmap(me, LEN);
     printf("t_pool_notes: %d checks, %d failed\n", checks, failed); return failed != 0;
 } }

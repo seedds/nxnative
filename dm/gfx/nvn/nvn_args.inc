@@ -1128,10 +1128,8 @@ static uint64_t pkg_evict_idle(uint32_t idle_ds, unsigned *n_out) { @autorelease
     if (n_out) *n_out = n;
     return bytes;
 } }
-// Small devices (Metal recommended working set under 6 GB: 8 GB iPhones, M1 iPads, 8 GB Macs) sweep idle uploaded textures every PKG_SWEEP_DS without waiting for OS memory pressure so
-// an area's copies leave once the game has left it (docs/reference/memory.md). On larger devices, the same 10 s sweep runs while OS memory pressure remains at or above mp_act_level()
-// (DISPATCH_SOURCE_TYPE_MEMORYPRESSURE notifies on state transitions, so textures that were still fresh during the initial load-time trim are evicted once they age past PKG_IDLE_DS
-// without flushing recycled render-target heaps). DM_NVN_TEX_EVICT_IDLE=0 / 1 forces the non-pressure sweep off / on; DM_NVN_MEM_PRESSURE=0 disables pressure trims and sweeps.
+// Small devices sweep idle uploaded textures every PKG_SWEEP_DS without pressure. On larger devices the same cheap scan runs at warn (mp_cur >= 1 or bp >= 1),
+// not at mp_act_level(): only pkg_evict_idle runs here, every PKG_SWEEP_DS. mem_trim (census, spares, staging) still waits for critical / 85%+.
 static int g_sweep_on = -1;
 static void pkg_sweep(void) {
     if (g_sweep_on < 0) {
@@ -1141,7 +1139,7 @@ static void pkg_sweep(void) {
     int mp_lv = mp_act_level();
     int mp_cur = atomic_load_explicit(&g_mp_cur, memory_order_relaxed);
     int bp = mp_lv ? res_budget_pressure(res_alloc_bytes_total(), g_dev ? (uint64_t)g_dev.recommendedMaxWorkingSetSize : 0) : 0;
-    int under_pressure = (mp_lv && mp_cur >= mp_lv) || bp >= 1;
+    int under_pressure = (mp_lv && mp_cur >= 1) || bp >= 1;   // sweep level is warn; mp_lv only gates pressure handling off (DM_NVN_MEM_PRESSURE=0)
     if ((!g_sweep_on && !under_pressure) || (g_sweep_last && g_tu_now >= g_sweep_last && g_tu_now - g_sweep_last < PKG_SWEEP_DS)) return;
     g_sweep_last = g_tu_now;
     uint32_t idle_ds = ((mp_lv && mp_cur >= 2) || bp >= 3) ? PKG_IDLE_CRIT_DS : PKG_IDLE_DS;

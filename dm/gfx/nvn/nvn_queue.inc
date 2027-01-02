@@ -19,6 +19,7 @@ typedef struct nq_node {
     mtl_b2tq *b2tq;   // NQ_COMMANDS: submit-time buffer-to-texture upload snapshots in pooled GPU buffers (mtl_b2tq_take)
     mtl_sbq *sbq;     // NQ_COMMANDS: submit-time read-only compute storage snapshots in pooled GPU buffers (mtl_sbq_take)
     uint64_t submit_rg;   // NQ_COMMANDS: g_reg_gen at publish time so replay does not re-fork pool tables for future frames' concurrent registrations
+    uint64_t submit_vtex; // NQ_COMMANDS: vtex publish sequence so future frames' TextureInitialize cannot carve gmem_map out from under this submission
     size_t vis_last_off;  // NQ_COMMANDS: offset in bytes of last SAMPLES_PASSED reset/report for O(1) visibility pre-linking (SIZE_MAX when none)
     nq_receipt *wreceipt;   // NQ_COMMANDS with tracked GPU writes: published with this node's own fence when it is committed (nvn_queue_wait_range)
 } nq_node;
@@ -484,6 +485,7 @@ static void *nq_worker(void *unused) {
                 if (cap_on < 0) { const char *e = getenv("DM_NVN_CAPTURE"); cap_on = e && *e; }
                 uint64_t handle=(uintptr_t)n->bytes;
                 nvn_cap_submit(1,&handle);
+                mtl_sub_set_vtex_seq(n->submit_vtex);
                 mtl_sub_begin(); mtl_sub_ready(j->submitted>q->wait_passed?j->submitted:q->wait_passed); nvn_ft_poll();
                 uint64_t sub_rg = mtl_reg_gen_now(); mtl_sub_set_reg_gen(sub_rg);
                 mtl_exec_rest(NULL,0);
@@ -651,8 +653,11 @@ static nq_node *nq_append(nq_job *j,unsigned kind) {
 static void nq_publish_staged(nq_job *j) {
     if(!j->staged_first) return;
     uint64_t pub_rg = mtl_reg_gen_now();
+    uint64_t pub_vs = 0; int has_cmd = 0;
+    for(nq_node *n=j->staged_first;n;n=n->next) if(n->kind==NQ_COMMANDS) { has_cmd = 1; break; }
+    if (has_cmd) pub_vs = mtl_vtex_publish_seq();
     for(nq_node *n=j->staged_first;n;n=n->next) {
-        if(n->kind==NQ_COMMANDS) n->submit_rg=pub_rg;
+        if(n->kind==NQ_COMMANDS) { n->submit_rg=pub_rg; n->submit_vtex=pub_vs; }
         if(n->sync_source) {
             if(n->kind==NQ_FENCE) nq_set_sync((sync_t *)n->sync_source,n->receipt);
             else nq_snapshot_sync(n,n->sync_source);

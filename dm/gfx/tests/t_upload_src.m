@@ -179,7 +179,7 @@ int main(void) { @autoreleasepool {
 
         // A texture-only sparse segment excluded by gmem_map (gmem_skip) still uses temporary upload sources and stays non-resident.
         mtl_pool_add_flags(m2, SMALL_POOL, p2.flags); nvn_dirty_add_range(m2, SMALL_POOL); mtl_pool_addressed(m2, SMALL_POOL);
-        vtex_add(99001, &p2, (uintptr_t)m2, (uintptr_t)m2 + SMALL_POOL);
+        vtex_add(99001, &p2, (uintptr_t)m2, (uintptr_t)m2 + SMALL_POOL, 0);
         CHECK("gmem_map rebuild skips texture-only virtual segment", gmem_map() != nil);
         upl u2;
         make(&u2, m2, &p2, 0, 256, 128, 620);

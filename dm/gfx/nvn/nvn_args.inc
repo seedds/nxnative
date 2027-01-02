@@ -3203,6 +3203,7 @@ static void gml_read(id<MTLBuffer> b, id<MTLBuffer> map, int predicted, uint64_t
     uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
     uint64_t cur_sub = atomic_load_explicit(&g_sub_serial_pub, memory_order_relaxed);
     int nr = 0, unchecked = 0; static uint64_t rlo[GSR_N], rhi[GSR_N];   // the shadows that relied on this submission's writes, under g_gml_mu
+    addr_range touch[64]; int ntouch = 0;
     pthread_mutex_lock(&g_gml_mu);
     if (predicted) { pthread_mutex_lock(&g_gsr_mu);
         uint64_t n = g_gsr_n, first = n > GSR_N ? n - GSR_N : 0;
@@ -3221,7 +3222,14 @@ static void gml_read(id<MTLBuffer> b, id<MTLBuffer> map, int predicted, uint64_t
         int ins = gml_insert_locked(e[0], e[1], cur_sub);
         if (ins <= 0) continue;
         if (predicted) for (int j = 0; j < nr; j++) if (e[0] < rhi[j] && rlo[j] < e[1]) { shadowed++; break; }   // under a shadow? The whole pool counts: the log does not say where in it
-        os_unfair_lock_lock(&g_mu); int p = pool_peek(e[0]); double age = p >= 0 ? (double)(now - g_pools[p].born) / 1e6 : -1; os_unfair_lock_unlock(&g_mu);
+        os_unfair_lock_lock(&g_mu);
+        int p = pool_peek(e[0]);
+        double age = p >= 0 ? (double)(now - g_pools[p].born) / 1e6 : -1;
+        // Mark single-pool/segment raw-store targets in g_vtouch so subsequent texture init cannot carve or skip them,
+        // without poisoning multi-segment REACH_SPANs.
+        if (p >= 0 && g_pools[p].reach != REACH_SPAN && (uint64_t)g_pools[p].lo <= e[0] && (uint64_t)g_pools[p].hi >= e[1] && ntouch < 64)
+            touch[ntouch++] = (addr_range){(uintptr_t)e[0], (uintptr_t)e[1]};
+        os_unfair_lock_unlock(&g_mu);
         if (age >= 0) { if (age < age_lo) age_lo = age; if (age > age_hi) age_hi = age; }
         added++;
         if (g_gml_n <= 64) MLOG("raw global memory: stores reach %#llx..%#llx (pool table entry %d)", (unsigned long long)e[0], (unsigned long long)e[1], i * 32 + __builtin_ctz(bits));   // which pools a store went to: a game's CPU data in one (PRAGMATA's draw items) means a misplaced store
@@ -3234,6 +3242,7 @@ static void gml_read(id<MTLBuffer> b, id<MTLBuffer> map, int predicted, uint64_t
     uint64_t logs = g_gml_logs, miss = g_gml_miss; int learned = g_gml_n, over = g_gml_over;
     [g_gml_free addObject:b];
     pthread_mutex_unlock(&g_gml_mu);
+    for (int i = 0; i < ntouch; i++) mtl_vtouch_add((const void *)touch[i].lo, touch[i].hi - touch[i].lo);
     if (over) RED_ONCE(141, "raw global memory: the stores wrote in more than %d pools: they count as a write anywhere from now on", GML_MAX);
     if (predicted && added) {   // learned after the fact: harmful only if a shadow that relied on this submission's writes lies in a pool they missed
         static int lines; int bad = shadowed || unchecked;

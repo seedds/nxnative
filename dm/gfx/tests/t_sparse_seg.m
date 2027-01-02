@@ -35,6 +35,15 @@ static int in_table(uint64_t addr) {
     }
     return 0;
 }
+static uint64_t table_gpu(uint64_t addr) {
+    id<MTLBuffer> t = gmem_map();
+    const uint8_t *e = (const uint8_t *)t.contents;
+    for (int k = 1; k < DMSH_GMEM_MAP_ENTRIES; k++) {
+        uint64_t r[3]; memcpy(r, e + (size_t)k * DMSH_GMEM_MAP_ENTRY, sizeof r);
+        if (r[0] <= addr && addr < r[1]) return addr + r[2];
+    }
+    return 0;
+}
 static int count_span_entries(void) {
     int c = 0;
     os_unfair_lock_lock(&g_mu);
@@ -1273,14 +1282,22 @@ int main(void) { @autoreleasepool {
         CHECK("finalizing texture inside already-wired sub-buffer leaves g_pool_gen unchanged",
               atomic_load(&g_pool_gen) == pgen_before_del);
 
-        // Direct lookup on carved pool cleanly drops gsubs and promotes to whole pool buffer
+        // Direct lookup on carved pool cleanly drops gsubs, bumps g_pool_gen, and promotes to whole pool buffer
+        uint64_t pgen_before_promote = atomic_load(&g_pool_gen);
         void *db = NULL; uint64_t doff = 0;
         CHECK("direct lookup on carved partial-vtex pool succeeds", mtl_addr(va + 0x1000, 0x1000, &db, &doff) && db);
+        uint64_t whole_gpu = ((__bridge id<MTLBuffer>)db).gpuAddress;
+        CHECK("promoting carved partial-vtex pool in pool_res bumps g_pool_gen so gmem_map drops retired sub-buffers",
+              atomic_load(&g_pool_gen) > pgen_before_promote);
         os_unfair_lock_lock(&g_mu);
         i_u = pool_peek(va);
         CHECK("direct lookup drops gsubs and wires whole pool once",
               i_u >= 0 && g_pools[i_u].res && g_pools[i_u].ngsubs == 0 && g_pools[i_u].gsubs == NULL);
         os_unfair_lock_unlock(&g_mu);
+        // Drain the submission so the retired sub-buffers are deallocated and un-residented; gmem_map must point to db!
+        mtl_sub_commit(); mtl_drain(); defer_drain(); mtl_sub_begin();
+        CHECK("gmem_map after carved-pool promotion resolves whole pool to live buffer (not freed sub-buffer)",
+              table_gpu(va + 0x1000) == whole_gpu + 0x1000 && table_gpu(va + 512 * 1024) == whole_gpu + 512 * 1024);
         h_nvnTextureFinalize(&t_unaligned);
         CHECK("unmap seg0 after 7a", map_req1(&virt, NULL, 0, 0, RUN15));
         mtl_sub_commit(); mtl_drain(); defer_drain(); mtl_sub_begin();
@@ -1308,8 +1325,11 @@ int main(void) { @autoreleasepool {
               vtouch_overlaps(va, va + SEG) && !vtouch_overlaps(va + SEG, va + 2 * SEG) && !vtouch_overlaps(va + 2 * SEG, va + 3 * SEG));
         os_unfair_lock_unlock(&g_mu);
 
-        // 7c. Create an idle TARGET_BUFFER texture viewing the 20 MiB REACH_SPAN, then unmap 64 KiB at tail of seg4
-        //     and immediately request a replacement REACH_SPAN at seg0: old 20 MiB span must be drained and removed from g_res!
+        // 7c. Create a registered TARGET_BUFFER texture viewing the 20 MiB REACH_SPAN, then unmap 64 KiB at tail of seg4.
+        //     Verify:
+        //       (1) mtl_gpu_addr_len_why mid-submission does NOT call gpu_read_wait / swap g_cb out from under callers,
+        //       (2) big_prepare_addr at a safe pre-pass boundary drains the retired 20 MiB span, drops the view, and
+        //           advances frozen g_sub_reg_gen so bindless pool tables do not retain the unresident gpuResourceID.
         NVNtexture t_buf;
         NVNtextureBuilder tb_buf;
         h_nvnTextureBuilderSetDefaults(&tb_buf);
@@ -1318,10 +1338,14 @@ int main(void) { @autoreleasepool {
         h_nvnTextureBuilderSetFormat(&tb_buf, NVN_FORMAT_R32F);
         h_nvnTextureBuilderSetStorage(&tb_buf, (NVNmemoryPool *)&virt, 0x2000);
         CHECK("init TARGET_BUFFER texture over 20 MiB REACH_SPAN", h_nvnTextureInitialize(&t_buf, &tb_buf));
+        const int tbuf_tid = 17;
+        mtl_reg_tex(tbuf_tid, (const tex_t *)&t_buf, NULL);
         @autoreleasepool {
-            id<MTLTexture> mt_tbuf = tex_mtl((const tex_t *)&t_buf);
-            CHECK("TARGET_BUFFER texture views the 20 MiB REACH_SPAN buffer",
+            os_unfair_lock_lock(&g_rmu);
+            id<MTLTexture> mt_tbuf = tex_by_id(tbuf_tid);
+            CHECK("registered TARGET_BUFFER texture views the 20 MiB REACH_SPAN buffer",
                   mt_tbuf != nil && (__bridge void *)mt_tbuf.buffer == sp1);
+            os_unfair_lock_unlock(&g_rmu);
         }
         __weak id<MTLBuffer> old_span_weak = (__bridge id<MTLBuffer>)sp1;
         mtl_sub_commit(); mtl_drain(); mtl_sub_begin();
@@ -1336,12 +1360,14 @@ int main(void) { @autoreleasepool {
         CHECK("pure-texture seg1 and seg2 stay out of gmem_map after REACH_SPAN removal",
               !in_table(va + SEG + 4096) && !in_table(va + 2 * SEG + 4096));
 
-        // Immediately look up seg0 with MTL_LEN_UNKNOWN to build the replacement ~20 MiB REACH_SPAN:
-        // vspan_drain must drop the stale TARGET_BUFFER view and drain the old 20 MiB span BEFORE allocating the replacement!
-        void *sp2 = NULL; uint64_t so2 = 0, sg2 = 0, sl2 = 0;
-        CHECK("replacement MTL_LEN_UNKNOWN creates shrunk REACH_SPAN after draining predecessor",
-              mtl_gpu_addr_len_why(va + 0x1000, MTL_LEN_UNKNOWN, &sp2, &so2, &sg2, &sl2, "test-7c") &&
-              sp2 && sl2 < sl1);
+        // Freeze g_sub_reg_gen as nq_worker does, then run big_prepare_addr (pre-pass/pre-dispatch boundary):
+        // big_drop_chunk_textures must advance g_sub_reg_gen and drain old 20 MiB span BEFORE replacement!
+        uint64_t frozen_rg = mtl_reg_gen_now();
+        mtl_sub_set_reg_gen(frozen_rg);
+        big_prepare_addr(va + 0x1000, "test-7c");
+        CHECK("big_drop_chunk_textures advances frozen g_sub_reg_gen when dropping retired-span views",
+              g_sub_reg_gen > frozen_rg);
+        mtl_sub_set_reg_gen(0);
         id<MTLBuffer> old_span_strong = old_span_weak;
         os_unfair_lock_lock(&g_res_mu);
         int old_still_res = old_span_strong ? res_has_locked(old_span_strong) : 0;
@@ -1354,9 +1380,73 @@ int main(void) { @autoreleasepool {
               !old_span_strong && !old_still_res && !dead_ov);
         old_span_strong = nil;
 
+        void *sp2 = NULL; uint64_t so2 = 0, sg2 = 0, sl2 = 0;
+        CHECK("replacement MTL_LEN_UNKNOWN creates shrunk REACH_SPAN after draining predecessor",
+              mtl_gpu_addr_len_why(va + 0x1000, MTL_LEN_UNKNOWN, &sp2, &so2, &sg2, &sl2, "test-7c") &&
+              sp2 && sl2 < sl1);
+
+        // Verify direct mtl_gpu_addr_len_why mid-submission does NOT call gpu_read_wait / swap g_cb!
+        CHECK("tail-unmap another 64 KiB of seg4 invalidates shrunk REACH_SPAN",
+              map_req1(&virt, NULL, 5 * SEG - 131072, 0, 65536));
+        id cb_before = g_cb;
+        void *sp3 = NULL; uint64_t so3 = 0, sg3 = 0, sl3 = 0;
+        CHECK("mid-submission mtl_gpu_addr_len_why succeeds without swapping g_cb",
+              mtl_gpu_addr_len_why(va + 0x1000, MTL_LEN_UNKNOWN, &sp3, &so3, &sg3, &sl3, "test-7c-noswap") &&
+              sp3 && g_cb == cb_before);
+
+        mtl_reg_tex(tbuf_tid, NULL, NULL);
         h_nvnTextureFinalize(&t_buf);
         h_nvnTextureFinalize(&t_s1);
         h_nvnTextureFinalize(&t_s2);
+        CHECK("unmap seg0..4 after 7c", map_req1(&virt, NULL, 0, 0, 5 * SEG));
+        mtl_sub_commit(); mtl_drain(); defer_drain(); mtl_sub_begin();
+
+        // 7d. Virtual unmap drops stale non-sparse g_vtex so remapped buffer storage is not carved out (#4800)
+        CHECK("map seg0 for 7d", map_req1(&virt, &ph[0], 0, 0, SEG));
+        NVNtexture t_unmap;
+        NVNtextureBuilder tb_u2;
+        h_nvnTextureBuilderSetDefaults(&tb_u2);
+        h_nvnTextureBuilderSetTarget(&tb_u2, NVN_TEXTURE_TARGET_2D);
+        h_nvnTextureBuilderSetWidth(&tb_u2, 512); h_nvnTextureBuilderSetHeight(&tb_u2, 512);
+        h_nvnTextureBuilderSetFormat(&tb_u2, NVN_FORMAT_RGBA8);   // 1 MiB non-sparse block-linear
+        h_nvnTextureBuilderSetStorage(&tb_u2, (NVNmemoryPool *)&virt, 0);
+        CHECK("init non-sparse 1 MiB texture at seg0+0 (intentionally left unfinalized across unmap)",
+              h_nvnTextureInitialize(&t_unmap, &tb_u2));
+        CHECK("initial non-sparse texture carves [0, 1 MiB) from gmem_map",
+              !in_table(va + 512 * 1024) && in_table(va + 2 * MB));
+        CHECK("unmap seg0 without finalizing texture", map_req1(&virt, NULL, 0, 0, SEG));
+        CHECK("remap seg0 for raw buffer reuse", map_req1(&virt, &ph[0], 0, 0, SEG));
+        CHECK("virtual unmap dropped stale non-sparse g_vtex so remapped seg0 is fully mapped in gmem_map",
+              in_table(va + 512 * 1024) && in_table(va + 2 * MB));
+        h_nvnTextureFinalize(&t_unmap);
+        CHECK("unmap seg0 after 7d", map_req1(&virt, NULL, 0, 0, SEG));
+        mtl_sub_commit(); mtl_drain(); defer_drain(); mtl_sub_begin();
+
+        // 7e. Async game-thread vtex_add for Frame N+1 must NOT carve memory out of Frame N's gmem_map (#4800)
+        CHECK("map seg0 for 7e", map_req1(&virt, &ph[0], 0, 0, SEG));
+        CHECK("empty seg0 wired whole in gmem_map for Frame N", in_table(va + 512 * 1024));
+        uint64_t seq_n = mtl_vtex_publish_seq();
+        mtl_sub_set_vtex_seq(seq_n);
+        // Game thread runs ahead into Frame N+1 and initializes a 1 MiB texture at seg0+0
+        NVNtexture t_future;
+        CHECK("Frame N+1 game-thread TextureInitialize at seg0+0", h_nvnTextureInitialize(&t_future, &tb_u2));
+        CHECK("Frame N replay still sees seg0+0..1 MiB mapped in gmem_map (not carved by Frame N+1 texture)",
+              in_table(va + 512 * 1024) && in_table(va + 2 * MB));
+        // Now Frame N+1 begins replay: deferred reclaim carves [0, 1 MiB)
+        uint64_t seq_n1 = mtl_vtex_publish_seq();
+        mtl_sub_set_vtex_seq(seq_n1);
+        CHECK("Frame N+1 replay carves [0, 1 MiB) while keeping [1 MiB, 4 MiB) mapped",
+              !in_table(va + 512 * 1024) && in_table(va + 2 * MB));
+        // Out-of-order earlier queue replay (seq_n) restores full mapping, and advancing back to seq_n1 re-carves
+        mtl_sub_set_vtex_seq(seq_n);
+        CHECK("out-of-order earlier queue seq restores seg0+0..1 MiB in gmem_map",
+              in_table(va + 512 * 1024));
+        mtl_sub_set_vtex_seq(seq_n1);
+        CHECK("advancing back to seq_n1 re-carves [0, 1 MiB)",
+              !in_table(va + 512 * 1024) && in_table(va + 2 * MB));
+        h_nvnTextureFinalize(&t_future);
+        mtl_sub_set_vtex_seq(mtl_vtex_publish_seq());
+
         h_nvnMemoryPoolFinalize((NVNmemoryPool *)&virt);
         for (int i = 0; i < 5; i++) {
             h_nvnMemoryPoolFinalize((NVNmemoryPool *)&ph[i]);

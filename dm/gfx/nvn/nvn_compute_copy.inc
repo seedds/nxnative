@@ -1954,7 +1954,14 @@ static void dispatch_(const p_dispatch *dp) {
     g_c0_dim_buf = nil;
     // A sampled format view may upgrade its texture and copy its pixels. Prepare the compute table before dispatch_enc's copy-to-dispatch barrier,
     // so any upgrade copy lands before the barrier instead of racing the dispatch (#1743).
-    if (__builtin_expect(big_or_vspan_pending(), 0)) big_prepare_shader(cs, 5);
+    if (__builtin_expect(big_or_vspan_pending(), 0)) {
+        uint64_t pgen0 = pool_gen_cur();
+        big_prepare_shader(cs, 5);
+        if (dp->ind && pool_gen_cur() != pgen0) {
+            if (!mtl_gpu_addr(dp->ind, 12, &ib, &io, &ig)) { RED_ONCE(94, "indirect dispatch skipped: argument address %#llx is in no memory pool", (unsigned long long)dp->ind); return; }
+            ind_fly_put(cs->key, dp->ind, io, ib);
+        }
+    }
     if (__builtin_expect(!pr->cs_ro_pub && S.cprog->serial, 0)) cs_ro_publish(S.cprog->serial, pr);
     g_sb_flip = 0;
     ub_padded_prepare_sh(cs, 5, 1);

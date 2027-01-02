@@ -76,7 +76,7 @@ void mtl_tex_init(const tex_t *t) {
     if (t->pool && !(t->pool->flags & NVN_MEMORY_POOL_FLAGS_PHYSICAL) && t->mem && t->L.size) {
         int block_linear = t->d.target != NVN_TEXTURE_TARGET_BUFFER &&
                            !(t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET));
-        if (block_linear) vtex_add(t->serial, t->pool, (uintptr_t)t->mem, (uintptr_t)t->mem + t->L.size);
+        if (block_linear) vtex_add(t->serial, t->pool, (uintptr_t)t->mem, (uintptr_t)t->mem + t->L.size, (t->d.flags & NVN_TEXTURE_FLAGS_SPARSE) != 0);
         else mtl_vtouch_add(t->mem, t->L.size);
     }
 }
@@ -149,7 +149,10 @@ void mtl_alias_drop_range(const void *pool, const void *base, uint64_t off, uint
     if (!pool || !size || off > (uint64_t)INT64_MAX || size > (uint64_t)INT64_MAX - off) return;
     if (base) {
         uintptr_t lo = (uintptr_t)base + (uintptr_t)off, hi = lo + (uintptr_t)size;
-        if (hi > lo) gws_drop_range(lo, hi);
+        if (hi > lo) {
+            gws_drop_range(lo, hi);
+            mtl_vtex_drop_range((const void *)lo, hi - lo);
+        }
     }
     treg_drop_unmap_range(pool, (int64_t)off, (int64_t)(off + size));
 }

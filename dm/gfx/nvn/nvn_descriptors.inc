@@ -805,7 +805,8 @@ static void tb2_gone_drop_bufs(const void *const *bufs, int nb) {   // caller ho
     }
 }
 static int big_can_drain_now(void) {
-    return !g_enc && !g_blit && !g_tf_enc && !g_side_enc && (!g_cb || on_sub_thread());
+    return !g_enc && !g_blit && !g_tf_enc && !g_side_enc &&
+           (!atomic_load(&g_sub_thread_set) || on_sub_thread());
 }
 // Drop every unpinned buffer-backed texture (TARGET_BUFFER / LINEAR) and its cached views whose backing MTLBuffer is in `old_bufs`, so replaced chunk buffers can deallocate instead of staying pinned.
 // When `gpu_drained` is 1 (GPU is idle after gpu_read_wait / mtl_finish_gpu), also removes those dropped textures from g_deferred and g_res immediately so the caller's res_commit reclaims them before allocating a whole-pool buffer.
@@ -845,6 +846,7 @@ static void big_drop_chunk_textures(NSArray<id<MTLBuffer>> *old_bufs, int gpu_dr
     for (uint32_t j = 0; j < naks; j++) own_alias_del_locked(&aks[j]);
     free(aks);
     os_unfair_lock_unlock(&g_smu);
+    int any_treg_dropped = 0;
     for (int i = 0; i < g_ntreg; i++) {
         treg_t *r = &g_treg[i];
         if (!r->ok) continue;
@@ -853,7 +855,7 @@ static void big_drop_chunk_textures(NSArray<id<MTLBuffer>> *old_bufs, int gpu_dr
             id<MTLBuffer> rb = tex_root_buf((__bridge id)r->view);
             if (rb && CFSetContainsValue(buf_set, (__bridge const void *)rb)) hit = 1;
         }
-        if (hit) { treg_drop_views(r); reg_bump(i, 0); }
+        if (hit) { treg_drop_views(r); reg_bump(i, 0); any_treg_dropped = 1; }
     }
     for (uint32_t i = 0; i < g_vc.cap; ) {
         vc_set *s = g_vc.vals[i];
@@ -871,6 +873,12 @@ static void big_drop_chunk_textures(NSArray<id<MTLBuffer>> *old_bufs, int gpu_dr
     if (raw_bufs) tb2_gone_drop_bufs(raw_bufs, (int)nb);
     else tb2_gone_drop_bufs(NULL, -1);
     os_unfair_lock_unlock(&g_rmu);
+    if (any_treg_dropped && (!atomic_load(&g_sub_thread_set) || on_sub_thread())) {
+        // Advance the submission registration floor so bindless pool tables and cached argument blocks
+        // rebuild within this submission instead of holding freed/unresident gpuResourceIDs.
+        if (g_sub_reg_gen) g_sub_reg_gen = mtl_reg_gen_now();
+        args_dirty_all();
+    }
     if (gpu_drained) defer_drain_buffers(buf_set);
     free(raw_bufs);
     free(gone_ser.keys); free(gone_ser.vals);
@@ -887,7 +895,7 @@ static void big_retired_chunks_flush_ex(int gpu_drained) {
     if (bufs.count) big_drop_chunk_textures(bufs, gpu_drained);
 }
 static void big_retired_chunks_flush(void) { big_retired_chunks_flush_ex(0); }
-static void vspan_drain(uintptr_t lo, uintptr_t hi) { @autoreleasepool {
+static void vspan_drain_ex(uintptr_t lo, uintptr_t hi, int allow_gpu_wait) { @autoreleasepool {
     if (!atomic_load_explicit(&g_dead_span_n, memory_order_acquire)) return;
     int can_drain = big_can_drain_now();
     if (can_drain) big_retired_chunks_flush();
@@ -897,7 +905,7 @@ static void vspan_drain(uintptr_t lo, uintptr_t hi) { @autoreleasepool {
     os_unfair_lock_lock(&g_mu);
     int alive = vspan_dead_query_locked(lo, hi, &ov, &bytes, &und);
     os_unfair_lock_unlock(&g_mu);
-    if (!alive || !und || !can_drain) return;
+    if (!alive || !und || !can_drain || !allow_gpu_wait) return;
     uint64_t ws = g_dev ? (uint64_t)g_dev.recommendedMaxWorkingSetSize : 0;
     if (!ov && bytes < (32ull << 20) && res_budget_pressure(res_alloc_bytes_total(), ws) < 1) return;
     int drained = 1;
@@ -931,6 +939,10 @@ static void vspan_drain(uintptr_t lo, uintptr_t hi) { @autoreleasepool {
     if (drained) vspan_dead_mark_drained_locked();
     os_unfair_lock_unlock(&g_mu);
 } }
+static void vspan_drain(uintptr_t lo, uintptr_t hi) { vspan_drain_ex(lo, hi, 1); }
+// Called from mtl_lookup_why_ex retry: never call gpu_read_wait while g_cb is open (callers such as
+// encode_args_, dispatch_, sib_pages_for, ixc_run, and copy_buf hold live encoding state and pointers).
+static void vspan_drain_lookup(uintptr_t lo, uintptr_t hi) { vspan_drain_ex(lo, hi, !g_cb); }
 // Promote a large chunked pool (`mem`) to a single whole-pool buffer without double-wiring prior chunks alongside it:
 // drain in-flight GPU work, drop buffer-backed textures viewing the old chunks, remove and release the old chunks via res_commit(), and only then allocate and commit the whole-pool buffer.
 // Caller holds no locks and no active command encoder (outside rp_begin / dispatch_enc / enc_c_begin).

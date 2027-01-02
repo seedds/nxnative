@@ -167,9 +167,10 @@ extern size_t g_naddr;
 extern int g_gmem_active;
 
 enum { VRANGE_SHIFT = 22, VRANGE_LARGE_CELLS = 64 };
-typedef struct { uint64_t key; uintptr_t lo, hi; } vrange_item;
+enum { VRANGE_F_SPARSE = 1u << 0, VRANGE_F_RECLAIMED = 1u << 1 };
+typedef struct { uint64_t key; uintptr_t lo, hi; uint64_t born; uint8_t flags; } vrange_item;
 typedef struct { vrange_item *e; uint32_t n, cap; } vrange_cell;
-typedef struct { uint64_t key; const void *pool; uintptr_t lo, hi; } vrange_ent;
+typedef struct { uint64_t key; const void *pool; uintptr_t lo, hi; uint64_t born; uint8_t flags; } vrange_ent;
 typedef struct {
     vrange_ent *ent; size_t n, cap;
     nvn_hmap map;
@@ -194,6 +195,7 @@ int vspan_dead_query_locked(uintptr_t lo, uintptr_t hi, int *overlap_out, uint64
 void vspan_dead_snapshot_locked(NSMutableArray<id<MTLBuffer>> *out);
 void vspan_dead_mark_drained_locked(void);
 int vspan_needs_drain_addr(uint64_t addr, uintptr_t *lo_out, uintptr_t *hi_out);
+int vspan_needs_drain_range(uint64_t addr, uint64_t len, uintptr_t *lo_out, uintptr_t *hi_out);
 int vrange_put(vrange_tab *t, uint64_t key, const void *pool, uintptr_t lo, uintptr_t hi);
 int vrange_del(vrange_tab *t, uint64_t key, uintptr_t *out_lo, uintptr_t *out_hi);
 int vrange_drop_pool(vrange_tab *t, const void *pool);
@@ -201,7 +203,7 @@ int vrange_drop_range(vrange_tab *t, uintptr_t lo, uintptr_t hi);
 int vrange_overlaps(vrange_tab *t, uintptr_t lo, uintptr_t hi);
 int vrange_find_max(vrange_tab *t, uintptr_t addr, uintptr_t *out_lo, uintptr_t *out_hi);
 int vtouch_overlaps(uintptr_t lo, uintptr_t hi);
-void vtex_add(uint64_t serial, const void *pool, uintptr_t lo, uintptr_t hi);
+void vtex_add(uint64_t serial, const void *pool, uintptr_t lo, uintptr_t hi, int sparse);
 void vtex_del(uint64_t serial);
 static inline int pidx_less_ent(const pool_ent *a, const pool_ent *b) {
     return a->lo != b->lo ? a->lo < b->lo : a->hi > b->hi;

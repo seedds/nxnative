@@ -872,6 +872,7 @@ static int reg_read(uint64_t g, int *id_, int *samp) {   // → 0 when note g is
 static int big_can_drain_now(void);
 static void big_promote(const void *mem, const char *why);
 static void vspan_drain(uintptr_t lo, uintptr_t hi);
+static void vspan_drain_lookup(uintptr_t lo, uintptr_t hi);
 static void big_retired_chunks_flush(void);
 static void mtl_mem_reg_pool_bump(void) { reg_bump(-1, REG_POOL); }
 static uint64_t mtl_sub_serial(void);
@@ -941,7 +942,7 @@ static __attribute__((constructor)) void mtl_mem_hooks_register(void) {
         .reg_pool_bump = mtl_mem_reg_pool_bump,
         .big_can_drain = big_can_drain_now,
         .big_promote = big_promote,
-        .vspan_drain = vspan_drain,
+        .vspan_drain = vspan_drain_lookup,
     };
     nvn_mem_set_runtime_hooks(&hooks);
     static const nvn_shader_hooks sh_hooks = {

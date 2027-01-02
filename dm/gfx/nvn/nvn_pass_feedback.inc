@@ -145,7 +145,8 @@ static inline int big_or_vspan_pending(void) {
 static void big_prepare_shader(__unsafe_unretained NvShader *sh, int nvn_stage) {
     if (!sh || !big_or_vspan_pending()) return;
     sh_lists(sh);
-    if (!sh->has_unk_buf) return;
+    int dead_span = atomic_load_explicit(&g_dead_span_n, memory_order_relaxed) != 0;
+    if (!sh->has_unk_buf && !dead_span) return;
     int gm = 0;
     for (int i = 0; i < sh->buf_n; i++) {
         const nvn_rbind *b = &sh->rf.b[sh->buf_idx[i]];
@@ -153,6 +154,10 @@ static void big_prepare_shader(__unsafe_unretained NvShader *sh, int nvn_stage) 
             if (b->reg < 16) {
                 const p_bind_buf *u = &S.ssbo[nvn_stage][b->reg];
                 if (u->addr && !u->size) big_prepare_addr(u->addr, "SBUFP size=0");
+                else if (dead_span && u->addr && u->size >= VSPAN_DRAIN_MIN) {
+                    uintptr_t dlo = 0, dhi = 0;
+                    if (vspan_needs_drain_range(u->addr, u->size, &dlo, &dhi)) vspan_drain(dlo, dhi);
+                }
             }
         } else if (b->kind == NVN_RB_SBUFU) {
             uint64_t addr = 0; ubo_read(nvn_stage, b->reg, b->off, 8, &addr);
@@ -175,16 +180,23 @@ static void big_prepare_draw(__unsafe_unretained NvProg *pr, const p_draw_idx *d
 }
 static int big_prog_needs_promote(__unsafe_unretained NvProg *pr) {
     if (!pr || !big_or_vspan_pending()) return 0;
+    int dead_span = atomic_load_explicit(&g_dead_span_n, memory_order_relaxed) != 0;
     for (int st = 0; st < 5; st++) {
         NvShader *sh = pr->sh[st];
         if (!sh) continue;
         sh_lists(sh);
-        if (!sh->has_unk_buf) continue;
+        if (!sh->has_unk_buf && !dead_span) continue;
         for (int i = 0; i < sh->buf_n; i++) {
             const nvn_rbind *b = &sh->rf.b[sh->buf_idx[i]];
             if (b->kind == NVN_RB_SBUFP) {
-                if (b->reg < 16 && S.ssbo[st][b->reg].addr && !S.ssbo[st][b->reg].size &&
-                    (big_chunk_mem_for_addr(S.ssbo[st][b->reg].addr) || vspan_needs_drain_addr(S.ssbo[st][b->reg].addr, NULL, NULL))) return 1;
+                if (b->reg < 16 && S.ssbo[st][b->reg].addr) {
+                    if (!S.ssbo[st][b->reg].size) {
+                        if (big_chunk_mem_for_addr(S.ssbo[st][b->reg].addr) || vspan_needs_drain_addr(S.ssbo[st][b->reg].addr, NULL, NULL)) return 1;
+                    } else if (dead_span && S.ssbo[st][b->reg].size >= VSPAN_DRAIN_MIN &&
+                               vspan_needs_drain_range(S.ssbo[st][b->reg].addr, S.ssbo[st][b->reg].size, NULL, NULL)) {
+                        return 1;
+                    }
+                }
             } else if (b->kind == NVN_RB_SBUFU) {
                 uint64_t addr = 0; ubo_read(st, b->reg, b->off, 8, &addr);
                 uint64_t a = ucb_handle_addr(addr);

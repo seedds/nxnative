@@ -30,6 +30,9 @@ void mtl_bbuf_add(const void *buf_obj, const void *pool, const void *mem, uint64
 void mtl_bbuf_del(const void *buf_obj);
 void mtl_bbuf_drop_pool(const void *pool);
 void mtl_vtex_drop_pool(const void *pool);
+void mtl_vtex_drop_range(const void *mem, uint64_t size);
+uint64_t mtl_vtex_publish_seq(void);
+void mtl_sub_set_vtex_seq(uint64_t seq);
 void mtl_vtouch_add(const void *mem, uint64_t size);   // GPU-buffer touch (gmem_discover, TextureGetTextureAddress on linear/CPU-visible, or first ordinary-pool NVNbuffer)
 void mtl_sparse_alias_delta(int delta);   // active sparse virtual pools with mapped runs (resource_vis MTL4VisibilityOptionResourceAlias)
 void dm_gfx_addr_note(uint64_t a, char *note, size_t n);   // what the graphics layer knows of an address (the crash dump, red lines)

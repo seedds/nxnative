@@ -211,13 +211,19 @@ vrange_tab g_vbuf = {.map = {.klen = 8}, .cells = {.klen = 8}};
 vrange_tab g_vtex = {.map = {.klen = 8}, .cells = {.klen = 8}};
 _Atomic size_t g_vbuf_n;
 static _Atomic size_t g_vtex_n;
+static _Atomic uint64_t g_vtex_submit_seq;
+static _Atomic uint64_t g_sub_vtex_seq;
+static _Atomic uint64_t g_vtex_pend_min = UINT64_MAX;
 static os_unfair_lock g_bbuf_lk = OS_UNFAIR_LOCK_INIT;
 vrange_tab g_bbuf = {.map = {.klen = 8}, .cells = {.klen = 8}};
 _Atomic size_t g_bbuf_n;
 addr_range *g_vtouch;
 static size_t g_nvtouch, g_vtouch_cap;
 
-static void vrange_index_add(vrange_tab *t, uint64_t key, uintptr_t lo, uintptr_t hi) {
+static inline uint64_t vtex_vis_seq(void) {
+    return atomic_load_explicit(&g_sub_vtex_seq, memory_order_acquire);
+}
+static void vrange_index_add(vrange_tab *t, uint64_t key, uintptr_t lo, uintptr_t hi, uint64_t born, uint8_t flags) {
     uint64_t c0 = (uint64_t)lo >> VRANGE_SHIFT, c1 = (uint64_t)(hi - 1) >> VRANGE_SHIFT;
     if (c1 - c0 + 1 > VRANGE_LARGE_CELLS) {
         if (t->large_n >= t->large_cap) {
@@ -225,7 +231,7 @@ static void vrange_index_add(vrange_tab *t, uint64_t key, uintptr_t lo, uintptr_
             t->large = realloc_or_die(t->large, cap * sizeof *t->large, "the virtual pool large range list");
             t->large_cap = cap;
         }
-        t->large[t->large_n++] = (vrange_item){key, lo, hi};
+        t->large[t->large_n++] = (vrange_item){key, lo, hi, born, flags};
         return;
     }
     for (uint64_t c = c0; c <= c1; c++) {
@@ -240,7 +246,7 @@ static void vrange_index_add(vrange_tab *t, uint64_t key, uintptr_t lo, uintptr_
             cell->e = realloc_or_die(cell->e, (size_t)cap * sizeof *cell->e, "the virtual pool range cell entries");
             cell->cap = cap;
         }
-        cell->e[cell->n++] = (vrange_item){key, lo, hi};
+        cell->e[cell->n++] = (vrange_item){key, lo, hi, born, flags};
     }
 }
 static void vrange_index_del(vrange_tab *t, uint64_t key, uintptr_t lo, uintptr_t hi) {
@@ -260,16 +266,17 @@ static void vrange_index_del(vrange_tab *t, uint64_t key, uintptr_t lo, uintptr_
         if (!cell->n) { nvn_hm_del(&t->cells, &c); free(cell->e); free(cell); }
     }
 }
-int vrange_put(vrange_tab *t, uint64_t key, const void *pool, uintptr_t lo, uintptr_t hi) {
+static int vrange_put_ex(vrange_tab *t, uint64_t key, const void *pool, uintptr_t lo, uintptr_t hi, uint64_t born, uint8_t flags) {
     if (hi <= lo) return 0;
     void *cur = nvn_hm_get(&t->map, &key);
     if (cur && t->ent) {
         size_t i = (size_t)(uintptr_t)cur - 1;
         if (i < t->n) {
-            if (t->ent[i].pool == pool && t->ent[i].lo == lo && t->ent[i].hi == hi) return 0;
+            if (t->ent[i].pool == pool && t->ent[i].lo == lo && t->ent[i].hi == hi &&
+                t->ent[i].born == born && t->ent[i].flags == flags) return 0;
             vrange_index_del(t, key, t->ent[i].lo, t->ent[i].hi);
-            t->ent[i] = (vrange_ent){key, pool, lo, hi};
-            vrange_index_add(t, key, lo, hi);
+            t->ent[i] = (vrange_ent){key, pool, lo, hi, born, flags};
+            vrange_index_add(t, key, lo, hi, born, flags);
             return 1;
         }
     }
@@ -280,10 +287,13 @@ int vrange_put(vrange_tab *t, uint64_t key, const void *pool, uintptr_t lo, uint
         t->cap = cap;
     }
     size_t i = t->n++;
-    t->ent[i] = (vrange_ent){key, pool, lo, hi};
+    t->ent[i] = (vrange_ent){key, pool, lo, hi, born, flags};
     nvn_hm_put(&t->map, &key, (void *)(uintptr_t)(i + 1));
-    vrange_index_add(t, key, lo, hi);
+    vrange_index_add(t, key, lo, hi, born, flags);
     return 1;
+}
+int vrange_put(vrange_tab *t, uint64_t key, const void *pool, uintptr_t lo, uintptr_t hi) {
+    return vrange_put_ex(t, key, pool, lo, hi, 0, 0);
 }
 static int vrange_del_at(vrange_tab *t, size_t i, uintptr_t *out_lo, uintptr_t *out_hi) {
     uintptr_t lo = t->ent[i].lo, hi = t->ent[i].hi;
@@ -312,13 +322,13 @@ int vrange_drop_pool(vrange_tab *t, const void *pool) {
     }
     return dropped;
 }
-int vrange_drop_range(vrange_tab *t, uintptr_t lo, uintptr_t hi) {
+static int vrange_drop_range_ex(vrange_tab *t, uintptr_t lo, uintptr_t hi, uint8_t skip_flags) {
     if (hi <= lo || !t->n) return 0;
     int dropped = 0;
     uint64_t c0 = (uint64_t)lo >> VRANGE_SHIFT, c1 = (uint64_t)(hi - 1) >> VRANGE_SHIFT;
     if (c1 - c0 + 1 > VRANGE_LARGE_CELLS) {
         for (size_t i = 0; i < t->n; ) {
-            if (t->ent[i].lo < hi && t->ent[i].hi > lo) { vrange_del_at(t, i, NULL, NULL); dropped = 1; }
+            if (t->ent[i].lo < hi && t->ent[i].hi > lo && !(t->ent[i].flags & skip_flags)) { vrange_del_at(t, i, NULL, NULL); dropped = 1; }
             else i++;
         }
         return dropped;
@@ -327,7 +337,7 @@ int vrange_drop_range(vrange_tab *t, uintptr_t lo, uintptr_t hi) {
         vrange_cell *cell = nvn_hm_get(&t->cells, &c);
         uint32_t j = 0;
         while (cell && j < cell->n) {
-            if (cell->e[j].lo < hi && cell->e[j].hi > lo) {
+            if (cell->e[j].lo < hi && cell->e[j].hi > lo && !(cell->e[j].flags & skip_flags)) {
                 uint64_t key = cell->e[j].key;
                 vrange_del(t, key, NULL, NULL);
                 dropped = 1;
@@ -336,7 +346,7 @@ int vrange_drop_range(vrange_tab *t, uintptr_t lo, uintptr_t hi) {
         }
     }
     for (size_t j = 0; j < t->large_n; ) {
-        if (t->large[j].lo < hi && t->large[j].hi > lo) {
+        if (t->large[j].lo < hi && t->large[j].hi > lo && !(t->large[j].flags & skip_flags)) {
             uint64_t key = t->large[j].key;
             vrange_del(t, key, NULL, NULL);
             dropped = 1;
@@ -344,29 +354,35 @@ int vrange_drop_range(vrange_tab *t, uintptr_t lo, uintptr_t hi) {
     }
     return dropped;
 }
-int vrange_overlaps(vrange_tab *t, uintptr_t lo, uintptr_t hi) {
+int vrange_drop_range(vrange_tab *t, uintptr_t lo, uintptr_t hi) {
+    return vrange_drop_range_ex(t, lo, hi, 0);
+}
+static int vrange_overlaps_born(vrange_tab *t, uintptr_t lo, uintptr_t hi, uint64_t max_born) {
     if (hi <= lo || !t->n) return 0;
     uint64_t c0 = (uint64_t)lo >> VRANGE_SHIFT, c1 = (uint64_t)(hi - 1) >> VRANGE_SHIFT;
     if (c1 - c0 + 1 > VRANGE_LARGE_CELLS) {
-        for (size_t i = 0; i < t->n; i++) if (t->ent[i].lo < hi && t->ent[i].hi > lo) return 1;
+        for (size_t i = 0; i < t->n; i++) if (t->ent[i].born <= max_born && t->ent[i].lo < hi && t->ent[i].hi > lo) return 1;
         return 0;
     }
-    for (size_t i = 0; i < t->large_n; i++) if (t->large[i].lo < hi && t->large[i].hi > lo) return 1;
+    for (size_t i = 0; i < t->large_n; i++) if (t->large[i].born <= max_born && t->large[i].lo < hi && t->large[i].hi > lo) return 1;
     for (uint64_t c = c0; c <= c1; c++) {
         const vrange_cell *cell = nvn_hm_get(&t->cells, &c);
         if (!cell) continue;
-        for (uint32_t i = 0; i < cell->n; i++) if (cell->e[i].lo < hi && cell->e[i].hi > lo) return 1;
+        for (uint32_t i = 0; i < cell->n; i++) if (cell->e[i].born <= max_born && cell->e[i].lo < hi && cell->e[i].hi > lo) return 1;
     }
     return 0;
 }
-static int vrange_find_max_ex(vrange_tab *t, uintptr_t addr, uintptr_t *out_lo, uintptr_t *out_hi, uintptr_t *out_min_lo) {
+int vrange_overlaps(vrange_tab *t, uintptr_t lo, uintptr_t hi) {
+    return vrange_overlaps_born(t, lo, hi, UINT64_MAX);
+}
+static int vrange_find_max_ex_born(vrange_tab *t, uintptr_t addr, uint64_t max_born, uintptr_t *out_lo, uintptr_t *out_hi, uintptr_t *out_min_lo) {
     if (!t->n) return 0;
     uintptr_t best_lo = addr, best_hi = 0, min_lo = UINTPTR_MAX;
     uint64_t c = (uint64_t)addr >> VRANGE_SHIFT;
     const vrange_cell *cell = nvn_hm_get(&t->cells, &c);
     if (cell) {
         for (uint32_t i = 0; i < cell->n; i++) {
-            if (cell->e[i].lo <= addr && cell->e[i].hi > addr) {
+            if (cell->e[i].born <= max_born && cell->e[i].lo <= addr && cell->e[i].hi > addr) {
                 if (cell->e[i].lo < min_lo) min_lo = cell->e[i].lo;
                 if (cell->e[i].hi > best_hi || (cell->e[i].hi == best_hi && cell->e[i].lo < best_lo)) {
                     best_hi = cell->e[i].hi; best_lo = cell->e[i].lo;
@@ -375,7 +391,7 @@ static int vrange_find_max_ex(vrange_tab *t, uintptr_t addr, uintptr_t *out_lo, 
         }
     }
     for (size_t i = 0; i < t->large_n; i++) {
-        if (t->large[i].lo <= addr && t->large[i].hi > addr) {
+        if (t->large[i].born <= max_born && t->large[i].lo <= addr && t->large[i].hi > addr) {
             if (t->large[i].lo < min_lo) min_lo = t->large[i].lo;
             if (t->large[i].hi > best_hi || (t->large[i].hi == best_hi && t->large[i].lo < best_lo)) {
                 best_hi = t->large[i].hi; best_lo = t->large[i].lo;
@@ -388,15 +404,18 @@ static int vrange_find_max_ex(vrange_tab *t, uintptr_t addr, uintptr_t *out_lo, 
     if (out_min_lo) *out_min_lo = min_lo;
     return 1;
 }
+static int vrange_find_max_ex(vrange_tab *t, uintptr_t addr, uintptr_t *out_lo, uintptr_t *out_hi, uintptr_t *out_min_lo) {
+    return vrange_find_max_ex_born(t, addr, UINT64_MAX, out_lo, out_hi, out_min_lo);
+}
 int vrange_find_max(vrange_tab *t, uintptr_t addr, uintptr_t *out_lo, uintptr_t *out_hi) {
     return vrange_find_max_ex(t, addr, out_lo, out_hi, NULL);
 }
-static int vrange_covers(vrange_tab *t, uintptr_t lo, uintptr_t hi) {
+static int vrange_covers_born(vrange_tab *t, uintptr_t lo, uintptr_t hi, uint64_t max_born) {
     if (hi <= lo || !t->n) return 0;
     uintptr_t cur = lo;
     while (cur < hi) {
         uintptr_t rhi = 0;
-        if (!vrange_find_max(t, cur, NULL, &rhi) || rhi <= cur) return 0;
+        if (!vrange_find_max_ex_born(t, cur, max_born, NULL, &rhi, NULL) || rhi <= cur) return 0;
         cur = rhi;
     }
     return 1;
@@ -411,7 +430,7 @@ int vtouch_overlaps(uintptr_t lo, uintptr_t hi) {
     size_t i = vtouch_first(lo);
     return i < g_nvtouch && g_vtouch[i].lo < hi;
 }
-static int pool_vtex_covers_locked(const pool_ent *p) { return vrange_covers(&g_vtex, p->lo, p->hi); }
+static int pool_vtex_covers_locked(const pool_ent *p) { return vrange_covers_born(&g_vtex, p->lo, p->hi, vtex_vis_seq()); }
 static int pool_vtex_base_eligible_locked(const pool_ent *p) {
     if (p->reach == REACH_SPAN) return 0;
     if (!(p->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) && (p->reach != REACH_END || big_of((uint64_t)p->lo) >= 0)) return 0;
@@ -435,7 +454,7 @@ static int addr_range_cmp_len_desc(const void *a, const void *b) {
 // g_vtex intervals of at least min_hole bytes. Every byte NOT strictly inside a live block-linear texture
 // (including any partially-occupied host VM page boundary) remains covered by an output sub-range.
 static int vrange_uncovered_locked(vrange_tab *t, uintptr_t lo, uintptr_t hi, uintptr_t pg, uintptr_t min_hole,
-                                   addr_range *out, int max_out, uintptr_t *saved_out) {
+                                   uint64_t max_born, addr_range *out, int max_out, uintptr_t *saved_out) {
     if (saved_out) *saved_out = 0;
     if (hi <= lo || !t->n || max_out <= 0) return 0;
     addr_range stack_buf[64];
@@ -456,13 +475,13 @@ static int vrange_uncovered_locked(vrange_tab *t, uintptr_t lo, uintptr_t hi, ui
     } while (0)
     uint64_t c0 = (uint64_t)lo >> VRANGE_SHIFT, c1 = (uint64_t)(hi - 1) >> VRANGE_SHIFT;
     if (c1 - c0 + 1 > VRANGE_LARGE_CELLS) {
-        for (size_t i = 0; i < t->n; i++) if (t->ent[i].lo < hi && t->ent[i].hi > lo) PUSH_RNG(t->ent[i].lo, t->ent[i].hi);
+        for (size_t i = 0; i < t->n; i++) if (t->ent[i].born <= max_born && t->ent[i].lo < hi && t->ent[i].hi > lo) PUSH_RNG(t->ent[i].lo, t->ent[i].hi);
     } else {
-        for (size_t i = 0; i < t->large_n; i++) if (t->large[i].lo < hi && t->large[i].hi > lo) PUSH_RNG(t->large[i].lo, t->large[i].hi);
+        for (size_t i = 0; i < t->large_n; i++) if (t->large[i].born <= max_born && t->large[i].lo < hi && t->large[i].hi > lo) PUSH_RNG(t->large[i].lo, t->large[i].hi);
         for (uint64_t c = c0; c <= c1; c++) {
             const vrange_cell *cell = nvn_hm_get(&t->cells, &c);
             if (!cell) continue;
-            for (uint32_t i = 0; i < cell->n; i++) if (cell->e[i].lo < hi && cell->e[i].hi > lo) PUSH_RNG(cell->e[i].lo, cell->e[i].hi);
+            for (uint32_t i = 0; i < cell->n; i++) if (cell->e[i].born <= max_born && cell->e[i].lo < hi && cell->e[i].hi > lo) PUSH_RNG(cell->e[i].lo, cell->e[i].hi);
         }
     }
     #undef PUSH_RNG
@@ -511,10 +530,11 @@ static int vrange_uncovered_locked(vrange_tab *t, uintptr_t lo, uintptr_t hi, ui
 }
 static int pool_vtex_will_carve_locked(const pool_ent *p) {
     if (!pool_vtex_base_eligible_locked(p)) return 0;
-    if (!vrange_overlaps(&g_vtex, p->lo, p->hi)) return 0;
+    uint64_t vis = vtex_vis_seq();
+    if (!vrange_overlaps_born(&g_vtex, p->lo, p->hi, vis)) return 0;
     uintptr_t pg = (uintptr_t)getpagesize(), saved = 0;
     addr_range uncov[GMEM_MAX_SUBS];
-    int nu = vrange_uncovered_locked(&g_vtex, p->lo, p->hi, pg, GMEM_VTEX_HOLE_MIN, uncov, GMEM_MAX_SUBS, &saved);
+    int nu = vrange_uncovered_locked(&g_vtex, p->lo, p->hi, pg, GMEM_VTEX_HOLE_MIN, vis, uncov, GMEM_MAX_SUBS, &saved);
     return nu > 0 && saved >= GMEM_VTEX_HOLE_MIN;
 }
 uint64_t pool_gsubs_bytes_locked(const pool_ent *p) {
@@ -543,16 +563,17 @@ static int pool_gsubs_hole_exposed_locked(const pool_ent *p, uintptr_t qlo, uint
     if (!p->ngsubs) return 0;
     uintptr_t cur = MAX(qlo, p->lo), lim = MIN(qhi, p->hi);
     if (cur >= lim) return 0;
+    uint64_t vis = vtex_vis_seq();
     for (int j = 0; j < p->ngsubs && cur < lim; j++) {
         uintptr_t slo = p->gsubs[j].lo, shi = p->gsubs[j].hi;
         if (shi <= cur) continue;
         if (slo > cur) {
             uintptr_t hhi = MIN(slo, lim);
-            if (!vrange_covers(&g_vtex, cur, hhi)) return 1;
+            if (!vrange_covers_born(&g_vtex, cur, hhi, vis)) return 1;
         }
         cur = MAX(cur, shi);
     }
-    if (cur < lim && !vrange_covers(&g_vtex, cur, lim)) return 1;
+    if (cur < lim && !vrange_covers_born(&g_vtex, cur, lim, vis)) return 1;
     return 0;
 }
 int pool_gmem_whole_locked(const pool_ent *p) {
@@ -837,6 +858,110 @@ void mtl_vtex_drop_pool(const void *pool) {
     }
     os_unfair_lock_unlock(&g_mu);
 }
+void mtl_vtex_drop_range(const void *mem, uint64_t size) {
+    if (!mem || !size || !atomic_load_explicit(&g_vtex_n, memory_order_relaxed)) return;
+    uintptr_t lo = (uintptr_t)mem, hi = lo + size;
+    if (hi <= lo) return;
+    os_unfair_lock_lock(&g_mu);
+    // Drop non-sparse textures whose virtual backing was unmapped or overwritten (mirrors own_pool_unmap_range_locked),
+    // so remapped virtual ranges reused as raw buffers are never carved out by stale g_vtex entries.
+    if (vrange_drop_range_ex(&g_vtex, lo, hi, VRANGE_F_SPARSE)) {
+        atomic_store_explicit(&g_vtex_n, g_vtex.n, memory_order_relaxed);
+        if (vseg_clear_skip_locked(lo, hi, 1)) atomic_fetch_add(&g_pool_gen, 1);
+    }
+    os_unfair_lock_unlock(&g_mu);
+}
+static void vtex_reclaim_range_locked(uintptr_t lo, uintptr_t hi, uint64_t vis, NSMutableArray<id<MTLBuffer>> **gone_p, int *reclaimed_p) {
+    if (!g_npool || hi <= lo) return;
+    pidx_sort();
+    uintptr_t pg = (uintptr_t)getpagesize();
+    for (int k = pidx_first_base_overlap(lo); k < g_npool; k++) {
+        pool_ent *p = &g_pools[g_pidx[k]];
+        if (p->lo >= hi) break;
+        if (p->hi <= lo) continue;
+        if ((!p->res && !p->ngsubs) || p->n_other || p->n_tex_reads) continue;
+        if (pool_vtex_skippable_locked(p)) {
+            if (p->ngsubs) {
+                if (!*gone_p) *gone_p = [NSMutableArray array];
+                pool_drop_gsubs_locked(p, *gone_p);
+            }
+            if (p->res) {
+                id<MTLBuffer> b = p->buf;
+                p->buf = nil; p->gpu = 0; p->blen = 0; p->res = 0; g_pool_res_n--;
+                if (b) {
+                    [g_keep removeObject:b];
+                    if (!*gone_p) *gone_p = [NSMutableArray array];
+                    [*gone_p addObject:b];
+                    if (!g_dead_pools) g_dead_pools = [NSHashTable weakObjectsHashTable];
+                    [g_dead_pools addObject:b];
+                }
+            }
+            p->gmem_skip = 1;
+            *reclaimed_p = 1;
+        } else if (!p->gsubs_dirty && pool_vtex_base_eligible_locked(p)) {
+            uint64_t wired_now = p->ngsubs ? pool_gsubs_bytes_locked(p) : p->blen;
+            uintptr_t saved = 0;
+            addr_range uncov[GMEM_MAX_SUBS];
+            int nu = vrange_uncovered_locked(&g_vtex, p->lo, p->hi, pg, GMEM_VTEX_HOLE_MIN, vis, uncov, GMEM_MAX_SUBS, &saved);
+            if (nu > 0 && saved >= GMEM_VTEX_HOLE_MIN) {
+                uint64_t wired_new = 0;
+                for (int j = 0; j < nu; j++) {
+                    uintptr_t a = uncov[j].lo & ~(pg - 1), b = (uncov[j].hi + pg - 1) & ~(pg - 1);
+                    wired_new += (uint64_t)(b - a);
+                }
+                if (wired_now > wired_new && (wired_now - wired_new) >= GMEM_VTEX_RECARVE_MIN) {
+                    p->gsubs_dirty = 1;
+                    *reclaimed_p = 1;
+                }
+            }
+        }
+    }
+}
+uint64_t mtl_vtex_publish_seq(void) {
+    return atomic_fetch_add_explicit(&g_vtex_submit_seq, 1, memory_order_acq_rel);
+}
+void mtl_sub_set_vtex_seq(uint64_t seq) {
+    uint64_t prev = atomic_exchange_explicit(&g_sub_vtex_seq, seq, memory_order_acq_rel);
+    if (seq >= prev && seq < atomic_load_explicit(&g_vtex_pend_min, memory_order_acquire)) return;
+    @autoreleasepool {
+    NSMutableArray<id<MTLBuffer>> *gone = nil;
+    os_unfair_lock_lock(&g_mu);
+    int changed = 0;
+    if (seq < prev) {
+        // Replaying an earlier-submitted queue: wake any pools whose skip/carve relied on newer textures
+        // and re-arm deferred reclaim for those newer entries when the sequence advances again.
+        uint64_t next_min = atomic_load_explicit(&g_vtex_pend_min, memory_order_relaxed);
+        for (size_t i = 0; i < g_vtex.n; i++) {
+            if (g_vtex.ent[i].born > seq && (g_vtex.ent[i].flags & VRANGE_F_RECLAIMED)) {
+                g_vtex.ent[i].flags &= (uint8_t)~VRANGE_F_RECLAIMED;
+                if (g_vtex.ent[i].born < next_min) next_min = g_vtex.ent[i].born;
+            }
+        }
+        atomic_store_explicit(&g_vtex_pend_min, next_min, memory_order_release);
+        for (int i = 0; i < g_npool; i++) {
+            pool_ent *p = &g_pools[i];
+            if (p->gmem_skip && !pool_gmem_skippable_locked(p)) { p->gmem_skip = 0; changed = 1; }
+            else if (p->ngsubs && !p->gsubs_dirty && pool_gsubs_hole_exposed_locked(p, p->lo, p->hi)) { p->gsubs_dirty = 1; changed = 1; }
+        }
+    }
+    if (seq >= atomic_load_explicit(&g_vtex_pend_min, memory_order_relaxed)) {
+        uint64_t next_min = UINT64_MAX;
+        for (size_t i = 0; i < g_vtex.n; i++) {
+            if (g_vtex.ent[i].flags & VRANGE_F_RECLAIMED) continue;
+            if (g_vtex.ent[i].born <= seq) {
+                g_vtex.ent[i].flags |= VRANGE_F_RECLAIMED;
+                vtex_reclaim_range_locked(g_vtex.ent[i].lo, g_vtex.ent[i].hi, seq, &gone, &changed);
+            } else if (g_vtex.ent[i].born < next_min) {
+                next_min = g_vtex.ent[i].born;
+            }
+        }
+        atomic_store_explicit(&g_vtex_pend_min, next_min, memory_order_release);
+    }
+    if (changed) atomic_fetch_add(&g_pool_gen, 1);
+    if (gone) pool_gone_release(gone);
+    os_unfair_lock_unlock(&g_mu);
+    }
+}
 void mtl_vtouch_add(const void *mem, uint64_t size) {
     if (!mem || !size) return;
     uintptr_t lo = (uintptr_t)mem, hi = lo + size;
@@ -846,61 +971,25 @@ void mtl_vtouch_add(const void *mem, uint64_t size) {
         atomic_fetch_add(&g_pool_gen, 1);
     os_unfair_lock_unlock(&g_mu);
 }
-void vtex_add(uint64_t serial, const void *pool, uintptr_t lo, uintptr_t hi) {
+void vtex_add(uint64_t serial, const void *pool, uintptr_t lo, uintptr_t hi, int sparse) {
     if (!serial || hi <= lo) return;
     @autoreleasepool {
     NSMutableArray<id<MTLBuffer>> *gone = nil;
     os_unfair_lock_lock(&g_mu);
-    if (vrange_put(&g_vtex, serial, pool, lo, hi)) {
+    uint64_t born = atomic_load_explicit(&g_vtex_submit_seq, memory_order_acquire);
+    uint64_t vis = vtex_vis_seq();
+    uint8_t flags = (uint8_t)((sparse ? VRANGE_F_SPARSE : 0) | (born <= vis ? VRANGE_F_RECLAIMED : 0));
+    if (vrange_put_ex(&g_vtex, serial, pool, lo, hi, born, flags)) {
         atomic_store_explicit(&g_vtex_n, g_vtex.n, memory_order_relaxed);
-        if (g_npool) {
-            pidx_sort();
+        if (born > vis) {
+            uint64_t cur_min = atomic_load_explicit(&g_vtex_pend_min, memory_order_relaxed);
+            if (born < cur_min) atomic_store_explicit(&g_vtex_pend_min, born, memory_order_release);
+        } else {
             int reclaimed = 0;
-            uintptr_t pg = (uintptr_t)getpagesize();
-            for (int k = pidx_first_base_overlap(lo); k < g_npool; k++) {
-                pool_ent *p = &g_pools[g_pidx[k]];
-                if (p->lo >= hi) break;
-                if (p->hi <= lo) continue;
-                if ((!p->res && !p->ngsubs) || p->n_other || p->n_tex_reads) continue;
-                if (pool_vtex_skippable_locked(p)) {
-                    if (p->ngsubs) {
-                        if (!gone) gone = [NSMutableArray array];
-                        pool_drop_gsubs_locked(p, gone);
-                    }
-                    if (p->res) {
-                        id<MTLBuffer> b = p->buf;
-                        p->buf = nil; p->gpu = 0; p->blen = 0; p->res = 0; g_pool_res_n--;
-                        if (b) {
-                            [g_keep removeObject:b];
-                            if (!gone) gone = [NSMutableArray array];
-                            [gone addObject:b];
-                            if (!g_dead_pools) g_dead_pools = [NSHashTable weakObjectsHashTable];
-                            [g_dead_pools addObject:b];
-                        }
-                    }
-                    p->gmem_skip = 1;
-                    reclaimed = 1;
-                } else if (!p->gsubs_dirty && pool_vtex_base_eligible_locked(p)) {
-                    uint64_t wired_now = p->ngsubs ? pool_gsubs_bytes_locked(p) : p->blen;
-                    uintptr_t saved = 0;
-                    addr_range uncov[GMEM_MAX_SUBS];
-                    int nu = vrange_uncovered_locked(&g_vtex, p->lo, p->hi, pg, GMEM_VTEX_HOLE_MIN, uncov, GMEM_MAX_SUBS, &saved);
-                    if (nu > 0 && saved >= GMEM_VTEX_HOLE_MIN) {
-                        uint64_t wired_new = 0;
-                        for (int j = 0; j < nu; j++) {
-                            uintptr_t a = uncov[j].lo & ~(pg - 1), b = (uncov[j].hi + pg - 1) & ~(pg - 1);
-                            wired_new += (uint64_t)(b - a);
-                        }
-                        if (wired_now > wired_new && (wired_now - wired_new) >= GMEM_VTEX_RECARVE_MIN) {
-                            p->gsubs_dirty = 1;
-                            reclaimed = 1;
-                        }
-                    }
-                }
-            }
+            vtex_reclaim_range_locked(lo, hi, vis, &gone, &reclaimed);
             if (reclaimed) atomic_fetch_add(&g_pool_gen, 1);
+            if (gone) pool_gone_release(gone);
         }
-        if (gone) pool_gone_release(gone);
     }
     os_unfair_lock_unlock(&g_mu);
     }
@@ -1030,7 +1119,8 @@ void pool_materialize(pool_ent *p) {   // caller holds g_mu
 void pool_res(int i) {
     pool_ent *p = &g_pools[i];
     if (p->res) return;
-    if (p->ngsubs) {
+    int dropped_subs = p->ngsubs > 0;
+    if (dropped_subs) {
         @autoreleasepool {
             NSMutableArray<id<MTLBuffer>> *gone = [NSMutableArray array];
             pool_drop_gsubs_locked(p, gone);
@@ -1039,6 +1129,7 @@ void pool_res(int i) {
     }
     pool_materialize(p);
     res_add(p->buf); res_commit(); p->res = 1; g_pool_res_n++;
+    if (dropped_subs) atomic_fetch_add(&g_pool_gen, 1);
 }
 int pool_gmem_prepare_carve_locked(pool_ent *p, NSMutableArray<id<MTLBuffer>> *gone) {
     int eligible = pool_vtex_base_eligible_locked(p) && (!p->res || (!p->n_tex_reads && p->gsubs_dirty));
@@ -1050,7 +1141,7 @@ int pool_gmem_prepare_carve_locked(pool_ent *p, NSMutableArray<id<MTLBuffer>> *g
     if (p->ngsubs && !p->gsubs_dirty) return 1;
     uintptr_t pg = (uintptr_t)getpagesize(), saved = 0;
     addr_range uncov[GMEM_MAX_SUBS];
-    int nu = vrange_uncovered_locked(&g_vtex, p->lo, p->hi, pg, GMEM_VTEX_HOLE_MIN, uncov, GMEM_MAX_SUBS, &saved);
+    int nu = vrange_uncovered_locked(&g_vtex, p->lo, p->hi, pg, GMEM_VTEX_HOLE_MIN, vtex_vis_seq(), uncov, GMEM_MAX_SUBS, &saved);
     if (nu <= 0 || saved < GMEM_VTEX_HOLE_MIN) {
         if (p->ngsubs) pool_drop_gsubs_locked(p, gone);
         p->gsubs_dirty = 0;
@@ -1277,10 +1368,6 @@ static void pool_take_out(const void *mem, NSMutableArray<id<MTLBuffer>> *gone, 
                 [g_keep removeObject:b]; [gone addObject:b]; if (g_pools[i].res) g_pool_res_n--;
                 if (!g_dead_pools) g_dead_pools = [NSHashTable weakObjectsHashTable];
                 [g_dead_pools addObject:b];
-                if (record_run && (g_pools[i].flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL)) {
-                    if (!retire_views) retire_views = [NSMutableArray array];
-                    [retire_views addObject:b];
-                }
             }
             pidx_before_swap_remove_locked(i, g_npool - 1);
             g_pools[i] = g_pools[--g_npool]; g_plast = -1; atomic_fetch_add(&g_pool_gen, 1);
@@ -1580,10 +1667,7 @@ static void vspan_reclaim_covered_locked(uintptr_t slo, uintptr_t shi) {
         }
         atomic_fetch_add(&g_pool_gen, 1);
     }
-    if (gone) {
-        big_retire_chunks_note(gone);
-        pool_gone_release(gone);
-    }
+    if (gone) pool_gone_release(gone);
     }
 }
 static int vspan_should_drain_locked(uintptr_t lo, uintptr_t hi) {
@@ -1606,6 +1690,23 @@ int vspan_needs_drain_addr(uint64_t addr, uintptr_t *lo_out, uintptr_t *hi_out) 
         if (!(want_lo >= g_pools[bi].lo && want_hi <= g_pools[bi].hi) && vspan_should_drain_locked(want_lo, want_hi)) {
             need = 1; wlo = want_lo; whi = want_hi;
         }
+    }
+    os_unfair_lock_unlock(&g_mu);
+    if (need) { if (lo_out) *lo_out = wlo; if (hi_out) *hi_out = whi; }
+    return need;
+}
+int vspan_needs_drain_range(uint64_t addr, uint64_t len, uintptr_t *lo_out, uintptr_t *hi_out) {
+    if (!addr || len < VSPAN_DRAIN_MIN || !atomic_load_explicit(&g_dead_span_n, memory_order_relaxed)) return 0;
+    int need = 0; uintptr_t wlo = 0, whi = 0;
+    os_unfair_lock_lock(&g_mu);
+    uintptr_t clo = 0, chi = 0; int bi = -1;
+    if (vseg_contig_locked(addr, &clo, &chi, &bi) && len <= UINT64_MAX - addr && addr + len <= chi && addr + len > g_pools[bi].hi) {
+        uintptr_t slo = (uintptr_t)addr, shi = (uintptr_t)(addr + len);
+        uintptr_t blo = 0, bhi = 0;
+        if (vrange_find_max(&g_vbuf, (uintptr_t)addr, &blo, &bhi) && blo <= slo && bhi >= shi) {
+            slo = MAX(blo, clo); shi = MIN(bhi, chi);
+        }
+        if (vspan_should_drain_locked(slo, shi)) { need = 1; wlo = slo; whi = shi; }
     }
     os_unfair_lock_unlock(&g_mu);
     if (need) { if (lo_out) *lo_out = wlo; if (hi_out) *hi_out = whi; }

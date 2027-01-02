@@ -1,0 +1,45 @@
+# Two Point Museum (Switch 2, v0 / 12.0.242469). Plays on the Mac: see README.md
+# Unity 6000.0.63f1 IL2CPP with FMOD, Nintendo SDK 20.5.21 built for Switch 2 (Ounce), NVN2.
+
+# ---- Identity ----
+title_id	0400A02022D2A000
+program_id	0400A02022D2A000
+
+# ---- App ----
+name	Two Point Museum
+ipa	TwoPointMuseum.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v0	12.0.242469	main=198e4f9f2d9ffcfc579f4ac7597d1c74	sdk=17352c51577c1179f59981b7824a027b
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+modules	main sdk
+romfs_marker	Data/StreamingAssets/aa/Switch2/audio-music_assets_all.bundle
+zip_store	.bundle:.dat:.unity3d:.webm:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource on the Switch 2's 9 GiB pool; Unity maps its own
+# alias regions and never sets a heap. Opening gameplay in Memento Mile mapped up to +5.77 GiB
+# in the alias region (3.54 GiB mapped at once), so size the alias region to 8 GiB for headroom.
+mem_reserve	0x228000000
+mem_alias	0x200000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x1000000
+
+# ---- Graphics ----
+# Unity calls nvnDeviceSetDepthMode with near = 0 during startup.
+depth_mode	zero
+
+# ---- Frame rate ----
+# Stock pacing caps the main menu and museums at 30 fps (Application.targetFrameRate = 30,
+# QualitySettings.vSyncCount = 2, present interval 2). The shared structural Unity limiter
+# raises both to 60 fps and paces presentation accordingly; DM_FPS_TARGET=30 restores 30 fps.
+fps_target	60
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	Two Point Museum shaders

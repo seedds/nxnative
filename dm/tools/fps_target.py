@@ -109,10 +109,17 @@ def find(img, text_end, ro_off, data_off):
     return g, f, f'target frame rate at [{g:#x}]+{f:#x}: {len(readers[(g, f)])} readers of 60 / target, set to ' + ', '.join(f'{v} at {a:#x}' for a, v in st)
 
 
-def find_re_engine(img, text_end, data_off):
-    """Find the float MaxFps of via.Application through its timing loop and native accessors."""
+def _find_re_engine_all(img, text_end, data_off, data_end=None):
+    """Find the float MaxFps of via.Application and its GameThread loop read site(s).
+
+    Returns (ptr, field, cap_sites, why) where cap_sites is a sorted tuple of
+    (cap_pc, cap_insn) for the ldr s1,[x19,#MaxFps] instructions inside the
+    reviewed GameThread timing loop.
+    """
     if not all(name in img for name in (b'via.Application\0', b'get_MaxFps\0', b'set_MaxFps\0')):
-        return None, None, ''
+        return None, None, (), ''
+    if data_end is None:
+        data_end = len(img)
     # The reviewed GameThread loop compares elapsed frame units (stored to [x19, #0x41c]
     # immediately before or after the compare) with BaseFps / MaxFps. Its fixed-step
     # branch divides the same pair of fields inside the same FDE without changing BaseFps.
@@ -122,68 +129,110 @@ def find_re_engine(img, text_end, data_off):
     starts = [start for start, _ in ranges]
     elapsed_store = 0xbd041e60  # str s0,[x19,#0x41c]
     store_bytes = struct.pack('<I', elapsed_store)
-    fields = set()
+    field_sites = {}
     for at in _sites(img, store_bytes, text_end):
-        for pos, expect_store_first in ((at - 8, True), (at - 12, False)):
-            if pos < 4 or pos + 16 > text_end: continue
-            cap, div_w, w2, w3 = struct.unpack_from('<4I', img, pos)
-            if cap & 0xffc003ff != 0xbd400261: continue                  # ldr s1,[x19,#MaxFps]
-            if (div_w & 0xffe0fc00) != 0x1e201800 or (div_w >> 16 & 31) != 1: continue  # fdiv sD,sB,s1
-            d, b = div_w & 31, (div_w >> 5) & 31
-            fcmp = 0x1e202000 | d << 5                                   # fcmp sD,s0
-            if (w2, w3) != ((elapsed_store, fcmp) if expect_store_first else (fcmp, elapsed_store)): continue
+        i = bisect.bisect_right(starts, at) - 1
+        if i < 0: continue
+        start, end = ranges[i]
+        if not (start <= at < end): continue
+        for fcmp_at in (at - 4, at + 4):
+            if not (start <= fcmp_at <= end - 4): continue
+            fcmp = struct.unpack_from('<I', img, fcmp_at)[0]
+            if (fcmp & 0xfffffc1f) != 0x1e202000: continue               # fcmp sD,s0
+            d = (fcmp >> 5) & 31
+            # Switch 1 schedules ldr s1; fdiv sD,sB,s1 right before fcmp/str; Switch 2
+            # interleaves the elapsed-time conversion between ldr s1, fdiv, and fcmp.
+            scan_hi = min(at, fcmp_at)
+            div_pc = None
+            div_w = 0
+            for k in range(scan_hi - 4, max(start, scan_hi - 64) - 4, -4):
+                w = struct.unpack_from('<I', img, k)[0]
+                if (w & 0xfffffc1f) == (0x1e211800 | d):                 # fdiv sD,sB,s1
+                    div_pc, div_w = k, w
+                    break
+            if div_pc is None: continue
+            b = (div_w >> 5) & 31
+            cap_pc = None
+            cap = 0
+            for k in range(div_pc - 4, max(start, div_pc - 48) - 4, -4):
+                w = struct.unpack_from('<I', img, k)[0]
+                if (w & 0xffc003ff) == 0xbd400261:                       # ldr s1,[x19,#MaxFps]
+                    cap_pc, cap = k, w
+                    break
+            if cap_pc is None: continue
             limit = (cap >> 10 & 0xfff) * 4
             if limit < 4: continue
-            i = bisect.bisect_right(starts, pos) - 1
-            if i < 0: continue
-            start, end = ranges[i]
-            if pos < start or pos + 16 > end: continue
             base_load = ((cap & 0x003ffc00) - 0x400) | 0xbd400260 | b    # ldr sB,[x19,#BaseFps]
-            if not any(struct.unpack_from('<I', img, k)[0] == base_load for k in range(start, pos, 4)): continue
+            if not any(struct.unpack_from('<I', img, k)[0] == base_load for k in range(start, div_pc, 4)): continue
             fixed_load = cap - 1                                         # ldr s0,[x19,#MaxFps]
             fdiv_fixed0 = 0x1e201800 | b << 5                            # fdiv s0,sB,s0
             fdiv_fixed1 = 0x1e201801 | b << 5                            # fdiv s1,sB,s0
             matched_fixed = False
-            for k in range(pos + 16, end - 8, 4):
+            for k in range(max(at, fcmp_at) + 4, end - 8, 4):
                 if struct.unpack_from('<I', img, k)[0] != fixed_load: continue
                 nxt = struct.unpack_from('<3I', img, k + 4) if k + 16 <= end else struct.unpack_from('<2I', img, k + 4)
-                if nxt[:2] == (0xf9000bf9, fdiv_fixed1):
+                if nxt[1] == fdiv_fixed1 and (nxt[0] == 0xf9000bf9 or (nxt[0] & 0xffe0ffe0) == 0xaa0003e0):
                     matched_fixed = True; break
                 if nxt[0] == fdiv_fixed0 and elapsed_store in nxt[1:]:
                     matched_fixed = True; break
             if matched_fixed:
-                fields.add(limit)
-    if not fields: return None, None, ''
+                field_sites.setdefault(limit, set()).add((cap_pc, cap))
+    if not field_sites: return None, None, (), ''
 
-    # Four neighboring accessors get/set the base and get/set MaxFps through
-    # the same singleton. Their GOT relocations yield the pointer slot.
+    # Four neighboring accessors get/set BaseFps and get/set MaxFps through
+    # the same singleton: Switch 1 uses packed 20-byte GOT loads; Switch 2 uses
+    # 16-byte-aligned (32-byte stride, udf/nop padded) direct adrp+add loads.
     rel = relocated(img)
     candidates = set()
-    for limit in fields:
+    for limit in field_sites:
         base = limit - 4
         getter = struct.pack('<3I', 0xf9400108, 0xbd400100 | base << 8, 0xd65f03c0)
         for at in _sites(img, getter, text_end):
             first = at - 8
-            if first < 0 or first + 80 > text_end: continue
-            slots = set()
-            for j, field in enumerate((base, base, limit, limit)):
-                pc = first + j * 20
-                page, got, obj, access, ret = struct.unpack_from('<5I', img, pc)
-                op = 0xbd400100 if j % 2 == 0 else 0xbd000100
-                if (page & 0x9f00001f != 0x90000008 or got & 0xffc003ff != 0xf9400108
-                        or obj != 0xf9400108 or access != op | field << 8 or ret != 0xd65f03c0):
-                    break
-                slots.add(rel.get(adrp_page(page, pc) + (got >> 10 & 0xfff) * 8))
-            else:
-                if len(slots) != 1: continue
-                ptr = slots.pop()
-                if ptr is not None and data_off <= ptr and ptr % 8 == 0:
-                    candidates.add((ptr, limit))
+            if first < 0: continue
+            for stride in (20, 32):
+                if first + 3 * stride + 20 > text_end: continue
+                slots = set()
+                for j, field in enumerate((base, base, limit, limit)):
+                    pc = first + j * stride
+                    page, addr_lo, obj, access, ret = struct.unpack_from('<5I', img, pc)
+                    op = 0xbd400100 if j % 2 == 0 else 0xbd000100
+                    if page & 0x9f00001f != 0x90000008 or obj != 0xf9400108 or access != op | field << 8 or ret != 0xd65f03c0:
+                        break
+                    if addr_lo & 0xffc003ff == 0xf9400108:
+                        slot = rel.get(adrp_page(page, pc) + (addr_lo >> 10 & 0xfff) * 8)
+                    elif addr_lo & 0xffc003ff == 0x91000108:
+                        slot = adrp_page(page, pc) + (addr_lo >> 10 & 0xfff)
+                    else:
+                        break
+                    if stride == 32 and j < 3:
+                        pad = struct.unpack_from('<3I', img, pc + 20)
+                        if not all(p in (0, 0xd503201f) for p in pad):
+                            break
+                    slots.add(slot)
+                else:
+                    if len(slots) != 1: continue
+                    ptr = slots.pop()
+                    if ptr is not None and data_off <= ptr <= data_end - 8 and ptr % 8 == 0:
+                        candidates.add((ptr, limit))
     if len(candidates) > 1:
-        return None, None, '[RED] multiple via.Application MaxFps candidates'
-    if not candidates: return None, None, ''
+        return None, None, (), '[RED] multiple via.Application MaxFps candidates'
+    if not candidates: return None, None, (), ''
     ptr, field = candidates.pop()
-    return ptr, field, f'RE Engine MaxFps at [{ptr:#x}]+{field:#x}'
+    sites = tuple(sorted(field_sites[field]))
+    return ptr, field, sites, f'RE Engine MaxFps at [{ptr:#x}]+{field:#x}'
+
+
+def find_re_engine(img, text_end, data_off, data_end=None):
+    """Find the float MaxFps of via.Application through its timing loop and native accessors."""
+    ptr, field, _, why = _find_re_engine_all(img, text_end, data_off, data_end)
+    return ptr, field, why
+
+
+def find_re_engine_cap_sites(img, text_end, data_off, data_end=None):
+    """Return the verified ldr s1,[x19,#MaxFps] site(s) in RE Engine's GameThread timing loop."""
+    ptr, _, sites, _ = _find_re_engine_all(img, text_end, data_off, data_end)
+    return sites if ptr is not None else ()
 
 
 def find_hedgehog_engine(img, text_end, data_off, data_end):
@@ -278,7 +327,7 @@ def find_mt_framework(img, text_end, data_off, data_end):
 
 
 def find_float(img, text_end, data_off, data_end):
-    ptr, field, why = find_re_engine(img, text_end, data_off)
+    ptr, field, why = find_re_engine(img, text_end, data_off, data_end)
     if why: return ptr, field, why
     ptr, field, why = find_mt_framework(img, text_end, data_off, data_end)
     return (ptr, field, why) if why else find_hedgehog_engine(img, text_end, data_off, data_end)

@@ -1653,6 +1653,14 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Fix:** `front_mac.m` does not report the game window resigning key while the box is up (`g_text_box`). `ShowKeyboard`'s applet still sends its own out-of-focus / in-focus pair (`DM_APPLET`).
 - **Found on:** [Monster Hunter Rise](../../dm/games/0100B04011742000/README.md).
 
+### Modeless keyboard (`nn::swkbd::ModelessKeyboard`) and `nn::imf`
+
+- **Symptom:** `CRASH sig=11` (`addr=0`, `sdk+0x1e1994`) when opening character name entry in a Switch 2 game (Monster Hunter Wilds).
+- **Cause:** Switch 2 SDK 21+ games use `nn::swkbd::ModelessKeyboard` paired with an `nn::imf` Swkbd session instead of `InlineKeyboard`. `ModelessKeyboard::Initialize` calls the SDK's `nn::applet::CreateLibraryApplet` and `StartLibraryAppletImmediately`, which dereference a null applet proxy because no software-keyboard library applet exists on the host. Unlike `InlineKeyboard`, `ModelessKeyboard` callbacks (`Initialized`, `EntryConfirmed`, `EntryCanceled`, `ForcedFinalize`) carry only `void *userData` (`sdk+0x5c8200..0x5c83a8`), while UTF-8 text exchange happens through `nn::imf` (`CreateSession`, `ReadMessage`, `WriteText`, `ReadText`, `SetSelection`, `PassHidStateSet`, `TerminateComposition`, `DeleteSession`, `IsSessionInUse`).
+- **Fix:** `hle_swkbd.c` implements `nn::swkbd::ModelessKeyboard` (`Initialize`, `Finalize`, destructors, callback setters, `Appear`, `Disappear`, `Calc`) and `nn::imf` locally. `Calc` drives state `0 → 4` with `Initialized`, enters state `2` on `Appear` and queues `nn::imf` `RequestText` (`type=3`) to capture the game's existing text via `WriteText`, prompts via `DM_KBD` or `front_text_input`, queues `UpdateSelection` (`type=2`) + `ReplaceText` (`type=4`) for `ReadText`, and fires `EntryConfirmed` or `EntryCanceled` when returning to state `4`. `PassHidStateSet` copies the 0x800-byte active unit and zeroes the 0x800-byte scratch half of `HidStateSet` (`sdk+0x740b40`, `0x740eb0`).
+- **Check:** `t_swkbd` tests `ModelessKeyboard` + `nn::imf` initialization, `RequestText` → `WriteText` → `UpdateSelection` + `ReplaceText` → `ReadText` → `EntryConfirmed`, and `EntryCanceled`.
+- **Found on:** [Monster Hunter Wilds](../../dm/games/04000D2024A7C000/README.md) (SDK 21.4.3, Hunter and Palico naming in Character Creation).
+
 ### `nn::ngc::ProfanityFilter` vtable and by-name overloads
 
 - **Symptom:** `CRASH sig=10` at a heap address, called from `main+0x6bca160` right after the name was entered (Monster Hunter Rise); crash in `lmem::AllocateFromExpHeap` under `ngc::ProfanityFilter::MaskProfanityWordsInText` right after the character name is entered (DARK SOULS: REMASTERED); filter methods among the undefined imports with no hook, found from the import list before they were met (The Great Ace Attorney Chronicles).

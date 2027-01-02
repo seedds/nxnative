@@ -603,6 +603,7 @@ static void read_layout(module_t *m, const char *dir) {
         else if (!strcmp(key, "FPS_STARTUP_INTERVAL")) m->fps_startup_interval = v;
         else if (!strcmp(key, "FPS_CUT_MODE")) m->fps_cut_mode = v;
         else if (!strcmp(key, "LIQUID_RENDER_PERIOD")) m->liquid_render_period = v;
+        else if (!strcmp(key, "RE_ENGINE_FPS_TARGET")) m->re_fps_target = v;
         else if (!strcmp(key, "CRY_MAXFPS")) m->cry_maxfps = v;
         else if (!strcmp(key, "CRY_RENDER_PERIOD")) m->cry_render_period = v;
         else if (!strcmp(key, "MONOLITH_INTERVAL")) m->monolith_interval = v;
@@ -699,6 +700,15 @@ void dm_fps_state_apply(void) {
             else
                 LOG("[RED] %s: DM_FPS_TARGET=%s: runtime frame-rate patch supports 0, 30 or 60 fps; keeping original timing", m->name, e);
         }
+        if (m->re_fps_target && !m->native_fps_blocked) {
+            const char *e = getenv("DM_FPS_TARGET");
+            int t = e ? atoi(e) : DM_GAME_FPS_TARGET;
+            const char *src = e ? "DM_FPS_TARGET" : "game profile fps_target";
+            if (t == 120 && DM_GAME_FPS_MAX < 120) t = 60;
+            float f = (t == 30 || t == 60 || t == 120) ? (float)t : 0.0f;
+            memcpy(m->base + m->re_fps_target, &f, sizeof f);
+            if (f > 0.0f) LOG("%s: RE Engine MaxFps loop override %.0f fps (%s)", m->name, f, src);
+        }
         if (!m->fps_startup_interval || m->native_fps_blocked) continue;
         const char *e = getenv("DM_FPS_TARGET");
         int t = e ? atoi(e) : DM_GAME_FPS_TARGET;
@@ -738,9 +748,9 @@ static void install_key_page(module_t *m) {
     for (int k = 0; k < KEY_N; k++) if (!page[m->key_idx[k]]) die("%s: key page entry %d is 0 (host key not created) -- the game would read TSD slot 0", m->name, k);
     if (mprotect(m->base + m->key_page_off, m->key_page_size, PROT_READ)) die("%s key page mprotect", m->name);
     if (m->fps_state_off) install_fps_state(m);
-    if (m->fps_startup_interval || m->liquid_render_period || m->fps_cut_mode) {
-        int n = (m->fps_startup_interval != 0) + (m->liquid_render_period != 0) + (m->fps_cut_mode != 0);
-        uint64_t off = m->fps_startup_interval ? m->fps_startup_interval : m->liquid_render_period ? m->liquid_render_period : m->fps_cut_mode;
+    if (m->fps_startup_interval || m->liquid_render_period || m->fps_cut_mode || m->re_fps_target) {
+        int n = (m->fps_startup_interval != 0) + (m->liquid_render_period != 0) + (m->fps_cut_mode != 0) + (m->re_fps_target != 0);
+        uint64_t off = m->fps_startup_interval ? m->fps_startup_interval : m->liquid_render_period ? m->liquid_render_period : m->fps_cut_mode ? m->fps_cut_mode : m->re_fps_target;
         uint64_t patch = m->patch_off < 0 ? (m->back_off ? m->back_off : m->image_size) : (uint64_t)m->patch_off;
         if (m->fps_state_off || n > 1 ||
             off != m->key_page_off + m->key_page_size || off > UINT32_MAX || off >= patch || off > m->size - 4)

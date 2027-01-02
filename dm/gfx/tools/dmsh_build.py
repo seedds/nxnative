@@ -1020,6 +1020,7 @@ def finish(key, w, j, c1):
     src = dmsh_rewrite.mul_extended(src)   # scalar extended products without the optnone wrapper (see mul_extended)
     try: src = dmsh_rewrite.float_add_msl(src)   # a float add's compare-and-swap loop as one native atomic add (see float_add_msl)
     except ValueError as e: return 'float atomic add rewrite failed', str(e)[:160], None
+    src = dmsh_rewrite.noop_rmw_atomics(src)   # identity RMW atomics (InterlockedOr/Add/Xor 0, And ~0) as atomic_load_explicit (see noop_rmw_atomics)
     try: src = dmsh_rewrite.gather_offsets(src)   # four gathers instead of a wrapper's loop over their offsets (see gather_offsets)
     except ValueError as e: return 'gather offsets rewrite failed', str(e)[:160], None
     src = dmsh_rewrite.ldsm_barriers(src)   # LDSM's brackets order device memory as well: the barrier after the reads waits for them (see ldsm_barriers); before hmma_msl, whose helper has barriers of its own

@@ -124,6 +124,7 @@ static inline void mem_keep_add_locked(id<MTLBuffer> buf) {
 }
 
 _Atomic uint64_t g_pool_gen = 1;
+_Atomic uint64_t g_phys_pool_gen = 1;
 _Atomic uint64_t g_vbuf_gen = 1;
 static __thread pc_tab t_pc_tl;
 pc_tab g_pc_rep;
@@ -1108,13 +1109,14 @@ static void pool_new_put(pool_new *n) {   // caller holds g_mu
     if (!n->sparse_run && n->size >= BIG_MIN && pool_chunks() && g_nbig < BIG_MAX) {
         int *ch = calloc(((n->b - n->a) >> 24) + 1, sizeof *ch); if (!ch) MDIE("pool chunk table");
         g_big[g_nbig++] = (big_pool){n->lo, n->hi, n->a, n->b, n->mem, ch, 0, 0, n->flags};
-        g_pidx_ok = 0; g_plast = -1; atomic_fetch_add(&g_pool_gen, 1); g_pool_adds++; atomic_fetch_add(&g_big_n, 1);
+        g_pidx_ok = 0; g_plast = -1; atomic_fetch_add(&g_pool_gen, 1); atomic_fetch_add(&g_phys_pool_gen, 1); g_pool_adds++; atomic_fetch_add(&g_big_n, 1);
         static int nl; if (nl++ < 8) MLOG("memory pool %p+%llu MB: in chunks, wired as far as lookups reach", n->mem, (unsigned long long)(n->size >> 20));
         return;
     }
     if (g_npool < 0) MDIE("memory pool table underflow");
     if (g_npool >= g_cap) { g_cap = g_cap ? g_cap * 2 : 64; g_pools = realloc_or_die(g_pools, (size_t)g_cap * sizeof *g_pools, "the memory pool table"); }
     g_plast = -1; atomic_fetch_add(&g_pool_gen, 1);
+    if (!n->sparse_run && !(n->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL)) atomic_fetch_add(&g_phys_pool_gen, 1);
     g_pools[g_npool++] = (pool_ent){n->lo, n->hi, n->a, nil, 0, n->mem, 0, clock_gettime_nsec_np(CLOCK_MONOTONIC), n->hi, n->sparse_run ? REACH_SHORT : REACH_END, 0, 0, 0, n->flags, 0, 0};
     pidx_insert_locked(g_npool - 1);
     g_pool_adds++;
@@ -1314,10 +1316,11 @@ static void pool_take_out(const void *mem, NSMutableArray<id<MTLBuffer>> *gone, 
         if (record_run && !noted) prun_note_locked(g_big[bg].lo, g_big[bg].hi, nil);
         if (g_big[bg].has_chunks) atomic_fetch_sub_explicit(&g_big_chunked_n, 1, memory_order_relaxed);
         bbuf_drop_range(g_big[bg].lo, g_big[bg].hi);
-        free(g_big[bg].chunk); g_big[bg] = g_big[--g_nbig]; g_pidx_ok = 0; g_plast = -1; atomic_fetch_add(&g_pool_gen, 1); atomic_fetch_sub(&g_big_n, 1);
+        free(g_big[bg].chunk); g_big[bg] = g_big[--g_nbig]; g_pidx_ok = 0; g_plast = -1; atomic_fetch_add(&g_pool_gen, 1); atomic_fetch_add(&g_phys_pool_gen, 1); atomic_fetch_sub(&g_big_n, 1);
     }
     if (removed_virt && rhi > rlo) gsb_tmp_drop_range(rlo, rhi);
     if (removed_ord && ohi > olo) {
+        atomic_fetch_add(&g_phys_pool_gen, 1);
         gsb_tmp_drop_range(olo, ohi);
         int still = 0;
         for (int i = 0; i < g_npool && !still; i++) if (g_pools[i].lo < ohi && g_pools[i].hi > olo) still = 1;
@@ -1363,7 +1366,7 @@ int big_new(big_pool *b, uintptr_t lo, uintptr_t hi, uintptr_t end, int reach) {
     if (!buf) { MLOG("[RED] memory pool %p: the zero-copy buffer over %#lx..%#lx was refused", b->mem, (unsigned long)lo, (unsigned long)end); return -1; }
     if (g_npool < 0) MDIE("memory pool table underflow");
     if (g_npool >= g_cap) { g_cap = g_cap ? g_cap * 2 : 64; g_pools = realloc_or_die(g_pools, (size_t)g_cap * sizeof *g_pools, "the memory pool table"); }
-    g_pidx_ok = 0; atomic_fetch_add(&g_pool_gen, 1);
+    g_pidx_ok = 0; atomic_fetch_add(&g_pool_gen, 1); atomic_fetch_add(&g_phys_pool_gen, 1);
     g_pools[g_npool++] = (pool_ent){lo < b->lo ? b->lo : lo, hi > b->hi ? b->hi : hi, lo, buf, buf.gpuAddress, b->mem, 0, clock_gettime_nsec_np(CLOCK_MONOTONIC), end > b->hi ? b->hi : end, reach, 0, 0, buf.length, b->flags, 0, 0};
     mem_keep_add_locked(buf);
     return g_npool - 1;
@@ -1381,7 +1384,7 @@ void big_take_chunks_locked(big_pool *b, NSMutableArray<id<MTLBuffer>> *gone) { 
         }
         g_pools[i] = g_pools[--g_npool];
         g_pidx_ok = 0; g_plast = -1;
-        atomic_fetch_add(&g_pool_gen, 1);
+        atomic_fetch_add(&g_pool_gen, 1); atomic_fetch_add(&g_phys_pool_gen, 1);
         if (i < g_npool) big_moved(i);
         i--;
     }

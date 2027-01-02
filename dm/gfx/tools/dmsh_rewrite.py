@@ -236,6 +236,49 @@ def float_add_msl(msl):
     if not head: raise ValueError('float_add_msl: no "using namespace metal;" to put dm_atomic_add_f32 after')
     return out[:head.end()] + FLOAT_ADD_HELPER + out[head.end():]
 
+# HLSL/DXIL lacks an atomic load intrinsic, so shaders use InterlockedOr(x, 0) / InterlockedAdd(x, 0) /
+# InterlockedXor(x, 0) / InterlockedAnd(x, ~0) for coherent reads in persistent-thread work queues.
+# SPIRV-Cross emits atomic_fetch_{or,add,xor,and}_explicit(..., identity, memory_order_relaxed), which
+# compiles to a read-modify-write device atomic on Apple Silicon and bounces the cache line exclusively
+# across all cores in spinloops (Monster Hunter Wilds RE Engine persistent meshlet culling:
+# c4ca078f21fbcd88_b 13.93 ms -> 0.024 ms, 46431bbf44a04dbe_b 12.26 ms -> 0.030 ms,
+# c0e4155343e950ba_b 9.73 ms -> 0.009 ms). Rewriting 32-bit integer identity RMW atomics to
+# atomic_load_explicit preserves relaxed atomic visibility without dirtying the cache line.
+_NOOP_RMW_HEAD = re.compile(r'\batomic_fetch_(or|add|xor|and)_explicit\(')
+_NOOP_RMW_ZERO = frozenset(('0', '0u', '0U', 'uint(0)', 'int(0)', 'uint(0u)', 'int(0u)'))
+_NOOP_RMW_ONES = frozenset(('4294967295u', '4294967295U', '0xffffffffu', '0xFFFFFFFFu', '0xffffffff', '0xFFFFFFFF', '-1', '(-1)', 'uint(-1)', 'int(-1)'))
+def noop_rmw_atomics(msl):
+    """Rewrite 32-bit integer identity atomic_fetch_{or,add,xor,and}_explicit calls to atomic_load_explicit."""
+    if 'atomic_fetch_' not in msl: return msl
+    out, pos, changed = [], 0, False
+    for m in _NOOP_RMW_HEAD.finditer(msl):
+        if m.start() < pos: continue
+        op = m.group(1)
+        i, n = m.end(), len(msl)
+        depth, args, cur = 0, [], i
+        while i < n:
+            c = msl[i]
+            if c in '([': depth += 1
+            elif c in ')]':
+                if depth == 0:
+                    if c == ')': args.append(msl[cur:i]); i += 1
+                    break
+                depth -= 1
+            elif c == ',' and depth == 0:
+                args.append(msl[cur:i]); cur = i + 1
+            i += 1
+        if len(args) != 3: continue
+        ptr, val, order = args[0].strip(), args[1].strip(), args[2].strip()
+        if order != 'memory_order_relaxed': continue
+        if not re.search(r'\batomic_u?int\b', ptr): continue   # Metal 3.2 atomic_load_explicit covers 32-bit int/uint, not atomic_ulong/float
+        if (op == 'and' and val not in _NOOP_RMW_ONES) or (op != 'and' and val not in _NOOP_RMW_ZERO): continue
+        out.append(msl[pos:m.start()])
+        out.append(f'atomic_load_explicit({ptr}, {order})')
+        pos = i; changed = True
+    if not changed: return msl
+    out.append(msl[pos:])
+    return ''.join(out)
+
 # spirv-cross writes OpUMulExtended / OpSMulExtended as calls of an optnone template, spvMulExtended, as Metal's compiler may fail on an inlined mulhi (spirv_msl.cpp,
 # SPVFuncImplMulExtended). The barrier keeps every product a call that is never folded: Switch 2 shaders divide by constants through the high word of a product (Ocarina of Time
 # has 348,587 such calls, all scalar uint by a literal, 98% by a power of two), and its NDVE title movie ran 6.9% faster on an M1 Pro with its 5,679 others inline (PR #1741).

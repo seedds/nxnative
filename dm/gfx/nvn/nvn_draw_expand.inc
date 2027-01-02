@@ -1148,72 +1148,115 @@ static mdx_ent g_mdx[MDX_SLOTS]; static mdx_c0_ent g_mdx_c0[MDX_SLOTS]; static m
 // staging buffer and rewrites firstIndex, with zero CPU-GPU wait and zero extra wired RAM for unmapped holes.
 static int ib_is_sparse(uint64_t ibuf) {
     if (!ibuf || !nvn_sparse_gen()) return 0;
-    static struct { uint64_t ibuf, sgen, pgen; int8_t val; } memo[8];
-    static unsigned rr;
+    static struct { uint64_t ibuf, sgen, pgen; int8_t val; } memo[64];
     uint64_t sg = nvn_sparse_gen(), pg = pool_gen_cur();
-    for (int i = 0; i < 8; i++)
-        if (memo[i].ibuf == ibuf && memo[i].sgen == sg && memo[i].pgen == pg) return memo[i].val;
+    unsigned slot = (unsigned)(((ibuf >> 12) * 0x9E3779B97F4A7C15ull) >> (64 - 6));
+    if (memo[slot].ibuf == ibuf && memo[slot].sgen == sg && memo[slot].pgen == pg) return memo[slot].val;
     int val = 0;
     uint64_t span = nvn_vpool_mapped_span(ibuf);
     if (span) {
-        uint64_t ig = 0, il = 0;
-        if (!ib_gpu_addr_why(ibuf, MTL_LEN_UNKNOWN, &ig, &il, NULL) || il < span) val = 1;
+        // Read-only contiguous-run check (mtl_pool_span) avoids materializing a giant unused
+        // REACH_SPAN MTLBuffer when the sparse virtual pool has an unmapped hole before page_top.
+        uint64_t clo = 0, chi = 0;
+        if (!mtl_pool_span(ibuf, &clo, &chi) || chi < ibuf || chi - ibuf < span) val = 1;
     }
-    unsigned slot = (rr++) & 7u;
     memo[slot] = (typeof(memo[0])){ibuf, sg, pg, (int8_t)val};
     return val;
 }
 enum { SIB_MAPS = 16, SIB_SLOTS = 8 };
+static const uint64_t SIB_POOL_SPAN_MAX = 4ull << 30;   // share one page table per sparse virtual pool up to 4 GiB mapped span (<= 8 MiB table)
 static struct {
-    uint64_t addr, span, pool_gen, sparse_gen;
+    uint64_t base, end, pool_gen, sparse_gen, vmap_gen, phys_gen;
     uint32_t page_cnt;
+    uint8_t has_shadow;
     __strong id<MTLBuffer> pages;
 } g_sib_maps[SIB_MAPS];
+static unsigned g_sib_maps_rr;
 static int sib_pages_for(uint64_t addr, uint64_t *pg_gpu, uint32_t *pg_off, uint32_t *pg_cnt) {
     uint64_t vg = nvn_sparse_gen();
     if (!vg || !addr) return 0;
     uint64_t pg = pool_gen_cur();
-    unsigned k = (unsigned)(((addr >> 12) * 0x9E3779B97F4A7C15ull) >> (64 - 4));
-    typeof(g_sib_maps[0]) *e = &g_sib_maps[k];
-    if (e->addr != addr || e->pool_gen != pg || e->sparse_gen != vg) {
-        uint64_t span = nvn_vpool_mapped_span(addr);
-        id<MTLBuffer> table = nil;
-        uint32_t count = 0;
-        if (span) {
-            const uint8_t **source = nvn_sparse_buffer_pages(addr, &span, 0);
-            if (source) {
-                uint64_t n = sp_pages_n(addr, span);
-                if (n <= UINT32_MAX) {
-                    count = (uint32_t)n;
-                    table = [g_dev newBufferWithLength:n * sizeof(uint64_t) options:MTLResourceStorageModeShared];
-                    if (!table) MDIE("sparse index page table of %llu pages", (unsigned long long)n);
-                    uint64_t *page = table.contents;
-                    for (uint64_t i = 0; i < n;) {
-                        if (!source[i]) { page[i++] = 0; continue; }
-                        uint64_t end = i + 1;
-                        while (end < n && (uintptr_t)source[end] == (uintptr_t)source[end - 1] + 0x1000) end++;
-                        void *buf; uint64_t off, gpu;
-                        if (mtl_gpu_addr((uintptr_t)source[i], (end - i) << 12, &buf, &off, &gpu)) {
-                            for (uint64_t j = i; j < end; j++) page[j] = gpu + ((j - i) << 12);
-                            i = end;
-                        } else {
-                            if (!mtl_gpu_addr((uintptr_t)source[i], 0x1000, &buf, &off, &page[i])) page[i] = 0;
-                            i++;
-                        }
-                    }
-                    res_add(table); res_commit();
-                }
-                free(source);
+    // Fast path: reuse an existing pool-covering page table without taking g_vp_mu.
+    for (int i = 0; i < SIB_MAPS; i++) {
+        typeof(g_sib_maps[0]) *e = &g_sib_maps[i];
+        if (e->pool_gen == pg && e->sparse_gen == vg && addr >= e->base && addr < e->end) {
+            if (!e->pages || !e->page_cnt) return 0;
+            uint64_t pidx = (addr - e->base) >> 12;
+            if (pidx >= e->page_cnt) return 0;
+            *pg_gpu = e->pages.gpuAddress + pidx * sizeof(uint64_t);
+            *pg_off = (uint32_t)(addr & 0xFFFu);
+            *pg_cnt = (uint32_t)(e->page_cnt - pidx);
+            return 1;
+        }
+    }
+    uint64_t lo = 0, hi = 0, vmgen = 0;
+    int hsh = 0;
+    if (!nvn_vpool_mapped_bounds(addr, &lo, &hi, &vmgen, &hsh) || addr >= hi) return 0;
+    if (hi - lo > SIB_POOL_SPAN_MAX) lo = addr & ~0xFFFull;
+    uint64_t phys_pg = atomic_load_explicit(&g_phys_pool_gen, memory_order_acquire);
+    // Medium path: if another sparse virtual pool streamed (bumping global sgen/pgen) but this
+    // pool's own map_gen and physical backing pools did not change, keep the existing page table.
+    if (!hsh) {
+        for (int i = 0; i < SIB_MAPS; i++) {
+            typeof(g_sib_maps[0]) *e = &g_sib_maps[i];
+            if (!e->has_shadow && e->pages && e->vmap_gen == vmgen && e->phys_gen == phys_pg
+                    && e->base == lo && e->end == hi && addr >= e->base && addr < e->end) {
+                e->pool_gen = pg; e->sparse_gen = vg;
+                uint64_t pidx = (addr - e->base) >> 12;
+                if (pidx >= e->page_cnt) return 0;
+                *pg_gpu = e->pages.gpuAddress + pidx * sizeof(uint64_t);
+                *pg_off = (uint32_t)(addr & 0xFFFu);
+                *pg_cnt = (uint32_t)(e->page_cnt - pidx);
+                return 1;
             }
         }
-        if (e->pages) defer_obj_release(e->pages);
-        e->addr = addr; e->span = span; e->pool_gen = pg; e->sparse_gen = vg;
-        e->page_cnt = count; e->pages = table;
     }
-    if (!e->pages || !e->page_cnt) return 0;
-    *pg_gpu = e->pages.gpuAddress;
+    uint64_t span = hi - lo;
+    id<MTLBuffer> table = nil;
+    uint32_t count = 0;
+    if (span) {
+        const uint8_t **source = nvn_sparse_buffer_pages(lo, &span, 0);
+        if (source) {
+            uint64_t n = sp_pages_n(lo, span);
+            if (n <= UINT32_MAX) {
+                count = (uint32_t)n;
+                table = [g_dev newBufferWithLength:n * sizeof(uint64_t) options:MTLResourceStorageModeShared];
+                if (!table) MDIE("sparse index page table of %llu pages", (unsigned long long)n);
+                uint64_t *page = table.contents;
+                for (uint64_t i = 0; i < n;) {
+                    if (!source[i]) { page[i++] = 0; continue; }
+                    uint64_t end = i + 1;
+                    while (end < n && (uintptr_t)source[end] == (uintptr_t)source[end - 1] + 0x1000) end++;
+                    void *buf; uint64_t off, gpu;
+                    if (mtl_gpu_addr((uintptr_t)source[i], (end - i) << 12, &buf, &off, &gpu)) {
+                        for (uint64_t j = i; j < end; j++) page[j] = gpu + ((j - i) << 12);
+                        i = end;
+                    } else {
+                        if (!mtl_gpu_addr((uintptr_t)source[i], 0x1000, &buf, &off, &page[i])) page[i] = 0;
+                        i++;
+                    }
+                }
+                res_add(table); res_commit();
+            }
+            free(source);
+        }
+    }
+    int slot = -1;
+    for (int i = 0; i < SIB_MAPS; i++) {
+        if (!g_sib_maps[i].pages || g_sib_maps[i].pool_gen != pg || g_sib_maps[i].sparse_gen != vg) { slot = i; break; }
+    }
+    if (slot < 0) slot = (int)((g_sib_maps_rr++) & (SIB_MAPS - 1));
+    typeof(g_sib_maps[0]) *e = &g_sib_maps[slot];
+    if (e->pages) defer_obj_release(e->pages);
+    e->base = lo; e->end = lo + span; e->pool_gen = pg; e->sparse_gen = vg;
+    e->vmap_gen = vmgen; e->phys_gen = phys_pg; e->has_shadow = (uint8_t)(hsh != 0);
+    e->page_cnt = count; e->pages = table;
+    if (!table || !count || addr < lo || addr >= lo + span) return 0;
+    uint64_t pidx = (addr - lo) >> 12;
+    if (pidx >= count) return 0;
+    *pg_gpu = table.gpuAddress + pidx * sizeof(uint64_t);
     *pg_off = (uint32_t)(addr & 0xFFFu);
-    *pg_cnt = e->page_cnt;
+    *pg_cnt = (uint32_t)(count - pidx);
     return 1;
 }
 typedef struct { __strong id<MTLBuffer> ib, jobs, curs; uint64_t sub; _Atomic int in_use; } sib_slot;

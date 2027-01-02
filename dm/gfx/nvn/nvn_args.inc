@@ -4275,6 +4275,7 @@ static void sblen_put(uint32_t *t, const nvn_rbind *b, __unsafe_unretained id<MT
 }
 const uint8_t **nvn_sparse_buffer_pages(uint64_t a, uint64_t *n, uint64_t direct_end);
 uint64_t nvn_vpool_mapped_span(uint64_t a);
+int nvn_vpool_mapped_bounds(uint64_t a, uint64_t *lo_out, uint64_t *hi_out, uint64_t *map_gen_out, int *has_shadow_out);
 // A dispatch's hoisted first-invocation store follows the same mapping as its shader.
 static void storage_initial_store(const p_bind_buf *u, uint64_t word, uint32_t value) {
     if (!u->addr) return;

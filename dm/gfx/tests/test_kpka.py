@@ -1,4 +1,4 @@
-"""RE Engine PAKs (KPKA) and SDF shader definitions, without game data: Monster Hunter Rise's layouts, Kunitsu-Gami's (0x110-byte entries at +0x10), PRAGMATA's (block table, 0x110-byte entries at +0x18), Resident Evil 4's (0x60-byte stage record headers) and Street Fighter 6's (0x108-byte entries at +0x10 with 0x58-byte stage record headers)."""
+"""RE Engine PAKs (KPKA) and SDF shader definitions, without game data: Monster Hunter Rise's layouts, Kunitsu-Gami's (0x110-byte entries at +0x10), PRAGMATA's (block table, 0x110-byte entries at +0x18), Resident Evil 4's (0x60-byte stage record headers), Street Fighter 6's (0x108-byte entries at +0x10 with 0x58-byte stage record headers), and Monster Hunter Wilds's (0x110-byte entries at +0x10 with 0x90-byte stage record headers)."""
 from pathlib import Path
 import re
 import struct
@@ -20,7 +20,7 @@ def nvn2(stage_byte, sph_type):
 
 
 def sdf(layout, stages, count=1):
-    """SDF with count entries, each holding stages {slot: (ctl, code)}, in layout 0 (Monster Hunter Rise), 1 (Kunitsu-Gami), 2 (PRAGMATA), 3 (Resident Evil 4) or 4 (Street Fighter 6)"""
+    """SDF with count entries, each holding stages {slot: (ctl, code)}, in layout 0 (Monster Hunter Rise), 1 (Kunitsu-Gami), 2 (PRAGMATA), 3 (Resident Evil 4), 4 (Street Fighter 6), or 5 (Monster Hunter Wilds)"""
     base, size, lens, at = kpka.SDF_LAYOUTS[layout]
     head = b'SDF\0' + struct.pack('<HH', 1, count) + bytes(base - 8)
     body, entries, o = b'', bytearray(), base + size * count
@@ -49,6 +49,10 @@ class SdfTests(unittest.TestCase):
         got = kpka.sdf_shaders(sdf(2, {1: nvn2(7, 3), 4: nvn2(0, 5)}), 'x')
         self.assertEqual([st for _, st, _, _ in got], ['ms', 'ps'])
 
+    def test_task_shader_in_the_domain_slot(self):   # Monster Hunter Wilds keeps task shaders in the domain slot alongside mesh shaders in the hull slot
+        got = kpka.sdf_shaders(sdf(5, {1: nvn2(7, 3), 2: nvn2(6, 0), 4: nvn2(0, 5)}), 'x')
+        self.assertEqual([st for _, st, _, _ in got], ['ms', 'ts', 'ps'])
+
     def test_wrong_slot_is_rejected(self):
         with self.assertRaisesRegex(SystemExit, r'the stage \(ps\) does not match'):
             kpka.sdf_shaders(sdf(2, {5: nvn2(0, 5)}), 'x')
@@ -66,6 +70,14 @@ class OcioTests(unittest.TestCase):
         d = self.ocio(ps, head=0x60) + bytes(3) + self.ocio(cs, head=0x60)[0xd0:]
         self.assertEqual([m.start() & 3 for m in re.finditer(re.escape(CTL_MAGIC), d)][1], 3)
         got = kpka.ocio_shaders(d, 'x')
+        self.assertEqual([(st, c, k) for _, st, c, k in got], [('ps', *ps), ('cs', *cs)])
+
+    def test_monster_hunter_wilds_ocio_0x90_header(self):   # Monster Hunter Wilds: 0x90-byte stage record headers, with unrelated non-zero bytes at c - 0x60 + 8
+        ps, cs = nvn2(0, 5), nvn2(5, 0)
+        d = bytearray(self.ocio(ps, cs, head=0x90))
+        at = d.index(CTL_MAGIC)
+        struct.pack_into('<II', d, at - 0x60 + 8, 3, 0)
+        got = kpka.ocio_shaders(bytes(d), 'x')
         self.assertEqual([(st, c, k) for _, st, c, k in got], [('ps', *ps), ('cs', *cs)])
 
     def test_records_are_read(self):

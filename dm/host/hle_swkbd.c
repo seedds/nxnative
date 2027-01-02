@@ -280,3 +280,359 @@ HLE_FORCE("_ZN2nn5swkbd14InlineKeyboard12SetCursorPosEi", "inline keyboard: set 
 HLE_FORCE("_ZN2nn5swkbd14InlineKeyboard8GetImageEPvm", "inline keyboard image: none (returns false)", unsigned, h_ikb_GetImage, void *kb, void *buf, size_t n) { (void)kb; (void)buf; (void)n; return 0; }
 // The keyboard draws into a 1280 × 720 picture on hardware; Monster Hunter Rise makes three textures of this size for it (a 0 × 0 answer made its texture creation return null, then a null read at main+0x7713044)
 HLE_FORCE("_ZNK2nn5swkbd14InlineKeyboard13GetWindowSizeEPiS2_", "inline keyboard window size: 1280 × 720 as on hardware (no picture is ever delivered)", void, h_ikb_WinSize, const void *kb, int *w, int *h) { (void)kb; if (w) *w = 1280; if (h) *h = 720; }
+
+// ---------- Input Method Framework (nn::imf) & ModelessKeyboard (Switch 2 / SDK 21+, Monster Hunter Wilds) ----------
+// Switch 2 games use nn::swkbd::ModelessKeyboard together with an nn::imf Swkbd session instead of InlineKeyboard:
+//   - ModelessKeyboard::Initialize(work, size) normally launches the swkbd library applet (CreateLibraryApplet -> StartLibraryAppletImmediately, crashing on null applet proxy);
+//     its callbacks (Initialized / EntryConfirmed / EntryCanceled / ForcedFinalize) each take an 8-byte arg struct containing only void *userData (SDK 21.4.3 sdk+0x5c8200..0x5c83a8).
+//   - ModelessKeyboard::Calc() returns the keyboard state (0 uninitialized, 1 appearing, 2 shown, 4 hidden/ready; Impl::Appear at sdk+0x5c7d9c checks state == 4).
+//   - The typed UTF-8 text is exchanged through nn::imf: CreateSession(&handle, ServiceId::Swkbd, work, size), then the UI polls ReadMessage(&msg, &handle):
+//     Message layout (sdk+0x743400..0x743498): +0x00 u8 type, +0x08 i32 sel_start, +0x0c i32 sel_end, +0x10 i32 text_start, +0x14 i32 text_end, +0x18 i32 comp_start, +0x1c i32 comp_end.
+//     MessageType values (verified in Monster Hunter Wilds main+0xd9c8df8..0xd9c9090): 1 RequestSelection, 2 UpdateSelection, 3 RequestText (game calls WriteText), 4 ReplaceText (game calls ReadText),
+//     5 CompositionStart, 6 CompositionEnd, 7 CompositionUpdate.
+typedef struct {
+    uint8_t type, _pad[7];
+    int32_t sel_start, sel_end, text_start, text_end, comp_start, comp_end;
+} imf_message;
+_Static_assert(sizeof(imf_message) == 0x20 && offsetof(imf_message, sel_start) == 0x08 && offsetof(imf_message, text_start) == 0x10 && offsetof(imf_message, comp_end) == 0x1c, "nn::imf::Message layout");
+
+enum { IMF_MSG_UPDATE_SEL = 2, IMF_MSG_REQ_TEXT = 3, IMF_MSG_REPLACE_TEXT = 4, IMF_MAX_TEXT = 1536 };
+static struct {
+    uint64_t handle;
+    imf_message q[4];
+    int q_head, q_count;
+    char init_text[IMF_MAX_TEXT];
+    int init_len, init_got;
+    char out_text[IMF_MAX_TEXT];
+    int out_len, out_read;
+    int sel_start, sel_end;
+} g_imf[4];
+static pthread_mutex_t g_imf_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_imf_next = 1;
+
+static int imf_find_locked(uint64_t h) {
+    if (!h) return -1;
+    for (int i = 0; i < 4; i++) if (g_imf[i].handle == h) return i;
+    return -1;
+}
+static int imf_active_locked(void) {
+    for (int i = 0; i < 4; i++) if (g_imf[i].handle) return i;
+    return -1;
+}
+static void imf_push_locked(int i, imf_message m) {
+    if (i < 0 || g_imf[i].q_count >= 4) return;
+    g_imf[i].q[(g_imf[i].q_head + g_imf[i].q_count) & 3] = m;
+    g_imf[i].q_count++;
+}
+
+HLE_FORCE("_ZN2nn3imf13CreateSessionEPNS0_13SessionHandleERKNS0_9ServiceIdEPvm", "nn::imf session created locally for host software keyboard", void, h_imf_CreateSession, uint64_t *out_handle, const void *service_id, void *work, size_t size) {
+    (void)service_id; (void)work; (void)size;
+    pthread_mutex_lock(&g_imf_mu);
+    uint64_t h = 0;
+    for (int i = 0; i < 4; i++) {
+        if (!g_imf[i].handle) {
+            memset(&g_imf[i], 0, sizeof g_imf[i]);
+            h = g_imf_next++;
+            g_imf[i].handle = h;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_imf_mu);
+    if (out_handle) *out_handle = h;
+    LOG("imf: CreateSession → handle %llu%s", (unsigned long long)h, h ? "" : " [RED] table full");
+}
+HLE_FORCE("_ZN2nn3imf13DeleteSessionERKNS0_13SessionHandleE", "nn::imf session deleted", void, h_imf_DeleteSession, const uint64_t *handle) {
+    uint64_t h = handle ? *handle : 0;
+    pthread_mutex_lock(&g_imf_mu);
+    int i = imf_find_locked(h);
+    if (i >= 0) memset(&g_imf[i], 0, sizeof g_imf[i]);
+    pthread_mutex_unlock(&g_imf_mu);
+}
+HLE_FORCE("_ZN2nn3imf14IsSessionInUseERKNS0_13SessionHandleE", "nn::imf session active check", unsigned, h_imf_IsSessionInUse, const uint64_t *handle) {
+    uint64_t h = handle ? *handle : 0;
+    pthread_mutex_lock(&g_imf_mu);
+    unsigned used = imf_find_locked(h) >= 0;
+    pthread_mutex_unlock(&g_imf_mu);
+    return used;
+}
+HLE_FORCE("_ZN2nn3imf11ReadMessageEPNS0_7MessageERKNS0_13SessionHandleE", "nn::imf dequeue next keyboard message", unsigned, h_imf_ReadMessage, void *out_msg, const uint64_t *handle) {
+    uint64_t h = handle ? *handle : 0;
+    pthread_mutex_lock(&g_imf_mu);
+    int i = imf_find_locked(h);
+    unsigned got = 0;
+    if (i >= 0 && g_imf[i].q_count > 0) {
+        imf_message m = g_imf[i].q[g_imf[i].q_head];
+        g_imf[i].q_head = (g_imf[i].q_head + 1) & 3;
+        g_imf[i].q_count--;
+        if (out_msg) memcpy(out_msg, &m, sizeof m);
+        got = 1;
+    }
+    pthread_mutex_unlock(&g_imf_mu);
+    return got;
+}
+HLE_FORCE("_ZN2nn3imf8ReadTextEPciRKNS0_13SessionHandleE", "nn::imf read committed UTF-8 text", int, h_imf_ReadText, char *out, int cap, const uint64_t *handle) {
+    uint64_t h = handle ? *handle : 0;
+    pthread_mutex_lock(&g_imf_mu);
+    int i = imf_find_locked(h), n = 0;
+    if (i >= 0 && out && cap > 0) {
+        n = g_imf[i].out_len < cap ? g_imf[i].out_len : cap;
+        if (n > 0) memcpy(out, g_imf[i].out_text, (size_t)n);
+        g_imf[i].out_read = 1;
+    }
+    pthread_mutex_unlock(&g_imf_mu);
+    return n;
+}
+HLE_FORCE("_ZN2nn3imf8ReadTextEPciiRKNS0_13SessionHandleE", "nn::imf read committed UTF-8 text from offset", int, h_imf_ReadTextOff, char *out, int cap, int offset, const uint64_t *handle) {
+    uint64_t h = handle ? *handle : 0;
+    pthread_mutex_lock(&g_imf_mu);
+    int i = imf_find_locked(h), n = 0;
+    if (i >= 0 && out && cap > 0 && offset >= 0 && offset < g_imf[i].out_len) {
+        int rem = g_imf[i].out_len - offset;
+        n = rem < cap ? rem : cap;
+        memcpy(out, g_imf[i].out_text + offset, (size_t)n);
+        if (offset + n >= g_imf[i].out_len) g_imf[i].out_read = 1;
+    }
+    pthread_mutex_unlock(&g_imf_mu);
+    return n;
+}
+HLE_FORCE("_ZN2nn3imf9WriteTextERKNS0_13SessionHandleEPKci", "nn::imf receive initial UTF-8 text from game", int, h_imf_WriteText, const uint64_t *handle, const char *text, int len) {
+    uint64_t h = handle ? *handle : 0;
+    pthread_mutex_lock(&g_imf_mu);
+    int i = imf_find_locked(h), n = 0;
+    if (i >= 0) {
+        if (text && len > 0) {
+            n = len < IMF_MAX_TEXT - 1 ? len : IMF_MAX_TEXT - 1;
+            memcpy(g_imf[i].init_text, text, (size_t)n);
+        }
+        g_imf[i].init_text[n] = 0;
+        g_imf[i].init_len = n;
+        g_imf[i].init_got = 1;
+    }
+    pthread_mutex_unlock(&g_imf_mu);
+    return n;
+}
+HLE_FORCE("_ZN2nn3imf12SetSelectionERKNS0_13SessionHandleEii", "nn::imf record text selection range", void, h_imf_SetSelection, const uint64_t *handle, int start, int end) {
+    uint64_t h = handle ? *handle : 0;
+    pthread_mutex_lock(&g_imf_mu);
+    int i = imf_find_locked(h);
+    if (i >= 0) { g_imf[i].sel_start = start; g_imf[i].sel_end = end; }
+    pthread_mutex_unlock(&g_imf_mu);
+}
+HLE_FORCE("_ZN2nn3imf15PassHidStateSetEPNS0_11HidStateSetERKNS0_13SessionHandleERKS1_", "nn::imf pass HID state through unchanged (no on-screen applet)", void, h_imf_PassHidStateSet, void *out_set, const uint64_t *handle, const void *in_set) {
+    (void)handle;
+    if (out_set && in_set) {
+        if (out_set != in_set) memcpy(out_set, in_set, 0x800);
+        memset((char *)out_set + 0x800, 0, 0x800);   // HidStateSet is 0x1000 bytes (sdk+0x740b40 / 0x740eb0): active 0x800-byte unit + zeroed 0x800-byte scratch
+    }
+}
+HLE_FORCE("_ZN2nn3imf20TerminateCompositionERKNS0_13SessionHandleE", "nn::imf terminate composition (no-op)", void, h_imf_TerminateComposition, const uint64_t *handle) { (void)handle; }
+
+typedef struct { void *user_data; } mkb_cb_arg;
+typedef void (*mkb_cb)(const mkb_cb_arg *);
+enum mkb_pending { MKB_IDLE, MKB_SHOW, MKB_REQ_INIT, MKB_ASK, MKB_WAIT_READ };
+static struct {
+    const void *kb;
+    mkb_cb init_cb, forced_fin_cb, confirm_cb, cancel_cb;
+    void *init_ud, *forced_fin_ud, *confirm_ud, *cancel_ud;
+    int state, init_due;
+    enum mkb_pending pending;
+    uint64_t phase_ns;
+} g_mkb[4];
+static pthread_mutex_t g_mkb_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static uint64_t mkb_now_ns(void) {
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+static int mkb_slot_locked(const void *kb) {
+    for (int i = 0; i < 4; i++) if (g_mkb[i].kb == kb) return i;
+    for (int i = 0; i < 4; i++) if (!g_mkb[i].kb) { g_mkb[i].kb = kb; return i; }
+    return -1;
+}
+HLE_FORCE("_ZN2nn5swkbd16ModelessKeyboard10InitializeEPvm", "modeless keyboard: no applet started (host uses native input box + nn::imf), reports success", unsigned, h_mkb_Init, void *kb, void *work, size_t size) {
+    (void)size;
+    if (!work) return 0;
+    pthread_mutex_lock(&g_mkb_mu);
+    int i = mkb_slot_locked(kb);
+    if (i >= 0) {
+        g_mkb[i].state = 0;
+        g_mkb[i].init_due = 1;
+        g_mkb[i].pending = MKB_IDLE;
+        g_mkb[i].phase_ns = 0;
+    }
+    pthread_mutex_unlock(&g_mkb_mu);
+    if (kb) memcpy(kb, &work, sizeof work);
+    LOG("swkbd: modeless keyboard Initialize %p%s", kb, i < 0 ? " [RED] registration table full" : "");
+    return i >= 0 ? 1u : 0u;
+}
+HLE_FORCE("_ZN2nn5swkbd16ModelessKeyboard8FinalizeEv", "modeless keyboard: clear registration", void, h_mkb_Fin, void *kb) {
+    pthread_mutex_lock(&g_mkb_mu);
+    for (int i = 0; i < 4; i++) if (g_mkb[i].kb == kb) memset(&g_mkb[i], 0, sizeof g_mkb[i]);
+    pthread_mutex_unlock(&g_mkb_mu);
+    if (kb) { void *z = NULL; memcpy(kb, &z, sizeof z); }
+}
+HLE_FORCE("_ZN2nn5swkbd16ModelessKeyboardD1Ev", "modeless keyboard destructor: clear registration", void, h_mkb_Dtor1, void *kb) { h_mkb_Fin(kb); }
+HLE_FORCE("_ZN2nn5swkbd16ModelessKeyboardD2Ev", "modeless keyboard base destructor: clear registration", void, h_mkb_Dtor2, void *kb) { h_mkb_Fin(kb); }
+HLE_FORCE("_ZN2nn5swkbd16ModelessKeyboard22SetInitializedCallbackEPFvPKNS0_14InitializedArgEEPv", "modeless keyboard: record Initialized callback", void, h_mkb_SetInitCb, void *kb, mkb_cb fn, void *ud) {
+    pthread_mutex_lock(&g_mkb_mu); int i = mkb_slot_locked(kb); if (i >= 0) { g_mkb[i].init_cb = fn; g_mkb[i].init_ud = ud; } pthread_mutex_unlock(&g_mkb_mu);
+}
+HLE_FORCE("_ZN2nn5swkbd16ModelessKeyboard25SetForcedFinalizeCallbackEPFvPKNS0_17ForcedFinalizeArgEEPv", "modeless keyboard: record ForcedFinalize callback", void, h_mkb_SetForcedFinCb, void *kb, mkb_cb fn, void *ud) {
+    pthread_mutex_lock(&g_mkb_mu); int i = mkb_slot_locked(kb); if (i >= 0) { g_mkb[i].forced_fin_cb = fn; g_mkb[i].forced_fin_ud = ud; } pthread_mutex_unlock(&g_mkb_mu);
+}
+HLE_FORCE("_ZN2nn5swkbd16ModelessKeyboard25SetEntryConfirmedCallbackEPFvPKNS0_17EntryConfirmedArgEEPv", "modeless keyboard: record EntryConfirmed callback", void, h_mkb_SetConfirmCb, void *kb, mkb_cb fn, void *ud) {
+    pthread_mutex_lock(&g_mkb_mu); int i = mkb_slot_locked(kb); if (i >= 0) { g_mkb[i].confirm_cb = fn; g_mkb[i].confirm_ud = ud; } pthread_mutex_unlock(&g_mkb_mu);
+}
+HLE_FORCE("_ZN2nn5swkbd16ModelessKeyboard24SetEntryCanceledCallbackEPFvPKNS0_16EntryCanceledArgEEPv", "modeless keyboard: record EntryCanceled callback", void, h_mkb_SetCancelCb, void *kb, mkb_cb fn, void *ud) {
+    pthread_mutex_lock(&g_mkb_mu); int i = mkb_slot_locked(kb); if (i >= 0) { g_mkb[i].cancel_cb = fn; g_mkb[i].cancel_ud = ud; } pthread_mutex_unlock(&g_mkb_mu);
+}
+HLE_FORCE("_ZN2nn5swkbd16ModelessKeyboard6AppearERKNS0_19ModelessKeyboardArgE", "modeless keyboard: arm prompt for Calc", unsigned, h_mkb_Appear, void *kb, const void *arg) {
+    (void)arg;
+    pthread_mutex_lock(&g_mkb_mu);
+    int i = mkb_slot_locked(kb);
+    unsigned ok = 0;
+    if (i >= 0 && g_mkb[i].state == 4) {
+        g_mkb[i].state = 1;
+        g_mkb[i].pending = MKB_SHOW;
+        g_mkb[i].phase_ns = 0;
+        ok = 1;
+    }
+    pthread_mutex_unlock(&g_mkb_mu);
+    LOG("swkbd: modeless keyboard Appear %p → %s", kb, ok ? "ok" : "ignored (not hidden)");
+    return ok;
+}
+HLE_FORCE("_ZN2nn5swkbd16ModelessKeyboard9DisappearEv", "modeless keyboard: hide", unsigned, h_mkb_Disappear, void *kb) {
+    pthread_mutex_lock(&g_mkb_mu);
+    int i = mkb_slot_locked(kb);
+    unsigned ok = 0;
+    if (i >= 0) {
+        g_mkb[i].pending = MKB_IDLE;
+        g_mkb[i].state = 4;
+        ok = 1;
+    }
+    pthread_mutex_unlock(&g_mkb_mu);
+    return ok;
+}
+HLE_FORCE("_ZN2nn5swkbd16ModelessKeyboard4CalcEv", "modeless keyboard per-frame update: drives Initialized, native input box + nn::imf text delivery, and EntryConfirmed/Canceled", int, h_mkb_Calc, void *kb) {
+    mkb_cb cb = NULL;
+    mkb_cb_arg arg = { NULL };
+    int do_ask = 0, st = 0;
+    pthread_mutex_lock(&g_mkb_mu);
+    int i = mkb_slot_locked(kb);
+    if (i >= 0) {
+        if (g_mkb[i].init_due) {
+            g_mkb[i].state = 4;
+            if (g_mkb[i].init_cb) {
+                g_mkb[i].init_due = 0;
+                cb = g_mkb[i].init_cb;
+                arg.user_data = g_mkb[i].init_ud;
+            }
+            st = g_mkb[i].state;
+        } else if (g_mkb[i].pending == MKB_SHOW) {
+            g_mkb[i].state = 2;
+            g_mkb[i].pending = MKB_REQ_INIT;
+            g_mkb[i].phase_ns = mkb_now_ns();
+            pthread_mutex_lock(&g_imf_mu);
+            int s = imf_active_locked();
+            if (s >= 0) {
+                g_imf[s].init_got = 0;
+                g_imf[s].init_len = 0;
+                g_imf[s].init_text[0] = 0;
+                imf_message req = { .type = IMF_MSG_REQ_TEXT, .text_start = 0, .text_end = IMF_MAX_TEXT - 1 };
+                imf_push_locked(s, req);
+            }
+            pthread_mutex_unlock(&g_imf_mu);
+            st = g_mkb[i].state;
+        } else if (g_mkb[i].pending == MKB_REQ_INIT) {
+            int ready = 0;
+            pthread_mutex_lock(&g_imf_mu);
+            int s = imf_active_locked();
+            ready = (s < 0) || g_imf[s].init_got || (mkb_now_ns() - g_mkb[i].phase_ns >= 80000000ull);
+            pthread_mutex_unlock(&g_imf_mu);
+            if (ready) { g_mkb[i].pending = MKB_ASK; do_ask = 1; }
+            st = g_mkb[i].state;
+        } else if (g_mkb[i].pending == MKB_WAIT_READ) {
+            int done = 0;
+            pthread_mutex_lock(&g_imf_mu);
+            int s = imf_active_locked();
+            done = (s < 0) || (g_imf[s].q_count == 0 && (g_imf[s].out_len == 0 || g_imf[s].out_read))
+                   || (mkb_now_ns() - g_mkb[i].phase_ns >= 500000000ull);
+            pthread_mutex_unlock(&g_imf_mu);
+            if (done) {
+                g_mkb[i].pending = MKB_IDLE;
+                g_mkb[i].state = 4;
+                cb = g_mkb[i].confirm_cb;
+                arg.user_data = g_mkb[i].confirm_ud;
+            }
+            st = g_mkb[i].state;
+        } else {
+            st = g_mkb[i].state;
+        }
+    }
+    pthread_mutex_unlock(&g_mkb_mu);
+    if (cb) { cb(&arg); return st; }
+    if (!do_ask) return st;
+
+    char init_utf8[IMF_MAX_TEXT] = "", text[IMF_MAX_TEXT] = "";
+    int init_len = 0;
+    pthread_mutex_lock(&g_imf_mu);
+    int s = imf_active_locked();
+    if (s >= 0 && g_imf[s].init_len > 0) {
+        init_len = g_imf[s].init_len;
+        memcpy(init_utf8, g_imf[s].init_text, (size_t)init_len + 1);
+    }
+    pthread_mutex_unlock(&g_imf_mu);
+
+    const char *script = getenv("DM_KBD");
+    int r = script ? (snprintf(text, sizeof text, "%s", script), 1)
+                   : box_input("", "", "", init_utf8, 0, 500, text, (int)sizeof text);
+    LOG("swkbd: modeless keyboard %p initial '%s' → %s%s%s", kb, init_utf8,
+        r > 0 ? "OK '" : r == 0 ? "cancel" : "no window, cancel", r > 0 ? text : "", r > 0 ? "'" : "");
+
+    if (r <= 0) {
+        pthread_mutex_lock(&g_mkb_mu);
+        if (i >= 0 && g_mkb[i].kb == kb && g_mkb[i].pending == MKB_ASK) {
+            g_mkb[i].pending = MKB_IDLE;
+            g_mkb[i].state = 4;
+            cb = g_mkb[i].cancel_cb;
+            arg.user_data = g_mkb[i].cancel_ud;
+        }
+        pthread_mutex_unlock(&g_mkb_mu);
+        if (cb) cb(&arg);
+        return 4;
+    }
+
+    int tlen = (int)strlen(text);
+    pthread_mutex_lock(&g_imf_mu);
+    s = imf_active_locked();
+    if (s >= 0) {
+        g_imf[s].q_head = g_imf[s].q_count = 0;
+        if (init_len > 0) {
+            imf_message sel = { .type = IMF_MSG_UPDATE_SEL, .sel_start = 0, .sel_end = init_len };
+            imf_push_locked(s, sel);
+        }
+        memcpy(g_imf[s].out_text, text, (size_t)tlen + 1);
+        g_imf[s].out_len = tlen;
+        g_imf[s].out_read = 0;
+        imf_message rep = { .type = IMF_MSG_REPLACE_TEXT, .text_start = 0, .text_end = tlen };
+        imf_push_locked(s, rep);
+    }
+    pthread_mutex_unlock(&g_imf_mu);
+
+    pthread_mutex_lock(&g_mkb_mu);
+    if (i >= 0 && g_mkb[i].kb == kb && g_mkb[i].pending == MKB_ASK) {
+        if (s >= 0) {
+            g_mkb[i].pending = MKB_WAIT_READ;
+            g_mkb[i].phase_ns = mkb_now_ns();
+            st = g_mkb[i].state;
+        } else {
+            g_mkb[i].pending = MKB_IDLE;
+            g_mkb[i].state = 4;
+            cb = g_mkb[i].confirm_cb;
+            arg.user_data = g_mkb[i].confirm_ud;
+            st = 4;
+        }
+    }
+    pthread_mutex_unlock(&g_mkb_mu);
+    if (cb) cb(&arg);
+    return st;
+}

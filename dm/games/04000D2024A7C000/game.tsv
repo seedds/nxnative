@@ -1,0 +1,40 @@
+# Monster Hunter Wilds (Switch 2), Capcom's RE Engine on SDK 21.4.3 and NVN2.
+
+# ---- Identity ----
+title_id	04000D2024A7C000
+program_id	04000D2024A7C000
+
+# ---- App ----
+name	Monster Hunter Wilds
+ipa	MonsterHunterWilds.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v0	1.0.3	main=31079872503602e947cdf8bbba4638bb	subsdk2=5e5107c33c2dbda3f55deb1e455e33ec	sdk=1352b5ec49905e356da6c711ff55d9a9
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# main uses the Nintendo movie library in subsdk2. The host supplies the imports it needs from subsdk0 (C / libc) and subsdk1 (NintendoSDK_DLSS).
+# RomFS also contains nro/Party.nro (registered by .nrr/Party.nrr and loaded via nn::ro).
+modules	main subsdk2 sdk
+romfs_marker	re_chunk_000.pak
+zip_store	.nro:.pak:.metallib
+
+# ---- Memory ----
+# Startup reservations reach 37.97 GiB into the alias region (32.00 GiB at main+0x60e0614 and 5.83 GiB at main+0x60df9f4); active gameplay maps up to 7.25 GiB of physical alias memory. Heap request: 0.12 GiB.
+mem_reserve	0xA28000000
+mem_alias	0xA00000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x2800000
+
+# ---- Shader split ----
+shader_groups	re_chunk=sdf
+shader_note	Monster Hunter Wilds shaders
+
+# ---- Graphics ----
+depth_mode	zero
+# 60 fps (30 on Switch 2): the rewriter locates RE Engine's via.Application.MaxFps structurally (dm/tools/fps_target.py) and the host raises it from 30 to 60; the game still sets present interval 2, which display mode overrides.
+fps_target	60
+present_interval	display

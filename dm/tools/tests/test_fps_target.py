@@ -222,12 +222,19 @@ class REEngineTest(unittest.TestCase):
     LOOP = 0x1000
     ACCESSORS = 0x2000
 
-    def make_image(self, *, other_slot=False, other_fixed_rate=False, rise_schedule=False, base_mismatch=False):
+    def make_image(self, *, other_slot=False, other_fixed_rate=False, rise_schedule=False, switch2=False, base_mismatch=False):
         img = image()
         names = b'via.Application\0get_MaxFps\0set_MaxFps\0'
         img[RO:RO + len(names)] = names
         limit = FIELD + 4
-        if rise_schedule:
+        if switch2:
+            base_reg = 14
+            fixed_base = 13 if base_mismatch else base_reg
+            loop = [ldr_s(base_reg, 19, FIELD), 0xd503201f, ldr_s(1, 19, limit), 0xaa0003f4,
+                    fdiv(13, base_reg, 1), 0x1e600900, 0x1e2021a0, 0xbd041e60,
+                    ldr_s(0, 19, FIELD if other_fixed_rate else limit), 0xaa1503f6,
+                    fdiv(1, fixed_base, 0), 0xbd041e60]
+        elif rise_schedule:
             base_reg = 14
             fixed_base = 13 if base_mismatch else base_reg
             loop = [ldr_s(base_reg, 19, FIELD), ldr_s(1, 19, limit), fdiv(11, base_reg, 1),
@@ -240,27 +247,31 @@ class REEngineTest(unittest.TestCase):
                     ldr_s(0, 19, FIELD if other_fixed_rate else limit), 0xf9000bf9,
                     fdiv(1, 12 if base_mismatch else 13, 0)]
         struct.pack_into(f'<{len(loop)}I', img, self.LOOP, *loop)
+        stride = 32 if switch2 else 20
         for j, field in enumerate((FIELD, FIELD, limit, limit)):
-            at = self.ACCESSORS + j * 20
+            at = self.ACCESSORS + j * stride
             load = ldr_s(0, 8, field)
-            code = obj(at, GLOBAL, got=True) + [load if j % 2 == 0 else load & ~0x00400000, RET]
+            code = obj(at, GLOBAL, got=not switch2) + [load if j % 2 == 0 else load & ~0x00400000, RET]
             if other_slot and j == 3:
-                code[1] = LDRX(8, 8, ((GOT + 8) & 0xfff) // 8)
+                code[1] = ADDI(8, 8, (GLOBAL2 & 0xfff)) if switch2 else LDRX(8, 8, ((GOT + 8) & 0xfff) // 8)
             struct.pack_into('<5I', img, at, *code)
         return img
 
     def test_re_engine_rate_and_global(self):
-        for kw in ({}, {'rise_schedule': True}):
-            with patch('nso_code.fde_ranges', return_value=[(self.LOOP, self.LOOP + 40)]):
+        for kw in ({}, {'rise_schedule': True}, {'switch2': True}):
+            with patch('nso_code.fde_ranges', return_value=[(self.LOOP, self.LOOP + 64)]):
                 ptr, field, why = fps_target.find_float(bytes(self.make_image(**kw)), TEXT, DATA, END)
             self.assertEqual((ptr, field), (GLOBAL, FIELD + 4), why)
 
     def test_rejects_disagreement_between_the_accessors_or_timing_paths(self):
-        with patch('nso_code.fde_ranges', return_value=[(self.LOOP, self.LOOP + 40)]):
+        with patch('nso_code.fde_ranges', return_value=[(self.LOOP, self.LOOP + 64)]):
             for kw in ({'other_slot': True}, {'other_fixed_rate': True}, {'base_mismatch': True},
                        {'rise_schedule': True, 'other_fixed_rate': True},
-                       {'rise_schedule': True, 'base_mismatch': True}):
-                self.assertIsNone(fps_target.find_re_engine(bytes(self.make_image(**kw)), TEXT, DATA)[0])
+                       {'rise_schedule': True, 'base_mismatch': True},
+                       {'switch2': True, 'other_slot': True},
+                       {'switch2': True, 'other_fixed_rate': True},
+                       {'switch2': True, 'base_mismatch': True}):
+                self.assertIsNone(fps_target.find_re_engine(bytes(self.make_image(**kw)), TEXT, DATA, END)[0])
 
 
 class MTFrameworkTest(unittest.TestCase):

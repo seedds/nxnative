@@ -380,7 +380,7 @@ static int pv_mesh_draw(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
             // Indirect indexed draw: firstIndex/count live on GPU, so resolve with MTL_LEN_UNKNOWN (matching draw_issue)
             // to build a contiguous sparse REACH_SPAN or promote a chunked big pool instead of clamping to one segment/chunk.
             ib_len = MTL_LEN_UNKNOWN;
-            if (!ib_gpu_addr_why(di->ibuf, MTL_LEN_UNKNOWN, &ib_gpu, NULL, "indirect index buffer") && !(di->itype >= 1 && ib_is_sparse(di->ibuf))) PVM_NO("indirect index buffer not in GPU memory");
+            if (!(di->itype >= 1 && ib_is_sparse(di->ibuf)) && !ib_gpu_addr_why(di->ibuf, MTL_LEN_UNKNOWN, &ib_gpu, NULL, "indirect index buffer")) PVM_NO("indirect index buffer not in GPU memory");
         } else {
             ib_len = (uint64_t)di->count * isz;
             if (!ib_gpu_addr(di->ibuf, ib_len, &ib_gpu, NULL)) PVM_NO("index buffer not in GPU memory");

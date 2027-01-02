@@ -96,6 +96,7 @@ extern __thread int t_tex_upload_lookup;
 // Per-thread address -> pool cache (mtl_addr / mtl_gpu_addr), valid while g_pool_gen is unchanged.
 enum { PC_BITS = 10, PC_RECENT = 8 };
 extern _Atomic uint64_t g_pool_gen;
+extern _Atomic uint64_t g_phys_pool_gen;   // bumped only when non-virtual (physical backing) pools change; ignores sparse virtual segment churn
 extern _Atomic uint64_t g_vbuf_gen;   // bumped on g_vbuf/g_bbuf mutations; invalidates only virtual/big MTL_LEN_UNKNOWN lookups in pc_holds
 typedef struct {
     uintptr_t lo, hi, base;

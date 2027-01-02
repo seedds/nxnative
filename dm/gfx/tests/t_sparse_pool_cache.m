@@ -754,6 +754,58 @@ int main(void) { @autoreleasepool {
         h_nvnTextureFinalize(&itx1); h_nvnTextureFinalize(&itx2);
     }
 
+    // Pool-keyed sib_pages_for reuse + read-only ib_is_sparse + per-pool map_gen isolation:
+    {
+        pool_t virt_ib = {0}, virt_other = {0};
+        pool_builder_t pb_ib = {.size = DM_GAME_APP_POOL + (1ull << 32), .flags = NVN_MEMORY_POOL_FLAGS_VIRTUAL};
+        CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&virt_ib, (NVNmemoryPoolBuilder *)&pb_ib) == 1, "init sparse index virtual pool");
+        CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&virt_other, (NVNmemoryPoolBuilder *)&pb_ib) == 1, "init second unrelated sparse virtual pool");
+        uint64_t ib_base = (uint64_t)(uintptr_t)virt_ib.vp->base;
+        // Map two disjoint runs separated by an unmapped hole so ib_is_sparse must return 1.
+        CHECK(map(&virt_ib, &phys, 0x200000, 0x20000, 0x20000), "map first sparse index run (128 KB)");
+        CHECK(map(&virt_ib, &phys, 0x260000, 0x40000, 0x20000), "map second sparse index run past unmapped hole");
+        uint64_t pgen_before = pool_gen_cur();
+        CHECK(ib_is_sparse(ib_base + 0x200000) == 1, "ib_is_sparse detects unmapped hole before page_top");
+        CHECK(pool_gen_cur() == pgen_before, "ib_is_sparse stays read-only without creating a REACH_SPAN");
+
+        uint64_t g0 = 0; uint32_t off0 = 0, cnt0 = 0;
+        CHECK(sib_pages_for(ib_base + 0x200000, &g0, &off0, &cnt0) == 1 && g0 != 0 && off0 == 0,
+              "sib_pages_for builds pool-covering sparse index page table");
+        int reuse_ok = 1;
+        for (uint32_t k = 1; k < 24; k++) {
+            uint64_t gk = 0; uint32_t offk = 0, cntk = 0;
+            uint64_t addr = ib_base + 0x200000 + (uint64_t)k * 0x1000 + 0x120;
+            if (!sib_pages_for(addr, &gk, &offk, &cntk)
+                    || gk != g0 + (uint64_t)k * sizeof(uint64_t)
+                    || offk != 0x120
+                    || cntk != cnt0 - k) {
+                reuse_ok = 0;
+                break;
+            }
+        }
+        CHECK(reuse_ok, "sib_pages_for reuses one Metal page table across 24 distinct offsets (> SIB_MAPS) with exact GPU offsets and counts");
+
+        // An unrelated second sparse virtual pool mapping bumps global nvn_sparse_gen(),
+        // but must NOT rebuild virt_ib's page table (per-pool map_gen stays unchanged).
+        uint64_t sg_before = nvn_sparse_gen();
+        CHECK(map(&virt_other, &phys, 0x10000, 0x60000, 0x10000), "map page in unrelated sparse pool");
+        CHECK(nvn_sparse_gen() > sg_before, "unrelated sparse map advances global sparse_gen");
+        uint64_t g_after_other = 0; uint32_t off_after_other = 0, cnt_after_other = 0;
+        CHECK(sib_pages_for(ib_base + 0x200000, &g_after_other, &off_after_other, &cnt_after_other) == 1
+              && g_after_other == g0 && cnt_after_other == cnt0,
+              "sib_pages_for reuses virt_ib page table across unrelated sparse pool streaming");
+
+        // Extending virt_ib itself advances its own map_gen and rebuilds the table to cover the new page_top.
+        CHECK(map(&virt_ib, &phys, 0x2a0000, 0x70000, 0x10000), "extend virt_ib page_top");
+        uint64_t g_after_self = 0; uint32_t off_after_self = 0, cnt_after_self = 0;
+        CHECK(sib_pages_for(ib_base + 0x200000, &g_after_self, &off_after_self, &cnt_after_self) == 1
+              && cnt_after_self > cnt0,
+              "sib_pages_for rebuilds page table when its own sparse pool extends");
+
+        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&virt_other);
+        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&virt_ib);
+    }
+
     h_nvnTextureFinalize(&tx);
     h_nvnMemoryPoolFinalize((NVNmemoryPool *)&virt); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&phys);
     mtl_sub_commit(); mtl_drain(); free(mem);

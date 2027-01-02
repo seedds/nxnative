@@ -41,6 +41,13 @@ static inline_changed_arg inline_changed_seen[4];
 static void inline_changed(const inline_changed_arg *arg) { if (inline_changes < 4) inline_changed_seen[inline_changes] = *arg; ++inline_changes; }
 static void inline_on_finished(void) { ++inline_finished; }
 
+typedef struct { void *user_data; } mkb_cb_arg_t;
+static int mkb_init_calls, mkb_confirm_calls, mkb_cancel_calls;
+static void *mkb_init_ud, *mkb_confirm_ud, *mkb_cancel_ud;
+static void mkb_on_init(const mkb_cb_arg_t *a) { ++mkb_init_calls; mkb_init_ud = a ? a->user_data : NULL; }
+static void mkb_on_confirm(const mkb_cb_arg_t *a) { ++mkb_confirm_calls; mkb_confirm_ud = a ? a->user_data : NULL; }
+static void mkb_on_cancel(const mkb_cb_arg_t *a) { ++mkb_cancel_calls; mkb_cancel_ud = a ? a->user_data : NULL; }
+
 static int sdk_major = 16;
 static size_t sdk_workbuf_offset = 0;
 int dm_sdk_major(void) { return sdk_major; }
@@ -301,6 +308,54 @@ int main(void) {
     CHECK(!held_wrong && !held, "the input box must hold the game's input while it is up, and only then");
     front_reply = NULL;
     finalize(&keyboard);
+
+    // ModelessKeyboard + nn::imf (Switch 2 / SDK 21+, Monster Hunter Wilds)
+    typedef void (*mkb_cb_t)(const mkb_cb_arg_t *);
+    typedef struct { uint8_t type, _pad[7]; int32_t sel_start, sel_end, text_start, text_end, comp_start, comp_end; } imf_msg;
+    unsigned (*mkb_init)(void *, void *, size_t) = (unsigned (*)(void *, void *, size_t))inline_hook("_ZN2nn5swkbd16ModelessKeyboard10InitializeEPvm");
+    void (*mkb_fin)(void *) = (void (*)(void *))inline_hook("_ZN2nn5swkbd16ModelessKeyboard8FinalizeEv");
+    void (*mkb_set_init)(void *, mkb_cb_t, void *) = (void (*)(void *, mkb_cb_t, void *))inline_hook("_ZN2nn5swkbd16ModelessKeyboard22SetInitializedCallbackEPFvPKNS0_14InitializedArgEEPv");
+    void (*mkb_set_confirm)(void *, mkb_cb_t, void *) = (void (*)(void *, mkb_cb_t, void *))inline_hook("_ZN2nn5swkbd16ModelessKeyboard25SetEntryConfirmedCallbackEPFvPKNS0_17EntryConfirmedArgEEPv");
+    void (*mkb_set_cancel)(void *, mkb_cb_t, void *) = (void (*)(void *, mkb_cb_t, void *))inline_hook("_ZN2nn5swkbd16ModelessKeyboard24SetEntryCanceledCallbackEPFvPKNS0_16EntryCanceledArgEEPv");
+    unsigned (*mkb_appear)(void *, const void *) = (unsigned (*)(void *, const void *))inline_hook("_ZN2nn5swkbd16ModelessKeyboard6AppearERKNS0_19ModelessKeyboardArgE");
+    int (*mkb_calc)(void *) = (int (*)(void *))inline_hook("_ZN2nn5swkbd16ModelessKeyboard4CalcEv");
+    void (*imf_create)(uint64_t *, const void *, void *, size_t) = (void (*)(uint64_t *, const void *, void *, size_t))inline_hook("_ZN2nn3imf13CreateSessionEPNS0_13SessionHandleERKNS0_9ServiceIdEPvm");
+    void (*imf_delete)(const uint64_t *) = (void (*)(const uint64_t *))inline_hook("_ZN2nn3imf13DeleteSessionERKNS0_13SessionHandleE");
+    unsigned (*imf_read_msg)(void *, const uint64_t *) = (unsigned (*)(void *, const uint64_t *))inline_hook("_ZN2nn3imf11ReadMessageEPNS0_7MessageERKNS0_13SessionHandleE");
+    int (*imf_read_text)(char *, int, const uint64_t *) = (int (*)(char *, int, const uint64_t *))inline_hook("_ZN2nn3imf8ReadTextEPciRKNS0_13SessionHandleE");
+    int (*imf_write_text)(const uint64_t *, const char *, int) = (int (*)(const uint64_t *, const char *, int))inline_hook("_ZN2nn3imf9WriteTextERKNS0_13SessionHandleEPKci");
+    CHECK(mkb_init && mkb_fin && mkb_set_init && mkb_set_confirm && mkb_set_cancel && mkb_appear && mkb_calc && imf_create && imf_delete && imf_read_msg && imf_read_text && imf_write_text,
+          "ModelessKeyboard and nn::imf hooks must be registered");
+    void *mkb_obj = NULL; char mkb_work[0x1f0] = {0}; uint64_t imf_h = 0; char imf_work[64] = {0};
+    int ud_tag = 42;
+    setenv("DM_KBD", "Hunter", 1);
+    CHECK(mkb_init(&mkb_obj, mkb_work, sizeof mkb_work) == 1 && mkb_obj == mkb_work, "ModelessKeyboard::Initialize must succeed and store work pointer");
+    mkb_set_init(&mkb_obj, mkb_on_init, &ud_tag);
+    mkb_set_confirm(&mkb_obj, mkb_on_confirm, &ud_tag);
+    mkb_set_cancel(&mkb_obj, mkb_on_cancel, &ud_tag);
+    CHECK(mkb_calc(&mkb_obj) == 4 && mkb_init_calls == 1 && mkb_init_ud == &ud_tag, "first Calc after Initialize must invoke Initialized callback with userData and reach state 4");
+    imf_create(&imf_h, NULL, imf_work, sizeof imf_work);
+    CHECK(imf_h != 0, "imf::CreateSession must allocate a non-zero handle");
+    CHECK(mkb_appear(&mkb_obj, NULL) == 1, "ModelessKeyboard::Appear must succeed from state 4");
+    CHECK(mkb_calc(&mkb_obj) == 2, "Calc after Appear must enter shown state 2 and enqueue RequestText");
+    imf_msg msg = {0};
+    CHECK(imf_read_msg(&msg, &imf_h) == 1 && msg.type == 3, "ReadMessage must yield RequestText (3)");
+    CHECK(imf_write_text(&imf_h, "Old", 3) == 3, "WriteText must record initial text");
+    CHECK(mkb_calc(&mkb_obj) == 2, "Calc after WriteText must ask for input and enqueue ReplaceText");
+    CHECK(imf_read_msg(&msg, &imf_h) == 1 && msg.type == 2 && msg.sel_start == 0 && msg.sel_end == 3, "UpdateSelection (2) must select old text before replace");
+    CHECK(imf_read_msg(&msg, &imf_h) == 1 && msg.type == 4 && msg.text_start == 0 && msg.text_end == 6, "ReplaceText (4) must carry new UTF-8 length");
+    char imf_out[32] = {0};
+    CHECK(imf_read_text(imf_out, sizeof imf_out, &imf_h) == 6 && !strcmp(imf_out, "Hunter"), "ReadText must deliver the entered UTF-8 string");
+    CHECK(mkb_calc(&mkb_obj) == 4 && mkb_confirm_calls == 1 && mkb_confirm_ud == &ud_tag, "Calc after ReadText must invoke EntryConfirmed with userData and return state 4");
+    unsetenv("DM_KBD");
+    front_reply = NULL;
+    CHECK(mkb_appear(&mkb_obj, NULL) == 1, "second Appear must succeed from state 4");
+    CHECK(mkb_calc(&mkb_obj) == 2, "second Appear must enter state 2");
+    CHECK(imf_read_msg(&msg, &imf_h) == 1 && msg.type == 3, "second Appear must enqueue RequestText");
+    CHECK(imf_write_text(&imf_h, "", 0) == 0, "empty WriteText must mark initial text received");
+    CHECK(mkb_calc(&mkb_obj) == 4 && mkb_cancel_calls == 1 && mkb_cancel_ud == &ud_tag, "cancelled prompt must invoke EntryCanceled with userData and return state 4");
+    imf_delete(&imf_h);
+    mkb_fin(&mkb_obj);
 
     printf("%s: %d/%d\n", fails ? "FAILED" : "all passed", checks - fails, checks);
     return fails != 0;

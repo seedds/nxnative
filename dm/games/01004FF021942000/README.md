@@ -19,3 +19,18 @@ In 15-second samples of Atlanta United vs. Orlando City at Mercedes-Benz Stadium
 ## Mac testing
 
 On 2026-12-08, the Mac development build (Xcode 27.2) reached the title and an offline Kick Off match with the Metal HUD. Play reached 21:46 on the match clock between Atlanta United and Orlando City with zero red lines or crashes. The audio device recorded underruns, including 338 ms of padding during one 2,000-callback batch. A full match, the add-on's content, and iOS hardware remain unverified. Final Mac app and iOS IPA packaging were skipped.
+
+## iPhone playtest
+
+- **iPhone 17 Pro Max (iOS 27.2.1), 2026-12-21:** 1.8b.4f9e (`v1835008`) on commit `26f4b039faad`, chain `03ac5fcb11a4`, prepared with `--prepare-xcode --romfs separate` and installed from Xcode with the Increased Memory Limit entitlement. 37.8 GB `romfs.img`, default settings (`DM_FPS_TARGET=60`, docked, 1920 × 1080), Pro Controller over Bluetooth.
+- Booted to the menu and played a full Kick Off match (corners, penalties, free kicks) in a 35-minute session with no `[RED]` line or crash. 107,043 frames shown, 99.7% at the hold interval, 537 dropped, most of them beside the 498 pipelines compiled during play. Frame time p99 per 300-frame window 16.67 ms at the median; GPU p50 12.4 ms, p95 14.0 ms.
+- Memory: the alias region expanded from 4.50 GB to 16.00 GB and was mapped up to +4.26 GB; footprint peaked at 3,734 MiB. This settles the iOS reservation left open under [Memory](#memory).
+- Thermal state reached 2 after 640 s and stayed there for most of the session (plugged in over USB). CPU energy 1.75 W at the median.
+- Audio: four batches with underruns after startup (70 to 129 underruns, 340 to 641 ms padded each), heard as light crackling in the half-time menu.
+- Not checked: battery use, handheld mode, touch controls, the add-on content.
+
+## LAN play
+
+- **iPhone 17 Pro Max and MacBook Air M5 (macOS 27.2) on the same Wi-Fi, 2026-12-21:** with `DM_NETWORK=lan` on both, the game's local wireless mode found the other device, the phone joined the Mac's room (`ldn: connected to …:11452 (2/2 nodes)`) and a match was played, each device controlling its own side, with no `[RED]` line on either. iPhone: 61,771 frames, 99.94% at the hold interval. Mac: 39,152 frames, 99.66%.
+- **Both devices need different users.** With User 1 on both, the session connected but both devices controlled the same player. User 1 has the same UID on every install. Selecting User 2 on one device (`DM_USER=2`, registered in `save.users`) fixed it.
+- The game showed its poor-connection warning throughout the match. Play looked in sync on both screens. Neither log has a network error, so the cause is open.

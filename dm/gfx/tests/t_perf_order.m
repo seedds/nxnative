@@ -790,6 +790,54 @@ static void hoists(id<MTLLibrary> lib) {
     CHECK("offset compute texture read cannot precede overlapping target",!csh_cs(cs->sh[5],&d,ranges,&nr,&depth));
     S.tex[1][0]=504; drawpr->sh[1]->rf.b[0].kind=NVN_RB_TEX;
     CHECK("offset sampled storage splits merged pass",draw_samples_rt(drawpr));
+    // Read-only compute SSBOs and size-0 storage bindings (pool-span fallback via csh_sbuf_len)
+    {
+        reset();
+        R.has_rt=1; R.rt.n=1; R.rt.color[0]=&t;   // t is non-aliased (mem == NULL)
+        NvProg *sp=[NvProg new]; sp->sh[1]=[NvShader new]; sp->sh[1]->stage=1; sp->sh[1]->rf.nb=1;
+        sp->sh[1]->rf.b[0]=(nvn_rbind){.kind=NVN_RB_SBUFP,.reg=0};   // draw reads [mem+64, mem+128)
+        S.ssbo[1][0]=(p_bind_buf){.addr=(uint64_t)mem+64,.size=64};
+        csh_rng rd[CSH_RN], wr[CSH_RN]; int nrd=0, nwr=0, dpth=0;
+        CHECK("draw read-only SSBO listed",csh_draw_reads(sp,&dw,NULL,rd,&nrd) && nrd==1);
+        // 1. Compute read-only SSBO overlapping earlier draw read does not add to write ranges (no false hazard)
+        cs->sh[5]->rf.nb=1; cs->sh[5]->rf.b[0]=(nvn_rbind){.kind=NVN_RB_SBUFP,.rw=0,.reg=0}; cs->sh[5]->sb_ro=0;
+        S.ssbo[5][0]=(p_bind_buf){.addr=(uint64_t)mem+64,.size=64};
+        nwr=0; CHECK("read-only compute SSBO (rw=0) adds no write range",csh_cs(cs->sh[5],&d,wr,&nwr,&dpth) && nwr==0 && !csh_hit(wr,nwr,rd,nrd));
+        cs->sh[5]->rf.b[0].rw=1; cs->sh[5]->sb_ro=1u;
+        nwr=0; CHECK("read-only compute SSBO (sb_ro) adds no write range",csh_cs(cs->sh[5],&d,wr,&nwr,&dpth) && nwr==0 && !csh_hit(wr,nwr,rd,nrd));
+        cs->sh[5]->sb_ro=0;
+        nwr=0; CHECK("writable compute SSBO still conflicts with draw read",csh_cs(cs->sh[5],&d,wr,&nwr,&dpth) && nwr==1 && csh_hit(wr,nwr,rd,nrd));
+        // 2. Size-0 writable compute SSBO resolves to [addr, pool_end): disjoint from earlier draw read passes, overlapping fails
+        S.ssbo[5][0]=(p_bind_buf){.addr=(uint64_t)mem+256,.size=0};
+        nwr=0; CHECK("size-0 writable compute SSBO past draw read resolves to pool tail and does not hit",csh_cs(cs->sh[5],&d,wr,&nwr,&dpth) && nwr==1 && wr[0].lo==(uint64_t)mem+256 && wr[0].hi==(uint64_t)mem+getpagesize() && !csh_hit(wr,nwr,rd,nrd));
+        S.ssbo[5][0]=(p_bind_buf){.addr=(uint64_t)mem+32,.size=0};
+        nwr=0; CHECK("size-0 writable compute SSBO before draw read overlaps draw read",csh_cs(cs->sh[5],&d,wr,&nwr,&dpth) && nwr==1 && csh_hit(wr,nwr,rd,nrd));
+        // 3. Size-0 read-only compute SSBO overlapping earlier draw read adds no write range, but still refuses aliased attachment
+        cs->sh[5]->rf.b[0].rw=0;
+        nwr=0; CHECK("size-0 read-only compute SSBO adds no write range",csh_cs(cs->sh[5],&d,wr,&nwr,&dpth) && nwr==0);
+        R.rt.color[0]=&linear;   // linear covers [mem, mem+256)
+        nwr=0; CHECK("size-0 read-only compute SSBO overlapping attachment is refused",!csh_cs(cs->sh[5],&d,wr,&nwr,&dpth));
+        R.rt.color[0]=&t;
+        // 4. Size-0 compute SSBO outside any memory pool is refused
+        S.ssbo[5][0]=(p_bind_buf){.addr=(uint64_t)mem+getpagesize()+64,.size=0};
+        cs->sh[5]->rf.b[0].rw=1;
+        nwr=0; CHECK("size-0 compute SSBO outside any pool is refused",!csh_cs(cs->sh[5],&d,wr,&nwr,&dpth));
+        // 5. End-to-end cs_hoist_try with size-0 output in a disjoint pool region vs overlapping
+        if(cshoist_on()) {
+            cs->sh[5]->rf.nb=1; cs->sh[5]->rf.b[0]=(nvn_rbind){.kind=NVN_RB_SBUFP,.rw=1,.reg=0,.aid=0};
+            S.cprog=&cp; S.ds.dw=0; S.ds.st=0;
+            chain znext={0}; emit(&znext,OP_DISPATCH,&d,sizeof d); emit(&znext,OP_END,NULL,0);
+            S.ssbo[5][0]=(p_bind_buf){.addr=(uint64_t)mem+256,.size=0};
+            g_csh_n=0; before=g_csh_moved;
+            mtl_sub_begin(); g_exec_next=znext.p; cs_hoist_try(sp,&dw,NULL); mtl_sub_commit(); mtl_drain();
+            CHECK("size-0 output dispatch hoists when pool tail is disjoint from draw reads",g_csh_moved==before+1 && g_csh_n==1 && csh_take(g_csh_op[0]) && !g_csh_n);
+            S.ssbo[5][0]=(p_bind_buf){.addr=(uint64_t)mem+32,.size=0};
+            g_csh_n=0; before=g_csh_moved;
+            mtl_sub_begin(); g_exec_next=znext.p; cs_hoist_try(sp,&dw,NULL); mtl_sub_commit(); mtl_drain();
+            CHECK("size-0 output dispatch stays when pool tail overlaps draw reads",g_csh_moved==before && !g_csh_n);
+            g_exec_next=NULL;
+        }
+    }
     mtl_pool_del(mem); free(mem);
 }
 static void feedback_without_signal(void) { post_complete(1, 0, 0); }

@@ -31,6 +31,11 @@ static int csh_read(csh_rng *r, int *n, uint64_t a, uint64_t sz) {
     return csh_add(r, n, a, sz);
 }
 static int csh_hit(const csh_rng *a, int na, const csh_rng *b, int nb) { for (int i = 0; i < na; i++) for (int j = 0; j < nb; j++) if (a[i].lo < b[j].hi && b[j].lo < a[i].hi) return 1; return 0; }
+static uint64_t csh_sbuf_len(uint64_t addr, uint64_t size) {
+    if (!addr || size) return size;
+    uint64_t plo = 0, phi = 0;
+    return mtl_pool_span(addr, &plo, &phi) && phi > addr ? phi - addr : 0;
+}
 static int csh_attachment_hit(uint64_t addr, uint64_t size) {
     if (!addr) return 0;
     csh_rng access[1]; int na = 0; if (!csh_add(access, &na, addr, size)) return 1;
@@ -60,17 +65,26 @@ static int csh_draw_reads(NvProg *pr, const p_draw *dw, const p_draw_idx *di, cs
                     if (!t.serial || !csh_read(r, n, (uint64_t)t.mem, t.L.size)) return 0;
                     break; }
                 case NVN_RB_TEXU: case NVN_RB_TEXD: case NVN_RB_TEXA: return 0;
-                case NVN_RB_SBUFP: if (b->reg >= 16 || (b->rw && !(sh->sb_ro >> b->reg & 1)) || !csh_read(r, n, S.ssbo[st][b->reg].addr, S.ssbo[st][b->reg].size)) return 0; break;   // one the shader only reads (light lists) is a read like a uniform buffer's
+                case NVN_RB_SBUFP: {   // one the shader only reads (light lists) is a read like a uniform buffer's
+                    if (b->reg >= 16 || (b->rw && !(sh->sb_ro >> b->reg & 1))) return 0;
+                    uint64_t addr = S.ssbo[st][b->reg].addr, sz = csh_sbuf_len(addr, S.ssbo[st][b->reg].size);
+                    if (!csh_read(r, n, addr, sz)) return 0;
+                    break; }
                 case NVN_RB_SBUFU: case NVN_RB_SBUFQ: case NVN_RB_IMG: case NVN_RB_IMGU: case NVN_RB_IMGQ: case NVN_RB_IMGP: case NVN_RB_TBUF: case NVN_RB_GMEM: return 0;   // may write memory, or reads memory not listed here
                 default: break; } } }
     return 1;
 }
-// A dispatch at its place in the stream (S as it is there): its storage buffers (counted as written), and whether it samples a colour attachment of the pass (1), only the depth (2)
+// A dispatch at its place in the stream (S as it is there): its writable storage buffers (in w), and whether it samples a colour attachment of the pass (refused) or the depth (*depth)
 static int csh_cs(NvShader *cs, const p_dispatch *dp, csh_rng *w, int *nw, int *depth) {
     if (!cs || cs->builtin || dp->ind || cs->rf.bindless || cs->rf.dyn) return 0;
     for (int i = 0; i < cs->rf.nb; i++) { const nvn_rbind *b = &cs->rf.b[i];
         switch (b->kind) {
-            case NVN_RB_SBUFP: if (b->reg >= 16 || csh_attachment_hit(S.ssbo[5][b->reg].addr, S.ssbo[5][b->reg].size) || !csh_add(w, nw, S.ssbo[5][b->reg].addr, S.ssbo[5][b->reg].size)) return 0; break;
+            case NVN_RB_SBUFP: {
+                if (b->reg >= 16) return 0;
+                uint64_t addr = S.ssbo[5][b->reg].addr, sz = csh_sbuf_len(addr, S.ssbo[5][b->reg].size);
+                int is_rw = b->rw && !(cs->sb_ro >> b->reg & 1);
+                if (csh_attachment_hit(addr, sz) || (is_rw && !csh_add(w, nw, addr, sz))) return 0;
+                break; }
             case NVN_RB_CBUF: case NVN_RB_UBOP: if (b->reg >= 16 || csh_attachment_hit(S.ubo[5][b->reg].addr, S.ubo[5][b->reg].size)) return 0; break;
             case NVN_RB_SBUFU: case NVN_RB_SBUFQ: case NVN_RB_IMG: case NVN_RB_IMGU: case NVN_RB_IMGQ: case NVN_RB_IMGP: case NVN_RB_TEXU: case NVN_RB_TEXD: case NVN_RB_TEXA: case NVN_RB_GMEM: return 0;
             case NVN_RB_TEX: case NVN_RB_TBUF: { uint64_t h = bound_tex(5, b->reg); int tid = bound_tex_id(h); if (tid < 0) break;

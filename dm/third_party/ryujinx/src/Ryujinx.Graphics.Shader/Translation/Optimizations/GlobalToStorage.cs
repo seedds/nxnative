@@ -91,10 +91,42 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             // nxnative: entry block + LCD hoist block for UnifiedHdr (including zbLo, zbHi) for raw ops & LoadRawOff sites
             public BasicBlock EntryBlock;
+            public BasicBlock[] Blocks;
             public BasicBlock UnifiedHdrBlock;
             public UnifiedHdr? HoistedUnifiedHdr;
             public Operand HoistedZbLo;
             public Operand HoistedZbHi;
+            private Dictionary<Operand, BasicBlock> _defBlocks;
+
+            public Dictionary<Operand, BasicBlock> GetDefBlocks()
+            {
+                if (_defBlocks != null)
+                {
+                    return _defBlocks;
+                }
+
+                Dictionary<Operand, BasicBlock> map = [];
+                if (Blocks != null)
+                {
+                    foreach (BasicBlock blk in Blocks)
+                    {
+                        for (LinkedListNode<INode> node = blk.Operations.First; node != null; node = node.Next)
+                        {
+                            if (node.Value is Operation op && op.Dest != null)
+                            {
+                                map[op.Dest] = blk;
+                            }
+                            else if (node.Value is PhiNode phi && phi.Dest != null)
+                            {
+                                map[phi.Dest] = blk;
+                            }
+                        }
+                    }
+                }
+
+                _defBlocks = map;
+                return map;
+            }
 
             public GtsContext(HelperFunctionManager hfm, bool ampere, bool rawOnly, bool hasGlobalWrite, bool hasEmbeddedConstants)
             {
@@ -348,6 +380,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             GtsContext gtsContext = new(hfm, ampere, gpuAccessor.QueryRawGlobalMemory(), hasGlobalWrite, gpuAccessor.QueryConstantBuffer1Size() != 0)
             {
                 EntryBlock = blocks.Length > 0 ? blocks[0] : null,
+                Blocks = blocks,
             };
 
             // Pre-collect SharedMemory/LocalMemory base-address stores so FindUniqueBaseAddressCb has complete visibility during raw coalescing discovery.
@@ -990,6 +1023,179 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             return true;
         }
 
+        private static bool TryGetDirectEdgeFact(
+            BasicBlock pred,
+            BasicBlock succ,
+            Dictionary<Operand, BasicBlock> defBlock,
+            out Operand cond,
+            out bool value)
+        {
+            cond = null;
+            value = false;
+
+            if (pred == null || succ == null || pred.Next == pred.Branch)
+            {
+                return false;
+            }
+
+            if (pred.GetLastOp() is not Operation brOp ||
+                brOp.Inst is not (Instruction.BranchIfTrue or Instruction.BranchIfFalse))
+            {
+                return false;
+            }
+
+            bool isBranch = succ == pred.Branch;
+            bool isNext = succ == pred.Next;
+            if (isBranch == isNext)
+            {
+                return false;
+            }
+
+            bool edgeVal = (brOp.Inst == Instruction.BranchIfTrue) ? isBranch : isNext;
+            Operand c = brOp.GetSource(0);
+
+            for (int depth = 0; depth < 8 && c.AsgOp is Operation op; depth++)
+            {
+                if (op.Inst == Instruction.LogicalNot)
+                {
+                    c = op.GetSource(0);
+                    edgeVal = !edgeVal;
+                }
+                else if (op.Inst == Instruction.CompareEqual)
+                {
+                    if (op.GetSource(1).Type == OperandType.Constant && op.GetSource(1).Value == 0)
+                    {
+                        c = op.GetSource(0);
+                        edgeVal = !edgeVal;
+                    }
+                    else if (op.GetSource(0).Type == OperandType.Constant && op.GetSource(0).Value == 0)
+                    {
+                        c = op.GetSource(1);
+                        edgeVal = !edgeVal;
+                    }
+                    else
+                    {
+                        break;
+                    }
+                }
+                else if (op.Inst == Instruction.CompareNotEqual)
+                {
+                    if (op.GetSource(1).Type == OperandType.Constant && op.GetSource(1).Value == 0)
+                    {
+                        c = op.GetSource(0);
+                    }
+                    else if (op.GetSource(0).Type == OperandType.Constant && op.GetSource(0).Value == 0)
+                    {
+                        c = op.GetSource(1);
+                    }
+                    else
+                    {
+                        break;
+                    }
+                }
+                else
+                {
+                    break;
+                }
+            }
+
+            if (c.Type != OperandType.LocalVariable || !defBlock.ContainsKey(c))
+            {
+                return false;
+            }
+
+            cond = c;
+            value = edgeVal;
+            return true;
+        }
+
+        private static bool TryAddEdgeFacts(
+            BasicBlock pred,
+            BasicBlock succ,
+            Dictionary<Operand, BasicBlock> defBlock,
+            Dictionary<Operand, bool> facts)
+        {
+            if (succ != null && TryGetDirectEdgeFact(pred, succ, defBlock, out Operand c0, out bool v0))
+            {
+                if (facts.TryGetValue(c0, out bool existing) && existing != v0)
+                {
+                    return false;
+                }
+
+                facts[c0] = v0;
+            }
+
+            BasicBlock cur = pred;
+            for (int steps = 0; steps < 16 && cur != null && cur.ImmediateDominator != null && cur.ImmediateDominator != cur; steps++)
+            {
+                BasicBlock dom = cur.ImmediateDominator;
+                if (cur.Predecessors.Count == 1 && cur.Predecessors[0] == dom &&
+                    TryGetDirectEdgeFact(dom, cur, defBlock, out Operand c, out bool v))
+                {
+                    if (facts.TryGetValue(c, out bool existing))
+                    {
+                        if (existing != v)
+                        {
+                            return false;
+                        }
+                    }
+                    else
+                    {
+                        facts[c] = v;
+                    }
+                }
+
+                cur = dom;
+            }
+
+            return true;
+        }
+
+        private static int FindIncomingPhiSourceIndex(PhiNode phi, BasicBlock pred)
+        {
+            for (BasicBlock dom = pred; dom != null; dom = dom.ImmediateDominator == dom ? null : dom.ImmediateDominator)
+            {
+                for (int index = 0; index < phi.SourcesCount; index++)
+                {
+                    if (phi.GetBlock(index) == dom)
+                    {
+                        return index;
+                    }
+                }
+            }
+
+            return -1;
+        }
+
+        private static Dictionary<Operand, bool> FilterFactsForPhi(
+            Dictionary<Operand, bool> facts,
+            BasicBlock targetPhiBlock,
+            BasicBlock useSiteBlock,
+            Dictionary<Operand, BasicBlock> defBlock,
+            bool hasDom)
+        {
+            Dictionary<Operand, bool> next = [];
+            if (facts.Count == 0 || !hasDom || targetPhiBlock == null || !Dominates(targetPhiBlock, useSiteBlock, hasDom))
+            {
+                return next;
+            }
+
+            // A condition C defined in D that strictly dominates targetPhiBlock cannot be redefined
+            // between the last execution of targetPhiBlock and useSiteBlock (since targetPhiBlock
+            // dominates useSiteBlock, every path D -> useSiteBlock passes through targetPhiBlock).
+            foreach (KeyValuePair<Operand, bool> kv in facts)
+            {
+                if (defBlock.TryGetValue(kv.Key, out BasicBlock cDef) &&
+                    cDef != targetPhiBlock &&
+                    Dominates(cDef, targetPhiBlock, hasDom))
+                {
+                    next[kv.Key] = kv.Value;
+                }
+            }
+
+            return next;
+        }
+
         private static bool TryGenerateMultiTargetStorageOp(
             GtsContext gtsContext,
             ResourceManager resourceManager,
@@ -1000,8 +1206,6 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             out int functionId,
             out bool raw)
         {
-            Queue<PhiNode> phis = new();
-            HashSet<PhiNode> visited = [];
             List<uint> targetCbs = [];
             raw = false;
             bool untraced = false;   // nxnative: at least one source needs a raw pool lookup
@@ -1042,9 +1246,109 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 }
             }
 
-            if (globalAddress.AsgOp is PhiNode phi && visited.Add(phi))
+            if (globalAddress.AsgOp is PhiNode startPhi)
             {
-                phis.Enqueue(phi);
+                // nxnative: follow correlated branch conditions when walking PhiNode chains so mutually
+                // exclusive predicated loads (e.g. `@P0 LDC r, c0[45]; @!P0 LDC r, c0[45]` in Maxwell
+                // shaders) do not treat the unreachable prior register value as an untraced global pointer
+                // and emit a spurious gmem_map fallback.
+                bool hasDom = gtsContext.EntryBlock != null && gtsContext.EntryBlock.ImmediateDominator != null;
+                Dictionary<Operand, BasicBlock> defBlock = hasDom ? gtsContext.GetDefBlocks() : null;
+                HashSet<PhiNode> onStack = [];
+                int phiVisits = 0;
+                const int MaxPhiVisits = 64;
+
+                void WalkPhi(PhiNode curPhi, Dictionary<Operand, bool> activeFacts)
+                {
+                    if (!onStack.Add(curPhi))
+                    {
+                        return;
+                    }
+
+                    if (++phiVisits > MaxPhiVisits)
+                    {
+                        untraced = true;
+                        onStack.Remove(curPhi);
+                        return;
+                    }
+
+                    if (!hasDom || curPhi.Block == null || curPhi.Block.Predecessors.Count == 0)
+                    {
+                        for (int srcIndex = 0; srcIndex < curPhi.SourcesCount; srcIndex++)
+                        {
+                            BasicBlock phiBlock = curPhi.GetBlock(srcIndex);
+                            Operand phiSource = curPhi.GetSource(srcIndex);
+                            SearchResult result = FindUniqueBaseAddressCb(gtsContext, phiBlock, phiSource, needsOffset: false);
+                            if (result.Found)
+                            {
+                                AddTarget(result);
+                            }
+                            else if (phiSource.AsgOp is PhiNode phi2)
+                            {
+                                WalkPhi(phi2, []);
+                            }
+                            else
+                            {
+                                untraced = true;
+                            }
+                        }
+
+                        onStack.Remove(curPhi);
+                        return;
+                    }
+
+                    foreach (BasicBlock pred in curPhi.Block.Predecessors)
+                    {
+                        Dictionary<Operand, bool> edgeFacts = activeFacts.Count > 0 ? new Dictionary<Operand, bool>(activeFacts) : [];
+                        if (!TryAddEdgeFacts(pred, curPhi.Block, defBlock, edgeFacts))
+                        {
+                            continue;
+                        }
+
+                        int srcIndex = FindIncomingPhiSourceIndex(curPhi, pred);
+                        if (srcIndex < 0)
+                        {
+                            untraced = true;
+                            continue;
+                        }
+
+                        BasicBlock phiBlock = curPhi.GetBlock(srcIndex);
+                        Operand phiSource = curPhi.GetSource(srcIndex);
+
+                        SearchResult result = FindUniqueBaseAddressCb(gtsContext, phiBlock, phiSource, needsOffset: false);
+
+                        if (result.Found)
+                        {
+                            AddTarget(result);
+                        }
+                        else if (phiSource.AsgOp is PhiNode phi2)
+                        {
+                            Dictionary<Operand, bool> nextFacts = FilterFactsForPhi(edgeFacts, phi2.Block, pred, defBlock, hasDom);
+                            WalkPhi(phi2, nextFacts);
+                        }
+                        else
+                        {
+                            untraced = true;
+                        }
+                    }
+
+                    onStack.Remove(curPhi);
+                }
+
+                Dictionary<Operand, bool> initFacts = [];
+                if (hasDom)
+                {
+                    if (!TryAddEdgeFacts(block, null, defBlock, initFacts))
+                    {
+                        initFacts.Clear();
+                    }
+                    else
+                    {
+                        initFacts = FilterFactsForPhi(initFacts, startPhi.Block, block, defBlock, hasDom);
+                    }
+                }
+
+                WalkPhi(startPhi, initFacts);
             }
             else
             {
@@ -1053,33 +1357,6 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 if (result.Found)
                 {
                     AddTarget(result);
-                }
-            }
-
-            while (phis.TryDequeue(out phi))
-            {
-                for (int srcIndex = 0; srcIndex < phi.SourcesCount; srcIndex++)
-                {
-                    BasicBlock phiBlock = phi.GetBlock(srcIndex);
-                    Operand phiSource = phi.GetSource(srcIndex);
-
-                    SearchResult result = FindUniqueBaseAddressCb(gtsContext, phiBlock, phiSource, needsOffset: false);
-
-                    if (result.Found)
-                    {
-                        AddTarget(result);
-                    }
-                    else if (phiSource.AsgOp is PhiNode phi2)
-                    {
-                        if (visited.Add(phi2))
-                        {
-                            phis.Enqueue(phi2);
-                        }
-                    }
-                    else
-                    {
-                        untraced = true;
-                    }
                 }
             }
 

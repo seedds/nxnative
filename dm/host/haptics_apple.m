@@ -442,6 +442,7 @@ static void pro_release(int p) {
 @end
 // Dual-ERM controllers that GameController exposes with no haptics localities ("localities none, 0 channels"), driven through HID output reports:
 // - 8BitDo Ultimate 2 Wireless (2DC8:6012, firmware 1.03+): {0x05, low u8, high u8, 0, 0}, 20 ms peak-hold pacing, 50 ms active refresh, 3 zero stops over BLE.
+// - 8BitDo Pro 3 (2DC8:6009, D-input over Bluetooth): the same 0x05 report (low, high, trigger left, trigger right; SDL's HIDAPI 8BitDo driver writes low u8, high u8, 0..255), max_val 255.
 // - Google Stadia Controller rev. A (18D1:9400, USB & BLE): {0x05, low u16le, high u16le}, 20 ms peak-hold pacing, no active refresh, 3 zero stops over BLE (1 over USB).
 // - Amazon Luna Controller over Bluetooth LE (0171:0419): PID Set Effect {0x03, 0x0F, 0, 0, left 0-100, right 0-100, 0xFF, 0, 0xEB}. macOS writes third-party BLE
 //   output reports as ATT Write Requests (blocking ~40-170 ms on firmware 305165720, or 30 s until timeout + forced disconnect on 305164020), so connect skips the
@@ -461,7 +462,8 @@ typedef struct {
     const char *timeout_hint;          // appended to the timeout diagnostic, or NULL
 } erm_hid_spec;
 static const erm_hid_spec erm_hid_specs[] = {
-    {"8BitDo", "8BitDo report", "8BitDo output report 0x05", 0x2DC8, 0x6012, ERM_HID_U8_05, 255, 20000000ull, 50000000ull, 3, YES, NULL},
+    {"Pro 3", "8BitDo report", "8BitDo Pro 3 output report 0x05", 0x2DC8, 0x6009, ERM_HID_U8_05, 255, 20000000ull, 50000000ull, 3, YES, NULL},
+    {"Ultimate 2", "8BitDo report", "8BitDo Ultimate 2 Wireless output report 0x05", 0x2DC8, 0x6012, ERM_HID_U8_05, 255, 20000000ull, 50000000ull, 3, YES, NULL},
     {"Stadia", "Stadia report", "Stadia effects report 0x05", 0x18D1, 0x9400, ERM_HID_U16_05, 65535, 20000000ull, 0, 3, YES, NULL},
     {"Luna", "Luna report", "Luna output report 0x03", 0x0171, 0x0419, ERM_HID_PID_03, 100, 0, 0, 1, NO,
      " (Luna firmware 305164020 never answers; update it with the Luna Controller app)"},

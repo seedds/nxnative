@@ -112,6 +112,7 @@ the user's request.
 - [Monolith ARH1, XBC1 and HCPS/SLCT shader containers](../../../docs/reference/shaders.md#monolith-arh1-xbc1-and-hcpsslct-shader-containers): loose programs, effects and model/map streams.
 - [Finalized textures kept by registered descriptor views](../../../docs/reference/nvn-objects.md#finalized-textures-kept-by-registered-descriptor-views).
 - [Monolith's unlocked `ml::Memory::Region` heaps raced by DevFileThread](../../../docs/reference/threads.md#monoliths-unlocked-mlmemoryregion-heaps-raced-by-devfilethread).
+- [An 8BitDo Ultimate 2 Wireless or Pro 3 with no rumble on the Mac](../../../docs/reference/services.md#an-8bitdo-ultimate-2-wireless-or-pro-3-with-no-rumble-on-the-mac): 8BitDo Pro 3 (2DC8:6009) over Bluetooth.
 
 ## Open
 

@@ -4,7 +4,39 @@
 // Cases: a woken present is latched; a standing frame goes out first and nothing is dropped; a drain into the latch empties the queue after 2 s of early frames; a plain
 // drain does not enter the latch, and the frame that stood again backs the drain into the latch off; the latch gives up after LINK_LATCH_GIVE_UP timeouts and probes again,
 // counted in woken callbacks, with an acquire of two ticks. Queued frames also exercise the callback's hold at different link and present rates.
+#import <QuartzCore/QuartzCore.h>
+#include <pthread.h>
+#include <stdatomic.h>
+// Controlled clock for the two 2 s early-frame sequences (Cases 3 and 6): a real 500 us sleep can outlast ROOM/2 and reset the drain,
+// and Case 6 needs simulated GPU completion timestamps to have elapsed on the same clock before gpu_time_valid() checks them.
+static _Atomic uint64_t early_ns;
+static uint64_t early_tick_ns, pending_gpu_frame;
+static int completed_gpu_frames;
+static double test_media_time(void) { uint64_t t = atomic_load(&early_ns); return t ? t / 1e9 : CACurrentMediaTime(); }
+// Keep nvn_mtl.m's gpu_time_valid() on the same clock as nvn_present.m's pres_media_time() (which uses nvn_present_set_sys_ops below).
+#define CACurrentMediaTime test_media_time
 #include "../nvn/nvn_mtl.m"
+#undef CACurrentMediaTime
+// A drain leaves g_link_waiter clear on ticks that take standing frames. Observe the actual wait under g_link_mu via nvn_present_set_sys_ops,
+// tagged with the next tick so a waking thread cannot satisfy the next wait check before re-entering pres_cond_timedwait.
+static uint64_t drain_wait_tick;
+static int test_timedwait(pthread_cond_t *cv, pthread_mutex_t *mu, const struct timespec *ts) {
+    if (cv != &g_link_cv || mu != &g_link_mu || g_link_waiter) return pthread_cond_timedwait(cv, mu, ts);
+    drain_wait_tick = g_link_tick_n + 1;
+    int rc = pthread_cond_timedwait(cv, mu, ts);
+    drain_wait_tick = 0;
+    return rc;
+}
+static void early_begin(void) {
+    early_tick_ns = bp_now();
+    atomic_store(&early_ns, early_tick_ns);
+}
+static void early_end(void) {
+    uint64_t t = early_tick_ns;
+    while (t > bp_now()) usleep(200);   // keep now_ns() and CACurrentMediaTime() monotonic when returning to wall time
+    early_tick_ns = 0;
+    atomic_store(&early_ns, 0);
+}
 @interface FakeLinkUpdate : NSObject
 @property id<CAMetalDrawable> drawable;
 @property CFTimeInterval targetPresentationTimestamp;
@@ -18,7 +50,7 @@ void *front_metal_layer(void) { return (__bridge void *)g_test_layer; }
 module_t *module_of(const void *p) { (void)p; return NULL; }
 module_t *g_mod; int g_nmod;
 void svc_thread_dump(void) {}
-uint64_t now_ns(void) { return bp_now(); }
+uint64_t now_ns(void) { uint64_t t = atomic_load(&early_ns); return t ? t : bp_now(); }
 static int checks, failed;
 #define CHECK(name, ok) do { int pass = !!(ok); checks++; failed += !pass; printf("%s: %s\n", name, pass ? "PASS" : "FAIL"); } while (0)
 static tex_t g_tex;
@@ -36,7 +68,21 @@ static double tick_at(double target) {   // one display-link callback, g_gap aft
     CAMetalLayer *l = g_layers[n++ % g_layers.count];
     FakeLinkUpdate *u = [FakeLinkUpdate new];
     u.drawable = [l nextDrawable]; double t0 = CACurrentMediaTime();
-    u.targetTimestamp = t0 + ROOM; u.targetPresentationTimestamp = target > 0 ? target : t0 + 0.050;
+    if (early_tick_ns) {
+        double wake = early_tick_ns / 1e9;
+        early_tick_ns += (uint64_t)(g_gap * 1e9 + 0.5);
+        atomic_store(&early_ns, early_tick_ns);
+        // Case 6: frame f's GPU finishes 15.5 ms after its wake; record it here once that time has elapsed (gpu_time_valid).
+        if (pending_gpu_frame) {
+            double end = wake + 0.0155;
+            gpu_tag_done(pending_gpu_frame, wake + 0.005, end);
+            uint64_t recorded = 0;
+            if (mtl_gpu_done(pending_gpu_frame, &recorded) == 1 && recorded == (uint64_t)(end * 1e9)) completed_gpu_frames++;
+            pending_gpu_frame = 0;
+        }
+    }
+    double cb = early_tick_ns ? early_tick_ns / 1e9 : t0;
+    u.targetTimestamp = cb + ROOM; u.targetPresentationTimestamp = target > 0 ? target : cb + 0.050;
     [g_delegate metalDisplayLink:(CAMetalDisplayLink *)(id)u needsUpdate:(CAMetalDisplayLinkUpdate *)u];
     return CACurrentMediaTime() - t0;
 }
@@ -47,14 +93,22 @@ static void *game(void *arg) {
     (void)arg;
     for (;;) {
         dispatch_semaphore_wait(t_go, DISPATCH_TIME_FOREVER);
-        @autoreleasepool { mtl_link_wait_ticks(g_ticks, 2000000000ull); if (g_delay_us) usleep(g_delay_us); present_enqueue(&g_tex, 1. / 60, NULL, 0, 0, NULL); }
+        @autoreleasepool {
+            mtl_link_wait_ticks(g_ticks, 2000000000ull);
+            if (atomic_load(&early_ns)) atomic_fetch_add(&early_ns, (uint64_t)g_delay_us * 1000);
+            else if (g_delay_us) usleep(g_delay_us);
+            present_enqueue(&g_tex, 1. / 60, NULL, 0, 0, NULL);
+        }
         dispatch_semaphore_signal(t_done);
     }
     return NULL;
 }
-static int waiting(int end) {   // the game's acquire blocks for a tick (end: for the end of a drain into the latch); 0 after a second without
+enum wait_stage { WAIT_ACQUIRE, WAIT_DRAIN, WAIT_DRAIN_END };
+static int waiting(enum wait_stage stage) {   // the game's acquire blocks for a tick; 0 after a second without
     for (int i = 0; i < 1000; i++) {
-        pthread_mutex_lock(&g_link_mu); int w = end ? g_link_waiter_end : g_link_waiter != 0; pthread_mutex_unlock(&g_link_mu);
+        pthread_mutex_lock(&g_link_mu);
+        int w = stage == WAIT_DRAIN ? drain_wait_tick > g_link_tick_n : stage == WAIT_DRAIN_END ? g_link_waiter_end : g_link_waiter != 0;
+        pthread_mutex_unlock(&g_link_mu);
         if (w) return 1;
         usleep(1000);
     }
@@ -64,7 +118,7 @@ static int next_wakes(void) { pthread_mutex_lock(&g_link_mu); int r = g_link_wai
 static void frame_start(int ticks, int delay_us) { g_ticks = ticks; g_delay_us = delay_us; dispatch_semaphore_signal(t_go); }
 static int before_wake(int delay_us) {
     frame_start(2, delay_us);
-    if (waiting(0)) {
+    if (waiting(WAIT_ACQUIRE)) {
         if (!next_wakes()) tick();   // at most one intervening tick for a two-tick acquire
         if (next_wakes()) return 1;
     }
@@ -103,12 +157,16 @@ static void hold_case(int mode, int screen_hz, int fps, int callbacks, const cha
     hold_case_step(mode, screen_hz, fps, 1. / screen_hz, callbacks, name);
 }
 // One frame of a 1-tick acquire: the game blocks, the callback wakes it, the game presents delay_us later. Returns 0 when the game never blocked
-static int frame1(int delay_us) { frame_start(1, delay_us); int w = waiting(0); tick(); return frame_done() && w; }
+static int frame1(int delay_us) { frame_start(1, delay_us); int w = waiting(WAIT_ACQUIRE); tick(); return frame_done() && w; }
 int main(void) { @autoreleasepool {
     alarm(120); if (setvbuf(stdout, NULL, _IONBF, 0)) return 2;
     setenv("DM_PRESENT_HZ", "0", 1); setenv("DM_PRESENT_LATCH", "1", 1); setenv("DM_PRESENT_DRAIN", "1", 1); setenv("DM_RT", "0", 1);
     setenv("DM_PRESENT_SNAP", "0", 1);   // a profile with present_snap on (Breath of the Wild) would turn the latch and the drain off (mtl_snap_on)
     mtl_init();
+    nvn_present_set_sys_ops(&(nvn_present_sys_ops){
+        .media_time_fn = test_media_time,
+        .cond_timedwait_fn = test_timedwait,
+    });
     g_test_layer = offscreen_layer(); g_layers = [NSMutableArray new];
     mtl_present_layer(8, 8);
     {   // the source texture every present shows
@@ -130,7 +188,7 @@ int main(void) { @autoreleasepool {
     CHECK("woken present latched on its own tick", g_link_latched == 1 && queued() == 0 && g_link_dropped == 0);
 
     // 2. A standing frame goes out first: a frame queued before the woken callback is shown, the woken present stands, nothing is dropped
-    frame_start(1, 0); int w = waiting(0);
+    frame_start(1, 0); int w = waiting(WAIT_ACQUIRE);
     present_enqueue(&g_tex, 1. / 60, NULL, 0, 0, NULL);   // a frame that missed the previous tick
     tick(); int done = frame_done();
     CHECK("standing frame: the callback did not latch over it", w && done && g_link_latched == 1 && g_link_dropped == 0 && queued() == 1);
@@ -139,13 +197,17 @@ int main(void) { @autoreleasepool {
 
     // 3. The drain into the latch: early presents in order for 2 s, then one tick more for the acquire, then each woken callback latches its own present
     int frames = 0; uint64_t entered0 = g_link_drain.entries; const int need = (int)(LINK_DRAIN_SECS * 60);
-    while (g_link_drain.entries == entered0 && frames < need + 10) { frames += frame1(500); }
+    early_begin();
+    while (g_link_drain.entries == entered0 && frames < need + 10 && frame1(500)) frames++;
     snprintf(name, sizeof name, "the drain into the latch comes after %d early frames in order (2 s: %d)", frames, need);
     CHECK(name, g_link_drain.entries == entered0 + 1 && frames >= need - 6 && frames <= need + 2 && g_link_dropped == 0 && (atomic_load(&g_link_drain_req) & LINK_DRAIN_LATCH));   // case 2's last frame counts too
-    // Its drain: the acquire passes its own tick (the standing frame goes out, nothing latched) and blocks for one more, which ends the drain
+    // Its drain: the acquire passes its own tick (the standing frame goes out, nothing latched) and blocks for one more, which ends the drain.
+    // Keep the controlled clock through this first drain tick so the final standing frame from the loop is judged on its own clock, then return to wall time with the queue empty before latching.
     uint64_t latched0 = g_link_latched;
-    frame_start(1, 500); usleep(3000); tick();
-    CHECK("the drain's first tick shows the standing frame", waiting(1) && g_link_latched == latched0 && queued() == 0);
+    frame_start(1, 500); w = waiting(WAIT_DRAIN); tick();
+    int w_end = waiting(WAIT_DRAIN_END);
+    early_end();
+    CHECK("the drain's first tick shows the standing frame", w && w_end && g_link_latched == latched0 && queued() == 0);
     tick(); done = frame_done();
     CHECK("the drain's end tick latches the woken present", done && g_link_latched == latched0 + 1 && queued() == 0 && g_link_dropped == 0);
     int ok = 1; for (int i = 0; i < 5; i++) ok &= frame1(500) && queued() == 0;
@@ -153,15 +215,13 @@ int main(void) { @autoreleasepool {
 
     // 4. A plain drain (no LINK_DRAIN_LATCH) does not enter the latch: it sets no waiter. The drain must have run (g_link_drained): a game thread that entered its acquire
     // after the tick would return at once and drop the request, and there would be no waiter with or without one
-    frame_start(1, 0); waiting(0); present_enqueue(&g_tex, 1. / 60, NULL, 0, 0, NULL); tick(); frame_done();   // a late frame: one stands again
+    frame_start(1, 0); waiting(WAIT_ACQUIRE); present_enqueue(&g_tex, 1. / 60, NULL, 0, 0, NULL); tick(); frame_done();   // a late frame: one stands again
     latched0 = g_link_latched; uint64_t drained0 = atomic_load(&g_link_drained);
     atomic_store(&g_link_drain_req, 1);
-    frame_start(1, 500);
-    for (int i = 0; i < 1000 && atomic_load(&g_link_drain_req); i++) usleep(1000);   // the acquire took the request
-    usleep(3000); tick(); usleep(3000);
+    frame_start(1, 500); w = waiting(WAIT_DRAIN); tick(); w &= waiting(WAIT_DRAIN);
     pthread_mutex_lock(&g_link_mu); int gw = g_link_waiter_end, wt = g_link_waiter; pthread_mutex_unlock(&g_link_mu);
     tick(); done = frame_done();
-    CHECK("a plain drain sets no latch waiter", done && atomic_load(&g_link_drained) == drained0 + 1 && !gw && !wt && g_link_latched == latched0 && g_link_dropped == 0);
+    CHECK("a plain drain sets no latch waiter", w && done && atomic_load(&g_link_drained) == drained0 + 1 && !gw && !wt && g_link_latched == latched0 && g_link_dropped == 0);
     CHECK("the late frame 6 latched frames after the drain into the latch backed it off", g_link_drain.back == 1 && !g_link_drain.in);
 
     // 5. Give-up and probe with a 2-tick acquire: the tick in between takes the standing frame, the woken one finds the queue empty and its present comes after the wait
@@ -188,40 +248,42 @@ int main(void) { @autoreleasepool {
 
     // 6. Entry gate with GPU timing (issue #3251): early CPU presents whose GPU work finishes past room - tick / 8 never drain into the latch
     g_gap = 1. / 60; g_link_drain = (nvn_link_drain){0}; g_link_latch_health = (nvn_link_latch_health){0}; atomic_store(&g_link_drain_req, 0); g_link_latch_misses = 0;
+    completed_gpu_frames = 0;
+    early_begin();
     present_enqueue(&g_tex, 1. / 60, NULL, 0, 0, NULL);   // put one standing frame in the queue
     uint64_t entries_gpu0 = g_link_drain.entries;
     for (int i = 0; i < need + 20; i++) {
         uint64_t f = 500 + (uint64_t)i;
         atomic_store(&g_cur_frame, f);
-        frame_start(1, 500); waiting(0);
-        double t_wake = CACurrentMediaTime();
-        tick(); frame_done();
-        // Record frame f's GPU ending 15.5 ms after its wake (> 14.4 ms limit on 16.5 ms room), read when the next tick takes frame f
+        if (!frame1(500)) break;
         gpu_tag_begin(f);
-        gpu_tag_done(f, t_wake + 0.005, t_wake + 0.0155);
+        pending_gpu_frame = f;
     }
     atomic_store(&g_cur_frame, 0);
-    CHECK("early CPU presents whose GPU runs past room - tick/8 do not drain into the latch", g_link_drain.entries == entries_gpu0 && !atomic_load(&g_link_drain_req) && queued() == 1);
+    int standing = queued() == 1;
+    while (queued()) tick();   // finish the last tagged frame and empty the queue before returning to wall time
+    early_end();
+    CHECK("early CPU presents whose GPU runs past room - tick/8 do not drain into the latch",
+          standing && completed_gpu_frames == need + 20 && g_link_drain.entries == entries_gpu0 && !atomic_load(&g_link_drain_req));
 
     // 7. Runtime exit on real Metal 4 late GPU completion (f.GPUEndTime > update.targetTimestamp): immediately exits the latch, restores a standing frame, and backs off
-    while (queued()) tick();   // empty the queue before arming the drain watch
     g_link_drain = (nvn_link_drain){0}; g_link_drain.in = 1; g_link_drain.held = 0; g_link_drain.stand = 0;
     g_link_latch_health = (nvn_link_latch_health){0}; g_link_latch_misses = 0;
     pthread_mutex_lock(&g_link_mu); g_link_started_tick = g_link_tick_n; pthread_mutex_unlock(&g_link_mu);
     id<MTLSharedEvent> gate = [g_dev newSharedEvent];
     [g_q4 waitForEvent:gate value:1];   // hold the latched present on the Metal 4 queue past ROOM (16.5 ms)
     uint64_t late_gpu0 = atomic_load(&g_link_latch_late_gpu), exits0 = g_link_latch_exits, latched_lg0 = g_link_latched;
-    frame_start(1, 500); waiting(0); tick(); frame_done();
+    frame_start(1, 500); waiting(WAIT_ACQUIRE); tick(); frame_done();
     CHECK("latched present queued while GPU is held", g_link_latched == latched_lg0 + 1 && queued() == 0);
     usleep(22000);   // past update.targetTimestamp (16.5 ms)
     gate.signaledValue = 1;
     for (int i = 0; i < 200 && atomic_load(&g_link_latch_late_gpu) == late_gpu0; i++) usleep(1000);   // wait for feedback handler
     CHECK("Metal 4 feedback detects GPUEndTime > update.targetTimestamp", atomic_load(&g_link_latch_late_gpu) == late_gpu0 + 1);
     // Next callback exits the latch without waiting, leaving the woken present standing in the queue
-    frame_start(1, 500); waiting(0); tick(); frame_done();
+    frame_start(1, 500); waiting(WAIT_ACQUIRE); tick(); frame_done();
     CHECK("late GPU forces immediate latch exit and restores a standing frame", g_link_latch_exits == exits0 + 1 && g_link_latch_misses == LINK_LATCH_GIVE_UP && queued() == 1);
     // Following callback takes the standing frame (age >= 0) and backs off the drain
-    frame_start(1, 500); waiting(0); tick(); frame_done();
+    frame_start(1, 500); waiting(WAIT_ACQUIRE); tick(); frame_done();
     CHECK("standing frame after late-GPU exit backs off the drain into the latch", g_link_drain.back == 1 && !g_link_drain.in && queued() == 1);
 
     // 8. Runtime exit on a skipped display-link callback right after entering a drain (even when late_gpu == 0)
@@ -230,11 +292,11 @@ int main(void) { @autoreleasepool {
     g_link_latch_health = (nvn_link_latch_health){0}; g_link_latch_misses = 0;
     pthread_mutex_lock(&g_link_mu); g_link_started_tick = g_link_tick_n; pthread_mutex_unlock(&g_link_mu);
     exits0 = g_link_latch_exits;
-    frame_start(1, 500); waiting(0); tick(); frame_done();   // frame 1 latched cleanly (g_link_drain.held == 1 < LINK_LATCH_GIVE_UP)
+    frame_start(1, 500); waiting(WAIT_ACQUIRE); tick(); frame_done();   // frame 1 latched cleanly (g_link_drain.held == 1 < LINK_LATCH_GIVE_UP)
     usleep(35000);   // simulate CAMetalDisplayLink skipping a 60 Hz tick (cb_gap > 1.35 * 16.67 ms)
-    frame_start(1, 500); waiting(0); tick(); frame_done();
+    frame_start(1, 500); waiting(WAIT_ACQUIRE); tick(); frame_done();
     CHECK("skipped tick right after a drain into the latch forces immediate exit", g_link_latch_exits == exits0 + 1 && g_link_latch_misses == LINK_LATCH_GIVE_UP && queued() == 1);
-    frame_start(1, 500); waiting(0); tick(); frame_done();
+    frame_start(1, 500); waiting(WAIT_ACQUIRE); tick(); frame_done();
     CHECK("standing frame after skipped-tick exit backs off the drain", g_link_drain.back == 1 && !g_link_drain.in && queued() == 1);
     while (queued()) tick();   // leave queue empty for hold_case
 
@@ -314,5 +376,6 @@ int main(void) { @autoreleasepool {
       while (queued()) tick();
       test_screen_hz = 0; g_gap = 1. / 60; }
 
+    nvn_present_set_sys_ops(NULL);
     printf("t_link_latch_cb: %d checks, %d failed\n", checks, failed); return failed != 0;
 } }

@@ -14,8 +14,7 @@ The provisional profile's guesses held: no key needed changing. One tool change 
 | 5 GB layout: `mem_reserve 0x140000000`, `mem_alias 0x118000000`, `mem_stack 0x10000000`, `app_pool 0xCD500000` | `game.tsv` | the game sets no heap; it takes its memory as address regions in the alias region (`nn::os::AllocateAddressRegion`: 0.75 GB from `main+0xa70`, 0.36 GB from `main+0xa36c58` at boot) and maps them. On the Mac they reach alias +3.00 GB in seven minutes of play, within the 4.38 GB alias region |
 | `depth_mode zero` | `game.tsv` | the game calls `nvnDeviceSetDepthMode` with near = 0 at boot |
 | `shader_groups /CPKs/=cpks /Update/=update` | `game.tsv` | the packages; see [Shaders](#shaders) |
-
-No `patches.py`: the rewriter needs no cut.
+| Job ring consumer load-load barriers (`MATCH_CUTS`) | [`patches.py`](patches.py) | Blizzard's 1,024-slot job ring (`+0x04` tail, `+0x50` slots, `+0x4050` head) orders the producer (`stp; dmb ish; str tail`), but both consumer dequeue loops (`JobWorker` and `WaitForJobs`) separate `ldr tail` and `ldp slots[head]` only by `cmp; b.eq`, letting Apple Silicon speculate a stale `{fn, arg}` from 1,024 jobs earlier (GitHub issue #4807: `SIGSEGV` in `JobWorker0` at `main+0x103888` reading a reused stack frame; reproduced locally on M4 Pro as 148 stale reads in 2.50M pops → 0 with `dmb ishld`). Collapses signed `(head + 1) % 1024` to `and #0x3ff` and inserts `dmb ishld` in-place before `ldp` across `v0` and `v1441792` |
 
 ## Shaders
 

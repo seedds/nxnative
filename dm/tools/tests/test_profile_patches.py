@@ -2721,6 +2721,93 @@ class ProfilePatchTests(PatchFixtureMixin, unittest.TestCase):
                 with self.assertRaises(MatchError):
                     locate(bad_mod)
 
+    def test_diablo3_job_ring_consumer_barriers(self):
+        # GitHub #4807: Blizzard's 1,024-slot job ring orders the producer (stp; dmb ish; str tail)
+        # but both consumer dequeue loops separate `ldr tail` and `ldp slots[head]` only by `cmp; b.eq`.
+        import struct
+        from nso_asm import NOP
+        from nso_match import MatchError
+
+        m = MODS[REPO / 'dm/games/01001B300B9BE000/patches.py']
+        rule, = m.MATCH_CUTS['main']
+        locate = rule['locate']
+
+        def make_fn(regs=None, *, include_head_setup=True, include_dmb=True):
+            r = {'q': 19, 'head_ptr': 22, 'h': 11, 't': 9, 'p': 9, 's': 10, 'nxt': 12, 'tmp': 13}
+            if regs:
+                r.update(regs)
+            q, head_ptr, h, t, p, s, nxt, tmp = (
+                r['q'], r['head_ptr'], r['h'], r['t'], r['p'], r['s'], r['nxt'], r['tmp'],
+            )
+            ws = []
+            if include_head_setup:
+                ws.extend([
+                    0x52880A08,                                         # mov w8, #0x4050
+                    0x8B080000 | (q << 5) | head_ptr,                   # add xHeadPtr, xQ, x8
+                ])
+            loop_off = len(ws) * 4
+            ws.extend([
+                0xB9800000 | (head_ptr << 5) | h,                       # ldrsw xH, [xHeadPtr]
+                0xD5033BBF if include_dmb else NOP,                     # dmb ish
+                0xB9400400 | (q << 5) | t,                              # ldr wT, [xQ, #4]
+                0x6B00001F | (h << 16) | (t << 5),                      # cmp wT, wH
+                0x54000240,                                             # b.eq empty
+                0x11000400 | (h << 5) | p,                              # add wP, wH, #1
+                0x11100000 | (h << 5) | s,                              # add wS, wH, #0x400
+                0x7100001F | (p << 5),                                  # cmp wP, #0
+                0x1A80B400 | (h << 16) | (s << 5) | s,                  # csinc wS, wS, wH, lt
+                0x12165400 | (s << 5) | s,                              # and wS, wS, #0xfffffc00
+                0x4B000000 | (s << 16) | (p << 5) | nxt,                # sub wNext, wP, wS
+                0x8B001000 | (h << 16) | (q << 5) | s,                  # add xS, xQ, xH, lsl #4
+                0xA9450000 | (s << 10) | (s << 5) | p,                  # ldp xP, xS, [xS, #0x50]
+                0x885FFC00 | (head_ptr << 5) | tmp,                     # ldaxr wTmp, [xHeadPtr]
+                0x6B00001F | (h << 16) | (tmp << 5),                    # cmp wTmp, wH
+                0x54FFFDC1,                                             # b.ne retry
+                0x8800FC00 | (tmp << 16) | (head_ptr << 5) | nxt,       # stlxr wTmp, wNext, [xHeadPtr]
+                0xD65F03C0,                                             # ret
+            ])
+            return ws, loop_off
+
+        def build(*, regs1=None, regs2=None, include_second=True, include_head_setup=True, include_dmb=True):
+            fn1, fn2 = 0x200, 0x400
+            ws1, off1 = make_fn(regs1, include_head_setup=include_head_setup, include_dmb=include_dmb)
+            cw = [(fn1, ws1)]
+            funcs = {fn1: fn1 + len(ws1) * 4}
+            off2 = 0
+            if include_second:
+                ws2, off2 = make_fn(regs2 or {'head_ptr': 20})
+                cw.append((fn2, ws2))
+                funcs[fn2] = fn2 + len(ws2) * 4
+            return _synth_module(funcs=funcs, code_writes=cw), fn1, off1, fn2, off2
+
+        # Positive 1: baseline v1441792 / v0 registers.
+        mod1, fn1, off1, fn2, off2 = build()
+        got1 = locate(mod1)
+        self.assertEqual([s for s, _ in got1], [fn1, fn2])
+        for (_, cuts), base_off in zip(got1, (off1, off2)):
+            self.assertEqual([c[0] for c in cuts], [base_off + 0x18 + 4 * k for k in range(5)])
+            self.assertEqual(cuts[0][2], struct.pack('<I', 0x1200252C).hex())   # and w12, w9, #0x3ff
+            self.assertEqual(cuts[1][2], struct.pack('<I', 0xD50339BF).hex())   # dmb ishld
+            self.assertEqual([c[2] for c in cuts[2:]], [struct.pack('<I', NOP).hex()] * 3)
+
+        # Positive 2: reallocated registers.
+        r1 = {'q': 21, 'head_ptr': 23, 'h': 14, 't': 8, 'p': 8, 's': 15, 'nxt': 16, 'tmp': 17}
+        r2 = {'q': 24, 'head_ptr': 25, 'h': 10, 't': 11, 'p': 11, 's': 12, 'nxt': 13, 'tmp': 14}
+        mod2, _, _, _, _ = build(regs1=r1, regs2=r2)
+        got2 = locate(mod2)
+        self.assertEqual(got2[0][1][0][2], struct.pack('<I', 0x12002400 | (8 << 5) | 16).hex())
+        self.assertEqual(got2[1][1][0][2], struct.pack('<I', 0x12002400 | (11 << 5) | 13).hex())
+
+        # Fail closed when a site is missing, +0x4050 setup is missing, or dmb ish is absent.
+        for label, bad_mod in (
+            ('only_one_site', build(include_second=False)[0]),
+            ('no_head_setup', build(include_head_setup=False)[0]),
+            ('no_dmb_ish', build(include_dmb=False)[0]),
+        ):
+            with self.subTest(label=label):
+                with self.assertRaises(MatchError):
+                    locate(bad_mod)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -1039,7 +1039,14 @@ static int g_nrtmd, g_rtmd_flushing; static void rt_mirror_drain(void);
 static int rtmd_hits_range(uint64_t lo, uint64_t hi);
 static int rtmd_overlaps_tex(const tex_t *t);
 static int rtmd_overlaps_alias(const tex_t *t);
+static int g_nbcp; static void bcp_flush(void); static void bcp_flush_idle(void);
+static int bcp_pend_hits_other(const tex_t *t);
+static int bcp_pend_hits_tex(const tex_t *t);
+static int bcp_pend_hits_range(uint64_t lo, uint64_t hi);
+static int bcp_pend_any_gsb(void);
+static int bcp_pend_any_bar(void);
 static int tex_storage_overlap(const tex_t *a, const tex_t *b);
+static int tex_storage_overlap_direct(const tex_t *a, const tex_t *b);
 typedef struct seg_clk seg_clk; static seg_clk *g_sclk; static void seg_clk_put(seg_clk *c);   // Counter timestamps by segment (see gpu_ticks)
 // ---------- Conditional rendering ----------
 // SetRenderEnableConditional(mode, rec) enables rendering if the 64-bit counter of the report at rec equals (RENDER_IF_EQUAL) or differs from (RENDER_IF_NOT_EQUAL) the one at
@@ -2561,7 +2568,7 @@ enum {
 static inline int sub_haz_active(unsigned flags) {
     int a = 0;
     if (flags & SUB_HAZ_LC) a |= g_nlc;
-    if (flags & (SUB_HAZ_RTMD | SUB_HAZ_RTMD_TEX | SUB_HAZ_RTMD_ALIAS)) a |= g_nrtmd;
+    if (flags & (SUB_HAZ_RTMD | SUB_HAZ_RTMD_TEX | SUB_HAZ_RTMD_ALIAS)) a |= g_nrtmd | g_nbcp;
     if (flags & SUB_HAZ_UBD) a |= g_nubd;
     return a != 0;
 }
@@ -3584,6 +3591,7 @@ static void lc_land(void); static void lc_take_rt(uint8_t cmask); static void lc
 static uint32_t rt_view_layers(const tex_t *t, const view_t *v, int has_v, int lv, int sl);
 static void sub_haz_range_(uint64_t lo, uint64_t hi, unsigned flags) {
     if ((flags & SUB_HAZ_LC) && g_nlc) lc_land_storage_range(lo, hi);
+    if (g_nbcp && bcp_pend_hits_range(lo, hi)) bcp_flush_idle();
     if ((flags & SUB_HAZ_RTMD) && g_nrtmd && !g_rtmd_flushing && rtmd_hits_range(lo, hi)) rt_mirror_drain();
     if ((flags & SUB_HAZ_UBD) && g_nubd && ubd_overlaps_phys(lo, hi)) {
         g_ubd_conflicts++; rp_end(); ubd_land();
@@ -3591,6 +3599,7 @@ static void sub_haz_range_(uint64_t lo, uint64_t hi, unsigned flags) {
 }
 static void sub_haz_tex_(const tex_t *t, unsigned flags) {
     if ((flags & SUB_HAZ_LC) && g_nlc) lc_land_tex(t);
+    if (g_nbcp && bcp_pend_hits_tex(t)) bcp_flush_idle();
     if ((flags & (SUB_HAZ_RTMD_TEX | SUB_HAZ_RTMD_ALIAS)) && g_nrtmd && !g_rtmd_flushing) {
         int hit = (flags & SUB_HAZ_RTMD_TEX) && rtmd_overlaps_tex(t);
         if (!hit && (flags & SUB_HAZ_RTMD_ALIAS)) hit = rtmd_overlaps_alias(t);
@@ -3743,6 +3752,7 @@ static void b2b_flush(void);
 static void sub_quiesce_encoders(int land_all_ubd) {
     if (g_tf_enc) tf_pass_end();
     if (g_side_enc) side_end();
+    if (g_nbcp) bcp_flush_idle();
     if (g_nrtmd) rt_mirror_drain();
     if (land_all_ubd ? g_nubd : g_ubd_has_copy) ubd_land();
     enc_close_blit();
@@ -4832,7 +4842,7 @@ static void rt_mirror_defer(void) {
     }
     if (immediate && g_blit) { enc_b_end(g_blit); g_blit = nil; }
 }
-static int g_nbcp; static int bcp_on(void); static void bcp_flush(void); static void bcp_wrote(const tex_t *t, id<MTLTexture> m, unsigned level); static void bcp_idx(int id_, const tex_t *t, int add); static void bcp_img_seen_scan(void);
+static int bcp_on(void); static void bcp_wrote(const tex_t *t, id<MTLTexture> m, unsigned level); static void bcp_idx(int id_, const tex_t *t, int add); static void bcp_img_seen_scan(void);
 static _Atomic uint64_t g_bcp_pair_gen;   // incremented whenever a compressed↔uncompressed alias pair is added to g_bcp_idx
 static int bcp_before(const tex_t *t, id<MTLTexture> m, tex_t *o); static void bcp_after(const tex_t *t, unsigned level, unsigned first, const NVNcopyRegion *r); static void bcp_after_to(const tex_t *t, const tex_t *op, unsigned level, unsigned first, const NVNcopyRegion *r);   // compressed-alias pairs: sides written in this pass or dispatch (bcp_wrote)
 @class NvShader, NvProg;
@@ -5131,6 +5141,7 @@ static void *rp_begin_ex_ref(int clear_only) { AP_B; void *e = rp_begin_ex_(clea
 static void bare_dims(NSUInteger *w, NSUInteger *h);
 static void *rp_begin_ex_(int clear_only) {
     if (g_enc) return (__bridge void *)g_enc;
+    if (g_nbcp) bcp_flush();
     bcp_img_seen_scan();
     if (g_nlc && !g_lc_landing) lc_take_rt(0xff);   // waiting lazy clears: this pass's load actions, or landed before it when overlapping (see lc_take_rt)
     rp_state_reset();
@@ -5692,7 +5703,7 @@ static int clear_rect_zero(int i) {
     if (!fam_is_valid(mt)) return 0;   // a compressed family member whose heap holds another size falls through to clear_color_tri/rp_begin_ex_ to sanitize the whole surface
     // A GPU write as a pass's would be (attach): noted for the sparse and use bookkeeping, a side of a compressed-alias pair filled first and copied into its other side after, the
     // rectangle stored into storage the CPU can read (rt_mirror_flush stores a pass's)
-    sparse_gpu_wrote(t); tu_wrote(mt); tex_t pair; int paired = bcp_before(t, mt, &pair);
+    sparse_gpu_wrote(t); tu_wrote(mt); if (!g_enc && g_nbcp) bcp_flush(); tex_t pair; int paired = bcp_before(t, mt, &pair);
     int ua_whole = lv == 0 && x0 == 0 && y0 == 0 && x1 == lw && y1 == lh;
     if (lv == 0 && !ua_whole) ua_before_read(t, mt);
     NVNcopyRegion rr = {(int)x0, (int)y0, 0, (int)(x1 - x0), (int)(y1 - y0), 1};
@@ -6766,7 +6777,9 @@ void mtl_exec(const uint8_t *p) {
                 break; }
             case OP_RENDER_COND: { const p_render_cond *rc = a;   // SetRenderEnable / SetRenderEnableConditional (hle_nvn.c)
                 if (rc->mode >= 2) { g_rc_skip = rc->mode == 3; PD("E %llu render enable %d", g_stat_pass, rc->mode == 2); }
-                else { uint64_t x = 0, y = 0; int known = rc_value(rc->addr, &x) & rc_value(rc->addr + 16, &y);
+                else {
+                    if (!g_enc && g_nbcp && bcp_pend_hits_range(rc->addr, rc->addr + 32)) bcp_flush();
+                    uint64_t x = 0, y = 0; int known = rc_value(rc->addr, &x) & rc_value(rc->addr + 16, &y);
                     g_rc_skip = known && (rc->mode ? x == y : x != y);
                     PD("E %llu conditional render %s addr=%#llx values %llu / %llu%s%s", g_stat_pass, rc->mode ? "draw if not equal" : "draw if equal", (unsigned long long)rc->addr, (unsigned long long)x, (unsigned long long)y, known ? "" : " (unknown, drawn)", g_rc_skip ? " → not drawn" : ""); }
                 break; }
@@ -6930,23 +6943,25 @@ void mtl_exec(const uint8_t *p) {
             case OP_COPY_T2B: g_trst_scan_gen++; g_fb_tiled_bar = 0; copy_t2b(a, h.size); break;
             case OP_COPY_T2T: {
                 g_fb_tiled_bar = 0;
+                if (g_nbcp && !g_enc) bcp_flush();
                 const uint8_t *next = copy_t2t_mip_batch(p);
                 if (next != p) { p = next; continue; }
                 copy_t2t(a);
                 break; }
-            case OP_DRAW_TEX: g_fb_tiled_bar = 0; draw_tex(a); break;
+            case OP_DRAW_TEX: g_fb_tiled_bar = 0; if (g_nbcp && !g_enc) bcp_flush(); draw_tex(a); break;
             case OP_CLEAR_TEX: {
                 g_fb_tiled_bar = 0;
+                if (g_nbcp && !g_enc) bcp_flush();
                 if (lc_push_tex(a)) break;
                 const uint8_t *next = clear_tex_batch(p);
                 if (next != p) { p = next; continue; }
                 clear_tex(a);
                 break; }
-            case OP_DLSS: g_fb_tiled_bar = 0; dlss_eval(a); break;
-            case OP_AS_BUILD: g_trst_scan_gen++; as_exec_build(a); break;
-            case OP_AS_COPY: g_trst_scan_gen++; as_exec_copy(a); break;
+            case OP_DLSS: g_fb_tiled_bar = 0; if (g_nbcp && !g_enc) bcp_flush(); dlss_eval(a); break;
+            case OP_AS_BUILD: g_trst_scan_gen++; if (g_nbcp && !g_enc) bcp_flush(); as_exec_build(a); break;
+            case OP_AS_COPY: g_trst_scan_gen++; if (g_nbcp && !g_enc) bcp_flush(); as_exec_copy(a); break;
             case OP_BIND_AS: as_exec_bind(a); break;
-            case OP_RT_DISPATCH: g_trst_scan_gen++; g_fb_tiled_bar = 0; dispatch_rays(a); break;
+            case OP_RT_DISPATCH: g_trst_scan_gen++; g_fb_tiled_bar = 0; if (g_nbcp && !g_enc) bcp_flush(); dispatch_rays(a); break;
             case OP_DISPATCH: g_trst_scan_gen++; if (g_csh_n && csh_take(p)) { PD("H %llu dispatch already run ahead of the pass", g_stat_pass); break; }
                 g_fb_tiled_bar = 0; dispatch(a); break;
             case OP_BARRIER: { int32_t bits; memcpy(&bits, a, 4);   // ordered at the next draw pass (barrier_game); inside a pass with shader writes, the pass ends first (swrite_note); in one without, before its next write (prog_swrites)

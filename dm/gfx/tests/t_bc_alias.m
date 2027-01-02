@@ -264,6 +264,64 @@ static void check_tail_levels(void) {
     }
 }
 
+static void check_deferred_coalesce(NvProg *pr) {
+    static uint8_t storage[8][W * W];
+    tex_t bc = tex2d(NVN_FORMAT_RGBA_DXT5, W, storage), alias = tex2d(NVN_FORMAT_RGBA32UI, BLOCKS, storage);
+    bc.d.target = alias.d.target = NVN_TEXTURE_TARGET_2D_ARRAY;
+    bc.d.depth = alias.d.depth = 8;
+    alias.d.flags |= NVN_TEXTURE_FLAGS_IMAGE;
+    nvn_tex_layout(&bc.d, &bc.L); nvn_tex_layout(&alias.d, &alias.L);
+    mtl_tex_init(&bc); mtl_tex_init(&alias);
+    mtl_reg_tex(20, &bc, NULL); mtl_reg_tex(21, &alias, NULL);
+    id<MTLTexture> mbc = tex_mtl(&bc), malias = tex_mtl(&alias);
+    while (mbc.parentTexture) mbc = mbc.parentTexture;
+    while (malias.parentTexture) malias = malias.parentTexture;
+    mtl_sub_begin(); CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "deferred 8-layer pair initial fills land");
+
+    // Five+ consecutive compute dispatches writing the same uncompressed side coalesce into 0 mid-batch copies and 1 batched flush.
+    NvShader *writer = pr->sh[5];
+    NvShader *reader = [NvShader new];
+    reader->stage = 5; reader->rf.nb = 1;
+    reader->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEX, .reg = 0, .dtt = MTLTextureType2DArray};
+    NvShader *bindless = [NvShader new];
+    bindless->stage = 5; bindless->rf.nb = 1;
+    bindless->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEXP, .dtt = MTLTextureType2D};
+
+    S.tex_base = 0; S.img[5][0] = 21; S.tex[5][0] = 20;
+    uint64_t copies0 = g_bcp_copies;
+    id<MTLBuffer> pat = buffer(8 * BLOCKS * BLOCKS * BLOCK);
+    for (size_t i = 0; i < pat.length; i++) ((uint8_t *)pat.contents)[i] = (uint8_t)((i * 37u + 13u) & 0xffu);
+
+    mtl_sub_begin();
+    for (unsigned s = 0; s < 8; s++) {
+        CHECK(!bcp_conflict_cs(writer, 0), "writer dispatch writing same alias does not conflict with pending bcp entry");
+        CHECK(!bcp_conflict_cs(bindless, 0), "bindless shader without barrier does not conflict with pending bcp entry");
+        image_prepare(pr, 0x20);
+        enc_b_copy_buffer_texture(blit(), pat, (size_t)s * BLOCKS * BLOCKS * BLOCK, BLOCKS * BLOCK, BLOCKS * BLOCKS * BLOCK,
+                                  MTLSizeMake(BLOCKS, BLOCKS, 1), malias, s, 0, MTLOriginMake(0, 0, 0));
+    }
+    CHECK(g_nbcp == 1, "8 consecutive writes coalesce into 1 pending bcp entry");
+    CHECK(g_bcp_copies == copies0, "no eager bcp_after_to copies ran during consecutive writes");
+    CHECK(bcp_conflict_cs(reader, 0), "direct reader of compressed side conflicts with pending bcp entry");
+    g_fb_bar++;
+    CHECK(bcp_conflict_cs(bindless, 0), "bindless shader after barrier conflicts with pending bcp entry");
+    // Flush via submission commit (sub_quiesce_encoders -> bcp_flush_idle -> bcp_blocks_batch).
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "coalesced 8-layer flush submission completes");
+    CHECK(g_nbcp == 0, "submission commit drained g_nbcp");
+    CHECK(g_bcp_copies == copies0 + 1, "8 consecutive writes flushed in exactly 1 batched compressed-alias copy");
+
+    int ok = 1;
+    id<MTLBuffer> got = buffer(BLOCKS * BLOCKS * BLOCK);
+    for (unsigned s = 0; s < 8; s++) {
+        run(^(id<MTLBlitCommandEncoder> b) {
+            [b copyFromTexture:mbc sourceSlice:s sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(W, W, 1)
+                      toBuffer:got destinationOffset:0 destinationBytesPerRow:BLOCKS * BLOCK destinationBytesPerImage:BLOCKS * BLOCKS * BLOCK];
+        });
+        ok &= !memcmp(got.contents, (const uint8_t *)pat.contents + (size_t)s * BLOCKS * BLOCKS * BLOCK, BLOCKS * BLOCKS * BLOCK);
+    }
+    CHECK(ok, "coalesced 8-layer batched copy matches every layer byte for byte");
+}
+
 int main(void) { @autoreleasepool {
     mtl_init();
     static uint8_t storage[W * W], other[BLOCKS * BLOCKS * BLOCK];   // the compressed texture's guest storage (BC3: one byte per texel), and storage nothing else shares
@@ -410,6 +468,7 @@ int main(void) { @autoreleasepool {
     check_cube(pr);
     check_array(pr);
     check_tail_levels();
+    check_deferred_coalesce(pr);
 
     printf("t_bc_alias: %d checks, %d failed\n", checks, failed);
     return failed != 0;

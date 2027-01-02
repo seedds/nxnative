@@ -448,6 +448,254 @@ static int run_icb_indexed(const char *name, uint8_t *pool, prog_t *green, prog_
     return good;
 }
 
+// ICB render pipeline unsupported fallback: when Metal refuses the supportIndirectCommandBuffers=YES pipeline
+// for a shader pair (e.g. Xcode 27.3 AGX EI uniform ABI), draw_body marks the pair in g_icb_no and falls back
+// to mdx_mask_range (icb=0); subsequent submissions skip ICB during prescan with zero splits.
+static int run_icb_fallback(const char *name, uint8_t *pool, prog_t *green, prog_t *fb_prog) {
+    enum { N = 16, REC = 20 };
+    uint64_t base = (uint64_t)(uintptr_t)pool;
+    memset(pool + 128, 0, 128);
+    uint16_t *ix = (uint16_t *)(pool + 128);
+    ix[4] = 3; ix[5] = 4; ix[6] = 5;
+    memset(pool + 512, 0, N * REC);
+    uint32_t *r1 = (uint32_t *)(pool + 512 + REC);
+    r1[0] = 3; r1[1] = 1; r1[2] = 4; r1[3] = (uint32_t)(int32_t)-3; r1[4] = 5;
+    *(uint32_t *)(pool + 16) = 3;
+    *(uint32_t *)pool = ~3u;
+
+    NVNcommandBuffer cb = {0};
+    CB(&cb)->cur = storage; CB(&cb)->end = storage + sizeof storage;
+    h_nvnCommandBufferBeginRecording(&cb);
+    h_nvnCommandBufferCopyBufferToBuffer(&cb, base + 16, base, sizeof(uint32_t), 0);
+    h_nvnCommandBufferBindProgram(&cb, (const NVNprogram *)green, 3);
+    h_nvnCommandBufferDrawArrays(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+    h_nvnCommandBufferBindProgram(&cb, (const NVNprogram *)fb_prog, 3);
+    h_nvnCommandBufferMultiDrawElementsIndirectCount(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES,
+        NVN_INDEX_TYPE_UNSIGNED_SHORT, base + 128, base + 512, base, N, REC);
+    uint64_t handle = (uintptr_t)nvn_rec_linear(h_nvnCommandBufferEndRecording(&cb), NULL);
+
+    tex_t rt = {.magic = MAGIC('T', 'E', 'X', 0), .serial = nvn_new_serial()};
+    rt.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = PIXELS, .height = PIXELS, .depth = 1, .levels = 1, .samples = 1};
+    MTLTextureDescriptor *td = tex_desc(&rt, 0); td.storageMode = MTLStorageModeShared;
+    id<MTLTexture> out = [g_dev newTextureWithDescriptor:td]; res_add(out);
+    mtl_tex_init(&rt); serial_put(rt.serial, out);
+
+    // Seed g_pso_fail with the icb=1 pipeline key for fb_prog so the test exercises the rejection path
+    // deterministically across all Xcode/macOS versions.
+    NvProg *pr = PROG_GET(fb_prog);
+    pso_key fk;
+    state_reset(); memset(&R, 0, sizeof R); R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &rt;
+    S.ds.dt = S.ds.dw = S.ds.st = 0; S.poly.cull = 0; S.color.blend_en = 0; S.chmask.mask = 0xffff;
+    memset(&g_pass, 0, sizeof g_pass); g_pass.cfmt[0] = MTLPixelFormatRGBA8Unorm; g_pass.samples = 1;
+    g_pso_icb = 1; pso_key_fill(&fk, pr->sh[0], pr->sh[1], g_pass.cfmt, 0, 0, 1, 0); g_pso_icb = 0;
+    hm_put_id(&g_pso_fail, &fk, NSNull.null);
+
+    int good = 1;
+    for (int pass = 0; pass < 2; pass++) {
+        uint8_t pixels[PIXELS * PIXELS * 4] = {0};
+        [out replaceRegion:MTLRegionMake2D(0, 0, PIXELS, PIXELS) mipmapLevel:0 withBytes:pixels bytesPerRow:PIXELS * 4];
+        state_reset(); memset(&R, 0, sizeof R); R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &rt;
+        S.ds.dt = S.ds.dw = S.ds.st = 0; S.poly.cull = 0; S.color.blend_en = 0; S.chmask.mask = 0xffff;
+        uint64_t icb0 = g_mdx_icb_calls, sp0 = g_mdx_splits;
+        mtl_sub_begin();
+        mtl_exec((const uint8_t *)(uintptr_t)handle);
+        int done = mtl_wait(mtl_sub_commit(), 10000000000ull) && !mtl_last_commit_error();
+        [out getBytes:pixels bytesPerRow:PIXELS * 4 fromRegion:MTLRegionMake2D(0, 0, PIXELS, PIXELS) mipmapLevel:0];
+        const uint8_t *c = &pixels[((PIXELS / 2) * PIXELS + PIXELS / 2) * 4];
+        const prog_t *bst[5] = {fb_prog, fb_prog, NULL, NULL, NULL};
+        int pass_ok = done && c[0] == 255 && c[1] == 0 && c[2] == 255 && g_mdx_icb_calls == icb0
+                      && (mdi_icb_on() ? icb_no_has_bst(bst) : 1)
+                      && (pass == 0 || g_mdx_splits == sp0);
+        printf("%-44s pass=%d pixel=%u,%u,%u icb=%llu splits=%llu %s\n", name, pass, c[0], c[1], c[2],
+               (unsigned long long)(g_mdx_icb_calls - icb0), (unsigned long long)(g_mdx_splits - sp0), pass_ok ? "ok" : "FAILED");
+        good &= pass_ok;
+    }
+    free((void *)(uintptr_t)handle);
+    mtl_tex_release(&rt);
+    return good;
+}
+
+// Sparse index buffer mixed ICB + unsupported-ICB fallback + ICB in one render pass (matches MHWilds GBuffer pass):
+// Pass 0 rejects fb_prog mid-pass (splitting and running sib_plan_range + sib_copy while preserving the trailing ICB draw);
+// Pass 1 prescans both ICB and non-ICB sparse ranges in one mdx_run_core call with zero splits.
+static int run_icb_fallback_sparse_mixed(const char *name, uint8_t *pool, prog_t *green, prog_t *red, prog_t *fb_prog) {
+    enum { PSZ = 128 * 1024, VSZ = 8 * 1024 * 1024, HOLE_END = 4 * 1024 * 1024, N = 16, REC = 20 };
+    uint8_t *pmem = mmap(NULL, PSZ, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    if (pmem == MAP_FAILED) abort();
+    uint16_t *ix = (uint16_t *)(pmem + 65536);
+    ix[0] = 0; ix[1] = 1; ix[2] = 2;
+    ix[4] = 3; ix[5] = 4; ix[6] = 5;
+    pool_t phys = {0}, virt = {0};
+    pool_builder_t pb = {.mem = pmem, .size = PSZ, .flags = NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_GPU_CACHED | NVN_MEMORY_POOL_FLAGS_PHYSICAL};
+    if (!h_nvnMemoryPoolInitialize((NVNmemoryPool *)&phys, (const NVNmemoryPoolBuilder *)&pb)) abort();
+    pool_builder_t vb = {.mem = NULL, .size = VSZ, .flags = NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_GPU_CACHED | NVN_MEMORY_POOL_FLAGS_VIRTUAL};
+    if (!h_nvnMemoryPoolInitialize((NVNmemoryPool *)&virt, (const NVNmemoryPoolBuilder *)&vb)) abort();
+    uint64_t vbase = h_nvnMemoryPoolGetBufferAddress((const NVNmemoryPool *)&virt);
+    map_req mr[2] = {
+        {.phys = (NVNmemoryPool *)&phys, .voff = 0, .poff = 0, .size = 65536},
+        {.phys = (NVNmemoryPool *)&phys, .voff = (int64_t)HOLE_END, .poff = 65536, .size = 65536},
+    };
+    if (!h_nvnMemoryPoolMapVirtual((NVNmemoryPool *)&virt, 2, (const NVNmappingRequest *)mr)) abort();
+
+    uint64_t base = (uint64_t)(uintptr_t)pool;
+    // Three disjoint record arrays in pool: +512 (red, ICB), +1024 (fb_prog, rejected -> fallback), +1536 (green, ICB)
+    memset(pool + 512, 0, 3 * 512);
+    uint32_t *r0 = (uint32_t *)(pool + 512);
+    r0[0] = 3; r0[1] = 1; r0[2] = (uint32_t)(HOLE_END / 2); r0[3] = 0; r0[4] = 0;
+    uint32_t *r1 = (uint32_t *)(pool + 1024 + REC);
+    r1[0] = 3; r1[1] = 1; r1[2] = (uint32_t)(HOLE_END / 2) + 4; r1[3] = (uint32_t)(int32_t)-3; r1[4] = 5;
+    uint32_t *r2 = (uint32_t *)(pool + 1536);
+    r2[0] = 3; r2[1] = 1; r2[2] = (uint32_t)(HOLE_END / 2); r2[3] = 0; r2[4] = 0;
+    *(uint32_t *)(pool + 16) = 2;
+    *(uint32_t *)pool = ~2u;
+
+    NVNcommandBuffer cb = {0};
+    CB(&cb)->cur = storage; CB(&cb)->end = storage + sizeof storage;
+    h_nvnCommandBufferBeginRecording(&cb);
+    h_nvnCommandBufferCopyBufferToBuffer(&cb, base + 16, base, sizeof(uint32_t), 0);
+    h_nvnCommandBufferBindProgram(&cb, (const NVNprogram *)red, 3);
+    h_nvnCommandBufferMultiDrawElementsIndirectCount(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES,
+        NVN_INDEX_TYPE_UNSIGNED_SHORT, vbase, base + 512, base, N, REC);
+    h_nvnCommandBufferBindProgram(&cb, (const NVNprogram *)fb_prog, 3);
+    h_nvnCommandBufferMultiDrawElementsIndirectCount(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES,
+        NVN_INDEX_TYPE_UNSIGNED_SHORT, vbase, base + 1024, base, N, REC);
+    h_nvnCommandBufferBindProgram(&cb, (const NVNprogram *)green, 3);
+    h_nvnCommandBufferMultiDrawElementsIndirectCount(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES,
+        NVN_INDEX_TYPE_UNSIGNED_SHORT, vbase, base + 1536, base, N, REC);
+    uint64_t handle = (uintptr_t)nvn_rec_linear(h_nvnCommandBufferEndRecording(&cb), NULL);
+
+    tex_t rt = {.magic = MAGIC('T', 'E', 'X', 0), .serial = nvn_new_serial()};
+    rt.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = PIXELS, .height = PIXELS, .depth = 1, .levels = 1, .samples = 1};
+    MTLTextureDescriptor *td = tex_desc(&rt, 0); td.storageMode = MTLStorageModeShared;
+    id<MTLTexture> out = [g_dev newTextureWithDescriptor:td]; res_add(out);
+    mtl_tex_init(&rt); serial_put(rt.serial, out);
+
+    // Clear g_icb_no so pass 0 exercises fresh mid-pass rejection with preceding and trailing sparse ICB draws.
+    g_icb_no_n = 0;
+    int good = 1;
+    for (int pass = 0; pass < 2; pass++) {
+        uint8_t pixels[PIXELS * PIXELS * 4] = {0};
+        [out replaceRegion:MTLRegionMake2D(0, 0, PIXELS, PIXELS) mipmapLevel:0 withBytes:pixels bytesPerRow:PIXELS * 4];
+        state_reset(); memset(&R, 0, sizeof R); R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &rt;
+        S.ds.dt = S.ds.dw = S.ds.st = 0; S.poly.cull = 0; S.color.blend_en = 0; S.chmask.mask = 0xffff;
+        uint64_t icb0 = g_mdx_icb_calls, sp0 = g_mdx_splits;
+        mtl_sub_begin();
+        mtl_exec((const uint8_t *)(uintptr_t)handle);
+        int done = mtl_wait(mtl_sub_commit(), 10000000000ull) && !mtl_last_commit_error();
+        [out getBytes:pixels bytesPerRow:PIXELS * 4 fromRegion:MTLRegionMake2D(0, 0, PIXELS, PIXELS) mipmapLevel:0];
+        const uint8_t *c = &pixels[((PIXELS / 2) * PIXELS + PIXELS / 2) * 4];
+        uint64_t got_icb = g_mdx_icb_calls - icb0;
+        uint64_t got_sp = g_mdx_splits - sp0;
+        int want_icb = mdi_icb_on() ? 2 : 0;
+        int pass_ok = done && ib_is_sparse(vbase) && c[0] == 0 && c[1] == 255 && c[2] == 0
+                      && got_icb == (uint64_t)want_icb && (pass == 0 || got_sp == 0);
+        printf("%-44s pass=%d pixel=%u,%u,%u icb=%llu splits=%llu %s\n", name, pass, c[0], c[1], c[2],
+               (unsigned long long)got_icb, (unsigned long long)got_sp, pass_ok ? "ok" : "FAILED");
+        good &= pass_ok;
+    }
+    free((void *)(uintptr_t)handle);
+    mtl_tex_release(&rt);
+    h_nvnMemoryPoolFinalize((NVNmemoryPool *)&virt);
+    h_nvnMemoryPoolFinalize((NVNmemoryPool *)&phys);
+    munmap(pmem, PSZ);
+    return good;
+}
+
+// Regression test for big_can_drain_now() while g_blit is open (mdx_run_core opens g_blit before sib_pages_for -> mtl_gpu_addr -> big_promote).
+static int run_big_can_drain_blit(void) {
+    mtl_sub_begin();
+    int idle_ok = big_can_drain_now() == 1;
+    id<MTL4ComputeCommandEncoder> ce = dispatch_enc();
+    int open_blocked = (ce != nil && g_blit != nil) && (big_can_drain_now() == 0);
+    enc_close_blit();
+    int closed_ok = (g_blit == nil) && (big_can_drain_now() == 1);
+    int done = mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error();
+    int good = idle_ok && open_blocked && closed_ok && done;
+    printf("%-44s idle=%d open_blocked=%d closed=%d %s\n", "big_can_drain_now blocks while g_blit open",
+           idle_ok, open_blocked, closed_ok, good ? "ok" : "FAILED");
+    return good;
+}
+
+// Regression test for chunked parallel sib_copy (count > SIB_CHUNK = 8192) across multiple sparse pages with aligned 16-bit and 32-bit indices.
+static int run_sib_chunked(const char *name, uint8_t *pool, prog_t *green, prog_t *red, int use_u32) {
+    const size_t PSZ = 512 * 1024;
+    const size_t HOLE_END = 128 * 1024;
+    const size_t VSZ = 512 * 1024;
+    const uint32_t CNT = 12288;   // > SIB_CHUNK (8192): splits across 2 threadgroups in sib_copy
+    uint8_t *pmem = mmap(NULL, PSZ, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    if (pmem == MAP_FAILED) return 0;
+    memset(pmem, 0, PSZ);
+    pool_t phys = {0}, virt = {0};
+    pool_builder_t pb = {.mem = pmem, .size = PSZ, .flags = NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_GPU_CACHED | NVN_MEMORY_POOL_FLAGS_PHYSICAL};
+    pool_builder_t vb = {.mem = NULL, .size = VSZ, .flags = NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_GPU_CACHED | NVN_MEMORY_POOL_FLAGS_VIRTUAL};
+    if (!h_nvnMemoryPoolInitialize((NVNmemoryPool *)&phys, (const NVNmemoryPoolBuilder *)&pb)
+        || !h_nvnMemoryPoolInitialize((NVNmemoryPool *)&virt, (const NVNmemoryPoolBuilder *)&vb)) {
+        munmap(pmem, PSZ);
+        return 0;
+    }
+    map_req mr[2] = {
+        {.phys = (NVNmemoryPool *)&phys, .voff = 0, .poff = 0, .size = 64 * 1024},
+        {.phys = (NVNmemoryPool *)&phys, .voff = (int64_t)HOLE_END, .poff = 64 * 1024, .size = 128 * 1024},
+    };
+    if (!h_nvnMemoryPoolMapVirtual((NVNmemoryPool *)&virt, 2, (const NVNmappingRequest *)mr)) {
+        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&virt); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&phys); munmap(pmem, PSZ);
+        return 0;
+    }
+    uint64_t vbase = h_nvnMemoryPoolGetBufferAddress((const NVNmemoryPool *)&virt);
+    // Populate CNT indices starting at HOLE_END across >6 sparse pages; only the final 3 indices (in chunk #2, >= 8192) form a visible fullscreen triangle (0, 1, 2).
+    if (use_u32) {
+        uint32_t *idx = (uint32_t *)(pmem + 64 * 1024);
+        for (uint32_t k = 0; k < CNT - 3; k++) idx[k] = 0;   // degenerate triangles
+        idx[CNT - 3] = 0; idx[CNT - 2] = 1; idx[CNT - 1] = 2;
+    } else {
+        uint16_t *idx = (uint16_t *)(pmem + 64 * 1024);
+        for (uint32_t k = 0; k < CNT - 3; k++) idx[k] = 0;
+        idx[CNT - 3] = 0; idx[CNT - 2] = 1; idx[CNT - 1] = 2;
+    }
+    uint64_t base = (uint64_t)(uintptr_t)pool;
+    uint32_t *r0 = (uint32_t *)(pool + 512);
+    r0[0] = CNT; r0[1] = 1; r0[2] = (uint32_t)(HOLE_END / (use_u32 ? 4u : 2u)); r0[3] = 0; r0[4] = 0;
+    *(uint32_t *)(pool + 16) = 1;
+    *(uint32_t *)pool = 0;
+
+    static uint8_t storage[64 * 1024];
+    NVNcommandBuffer cb = {0};
+    CB(&cb)->cur = storage; CB(&cb)->end = storage + sizeof storage;
+    h_nvnCommandBufferBeginRecording(&cb);
+    h_nvnCommandBufferCopyBufferToBuffer(&cb, base + 16, base, sizeof(uint32_t), 0);
+    h_nvnCommandBufferBindProgram(&cb, (const NVNprogram *)green, 3);
+    h_nvnCommandBufferDrawArrays(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+    h_nvnCommandBufferBindProgram(&cb, (const NVNprogram *)red, 3);
+    h_nvnCommandBufferMultiDrawElementsIndirectCount(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES,
+        use_u32 ? NVN_INDEX_TYPE_UNSIGNED_INT : NVN_INDEX_TYPE_UNSIGNED_SHORT, vbase, base + 512, base, 1, 20);
+    uint64_t handle = (uintptr_t)nvn_rec_linear(h_nvnCommandBufferEndRecording(&cb), NULL);
+
+    tex_t rt = {.magic = MAGIC('T', 'E', 'X', 0), .serial = nvn_new_serial()};
+    rt.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = PIXELS, .height = PIXELS, .depth = 1, .levels = 1, .samples = 1};
+    MTLTextureDescriptor *td = tex_desc(&rt, 0); td.storageMode = MTLStorageModeShared;
+    id<MTLTexture> out = [g_dev newTextureWithDescriptor:td]; res_add(out);
+    mtl_tex_init(&rt); serial_put(rt.serial, out);
+
+    uint8_t pixels[PIXELS * PIXELS * 4] = {0};
+    [out replaceRegion:MTLRegionMake2D(0, 0, PIXELS, PIXELS) mipmapLevel:0 withBytes:pixels bytesPerRow:PIXELS * 4];
+    state_reset(); memset(&R, 0, sizeof R); R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &rt;
+    S.ds.dt = S.ds.dw = S.ds.st = 0; S.poly.cull = 0; S.color.blend_en = 0; S.chmask.mask = 0xffff;
+    mtl_sub_begin();
+    mtl_exec((const uint8_t *)(uintptr_t)handle);
+    int done = mtl_wait(mtl_sub_commit(), 10000000000ull) && !mtl_last_commit_error();
+    [out getBytes:pixels bytesPerRow:PIXELS * 4 fromRegion:MTLRegionMake2D(0, 0, PIXELS, PIXELS) mipmapLevel:0];
+    const uint8_t *c = &pixels[((PIXELS / 2) * PIXELS + PIXELS / 2) * 4];
+    int good = done && ib_is_sparse(vbase) && c[0] == 255 && c[1] == 0;
+    printf("%-44s pixel=%u,%u sparse=%d %s\n", name, c[0], c[1], ib_is_sparse(vbase), good ? "ok" : "FAILED");
+
+    free((void *)(uintptr_t)handle);
+    mtl_tex_release(&rt);
+    h_nvnMemoryPoolFinalize((NVNmemoryPool *)&virt);
+    h_nvnMemoryPoolFinalize((NVNmemoryPool *)&phys);
+    munmap(pmem, PSZ);
+    return good;
+}
+
 int main(void) {
     @autoreleasepool {
         mtl_init();
@@ -473,10 +721,10 @@ int main(void) {
         NVNmemoryPool physical;
         pool_builder_t builder = {.mem = pool, .size = bytes, .flags = 0x24};
         if (!h_nvnMemoryPoolInitialize(&physical, (const NVNmemoryPoolBuilder *)&builder)) return 2;
-        prog_t pg[4];
-        const char *vert[4] = {"v", "v", "v", "vi"};
-        const char *frag[4] = {"g", "r", "w", "fi"};
-        for (int k = 0; k < 4; k++) {
+        prog_t pg[5];
+        const char *vert[5] = {"v", "v", "v", "vi", "vi"};
+        const char *frag[5] = {"g", "r", "w", "fi", "fi"};
+        for (int k = 0; k < 5; k++) {
             NvProg *pr = [NvProg new];
             pr->sh[0] = [NvShader new]; pr->sh[1] = [NvShader new];
             pr->sh[0]->fn = [lib newFunctionWithName:@(vert[k])];
@@ -526,7 +774,12 @@ int main(void) {
         failures += !run_icb_indexed("ICB u16 firstIdx+negBaseV+baseInst", pool, &pg[0], &pg[3], 0, 3);
         failures += !run_icb_indexed("ICB u32 firstIdx+negBaseV+baseInst", pool, &pg[0], &pg[3], 1, 3);
         failures += !run_icb_indexed("ICB u16 actualCount == 0", pool, &pg[0], &pg[3], 0, 0);
-        for (int k = 0; k < 4; k++) serial_del(pg[k].serial);
+        failures += !run_icb_fallback("ICB unsupported fallback + prescan", pool, &pg[0], &pg[4]);
+        failures += !run_icb_fallback_sparse_mixed("ICB fallback sparse mixed pass", pool, &pg[0], &pg[1], &pg[4]);
+        failures += !run_big_can_drain_blit();
+        failures += !run_sib_chunked("chunked sib_copy u16 (>SIB_CHUNK)", pool, &pg[0], &pg[1], 0);
+        failures += !run_sib_chunked("chunked sib_copy u32 (>SIB_CHUNK)", pool, &pg[0], &pg[1], 1);
+        for (int k = 0; k < 5; k++) serial_del(pg[k].serial);
         h_nvnMemoryPoolFinalize(&physical);
         mtl_drain();
         munmap(pool, bytes);

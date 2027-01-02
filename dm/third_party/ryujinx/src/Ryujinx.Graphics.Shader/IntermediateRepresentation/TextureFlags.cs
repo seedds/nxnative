@@ -23,6 +23,8 @@ namespace Ryujinx.Graphics.Shader.IntermediateRepresentation
         AtomicDiscardResult = 1 << 22,
         AtomicMetal = 1 << 23,
         AtomicPredicateResult = 1 << 24,
+        AtomicFloat16x2 = 1 << 25,
+        AtomicFloat32 = 1 << 26,
 
         AtomicMask = 15 << 16,
 

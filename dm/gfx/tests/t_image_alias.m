@@ -99,6 +99,56 @@ static void atomic_colour(pool_t *pool) {
     CHECK(valid,"the colour view reads the pixels the copy kept and the atomic changed");
     mtl_tex_release(&t);
 }
+static void atomic_colour_3d(pool_t *pool) {
+    tex_t t={.magic=MAGIC('T','E','X',0),.serial=995001,.mem=pool->mem,.off=0,.pool=pool};
+    t.d=(nvn_texdesc){.target=NVN_TEXTURE_TARGET_3D,.format=NVN_FORMAT_RG16F,.flags=NVN_TEXTURE_FLAGS_COMPRESSIBLE|NVN_TEXTURE_FLAGS_IMAGE,.width=8,.height=4,.depth=3,.levels=1,.samples=1};
+    nvn_tex_layout(&t.d,&t.L); mtl_tex_init(&t);
+    id<MTLTexture> base=tex_mtl(&t);
+    CHECK(base!=nil && tex_atomic_alias(base),"3D RG16Float texture qualifies for R32 atomic storage alias");
+    if (!base) { mtl_tex_release(&t); return; }
+    NSUInteger row=base.width*4, img=row*base.height, total=img*base.depth;
+    id<MTLBuffer> init=[g_dev newBufferWithLength:total options:MTLResourceStorageModeShared];
+    CHECK(init!=nil,"3D atomic init buffer allocates");
+    if (!init) { mtl_tex_release(&t); return; }
+    res_add(init);
+    uint32_t seed=0x3c003800u;   // half2(0.5, 1.0)
+    for (NSUInteger i=0;i<total/4;i++) ((uint32_t *)init.contents)[i]=seed^(uint32_t)i;
+    enc_b_copy_buffer_texture(blit(),init,0,row,img,MTLSizeMake(base.width,base.height,base.depth),base,0,0,MTLOriginMake(0,0,0));
+    fam_mark_valid(base);
+    mtl_sub_commit(); mtl_drain(); mtl_sub_begin();
+    id<MTLTexture> up=tex_upgrade(&t,base,MTLTextureUsageShaderRead|MTLTextureUsageShaderWrite|MTLTextureUsageShaderAtomic,MTLPixelFormatR32Uint);
+    CHECK(up!=nil && up.textureType==MTLTextureType3D && up.pixelFormat==MTLPixelFormatRG16Float && up.parentTexture.pixelFormat==MTLPixelFormatR32Uint,
+          "3D RG16Float moves to R32Uint storage and keeps its 3D RG16Float format as a view");
+    mtl_sub_commit(); mtl_drain(); mtl_sub_begin();
+    NSError *error=nil;
+    id<MTLLibrary> lib=[g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
+        "kernel void bump3d(texture3d<uint,access::read_write> image [[texture(0)]]) { image.atomic_fetch_add(uint3(2,1,2),5u); }\n" options:nil error:&error];
+    id<MTLFunction> fn=[lib newFunctionWithName:@"bump3d"];
+    id<MTLComputePipelineState> ps=fn?[g_dev newComputePipelineStateWithFunction:fn error:&error]:nil;
+    CHECK(ps!=nil,"3D native texture-atomic kernel compiles");
+    if (ps && up) {
+        MTL4ArgumentTableDescriptor *ad=[MTL4ArgumentTableDescriptor new]; ad.maxTextureBindCount=1;
+        id<MTL4ArgumentTable> at=rec_table([g_dev newArgumentTableWithDescriptor:ad error:&error]);
+        [at setTexture:up.parentTexture.gpuResourceID atIndex:0];
+        id<MTL4ComputeCommandEncoder> e=enc_c_begin(); [e setArgumentTable:at]; enc_c_pso(e,ps);
+        enc_c_dispatch(e,MTLSizeMake(1,1,1),MTLSizeMake(1,1,1)); enc_c_end(e);
+        id<MTLBuffer> out=[g_dev newBufferWithLength:total options:MTLResourceStorageModeShared];
+        CHECK(out!=nil,"3D atomic readback buffer allocates");
+        if (out) {
+            res_add(out);
+            enc_b_copy_texture_buffer(blit(),up,0,0,MTLOriginMake(0,0,0),MTLSizeMake(up.width,up.height,up.depth),out,0,row,img);
+            mtl_sub_commit(); mtl_drain(); CHECK(!mtl_last_commit_error(),"3D atomic upgrade and readback complete without GPU error");
+            res_remove(out); mtl_sub_begin();
+            const uint32_t *p=out.contents;
+            NSUInteger target_idx=2*(up.width*up.height)+1*up.width+2;
+            int valid=p[target_idx]==(seed^(uint32_t)target_idx)+5u;
+            for (NSUInteger i=0;i<total/4;i++) if (i!=target_idx) valid &= p[i]==(seed^(uint32_t)i);
+            CHECK(valid,"3D atomic updates target voxel across depth slices and preserves all other voxels");
+        }
+    }
+    res_remove(init);
+    mtl_tex_release(&t);
+}
 static void depth_planes(pool_t *pool) {
     tex_t d[2];
     for (int i=0;i<2;i++) { d[i]=image(pool,992000+i,32u<<i,32u<<i); d[i].off=12<<20; d[i].mem=pool->mem+d[i].off;
@@ -657,6 +707,7 @@ int main(void) { @autoreleasepool {
     fragment_copy(small,0x76543210);
     indirect_pixels(small,0x76543210);   // writes to other pools, offsets and formats left it intact
     atomic_colour(&pool);
+    atomic_colour_3d(&pool);
     depth_planes(&pool);
     cross_size_read();
     pool_serials();

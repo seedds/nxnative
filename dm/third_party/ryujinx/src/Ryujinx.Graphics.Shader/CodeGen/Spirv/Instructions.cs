@@ -1128,7 +1128,9 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
 
             SpvInstruction merge = null;
             SpvInstruction valid = null;
+            SpvInstruction validEnd = null;
             SpvInstruction invalid = null;
+            SpvInstruction loaded = null;
             if (bounded)
             {
                 // Test each original coordinate, including the array layer, before
@@ -1139,7 +1141,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                 SpvInstruction boolType = context.TypeBool();
                 SpvInstruction compareType = pCount == 1 ? boolType : context.TypeVector(boolType, pCount);
                 SpvInstruction coords = context.Bitcast(coordType, pCoords);
-                SpvInstruction loaded = context.Load(declaration.ImageType, image);
+                loaded = context.Load(declaration.ImageType, image);
                 SpvInstruction extent = context.ImageQuerySize(coordType, loaded);
                 SpvInstruction inside = context.ULessThan(compareType, coords, extent);
                 if (pCount != 1)
@@ -1148,6 +1150,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                 }
 
                 valid = context.Label();
+                validEnd = valid;
                 merge = context.Label();
                 invalid = texOp.Flags.HasFlag(TextureFlags.AtomicDiscardResult) ? merge : context.Label();
                 context.SelectionMerge(merge, SelectionControlMask.MaskNone);
@@ -1161,24 +1164,82 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             SpvInstruction one = context.Constant(context.TypeU32(), 1);
             SpvInstruction zero = context.Constant(context.TypeU32(), 0);
 
-            SpvInstruction result = (texOp.Flags & TextureFlags.AtomicMask) switch
+            bool fp16x2 = bounded && texOp.Flags.HasFlag(TextureFlags.AtomicFloat16x2);
+            bool fp32 = bounded && texOp.Flags.HasFlag(TextureFlags.AtomicFloat32);
+            SpvInstruction result;
+            if (fp16x2 || fp32)
             {
-                TextureFlags.Add => context.AtomicIAdd(resultType, pointer, one, zero, value),
-                TextureFlags.Minimum => componentType == AggregateType.S32
-                    ? context.AtomicSMin(resultType, pointer, one, zero, value)
-                    : context.AtomicUMin(resultType, pointer, one, zero, value),
-                TextureFlags.Maximum => componentType == AggregateType.S32
-                    ? context.AtomicSMax(resultType, pointer, one, zero, value)
-                    : context.AtomicUMax(resultType, pointer, one, zero, value),
-                TextureFlags.Increment => context.AtomicIIncrement(resultType, pointer, one, zero),
-                TextureFlags.Decrement => context.AtomicIDecrement(resultType, pointer, one, zero),
-                TextureFlags.BitwiseAnd => context.AtomicAnd(resultType, pointer, one, zero, value),
-                TextureFlags.BitwiseOr => context.AtomicOr(resultType, pointer, one, zero, value),
-                TextureFlags.BitwiseXor => context.AtomicXor(resultType, pointer, one, zero, value),
-                TextureFlags.Swap => context.AtomicExchange(resultType, pointer, one, zero, value),
-                TextureFlags.CAS => context.AtomicCompareExchange(resultType, pointer, one, zero, zero, Src(componentType), value),
-                _ => context.AtomicIAdd(resultType, pointer, one, zero, value),
-            };
+                // nxnative: float16x2 / float32 image atomic add (e.g. Monster Hunter Wilds' Ampere SURED.D.3D.ADD.F16x2.FTZ.RN) lowered as an in-bounds CAS loop on the R32Uint view
+                // (host upgrades 32-bit RG16Float / R32Float storage to R32Uint + MTLTextureUsageShaderAtomic). Reuses the CAS result on retry to avoid redundant texture reads.
+                SpvInstruction expVar = context.Variable(context.TypePointer(StorageClass.Function, resultType), StorageClass.Function);
+                context.AddLocalVariable(expVar);
+                SpvInstruction initTexel = context.ImageRead(context.TypeVector(resultType, 4), loaded, pCoords, ImageOperandsMask.MaskNone);
+                context.Store(expVar, context.CompositeExtract(resultType, initTexel, 0));
+
+                SpvInstruction f32 = context.TypeFP32();
+                SpvInstruction vec2F32 = fp16x2 ? context.TypeVector(f32, 2) : null;
+                SpvInstruction valVec = fp16x2 ? context.GlslUnpackHalf2x16(vec2F32, value) : null;
+                SpvInstruction valF32 = fp32 ? context.Bitcast(f32, value) : null;
+
+                SpvInstruction loopHeader = context.Label();
+                SpvInstruction loopBody = context.Label();
+                SpvInstruction loopContinue = context.Label();
+                SpvInstruction loopMerge = context.Label();
+
+                context.Branch(loopHeader);
+                context.AddLabel(loopHeader);
+                context.LoopMerge(loopMerge, loopContinue, LoopControlMask.MaskNone);
+                context.Branch(loopBody);
+                context.AddLabel(loopBody);
+
+                SpvInstruction expected = context.Load(resultType, expVar);
+                SpvInstruction next;
+                if (fp16x2)
+                {
+                    SpvInstruction expVec = context.GlslUnpackHalf2x16(vec2F32, expected);
+                    SpvInstruction sumVec = context.FAdd(vec2F32, expVec, valVec);
+                    next = context.GlslPackHalf2x16(resultType, sumVec);
+                }
+                else
+                {
+                    SpvInstruction expF32 = context.Bitcast(f32, expected);
+                    SpvInstruction sumF32 = context.FAdd(f32, expF32, valF32);
+                    next = context.Bitcast(resultType, sumF32);
+                }
+
+                SpvInstruction found = context.AtomicCompareExchange(resultType, pointer, one, zero, zero, next, expected);
+                context.Store(expVar, found);
+                SpvInstruction retry = context.INotEqual(context.TypeBool(), found, expected);
+                context.BranchConditional(retry, loopContinue, loopMerge);
+
+                context.AddLabel(loopContinue);
+                context.Branch(loopHeader);
+                context.AddLabel(loopMerge);
+
+                result = found;
+                validEnd = loopMerge;
+            }
+            else
+            {
+                result = (texOp.Flags & TextureFlags.AtomicMask) switch
+                {
+                    TextureFlags.Add => context.AtomicIAdd(resultType, pointer, one, zero, value),
+                    TextureFlags.Minimum => componentType == AggregateType.S32
+                        ? context.AtomicSMin(resultType, pointer, one, zero, value)
+                        : context.AtomicUMin(resultType, pointer, one, zero, value),
+                    TextureFlags.Maximum => componentType == AggregateType.S32
+                        ? context.AtomicSMax(resultType, pointer, one, zero, value)
+                        : context.AtomicUMax(resultType, pointer, one, zero, value),
+                    TextureFlags.Increment => context.AtomicIIncrement(resultType, pointer, one, zero),
+                    TextureFlags.Decrement => context.AtomicIDecrement(resultType, pointer, one, zero),
+                    TextureFlags.BitwiseAnd => context.AtomicAnd(resultType, pointer, one, zero, value),
+                    TextureFlags.BitwiseOr => context.AtomicOr(resultType, pointer, one, zero, value),
+                    TextureFlags.BitwiseXor => context.AtomicXor(resultType, pointer, one, zero, value),
+                    TextureFlags.Swap => context.AtomicExchange(resultType, pointer, one, zero, value),
+                    TextureFlags.CAS => context.AtomicCompareExchange(resultType, pointer, one, zero, zero, Src(componentType), value),
+                    _ => context.AtomicIAdd(resultType, pointer, one, zero, value),
+                };
+            }
 
             if (wide)
             {
@@ -1203,7 +1264,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                     context.AddLabel(invalid);
                     context.Branch(merge);
                     context.AddLabel(merge);
-                    result = context.Phi(resultType, result, valid, context.Constant(resultType, 0), invalid);
+                    result = context.Phi(resultType, result, validEnd, context.Constant(resultType, 0), invalid);
                 }
             }
             return new OperationResult(componentType, result);

@@ -408,7 +408,11 @@ class Compiler(unittest.TestCase):
                         else:  # Maxwell's SURED (InstEmitSurface.EmitSured) keeps the 32-bit gate; SUATOM forms other than a max / min with no result name the 64-bit rule
                             self.assertRegex(result.stderr, 'Metal 64-bit image atomics|require a 32-bit integer source size')
                             self.assertFalse(spv.exists())
-                    else:  # S64, descriptor-sized64, float and half2.
+                    elif size in (3, 4):  # F32FtzRn / F16x2FtzRn: Add uses a bounded R32Uint CAS loop; non-Add (this fixture uses Max) stays refused.
+                        self.assertNotEqual(result.returncode, 0, key)
+                        self.assertIn('Metal float image atomics support Add only', result.stderr)
+                        self.assertFalse(spv.exists())
+                    else:  # S64 and descriptor-sized64.
                         self.assertNotEqual(result.returncode, 0, key)
                         self.assertIn('require a 32-bit integer source size', result.stderr)
                         self.assertFalse(spv.exists())

@@ -805,7 +805,7 @@ static void tb2_gone_drop_bufs(const void *const *bufs, int nb) {   // caller ho
     }
 }
 static int big_can_drain_now(void) {
-    return !g_enc && !g_tf_enc && !g_side_enc && (!g_cb || on_sub_thread());
+    return !g_enc && !g_blit && !g_tf_enc && !g_side_enc && (!g_cb || on_sub_thread());
 }
 // Drop every unpinned buffer-backed texture (TARGET_BUFFER / LINEAR) and its cached views whose backing MTLBuffer is in `old_bufs`, so replaced chunk buffers can deallocate instead of staying pinned.
 // When `gpu_drained` is 1 (GPU is idle after gpu_read_wait / mtl_finish_gpu), also removes those dropped textures from g_deferred and g_res immediately so the caller's res_commit reclaims them before allocating a whole-pool buffer.

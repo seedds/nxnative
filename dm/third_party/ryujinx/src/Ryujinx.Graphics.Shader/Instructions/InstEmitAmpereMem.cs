@@ -886,10 +886,12 @@ namespace Ryujinx.Graphics.Shader.Instructions
         {
             AmpereOp x = new(context.CurrOp);
             SuatomSize size = (SuatomSize)x.Bits(73, 76);
+            RedOp op = (RedOp)x.Bits(87, 90);
+            bool fpAdd = op == RedOp.Add && size is SuatomSize.F16x2FtzRn or SuatomSize.F32FtzRn;
 
             if (x.Bits(59, 61) != 0 || (x.Opcode != 0x3a0 && x.Bits(64, 72) != 0) || x.Bit(72) || x.Bit(76) ||
                 x.Bits(81, 84) != 0 || x.Bits(90, 96) != 0 ||
-                size is not (SuatomSize.U32 or SuatomSize.S32 or SuatomSize.U64))
+                (size is not (SuatomSize.U32 or SuatomSize.S32 or SuatomSize.U64) && !fpAdd))
             {
                 throw AFail(context, $"SURED form {x.Bits(64, 96):x8}");
             }
@@ -900,11 +902,11 @@ namespace Ryujinx.Graphics.Shader.Instructions
             // 64-bit texture atomics (it refuses every other 64-bit form). The value is the pair Rb (low word), Rb + 1. After uncraftablexd's PRAGMATA bring-up (PR #1801)
             if (size == SuatomSize.U64)
             {
-                EmitSuatom(context, (SuDim)x.Bits(61, 64), 0, (SuatomOp)x.Bits(87, 90), SuatomSize.U64, handle, x.Ra, x.Rb, x.Rc, RegisterConsts.RegisterZeroIndex, false, isBindless: bindless, compareAndSwap: false, cbufSlot: cbufSlot);
+                EmitSuatom(context, (SuDim)x.Bits(61, 64), 0, (SuatomOp)op, SuatomSize.U64, handle, x.Ra, x.Rb, x.Rc, RegisterConsts.RegisterZeroIndex, false, isBindless: bindless, compareAndSwap: false, cbufSlot: cbufSlot);
                 return;
             }
 
-            EmitSured(context, (SuDim)x.Bits(61, 64), 0, (RedOp)x.Bits(87, 90), size, handle, x.Ra, x.Rb, x.Rc, false, isBindless: bindless, cbufSlot: cbufSlot);
+            EmitSured(context, (SuDim)x.Bits(61, 64), 0, op, size, handle, x.Ra, x.Rb, x.Rc, false, isBindless: bindless, cbufSlot: cbufSlot);
         }
 
         // SUATOM Rd, [Ra], Rb (0x593): an atomic on an image through a handle, laid out as SUST's (handle 40..59, dimension 61..64) and as ATOMG's (operation

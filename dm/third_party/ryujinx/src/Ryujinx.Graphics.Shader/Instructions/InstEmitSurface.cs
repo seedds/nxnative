@@ -215,13 +215,18 @@ namespace Ryujinx.Graphics.Shader.Instructions
             // Apple GPU family 9). Metal has no 64-bit fetch, add or bitwise texture atomic, so every other 64-bit form stays refused. The value is the register pair
             // Rb (low word), Rb + 1 (high word); see GenerateImageAtomic and dmsh_atomic.py for how the pair reaches the Metal source. After uncraftablexd's PR #1801
             bool wide = metalAtomics && size == SuatomSize.U64;
+            bool fpAtomic = metalAtomics && size is SuatomSize.F16x2FtzRn or SuatomSize.F32FtzRn;
             if (wide &&
                 (compareAndSwap || hasPredicateResult || dest != RegisterConsts.RegisterZeroIndex || atomicOp is not (SuatomOp.Max or SuatomOp.Min) ||
                  (dimensions != SuDim._2d && dimensions != SuDim._2dArray && dimensions != SuDim._3d)))
             {
                 throw new NotSupportedException($"Metal 64-bit image atomics: only a 2D / 2D-array / 3D U64 max or min with no result ({atomicOp}, {dimensions}).");
             }
-            if (metalAtomics && !wide &&
+            if (fpAtomic && (compareAndSwap || hasPredicateResult || atomicOp != SuatomOp.Add))
+            {
+                throw new NotSupportedException($"Metal float image atomics support Add only ({atomicOp}, {size}).");
+            }
+            if (metalAtomics && !wide && !fpAtomic &&
                 size is not (SuatomSize.U32 or SuatomSize.S32 or SuatomSize.Sd32))
             {
                 throw new NotSupportedException("Metal image atomics require a 32-bit integer source size.");
@@ -293,10 +298,12 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 sourcesList[xIndex] = context.ShiftRightS32(sourcesList[xIndex], Const(GetComponentSizeInBytesLog2(size)));
             }
 
-            // TODO: FP and 64-bit formats.
-            TextureFormat format = size is SuatomSize.Sd32 or SuatomSize.Sd64
-                ? (isBindless ? TextureFormat.Unknown : (cbufSlot != TextureOperation.DefaultCbufSlot ? UniformHandleAtomicFormat(size) : ShaderProperties.GetTextureFormatAtomic(context.TranslatorContext.GpuAccessor, imm, strict: metalAtomics)))
-                : GetTextureFormat(size);
+            // Metal texture atomics run on R32Uint/R32Sint; float/fp16x2 atomics bind the 32-bit image as R32Uint and execute a CAS loop in GenerateImageAtomic.
+            TextureFormat format = fpAtomic
+                ? TextureFormat.R32Uint
+                : size is SuatomSize.Sd32 or SuatomSize.Sd64
+                    ? (isBindless ? TextureFormat.Unknown : (cbufSlot != TextureOperation.DefaultCbufSlot ? UniformHandleAtomicFormat(size) : ShaderProperties.GetTextureFormatAtomic(context.TranslatorContext.GpuAccessor, imm, strict: metalAtomics)))
+                    : GetTextureFormat(size);
 
             if (compareAndSwap)
             {
@@ -316,6 +323,10 @@ namespace Ryujinx.Graphics.Shader.Instructions
             if (metalAtomics)
             {
                 flags |= TextureFlags.AtomicMetal;
+            }
+            if (fpAtomic)
+            {
+                flags |= size == SuatomSize.F16x2FtzRn ? TextureFlags.AtomicFloat16x2 : TextureFlags.AtomicFloat32;
             }
             if (dest == RegisterConsts.RegisterZeroIndex && !compareAndSwap && !hasPredicateResult)
             {
@@ -534,7 +545,12 @@ namespace Ryujinx.Graphics.Shader.Instructions
             // Preserve source width before descriptor-sized formats are resolved.
             // Other backends retain their existing surface-instruction handling.
             bool metalAtomics = context.TranslatorContext.Options.Flags.HasFlag(TranslationFlags.MetalImageAtomics);
-            if (metalAtomics &&
+            bool fpAtomic = metalAtomics && size is SuatomSize.F16x2FtzRn or SuatomSize.F32FtzRn;
+            if (fpAtomic && atomicOp != RedOp.Add)
+            {
+                throw new NotSupportedException($"Metal float image atomics support Add only ({atomicOp}, {size}).");
+            }
+            if (metalAtomics && !fpAtomic &&
                 size is not (SuatomSize.U32 or SuatomSize.S32 or SuatomSize.Sd32))
             {
                 throw new NotSupportedException("Metal image atomics require a 32-bit integer source size.");
@@ -604,10 +620,12 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 sourcesList[xIndex] = context.ShiftRightS32(sourcesList[xIndex], Const(GetComponentSizeInBytesLog2(size)));
             }
 
-            // TODO: FP and 64-bit formats.
-            TextureFormat format = size is SuatomSize.Sd32 or SuatomSize.Sd64
-                ? (isBindless ? TextureFormat.Unknown : (cbufSlot != TextureOperation.DefaultCbufSlot ? UniformHandleAtomicFormat(size) : ShaderProperties.GetTextureFormatAtomic(context.TranslatorContext.GpuAccessor, imm, strict: metalAtomics)))
-                : GetTextureFormat(size);
+            // Metal texture atomics run on R32Uint/R32Sint; float/fp16x2 reductions bind the 32-bit image as R32Uint and execute a CAS loop in GenerateImageAtomic.
+            TextureFormat format = fpAtomic
+                ? TextureFormat.R32Uint
+                : size is SuatomSize.Sd32 or SuatomSize.Sd64
+                    ? (isBindless ? TextureFormat.Unknown : (cbufSlot != TextureOperation.DefaultCbufSlot ? UniformHandleAtomicFormat(size) : ShaderProperties.GetTextureFormatAtomic(context.TranslatorContext.GpuAccessor, imm, strict: metalAtomics)))
+                    : GetTextureFormat(size);
 
             sourcesList.Add(Rb());
 
@@ -618,6 +636,10 @@ namespace Ryujinx.Graphics.Shader.Instructions
             if (metalAtomics)
             {
                 flags |= TextureFlags.AtomicMetal;
+            }
+            if (fpAtomic)
+            {
+                flags |= size == SuatomSize.F16x2FtzRn ? TextureFlags.AtomicFloat16x2 : TextureFlags.AtomicFloat32;
             }
 
             if (isBindless)

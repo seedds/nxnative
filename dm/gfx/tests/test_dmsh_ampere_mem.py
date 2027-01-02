@@ -550,10 +550,24 @@ class Sured(Translated):
             self.assertIn('atomic_fetch_add', msl)
 
     def test_another_form_is_refused(self):
-        # Predicate dst (81..83 = 7), .BA byte-addressed (bit 72), and invalid op bit 90 (op >= 8) stay refused.
-        for hi in (0x000fe200001ee000, 0x000fe2000010e100, 0x000fe2000410e000):
+        # Predicate dst (81..83 = 7), .BA byte-addressed (bit 72), invalid op bit 90 (op >= 8), and non-Add float reductions (F16x2 MAX) stay refused.
+        for hi in (0x000fe200001ee000, 0x000fe2000010e100, 0x000fe2000410e000, 0x000fe2000110e800):
             with self.assertRaises(AssertionError) as e: self.translate(inst(hi, self.FORM[1]) + inst(*EXIT))
             self.assertIn('SURED form', str(e.exception))
+
+    def test_f16x2_and_f32_add_use_r32ui_cas_loop(self):
+        # Monster Hunter Wilds' bff5b79c11b11774 (+0x12c0): SURED.D.3D.ADD.F16x2.FTZ.RN [R0], R3, c[2][0x48] (dim=5, size=4, op=0).
+        sured_3d_f16x2 = (0x0001e4000010e800, 0xa00024030000759f)
+        msl = self.translate(inst(*sured_3d_f16x2) + inst(*EXIT))
+        self.assertIn('texture3d<uint, access::read_write>', msl)
+        self.assertIn('atomic_compare_exchange_weak', msl)
+        self.assertIn('half2', msl)
+        # SURED.D.2D.ADD.F32.FTZ.RN (size=3, op=0) uses the same R32Uint CAS loop with float addition.
+        sured_2d_f32 = (0x000fe2000010e600, self.FORM[1])
+        msl32 = self.translate(inst(*sured_2d_f32) + inst(*EXIT))
+        self.assertIn('texture2d<uint, access::read_write>', msl32)
+        self.assertIn('atomic_compare_exchange_weak', msl32)
+        self.assertIn('as_type<float>', msl32)
 
 
 class StageMemory(Translated):

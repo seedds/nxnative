@@ -3715,7 +3715,7 @@ id<MTLRenderPipelineState> hybrid_get(const pso_key *k, NvShader *vs, NvShader *
     sb_pair sb = sb_pair_of(k, vs, fs);
     int arch = 0;
     id<MTLRenderPipelineState> ps = pso_build_ex_sb(d, off, sb, &e, 0, &arch);
-    if (!ps) { hy_base_kick_sb(d, off, sb); g_hy_none++; return nil; }
+    if (!ps) { if (!k->icb) hy_base_kick_sb(d, off, sb); g_hy_none++; return nil; }
     g_hy_made++; pso_gen_put(&g_pso_hy, &g_pso_hy_evict, &g_pso_hy_warm, k, ps, arch);
     return ps;
 }
@@ -3734,7 +3734,7 @@ id<MTLRenderPipelineState> pull_pso(const pso_key *k, NvShader *vs, NvShader *fs
     NSError *e = nil; uint64_t t0 = bp_now(); int arch = 0; id<MTLRenderPipelineState> ps = d ? pso_build_ex_sb(d, pso_off(k, fs, 0), sb_pair_of(k, vs, fs), &e, 1, &arch) : nil;
     g_bp_pso_n++; g_bp_pso_ns += bp_now() - t0;
     if (!ps) {
-        if (d) MLOG("[RED] pulling pipeline for vertex %s fragment %s: %s (its draws convert their vertex attributes on the CPU)", vs->key, fs ? fs->key : "-", e.localizedDescription.UTF8String);
+        if (d && !k->icb) MLOG("[RED] pulling pipeline for vertex %s fragment %s: %s (its draws convert their vertex attributes on the CPU)", vs->key, fs ? fs->key : "-", e.localizedDescription.UTF8String);
         hm_put_id(&g_pso_pull_fail, k, NSNull.null); return nil;
     }
     pso_gen_put(&g_pso_hy, &g_pso_hy_evict, &g_pso_hy_warm, k, ps, arch); g_hy_made++;

@@ -49,33 +49,51 @@ struct sib_curs { atomic_uint byte_cur; atomic_uint ovf_bytes; atomic_uint ovf_j
 struct sib_disp { atomic_uint tg_x; uint tg_y; uint tg_z; uint jobs_cap; };
 struct sib_job { device const ulong *pages; uint page_off; uint page_cnt; uint first_idx; uint count; uint dst_byte; uint isz; };
 
+constant uint SIB_CHUNK = 8192u;   // max indices per sib_copy threadgroup (16 KB uint16 / 32 KB uint32; parallelizes huge sparse meshes across GPU cores)
+
+static inline bool sib_emit_jobs(uint first, uint cnt, uint isz,
+                                 device const ulong *pages, uint page_off, uint page_cnt,
+                                 device sib_curs *curs, device sib_disp *disp, device sib_job *jobs,
+                                 thread uint &dst_byte_out) {
+  ulong raw_bytes = ((ulong)cnt * (ulong)isz + 3ul) & ~3ul;
+  uint cap = curs->ib_cap;
+  if (raw_bytes > (ulong)cap) {
+    atomic_fetch_or_explicit(&curs->ovf_bytes, 1u, memory_order_relaxed);
+    return false;
+  }
+  uint bytes = (uint)raw_bytes;
+  uint dst_byte = atomic_fetch_add_explicit(&curs->byte_cur, bytes, memory_order_relaxed);
+  if (dst_byte > cap || bytes > cap - dst_byte) {
+    atomic_fetch_or_explicit(&curs->ovf_bytes, 1u, memory_order_relaxed);
+    return false;
+  }
+  uint nchunks = (cnt + SIB_CHUNK - 1u) / SIB_CHUNK;
+  uint ji = atomic_fetch_add_explicit(&disp->tg_x, nchunks, memory_order_relaxed);
+  if (ji > disp->jobs_cap || nchunks > disp->jobs_cap - ji) {
+    atomic_fetch_or_explicit(&curs->ovf_jobs, 1u, memory_order_relaxed);
+    for (uint c = 0u; c < nchunks && ji + c < disp->jobs_cap; c++) jobs[ji + c].count = 0u;
+    return false;
+  }
+  for (uint c = 0u; c < nchunks; c++) {
+    uint off = c * SIB_CHUNK;
+    uint n = min(SIB_CHUNK, cnt - off);
+    jobs[ji + c] = { pages, page_off, page_cnt, first + off, n, dst_byte + off * isz, isz };
+  }
+  dst_byte_out = dst_byte;
+  return true;
+}
+
 static inline void sib_plan_one(device const uint *src, device uint *dst, bool live, uint isz,
                                 device const ulong *pages, uint page_off, uint page_cnt,
                                 device sib_curs *curs, device sib_disp *disp, device sib_job *jobs) {
   if (!live) { for (uint k = 0; k < 5u; k++) dst[k] = 0u; return; }
   uint cnt = src[0], inst = src[1];
   if (!cnt || !inst) { for (uint k = 0; k < 5u; k++) dst[k] = 0u; return; }
-  ulong raw_bytes = ((ulong)cnt * (ulong)isz + 3ul) & ~3ul;
-  uint cap = curs->ib_cap;
-  if (raw_bytes > (ulong)cap) {
-    atomic_fetch_or_explicit(&curs->ovf_bytes, 1u, memory_order_relaxed);
+  uint dst_byte = 0u;
+  if (!sib_emit_jobs(src[2], cnt, isz, pages, page_off, page_cnt, curs, disp, jobs, dst_byte)) {
     for (uint k = 0; k < 5u; k++) dst[k] = 0u;
     return;
   }
-  uint bytes = (uint)raw_bytes;
-  uint dst_byte = atomic_fetch_add_explicit(&curs->byte_cur, bytes, memory_order_relaxed);
-  if (dst_byte > cap || bytes > cap - dst_byte) {
-    atomic_fetch_or_explicit(&curs->ovf_bytes, 1u, memory_order_relaxed);
-    for (uint k = 0; k < 5u; k++) dst[k] = 0u;
-    return;
-  }
-  uint ji = atomic_fetch_add_explicit(&disp->tg_x, 1u, memory_order_relaxed);
-  if (ji >= disp->jobs_cap) {
-    atomic_fetch_or_explicit(&curs->ovf_jobs, 1u, memory_order_relaxed);
-    for (uint k = 0; k < 5u; k++) dst[k] = 0u;
-    return;
-  }
-  jobs[ji] = { pages, page_off, page_cnt, src[2], cnt, dst_byte, isz };
   dst[0] = cnt;
   dst[1] = inst;
   dst[2] = dst_byte / isz;
@@ -112,12 +130,35 @@ kernel void sib_plan_range(device const sib_prjob *j [[buffer(0)]], uint t [[thr
 }
 
 struct sib_cargs { device const sib_job *jobs; device uchar *out_ib; uint jobs_cap; uint pad; };
-kernel void sib_copy(device const sib_cargs *a [[buffer(0)]], uint g [[threadgroup_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+kernel void sib_copy(device const sib_cargs *a [[buffer(0)]], uint g [[threadgroup_position_in_grid]], uint lid [[thread_position_in_threadgroup]], uint tpg [[threads_per_threadgroup]]) {
   sib_cargs c = *a;
   if (g >= c.jobs_cap) return;
   sib_job j = c.jobs[g];
+  if (!j.count) return;
   device uchar *dst = c.out_ib + j.dst_byte;
-  for (uint k = lid; k < j.count; k += 64u) {
+  // Fast path: 4-byte aligned 16-bit index stream (never crosses a 4 KiB page boundary inside a uint pair).
+  if (j.isz == 2u && ((j.first_idx & 1u) == 0u) && ((j.page_off & 3u) == 0u)) {
+    uint pairs = j.count >> 1;
+    device uint *dst32 = (device uint *)dst;
+    ulong base_bo = (ulong)j.first_idx * 2ul + (ulong)j.page_off;
+    for (uint p = lid; p < pairs; p += tpg) {
+      ulong bo = base_bo + (ulong)p * 4ul;
+      ulong pg = bo >> 12;
+      uint po = (uint)(bo & 0xFFFu);
+      ulong p_gpu = pg < (ulong)j.page_cnt ? j.pages[pg] : 0ul;
+      dst32[p] = p_gpu ? *(device const uint *)((device const uchar *)p_gpu + po) : 0u;
+    }
+    if ((j.count & 1u) != 0u && lid == 0u) {
+      uint k = j.count - 1u;
+      ulong bo = base_bo + (ulong)k * 2ul;
+      ulong pg = bo >> 12;
+      uint po = (uint)(bo & 0xFFFu);
+      ulong p_gpu = pg < (ulong)j.page_cnt ? j.pages[pg] : 0ul;
+      ((device ushort *)dst)[k] = p_gpu ? *(device const ushort *)((device const uchar *)p_gpu + po) : (ushort)0;
+    }
+    return;
+  }
+  for (uint k = lid; k < j.count; k += tpg) {
     ulong bo = ((ulong)j.first_idx + (ulong)k) * (ulong)j.isz + (ulong)j.page_off;
     ulong pg = bo >> 12;
     uint po = (uint)(bo & 0xFFFu);
@@ -232,27 +273,11 @@ kernel void icb_encode(device const icb_rjob *j [[buffer(0)]], uint t [[thread_p
   uint isz = m.itype == 1u ? 2u : 4u;
   ulong ib_addr = m.ib_gpu;
   if ((m.flags & 2u) != 0u) {
-    ulong raw_bytes = ((ulong)cnt * (ulong)isz + 3ul) & ~3ul;
-    uint cap = m.scurs->ib_cap;
-    if (raw_bytes > (ulong)cap) {
-      atomic_fetch_or_explicit(&m.scurs->ovf_bytes, 1u, memory_order_relaxed);
+    uint dst_byte = 0u;
+    if (!sib_emit_jobs(first, cnt, isz, m.pages, m.page_off, m.page_cnt, m.scurs, m.sdisp, m.sjobs, dst_byte)) {
       cmd.reset();
       return;
     }
-    uint bytes = (uint)raw_bytes;
-    uint dst_byte = atomic_fetch_add_explicit(&m.scurs->byte_cur, bytes, memory_order_relaxed);
-    if (dst_byte > cap || bytes > cap - dst_byte) {
-      atomic_fetch_or_explicit(&m.scurs->ovf_bytes, 1u, memory_order_relaxed);
-      cmd.reset();
-      return;
-    }
-    uint ji = atomic_fetch_add_explicit(&m.sdisp->tg_x, 1u, memory_order_relaxed);
-    if (ji >= m.sdisp->jobs_cap) {
-      atomic_fetch_or_explicit(&m.scurs->ovf_jobs, 1u, memory_order_relaxed);
-      cmd.reset();
-      return;
-    }
-    m.sjobs[ji] = { m.pages, m.page_off, m.page_cnt, first, cnt, dst_byte, isz };
     ib_addr = m.ib_gpu + (ulong)dst_byte;
   } else {
     ulong byte_off = (ulong)first * (ulong)isz;

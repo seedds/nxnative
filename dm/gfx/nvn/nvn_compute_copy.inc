@@ -238,7 +238,7 @@ static void draw_multi(const p_multi_draw *m) {
     int big_ind = di && big_ind_should_resolve(di->ibuf);
     if (!big_ind && n <= MDX_SLOTS && mdx_wanted(dw, di)) {
         uint32_t bw = dw ? 4u : 5u, rw = bw | pv_ex; uint64_t og = 0, sib_ig = 0, sib_il = 0, icb_rg = 0; void *icb_ptr = NULL;
-        int can_icb = !pv_ex && mdx_icb_ok_m(m, bw) && !g_vsdump_on && !g_ks_left && !S.tf_on && !S.rast_discard && !g_geo_program && !g_pvm.on && !g_mtk.on && !g_geo_mesh.on && !g_wl.on && !g_rp.fsp_pass;
+        int can_icb = !pv_ex && !icb_no_has_bst(S.bst) && mdx_icb_ok_m(m, bw) && !g_vsdump_on && !g_ks_left && !S.tf_on && !S.rast_discard && !g_geo_program && !g_pvm.on && !g_mtk.on && !g_geo_mesh.on && !g_wl.on && !g_rp.fsp_pass;
         if (can_icb) {
             uint64_t kb_i = m->itype >= 1 ? m->ibuf : 0; uint8_t kt_i = m->itype >= 1 ? (uint8_t)m->itype : 0; uint8_t pr_i = (uint8_t)m->prim;
             if (!mdxr_find_icb(m->ind, m->cnt, m->stride, n, bw, kb_i, kt_i, pr_i, 1, NULL, NULL, NULL, &icb_ptr, &icb_rg)) {
@@ -1227,7 +1227,14 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
     uint8_t lm_copy[8]; const uint8_t *draw_lmap = g_pso_lmap ? memcpy(lm_copy, g_pso_lmap, sizeof lm_copy) : NULL;   // the same for the blend words (bz_bind, below)
     if (g_pso_lmap) { g_pso_lmap = NULL; g_pso_fsfn = nil; memset(&g_pso_fz, 0, sizeof g_pso_fz); PSO_DIRTY(); }   // The next draw fetches again according to its own situation
     __unsafe_unretained id<MTLRenderPipelineState> ps = cur_ps;
-    if (!ps) { PD("Z %llu draw skipped: no render pipeline (vertex %s fragment %s)", g_stat_pass, pr->sh[0] ? pr->sh[0]->key : "-", pr->sh[1] ? pr->sh[1]->key : "-"); return; }
+    if (!ps) {
+        if (use_icb) {
+            icb_no_add(pr->sh[0], pr->sh[1]);
+            g_mdx_icb_reject = 1;
+            return;
+        }
+        PD("Z %llu draw skipped: no render pipeline (vertex %s fragment %s)", g_stat_pass, pr->sh[0] ? pr->sh[0]->key : "-", pr->sh[1] ? pr->sh[1]->key : "-"); return;
+    }
     if (ps != g_enc_pso) { enc_r_pso(en, ps); g_enc_pso = ps; }
     if (g_rp.sm_pass && g_rp.sm_applied != g_rp.sm_cur) {   // the layer this draw goes to (see g_sm_plan)
         MTLVertexAmplificationViewMapping vm = {0, (uint32_t)(g_rp.sm_cur - g_rp.sm_lo)}; [(id<MTL4RenderCommandEncoder>)en setVertexAmplificationCount:1 viewMappings:&vm]; g_rp.sm_applied = g_rp.sm_cur; }
@@ -1915,12 +1922,13 @@ static void dispatch_(const p_dispatch *dp) {
         if (ndve >= 0 || (up_mfx_wanted(cs) && !dp->ind && sw_on(g_up_mfx_mode))) lc_land();
         else lc_resolve_stage(cs, 5);
     }
+    if (__builtin_expect(g_nbcp != 0, 0) && bcp_conflict_cs(cs, dp->ind)) bcp_flush();
     ua_prepare_shader(cs, 5);
     image_prepare(pr, 0x20);
     // NDVE needs the prepared bindings and sees the whole sequence even when a translated pipeline is unavailable.
-    if (ndve >= 0 && ndve_engine_dispatch(cs, ndve)) return;
+    if (ndve >= 0) { if (g_nbcp) bcp_flush(); if (ndve_engine_dispatch(cs, ndve)) return; }
     if (!ps && !(ps = dispatch_pso(cs))) return;
-    if (up_mfx_wanted(cs) && !dp->ind && sw_on(g_up_mfx_mode) && up_mfx_encode(cs)) return;   // the game's upscaler, drawn by MetalFX instead (DM_UPSCALER=metalfx, or ab in its DM_AB phases)
+    if (up_mfx_wanted(cs) && !dp->ind && sw_on(g_up_mfx_mode)) { if (g_nbcp) bcp_flush(); if (up_mfx_encode(cs)) return; }   // the game's upscaler, drawn by MetalFX instead (DM_UPSCALER=metalfx, or ab in its DM_AB phases)
     // Threadgroup memory past Metal's 32 KB, in a device buffer (dmsh_rewrite.py tg_spill): a slice for every workgroup of the grid. An indirect dispatch's grid is in GPU memory, written earlier
     // in the frame: the replay waits for the GPU (as an indirect-count multi-draw does, mdi_wait) and reads it. Mario Kart World's spilled dispatches are all direct, of 1 to 3 workgroups
     uint64_t tg_groups = 0;
@@ -1963,13 +1971,11 @@ static void dispatch_(const p_dispatch *dp) {
     } else enc_c_dispatch(ce, MTLSizeMake(dp->x, dp->y, dp->z), MTLSizeMake(tg[0], tg[1], tg[2]));
     bufsnap_after(cs, ce);
 }
-// Image stores into a side of a compressed-alias pair (image_prepare noted them) go into its other side when the dispatch is encoded, also one the host's own kernels took over
-// (ndve_engine_dispatch, up_mfx_encode return early): left waiting, its copy came after the next pass, which may read the other side. Not while a draw's pass is open (an empty
-// dispatch: its notes are the pass's, copied when it ends)
+// Image stores into a side of a compressed-alias pair (image_prepare noted them) stay coalesced in g_bcp_pend across consecutive dispatches writing the same atlas,
+// and flush lazily before any reader, other-side writer, render pass, copy, clear, or submission boundary observes the pair (bcp_conflict_cs / rp_begin_ex_ / sub_quiesce_encoders).
 static void dispatch(const p_dispatch *dp) {
     dispatch_(dp);
     if (g_enc && !dispatch_empty(dp)) rp_end();   // one skipped for an error ends the pass too, matching pass_unused_load_mask
-    if (g_nbcp && !g_enc) bcp_flush();
     if (g_nua_pend && !g_enc) ua_flush(0);
 }
 // GPU: texture -> buffer (row stride taken from SetCopyRowStride, layer stride from SetCopyImageStride, 0 = tightly packed)
@@ -2091,6 +2097,7 @@ static void copy_d24s8_to_buffer(id<MTLTexture> t, uint64_t serial, const NVNcop
 }
 
 static void copy_t2b(const p_copy_b2t *c, uint32_t size) {
+    if (g_nbcp && !g_enc) bcp_flush();
     rp_flush();   // Materialize pending clears before reading, matching copy_t2t.
     g_wr_epoch++; g_mdx_epoch++;
     id<MTLTexture> t = tex_mtl_all(c->tex);
@@ -2336,6 +2343,7 @@ static int b2tq_find_clean(const p_copy_b2t *c, size_t bytes, __strong id<MTLBuf
     return 1;
 }
 static void copy_b2t(const p_copy_b2t *c, uint32_t size) {
+    if (g_nbcp && !g_enc) bcp_flush();
     if (!c->tex) return;
     rp_flush();   // materialize pending R.clear_* in order before copying into the target (matching copy_t2b)
     sub_haz_tex(c->tex, SUB_HAZ_RTMD_TEX);

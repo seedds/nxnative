@@ -104,8 +104,15 @@ static void *pso_get_(__unsafe_unretained NvProg *pr, int pm_override, uint32_t 
         if (lg > 0 && w > 20000000) { lg--; MLOG("pipeline wait %.1f ms (%s): vertex %s fragment %s, %u samples", w / 1e6, g_pw_why[why], vs->key, fs ? fs->key : "-", k.samples); }
     }
     g_bp_pso_n++; g_bp_pso_ns += bp_now() - bt;
-    if (!ps) { char hint[200]; MLOG("[RED] failed to create render pipeline (vertex %s fragment %s): %s%s", vs->key, fs ? fs->key : "-", e.localizedDescription.UTF8String, pso_fout_hint(fs, g_pass.cfmt, hint, sizeof hint));
-               hm_put_id(&g_pso_fail, &k, NSNull.null); return NULL; }
+    if (!ps) {
+        if (k.icb) {
+            static int icb_n;
+            if (icb_n++ < 16) MLOG("ICB render pipeline unsupported (vertex %s fragment %s): %s; falling back to indirect draws", vs->key, fs ? fs->key : "-", e.localizedDescription.UTF8String);
+        } else {
+            char hint[200]; MLOG("[RED] failed to create render pipeline (vertex %s fragment %s): %s%s", vs->key, fs ? fs->key : "-", e.localizedDescription.UTF8String, pso_fout_hint(fs, g_pass.cfmt, hint, sizeof hint));
+        }
+        hm_put_id(&g_pso_fail, &k, NSNull.null); return NULL;
+    }
     { pso_skey sk; char shex[sizeof sk * 2 + 1]; pso_skey_from(&k, vs, fs, g_pso_lmap != NULL, g_pso_lmap ? &g_pso_fz : NULL, &sk); pso_skey_hex(&sk, shex);
       pso_record("R\t%s\n", shex);
       pso_user_record("R\t%s\n", shex); }

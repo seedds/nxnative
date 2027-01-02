@@ -599,6 +599,7 @@ static void metal_lifecycle(void) {
 int main(int argc, char **argv) { @autoreleasepool {
     alarm(10); setbuf(stdout, NULL);
     if (argc > 2 || (argc == 2 && strcmp(argv[1], "--metal"))) return 2;
+    setenv("DM_PRESENT_SNAP", "0", 1);   // thirty() checks the drain, which present snapshots disable on profiles such as Breath of the Wild.
     nvn_present_set_sys_ops(&(nvn_present_sys_ops){
         .display_link_class_fn = test_link_class,
         .game_fps_fn = test_game_fps_now,

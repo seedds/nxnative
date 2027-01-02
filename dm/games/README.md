@@ -630,6 +630,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Silver Pines](0100D5B026844000/README.md) | `0100D5B026844000` | 1.0.0 (base) | 21.4.7 | Unity 6000.3.15f1 IL2CPP | NVN | — |
 | [Skul: The Hero Slayer](0100ACF013E9A000/README.md) | `0100ACF013E9A000` | 1.9.2 (Mac opening verified) | 17.5.6 | Unity 2022.3.25f1 IL2CPP, FMOD, NintendoSDK_movie | NVN | — |
 | [Slay the Spire](010026300BA4A000/README.md) | `010026300BA4A000` | 1.0 (base) | 7.3.2 | libGDX on MonoGame.Switch (BRUTE) | OpenGL | — |
+| [Snipperclips – Cut it out, together!](0100704000B3A000/README.md) | `0100704000B3A000` | 1.1.0 (Mac tested) | 1.7.0 | Unity IL2CPP, FMOD | NVN | — |
 | [SnowRunner](0100FBD013AB6000/README.md) | `0100FBD013AB6000` | 1.0.42 (Mac opening verified) | 10.4.1 | Saber Interactive's engine, Havok | NVN | [60 fps target](0100FBD013AB6000/README.md#frame-rate) |
 | [SnowRunner](0400B3E026C64000/README.md) | `0400B3E026C64000` | 1.45.1 (Switch 2, Mac opening verified) | 20.5.15 (Ounce) | Saber Interactive's engine, Havok | NVN2 | [60 fps target](0400B3E026C64000/README.md#frame-rate) |
 | [SONIC FORCES](0100111004460000/README.md) | `0100111004460000` | 1.1.0 | 1.5.0 | Hedgehog Engine 2, Havok, CRIWARE | NVN | <!-- frame-rate-note --> [60 fps target](0100111004460000/README.md#frame-rate) |

@@ -29,5 +29,6 @@ On an Apple M6 Mac with macOS 27.2.1 and Xcode 27.2 (Metal compiler 32023.928), 
 
 ## Found on this game
 
+- [Deferred inline updates reach geometry-stage mesh bindings](../../../docs/reference/rendering.md#deferred-inline-updates-reach-geometry-stage-mesh-bindings) — the original iPhone report traced smearing during movement to a stage-2 uniform update.
 - [id Tech IDCL v13 shader archives](../../../docs/reference/shaders.md#id-tech-idcl-v13-shader-archives) — standard `0x78`-byte IDCL v13 header layout alongside Motor's `0x88`-byte v13 layout in `dm/gfx/tools/idcl.py`.
 - [Pre-fragment depth self-feedback snapshots and `trst_prescan` reuse](../../../docs/reference/rendering.md#pre-fragment-depth-self-feedback-snapshots-and-trst_prescan-reuse) — id Tech 6's Pre-Z geometry culling (`rpf_gcull`) samples the active depth attachment in stage 2 while writing depth with no barrier between ~531 draws, splitting the pass per draw and triggering quadratic `trst_prescan()` re-scans.

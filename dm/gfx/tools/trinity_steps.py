@@ -1,10 +1,18 @@
 """Move Scarlet/Violet's two indoor movement accumulators to the native 60 Hz cadence."""
 import argparse
+import os
 from pathlib import Path
 import struct
+import sys
 
-from shader_split import ONEPACK, fb_field, fb_refs, fb_root, fb_vec, oodle_ask, oodle_said, oodle_stop
-import romfs
+_HERE = os.path.dirname(os.path.abspath(__file__))
+for _path in (os.path.join(_HERE, '../../tools'), _HERE):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
+
+import romfs   # noqa: E402
+from split.compression import oodle_ask, oodle_said, oodle_stop   # noqa: E402
+from split.formats import ONEPACK, fb_field, fb_refs, fb_root, fb_vec   # noqa: E402
 
 
 DESCRIPTOR = 'arc/data.trpfd'

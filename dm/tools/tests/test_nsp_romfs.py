@@ -2,8 +2,12 @@
 import hashlib
 import importlib.util
 from io import BytesIO
+import os
 from pathlib import Path
+import shutil
 import struct
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -111,6 +115,85 @@ class NativeDefaults(unittest.TestCase):
             self.assertEqual((packed / 'z/keep.txt').read_bytes(), b'kept')
             self.assertEqual(nsp.packed_romfs(REPO, root, title, trinity_overlay=producer), packed)
             producer.assert_called_once()
+
+    def test_trinity_overlay_cache_invalidates_when_split_modules_change(self):
+        title = 0x0100A3D008C5C000
+        tracked = nsp.python_tool_files(REPO, 'dm/gfx/tools/trinity_steps.py', ('dm/gfx/tools', 'dm/tools'))
+        rels = {p.relative_to(REPO).as_posix() for p in tracked}
+        self.assertTrue({'dm/gfx/tools/trinity_steps.py', 'dm/gfx/tools/split/formats.py',
+                         'dm/gfx/tools/split/compression.py', 'dm/tools/romfs.py'} <= rels)
+        self.assertNotIn('dm/gfx/tools/shader_split.py', rels)
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            fake_repo = root / 'repo'
+            for path in [*tracked, REPO / 'dm/gfx/tools/shader_split.py']:
+                dst = fake_repo / path.relative_to(REPO)
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(path, dst)
+            src = root / 'source'
+            for name, data in (('arc/data.trpfd', b'original'), ('arc/data.trpfs', b'archive')):
+                p = src / name
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(data)
+            romfs_image.pack(src, root / 'RomFS.img')
+
+            gen = [0]
+            def make_overlay(_source, overlay):
+                gen[0] += 1
+                tag = f'v{gen[0]}'.encode()
+                for name, data in ((nsp.TRINITY_DESCRIPTOR, b'desc-' + tag), (nsp.TRINITY_SCRIPT, b'script-' + tag)):
+                    p = overlay / name
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_bytes(data)
+
+            packed = nsp.packed_romfs(fake_repo, root, title, trinity_overlay=make_overlay)
+            self.assertEqual((gen[0], (packed / nsp.TRINITY_SCRIPT).read_bytes()), (1, b'script-v1'))
+            self.assertEqual(nsp.packed_romfs(fake_repo, root, title, trinity_overlay=make_overlay), packed)
+            self.assertEqual(gen[0], 1)
+
+            # Unrelated shader_split.py compatibility shim does not invalidate trinity_steps's overlay.
+            shim = fake_repo / 'dm/gfx/tools/shader_split.py'
+            shim.write_bytes(shim.read_bytes() + b'\n# shim change\n')
+            self.assertEqual(nsp.packed_romfs(fake_repo, root, title, trinity_overlay=make_overlay), packed)
+            self.assertEqual(gen[0], 1)
+
+            # Editing either extracted decoder module or romfs.py invalidates and regenerates the overlay.
+            for expected, rel in enumerate(('dm/gfx/tools/split/formats.py',
+                                            'dm/gfx/tools/split/compression.py',
+                                            'dm/tools/romfs.py'), 2):
+                with self.subTest(rel=rel):
+                    mod = fake_repo / rel
+                    mod.write_bytes(mod.read_bytes() + b'\n# decoder change\n')
+                    packed = nsp.packed_romfs(fake_repo, root, title, trinity_overlay=make_overlay)
+                    self.assertEqual(gen[0], expected)
+                    self.assertEqual((packed / nsp.TRINITY_SCRIPT).read_bytes(), f'script-v{expected}'.encode())
+
+    def test_python_tool_files_follows_packages_and_relative_imports(self):
+        with tempfile.TemporaryDirectory() as t:
+            repo = Path(t)
+            files = {
+                'tools/entry.py': 'from pkg.sub import a\nfrom pkg import b\n',
+                'tools/pkg/__init__.py': '',
+                'tools/pkg/sub.py': 'a = 1\n',
+                'tools/pkg/b.py': 'from . import c\nfrom .nested import d\n',
+                'tools/pkg/c.py': 'c = 1\n',
+                'tools/pkg/nested/__init__.py': '',
+                'tools/pkg/nested/d.py': 'from .. import e\n',
+                'tools/pkg/e.py': 'e = 1\n',
+                'tools/pkg/unused.py': 'unused = 1\n',
+            }
+            for rel, body in files.items():
+                p = repo / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(body)
+            found = {p.relative_to(repo).as_posix() for p in nsp.python_tool_files(repo, 'tools/entry.py', ('tools',))}
+            self.assertEqual(found, set(files) - {'tools/pkg/unused.py'})
+
+    def test_trinity_steps_cli_runs_without_dm_game(self):
+        env = {k: v for k, v in os.environ.items() if k != 'DM_GAME'}
+        res = subprocess.run([sys.executable, REPO / 'dm/gfx/tools/trinity_steps.py', '--help'],
+                             env=env, capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
 
     def test_pack_redengine_command_line_from_the_root(self):
         for shader_cache, native in ((True, None), (True, b'-native'), (False, None)):

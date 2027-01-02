@@ -2173,7 +2173,7 @@ def packed_romfs(repo, game, app, *, profile_dir=None, trinity_overlay=None, sou
         input_files.extend((rules, Path(adapter.__file__)))
     generated_paths = [commandline.as_posix()] if redengine_layout else []
     if trinity_scripts:
-        input_files.extend(repo / 'dm/gfx/tools' / name for name in ('trinity_steps.py', 'shader_split.py'))
+        input_files.extend(python_tool_files(repo, 'dm/gfx/tools/trinity_steps.py', ('dm/gfx/tools', 'dm/tools')))
         generated_paths.extend(p.as_posix() for p in (TRINITY_DESCRIPTOR, TRINITY_SCRIPT))
     inputs = fingerprint(source_id, [p.as_posix() for p in relpaths] + generated_paths, ('files', input_files))
     if dst.is_file() and reused(stamp, fingerprint(inputs, romfs_image.file_identity(dst))) is not None:

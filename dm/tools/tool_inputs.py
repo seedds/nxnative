@@ -21,7 +21,14 @@ SPLIT_GENERATED_TABLES = SPLIT_CORE_TABLES + SPLIT_SIDE_TABLES
 SPLIT_TABLES = SPLIT_MANUAL_TABLES + SPLIT_GENERATED_TABLES
 
 
-def python_tool_files(repo, entry, roots):   # transitive repository imports, including imports inside reader functions; unrelated tools are not inputs
+def _module_candidates(base, parts):
+    for i in range(1, len(parts) + 1):
+        rel = base.joinpath(*parts[:i])
+        yield rel.with_suffix('.py')
+        yield rel / '__init__.py'
+
+
+def python_tool_files(repo, entry, roots):   # transitive repository imports (modules and packages), including imports inside reader functions; unrelated tools are not inputs
     repo = Path(repo)
     dirs, todo, seen = [repo / d for d in roots], [repo / entry], set()
     while todo:
@@ -29,8 +36,30 @@ def python_tool_files(repo, entry, roots):   # transitive repository imports, in
         if p in seen or not p.is_file(): continue
         seen.add(p)
         for n in ast.walk(ast.parse(p.read_bytes())):
-            mods = [a.name for a in n.names] if isinstance(n, ast.Import) else [n.module] if isinstance(n, ast.ImportFrom) and n.module else []
-            todo += [d / f'{m.split(".")[0]}.py' for m in mods for d in dirs]
+            if isinstance(n, ast.Import):
+                for a in n.names:
+                    parts = a.name.split('.')
+                    for d in dirs:
+                        todo.extend(_module_candidates(d, parts))
+            elif isinstance(n, ast.ImportFrom):
+                mod_parts = n.module.split('.') if n.module else []
+                names = [a.name for a in n.names if a.name != '*']
+                if n.level:
+                    base = p.parent
+                    for _ in range(n.level - 1):
+                        if base == repo or base.parent == base: break
+                        base = base.parent
+                    if mod_parts:
+                        todo.extend(_module_candidates(base, mod_parts))
+                    target = base.joinpath(*mod_parts)
+                    for name in names:
+                        todo.extend((target / f'{name}.py', target / name / '__init__.py'))
+                elif mod_parts:
+                    for d in dirs:
+                        todo.extend(_module_candidates(d, mod_parts))
+                        target = d.joinpath(*mod_parts)
+                        for name in names:
+                            todo.extend((target / f'{name}.py', target / name / '__init__.py'))
     return sorted(seen)
 
 
@@ -53,13 +82,8 @@ def rewriter_tool_files(repo, extra_entries=()):   # transitive repo imports of 
 
 def shader_split_files(repo):
     repo = Path(repo)
-    roots = ('dm/gfx/tools', 'dm/tools', 'dm/games')
-    entries = ['dm/gfx/tools/shader_split.py', *(p.relative_to(repo) for p in sorted((repo / 'dm/gfx/tools/split').glob('*.py')))]
-    seen = set()
-    for entry in entries:
-        seen.update(python_tool_files(repo, entry, roots))
-    files = sorted(seen)
-    # The import walker follows flat modules. EASF is a package; Yaz0 and LZHAM compile C/C++ sources on demand.
+    files = python_tool_files(repo, 'dm/gfx/tools/shader_split.py', ('dm/gfx/tools', 'dm/tools', 'dm/games'))
+    # Yaz0 and LZHAM compile C/C++ sources on demand.
     native_src = [
         repo / 'dm/gfx/tools/yaz0.c',
         repo / 'dm/gfx/tools/lzham_api.cpp',
@@ -67,7 +91,7 @@ def shader_split_files(repo):
         *sorted((repo / 'dm/third_party/lzham/lzhamdecomp').glob('*.h')),
         *sorted((repo / 'dm/third_party/lzham/lzhamdecomp').glob('*.cpp')),
     ]
-    return files + sorted((repo / 'dm/gfx/tools/easf').glob('*.py')) + [p for p in native_src if p.is_file()]
+    return files + [p for p in native_src if p.is_file()]
 
 
 def without_loader(repo, files):

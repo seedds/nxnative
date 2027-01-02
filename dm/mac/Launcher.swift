@@ -803,10 +803,39 @@ public func dmMacRecordLaunchKeys() {
     setenv("DM_ENV_LAUNCH_KEYS", keys.joined(separator: " "), 1)
 }
 
-// 1: start the game (resolved settings from dm/launcher.json are in the environment), 0: the player quit.
+// A code variant depends on these files and settings even when the settings window is off.
+private func applyCodeVariant() -> Bool {
+    guard let dir = Bundle.main.resourceURL?.appendingPathComponent("dm/variant") else { return false }
+    guard let value = Bundle.main.object(forInfoDictionaryKey: "DMCodeVariant") else {
+        return !FileManager.default.fileExists(atPath: dir.path)
+    }
+    let root = dir.appendingPathComponent("romfs")
+    guard !root.path.contains(":"), let variant = value as? [String: Any],
+          let switches = variant["env"] as? [String: String], !switches.isEmpty,
+          let files = variant["files"] as? [String: Int], !files.isEmpty else { return false }
+    for (name, bytes) in files {
+        let file = root.appendingPathComponent(name)
+        guard let info = try? file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .isReadableKey]),
+              info.isRegularFile == true, info.fileSize == bytes, info.isReadable == true else { return false }
+    }
+    let env = ProcessInfo.processInfo.environment
+    let extra = env["DM_ROMFS_OVERLAY"] ?? ""
+    let overlay = extra.isEmpty ? root.path : root.path + ":" + extra
+    let fixed = Set((env["DM_ENV_FILE_KEYS"] ?? "").split(separator: " ").map(String.init)).union(switches.keys)
+    for (key, value) in switches {
+        guard setenv(key, value, 1) == 0 else { return false }
+    }
+    guard setenv("DM_ENV_FILE_KEYS", fixed.sorted().joined(separator: " "), 1) == 0,
+          setenv("DM_ROMFS_OVERLAY", overlay, 1) == 0 else { return false }
+    fputs("launcher: code variant uses \(files.count) overlay files and fixes \(switches.keys.sorted().joined(separator: " "))\n", stderr)
+    return true
+}
+
+// 1: start the game (resolved settings from dm/launcher.json are in the environment), 0: the player quit, -1: incomplete variant.
 // showWindow == 0 (DM_LAUNCHER=0 or --no-launcher): resolve and apply saved choices + launcher.json defaults without initializing AppKit or SaveCheck.
 @_cdecl("dm_mac_launcher")
 public func dmMacLauncher(_ showWindow: Int32) -> Int32 {
+    guard applyCodeVariant() else { return -1 }
     guard let settings = launcherSettings(), !settings.isEmpty else { return 1 }
     if showWindow == 0 {
         LauncherModel(settings).apply(persist: false)

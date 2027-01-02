@@ -353,6 +353,27 @@ def supplemental_gl(msl, tables):
     return files
 
 
+def variant_inputs(a):
+    """A code variant's switches and overlay must travel with the modules prepared beside them."""
+    if not getattr(a, 'variant', None): return {}, {}
+    root = Path(a.variant).resolve()
+    if a.program or Path(a.patched) != root / 'patched':
+        raise SystemExit('--variant requires a single program and its matching patched/ directory')
+    settings, rom = root / 'env.txt', root / 'romfs'
+    if not settings.is_file() or not rom.is_dir():
+        raise SystemExit('--variant needs env.txt and a romfs/ overlay')
+    env = {}
+    for line in settings.read_text(encoding='utf-8').splitlines():
+        key, eq, value = line.strip().partition('=')
+        if not eq or not re.fullmatch(r'DM_[A-Z0-9_]+', key) or not value or key in env or key == 'DM_ROMFS_OVERLAY':
+            raise SystemExit(f'invalid or duplicate switch in {settings}')
+        env[key] = value
+    data = {str(p.relative_to(rom)): p for p in sorted(rom.rglob('*'))
+            if p.is_file() and not any(detritus(n) for n in p.relative_to(rom).parts)}
+    if not env or not data: raise SystemExit('--variant needs both switches and overlay files')
+    return env, data
+
+
 def selected_inputs(a):
     """Resolve once: these same lists supply both the reuse key and the copies."""
     for name in ('patched', 'romfs', 'msl', 'tables', 'font', 'aoc', 'pso'):
@@ -522,6 +543,8 @@ def pack(a):
             if not Path(d).is_dir(): raise SystemExit(f'no such RomFS overlay folder: {d}')
         if romfs_overlays or hasattr(a, 'romfs_overlay'): a.romfs_overlay = romfs_overlays or None
         mods, msls, pso, tables, pairs, fonts, files = selected_inputs(a)
+        variant_env, variant_data = variant_inputs(a)
+        if variant_data: files += [Path(a.variant).resolve() / 'env.txt', *variant_data.values()]
         gls = supplemental_gl(a.msl, a.tables)
         files += gls
         runtime_python = getattr(a, 'runtime_python', None)
@@ -597,6 +620,7 @@ def pack(a):
         overlay_dirs = [Path(d) for d in romfs_overlays]
         overlay_clone = [can_clone(d, res) for d in overlay_dirs]
         need = (sum(tree_bytes(d) for k, d in trees.items() if d and not clone[k])
+                + sum(p.stat().st_size for p in variant_data.values())
                 + sum(tree_bytes(d) for d, cl in zip(overlay_dirs, overlay_clone) if not cl)
                 + sum(p.stat().st_size for k, ps in lists.items() if not clone[k] for p in ps))
         if need:
@@ -617,6 +641,10 @@ def pack(a):
         if pairs: shutil.copyfile(pairs, dm / 'pso_pairs.tsv')   # the split's copy, for a profile without the table
         if fonts: copy(fonts, dm / 'font', False)
         if a.env_file: shutil.copyfile(a.env_file, dm / 'env.txt')
+        for name, src in variant_data.items():
+            dst = dm / 'variant/romfs' / name
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src, dst)
         if a.settings: shutil.copyfile(a.settings, dm / 'launcher.json')
         if a.control_nacp: shutil.copyfile(a.control_nacp, res / 'control.nacp')
         msl_name = a.msl_name or shader_lib.name_of(msl)
@@ -685,6 +713,8 @@ def pack(a):
             (dm / 'programs.tsv').write_text('\n'.join(rows) + '\n')
         info = info_plist(a, minos, icon)
         info['DMModuleFiles'] = [p.name for p in mods]
+        if variant_data:
+            info['DMCodeVariant'] = {'env': variant_env, 'files': {n: p.stat().st_size for n, p in variant_data.items()}}
         if nso_syms.audio_input_capable(mods + [module for program in programs for module in program[4]]):
             info['NSMicrophoneUsageDescription'] = f'{a.name} uses the microphone for in-game audio input.'
         if commit: info['DMCommit'] = commit
@@ -724,6 +754,7 @@ def parse(argv):
     ap.add_argument('out', help='the app (<name>.app)')
     ap.add_argument('--host', required=True, help='the Mac host built for the profile')
     ap.add_argument('--patched', required=True, help='the rewritten modules (patch_nso.py output)')
+    ap.add_argument('--variant', help='directory containing the matching patched/, required env.txt and romfs/ overlay')
     ap.add_argument('--romfs', required=True, help='the RomFS of the packed version')
     ap.add_argument('--msl', required=True, help='the Mac shader libraries: <shader>/cache/b-<chain>, <shader>/vk or gl, or an empty argument for a shaderless program')
     ap.add_argument('--msl-name', help='its folder name in the app (default: its own)')

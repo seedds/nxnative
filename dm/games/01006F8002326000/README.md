@@ -12,6 +12,8 @@ Presentation uses the host's existing display mode at 60 Hz. This replaces the m
 
 ### Mac
 
+For a standalone app, add `--acnh-speedfix <SpeedFix checkout>` to the `--platform mac-app` build command. By default the filename ends in `-60fps.app` and the bundle ID ends in `.60fps`. The stock app keeps its own settings. Both use the same save, so quit one before starting the other. Rebuild the 60 fps app with the same command. The measurements below are from the development launcher. Gameplay in the standalone variant remains unverified.
+
 Build for the Mac with `scripts/build_ipa_from_nsp.py --platform mac`. Check out the linked SpeedFix revision separately, then run `scripts/prepare_acnh_60.py` with the `<title ID>_build` folder and the SpeedFix checkout as its two arguments. Open `Play Animal Crossing at 60 FPS.command` from the output folder. It loads the matching code and RomFS files and uses the same local save as the stock Mac build. To play at 30 fps, use the original Mac build command. [Preparation script](../../../scripts/prepare_acnh_60.py).
 
 On an Apple M6 Mac mini running macOS 27.2.1 at 1920×1080, 3.0.3 ran at 30.0 fps stock (33.33 ms median) and 59.9 fps with SpeedFix (16.67 ms median) in 15-second windows at the opening counter. The 60 fps route completed the 30-picture-per-second flight movie and reached the island dock. A 20-second dock sample held 59.9 fps (16.67 ms median, 16.87 ms p99). Both builds logged two texture-type diagnostics in the opening. The 60 fps route logged one more from the same NVN path during character setup. Later island gameplay is open.
@@ -78,6 +80,7 @@ Render conditions, which the host evaluates for every game ([Conditional renderi
 
 General host changes first needed here; each applies to every game:
 
+- [Code variants in Mac apps](../../../docs/reference/packing.md#code-variants-in-mac-apps) keep the timing files and settings with the code that needs them.
 - **The host's shaders compiled when the host is built** (`dm/gfx/msl`, `host_msl_lib`): the HUD's `Compiled 2 shaders … 102.70ms` in play on an iPhone 17 Pro Max came from clear-triangle libraries compiled from source when a new room first issued a scissored clear; [The host's own shaders compiled from source at run time](../../../docs/reference/shaders.md#the-hosts-own-shaders-compiled-from-source-at-run-time).
 - **Halfword jump tables padded to their largest entry** (`half_pads` in `patch_nso.py`, from the [jump solver](../../../docs/reference/rewriter.md#jump-tables-proved-over-control-flow)'s tables): [Halfword jump table landing pads sized to the largest entry](../../../docs/reference/rewriter.md#halfword-jump-table-landing-pads-sized-to-the-largest-entry).
 - **Yields that make progress return at once** (`thr_yield` in `hle_thread.c`): [Yields that make progress return at once (`thr_yield`)](../../../docs/reference/threads.md#yields-that-make-progress-return-at-once-thr_yield) and [development.md, Power](../../../docs/development.md#power) ("Yield loops").

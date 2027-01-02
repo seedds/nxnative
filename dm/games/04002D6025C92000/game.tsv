@@ -1,0 +1,41 @@
+# Order of the Sinking Star (Switch 2, NUP v327680, display version 1.0.1). Plays on the Mac: see README.md
+# Thekla's custom engine (Jai, 'simp' package archives, Wwise audio), Nintendo SDK 22.2.10 (Ounce), NVN2.
+
+# ---- Identity ----
+title_id	04002D6025C92000
+program_id	04002D6025C92000
+
+# ---- App ----
+name	Order of the Sinking Star
+ipa	OrderOfTheSinkingStar.ipa
+app_category	public.app-category.puzzle-games
+
+# ---- Versions ----
+build	v0	1.0.1	main=1336e761eb7801a832ae3aa6c824469d	subsdk0=b6b1231ebdfdde7ee526186721daa463	sdk=0c5ec6021e995368f68fba79c3ed0c5b
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# main imports from subsdk0 (GLSLC) and sdk; rtld is replaced by the host.
+modules	main subsdk0 sdk
+romfs_marker	data/levels.package
+zip_store	.all_lightmap_data:.all_paint_data:.bnk:.otf:.package:.metallib
+
+# ---- Memory ----
+# The NPDM declares 64 MiB of system resource on the Switch 2's 9 GiB pool and main never sets a heap.
+# nn::mem::StandardAllocator::Initialize (main+0x52e330) reserves 60 GiB at alias +0.06 GiB; opening gameplay
+# reached virtual alias +68.12 GiB (within the Mac's 128 GiB alias region) and mapped up to 6.29 GiB physical
+# alias memory (5.65 GiB resident, 2.26 GiB GPU allocated).
+mem_reserve	0xA28000000
+mem_alias	0xA00000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x4000000
+
+# ---- Shader split ----
+shader_groups	/data/shaders.package=shader
+shader_note	Order of the Sinking Star shaders
+
+# ---- Graphics ----
+# The game calls nvnDeviceSetDepthMode with near = 0 during startup.
+depth_mode	zero

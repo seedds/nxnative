@@ -11,6 +11,7 @@ from contextlib import ExitStack
 from decomp import ZSTD_MAGIC
 import diesel_bundle
 from halley_pack import MAGIC as HALLEY_PACK, shader_members as halley_shader_members
+from simp_pack import MAGIC as SIMP_PACK, shader_stages as simp_shader_stages
 from romfs import open, os
 from shader_binary import CTL_MAGIC, GFX_MAGIC, UE3_TAG, check, nvn2_ctl, red, ue3_package
 from split import (blob as _blob, compression as _comp, containers as _cont, engines as _eng,
@@ -432,6 +433,10 @@ def scan_file_in(args):
         with open(path, 'rb') as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as d:
             for member, body in vfs3_shader_members(d, '/' + rel):
                 found.extend(_glslc.glslc_shaders(body, f'/{rel}{member}'))
+        return rel, uniq_keys(found), var_pairs(found), trees
+    if head[:4] == SIMP_PACK and head[4:8] == b'\x01\0\0\0':
+        with open(path, 'rb') as f:
+            found.extend(simp_shader_stages(f, '/' + rel))
         return rel, uniq_keys(found), var_pairs(found), trees
     if head[:4] == b'BERG':   # Snowdrop's SDF data slices: shader objects in individual compressed records
         with open(path, 'rb') as f: found += snowdrop_shaders(f.read(), '/' + rel)

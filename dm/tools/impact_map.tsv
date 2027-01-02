@@ -149,6 +149,7 @@ dm/gfx/tools/cb_extent.py	shader:stage:*	the uniform read extents
 dm/gfx/tools/shader_split.py	shader:stage:*	the shader tables (after a split)
 dm/gfx/tools/split/*	shader:stage:*	the shader tables (after a split)
 dm/gfx/tools/kpka.py	shader:stage:*	RE Engine archive input to shader scanning
+dm/gfx/tools/simp_pack.py	shader:stage:*	Thekla simp package input to shader scanning
 dm/gfx/tools/shader_binary.py	shader:stage:*	NVN shader binary validation during scanning
 dm/gfx/tools/unityfs.py	shader:stage:*	the Unity serialized shader reader (after a split)
 dm/tools/patch_nso.py	*:*	the rewriter: every game's code

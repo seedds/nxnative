@@ -71,6 +71,7 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [Nintendo Switch Sports Resort](dm/games/04008E001F098000/README.md)
 - [Onimusha: Way of the Sword](dm/games/0400D940263CC000/README.md) — title, opening cutscene and Rendaino gameplay tested with the Mac development build
 - [Orbitals](dm/games/040032B023CA4000/README.md) — two players: a controller for player 2
+- [Order of the Sinking Star](dm/games/04002D6025C92000/README.md) — opening corridor, pause menu and archway courtyard tested with the Mac development build
 - [Overcooked! 2 – Nintendo Switch 2 Edition](dm/games/04006FD0080B2001/README.md)
 - [Persona 3 Reload](dm/games/040091C0232EE000/README.md)
 - [Pikmin 4 – Nintendo Switch 2 Edition](dm/games/0400B7C00933A000/README.md)

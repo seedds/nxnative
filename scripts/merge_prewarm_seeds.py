@@ -257,7 +257,7 @@ def read_shader_map(profile: Game) -> dict[str, str]:
     return shaders
 
 
-def covered_versions(profile: Game, registered: dict[str, dict[str, str]]) -> set[str]:
+def covered_versions(profile: Game, registered: dict[str, dict[str, str]], *, registered_only: bool = False) -> set[str]:
     builds = profile.builds()
     covered = profile.words('shader_versions', profile.get('package', '')) + profile.words('shader_covers', '')
     versions = set()
@@ -266,6 +266,8 @@ def covered_versions(profile: Game, registered: dict[str, dict[str, str]]) -> se
             continue
         build = builds[version]
         known = registered.get(version)
+        if registered_only and known is None:
+            continue
         if known is not None:
             # Older derived profiles may have no display label. Recover it from the same registered modules.
             if (build | {'display': known['display']}) != known:
@@ -392,6 +394,19 @@ def load_manifest(directory: Path) -> tuple[Path, bytes | None, str, bytes, Path
             raw = HEADER.encode('utf-8')
             seed = HEADER
     return path, original, seed, raw, remove, remove_original
+
+
+def append_manifest(original: bytes | None, seed: str, tail: str) -> bytes:
+    # The generated placeholder is obsolete once the manifest contains a recording.
+    cleaned = ''.join(line for line in seed.splitlines(keepends=True)
+                      if not line.startswith('# Provisional profile: empty until recorded on the Mac'))
+    if cleaned and not cleaned.endswith('\n'):
+        cleaned += '\n'
+    if original is not None and original.startswith(GZIP_MAGIC) and cleaned == seed:
+        # A new gzip member keeps the compressed prefix intact for git deltas.
+        # The host, PrewarmUpload.swift and Python gzip read multi-member streams.
+        return original + gzip_bytes(tail)
+    return gzip_bytes(cleaned + tail)
 
 
 def iter_ordered(executor: ThreadPoolExecutor | None, func: Callable[[_T], _R],
@@ -542,18 +557,8 @@ def plan_profile(parser: PipelineParser, directory: Path, specs: Sequence[Captur
             result.captures_to_delete.append((capture.path, capture.file_stat))
     if not additions:
         return
-    # The generated placeholder is obsolete once the manifest contains a recording.
-    cleaned = ''.join(line for line in seed.splitlines(keepends=True)
-                      if not line.startswith('# Provisional profile: empty until recorded on the Mac'))
-    if cleaned and not cleaned.endswith('\n'):
-        cleaned += '\n'
     tail = f'# Inbox captures from {", ".join(versions)}.\n' + ''.join(additions)
-    if original is not None and original.startswith(GZIP_MAGIC) and cleaned == seed:
-        # Append a new gzip member so existing compressed bytes stay intact for git deltas (and skip recompressing MBs).
-        # All readers (host nvn_mtl.m, PrewarmUpload.swift, Python gzip) support RFC 1952 multi-member gzip streams.
-        payload = original + gzip_bytes(tail)
-    else:
-        payload = gzip_bytes(cleaned + tail)
+    payload = append_manifest(original, seed, tail)
     name = profile.get('name', title) if profile is not None else title
     breakdown = ', '.join(f'{n:,} {kind}' for kind, n in sorted(kinds.items()))
     print(f'{display_label(name, title)}: {len(additions):,} new rows ({breakdown})')

@@ -812,6 +812,15 @@ The lines name shaders by content key and hold no compiled code and nothing pers
 
 Record on the game version you ship. At launch the log names each list it read and its line count (`pipeline prewarm list …: N lines`), or says that `pso_user.tsv` does not exist yet.
 
+To compare local lists from another nxnative build, use [import_prewarm_lists.py](../scripts/import_prewarm_lists.py). It reads [Hermit](https://github.com/azmasm/hermit) `shader_list*.tsv` files whose header names a title and an `nxnative-<revision>` engine, and plain or gzipped `dm/games/<id>/pso_manifest.tsv` files from another checkout. Keep the manifest’s directory layout so the importer can identify the game.
+
+```sh
+python3 scripts/import_prewarm_lists.py /path/to/hermit/games/mario-kart-world/shader_list-nxnative.tsv --games-dir /path/to/games
+python3 scripts/import_prewarm_lists.py /another/dm/games/0400C3F00006E000/pso_manifest.tsv.gz --games-dir /path/to/games --apply
+```
+
+The first command previews the changes. `--apply` updates only the local manifests and leaves the inputs in place. Lists are read in argument order (up to 128 MiB per file after decompression, 4 KiB per line). Existing pipelines count as duplicates after the host normalizes their keys. To add an `R`, `C` or `M` row, one shader map for a registered build must match every shader and stage in that row. Point `--games-dir` at local builds or profiles to check new rows. Without a map, new rows stay unverified. The importer skips `S` and `G` rows and does not read emulator binaries or compiled shaders.
+
 For a folder downloaded from the [prewarm inbox](../dm/services/prewarm-inbox/README.md), run one of these commands from the repository. The importer uses `clang` to compile the host's pipeline key parser and requires no game files or GPU.
 
 ```sh

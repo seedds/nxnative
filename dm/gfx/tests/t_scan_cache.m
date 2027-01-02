@@ -213,14 +213,26 @@ static void test_ubd_caches(void) {
     mtl_reg_tex(tid_t, &t2d, NULL);
     bind_tex_slot(1, 0, tid_t);
 
+    // Before any buffer texture has ever been registered, NVN_RB_TEXU skips g_rmu and caches ubdt_agen.
+    bind_ubo_slot(1, 0, other_lo, 256);
+    *(uint32_t *)(uintptr_t)other_lo = (uint32_t)tid_t;
+    NvShader *fs_texu = [NvShader new]; fs_texu->stage = 1; fs_texu->rf.nb = 1;
+    fs_texu->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEXU, .reg = 0, .off = 0, .dtt = MTLTextureType2D};
+    if (!atomic_load_explicit(&g_has_tbuf_tex, memory_order_relaxed)) {
+        CHECK(ubd_conflict_textures(fs_texu, 1) == 0 && fs_texu->ubdt_agen == g_args_gen[1] && fs_texu->ubdt_fgen == fbc_gen_load(),
+              "NVN_RB_TEXU caches ubdt before any buffer texture is registered");
+    }
+
     NvShader *fs_tex = [NvShader new]; fs_tex->stage = 1; fs_tex->rf.nb = 1;
     fs_tex->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEX, .reg = 0, .dtt = MTLTextureType2D};
     CHECK(ubd_conflict_textures(fs_tex, 1) == 0, "2D texture has no ubd texture conflict");
     CHECK(fs_tex->ubdt_agen == g_args_gen[1] && fs_tex->ubdt_fgen == fbc_gen_load(), "ubd_conflict_textures caches negative 2D result");
 
-    // Re-register tid_t as a buffer texture overlapping upd_lo -> must invalidate via g_fbc_gen and return 1.
+    // Re-register tid_t as a buffer texture overlapping upd_lo -> must set g_has_tbuf_tex, invalidate via g_fbc_gen and return 1.
     mtl_reg_tex(tid_t, &tbuf_hit, NULL);
+    CHECK(atomic_load_explicit(&g_has_tbuf_tex, memory_order_relaxed) == 1, "registering buffer texture latches g_has_tbuf_tex");
     CHECK(ubd_conflict_textures(fs_tex, 1) == 1 && fs_tex->ubdt_agen == 0, "mtl_reg_tex to overlapping buffer texture invalidates ubdt cache");
+    CHECK(ubd_conflict_textures(fs_texu, 1) == 1 && fs_texu->ubdt_agen == 0, "NVN_RB_TEXU invalidates and detects overlapping buffer texture once registered");
 
     // Re-register tid_t as a non-overlapping buffer texture -> returns 0, MUST NOT cache (is_tbuf == 1).
     mtl_reg_tex(tid_t, &tbuf_miss, NULL);
@@ -239,12 +251,8 @@ static void test_ubd_caches(void) {
     fs_f1d->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEXP, .dtt = MTLTextureType2D, .f1d = 1};
     CHECK(ubd_conflict_textures(fs_f1d, 1) == 1 && fs_f1d->ubdt_agen == 0, "NVN_RB_TEXP with f1d=1 conflicts and never caches");
 
-    // NVN_RB_TEXU must never cache in ubdt.
-    bind_ubo_slot(1, 0, other_lo, 256);
-    *(uint32_t *)(uintptr_t)other_lo = (uint32_t)tid_t;
-    NvShader *fs_texu = [NvShader new]; fs_texu->stage = 1; fs_texu->rf.nb = 1;
-    fs_texu->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEXU, .reg = 0, .off = 0, .dtt = MTLTextureType2D};
-    CHECK(ubd_conflict_textures(fs_texu, 1) == 0 && fs_texu->ubdt_agen == 0, "NVN_RB_TEXU never caches in ubdt");
+    // Once a buffer texture has been registered, NVN_RB_TEXU must never cache in ubdt.
+    CHECK(ubd_conflict_textures(fs_texu, 1) == 0 && fs_texu->ubdt_agen == 0, "NVN_RB_TEXU never caches in ubdt once a buffer texture exists");
 
     // 2. ubd_conflict + ubd_conflict_sh + ubd_conflict_ubo + g_vbuf_ubd_clean + g_ubd_hitn.
     NvShader *vs = [NvShader new]; vs->stage = 0; vs->rf.nb = 2; vs->rf.nv = 1; vs->rf.v[0].nvn = 0;
@@ -279,12 +287,21 @@ static void test_ubd_caches(void) {
     bind_ubo_slot(1, 0, other_lo, 256);
     CHECK(ubd_conflict(pr, &dw, NULL) == 0 && fs->ubsc_ver == g_ubd_ver, "FS cache restored after rebinding outside envelope");
 
-    // Fully covered CBUF hit returns 0 (shadow covers it) but increments g_ubd_hitn so vs->ubsc_ver MUST NOT cache clean.
-    uint64_t hitn0 = g_ubd_hitn;
+    // Fully covered CBUF hit returns 0 (shadow covers it) without calling ubp_get, so vs->ubsc_ver stays cached across draws.
+    uint64_t hitn0 = g_ubd_hitn, partn0 = g_ubd_partn;
     bind_ubo_slot(0, 0, upd_lo, 256);
     CHECK(g_args_ubd_ugen[0] > ubd_ug0, "overlapping OP_BIND_UBO bumps g_args_ubd_ugen");
     CHECK(ubd_conflict(pr, &dw, NULL) == 0, "fully covered CBUF binding succeeds via shadow");
-    CHECK(g_ubd_hitn > hitn0 && vs->ubsc_ver == 0, "shadow-satisfied CBUF hit increments g_ubd_hitn and clears vs->ubsc_ver");
+    CHECK(g_ubd_hitn > hitn0 && g_ubd_partn == partn0 && vs->ubsc_ver == g_ubd_ver, "fully covered CBUF hit caches vs->ubsc_ver without touching g_ubd_partn");
+    uint64_t hitn1 = g_ubd_hitn;
+    CHECK(ubd_conflict(pr, &dw, NULL) == 0 && g_ubd_hitn == hitn1, "repeated draw with fully covered CBUF hits inline fast path");
+    bind_ubo_slot(0, 1, other_lo, 256);
+    CHECK(ubd_conflict(pr, &dw, NULL) == 0 && g_ubd_hitn == hitn1, "non-overlapping rebind of another slot keeps fully covered CBUF on fast path");
+
+    // Partially covered CBUF hit (ubp_get) increments g_ubd_partn and MUST NOT cache vs->ubsc_ver.
+    bind_ubo_slot(0, 0, upd_lo, 512);
+    CHECK(ubd_conflict(pr, &dw, NULL) == 0, "partially covered CBUF binding succeeds via ubp_get");
+    CHECK(g_ubd_partn > partn0 && vs->ubsc_ver == 0, "partially covered CBUF hit increments g_ubd_partn and clears vs->ubsc_ver");
     bind_ubo_slot(0, 0, other_lo, 256);
     CHECK(ubd_conflict(pr, &dw, NULL) == 0 && vs->ubsc_ver == g_ubd_ver, "VS cache restored after moving CBUF out of envelope");
 

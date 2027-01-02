@@ -47,6 +47,11 @@ Measured at `1920×1080` crop on an Apple M4 Pro (`48 GB`, `macOS 27.3.1`, `DM_W
 
 Build the Mac development host and shaders with `scripts/build_ipa_from_nsp.py "<game folder>" --platform mac`, then run the printed `dmhost` command (`DM_WINDOW=1 DM_AUDIO=1`). Press `A` on **New Game** (or **Continue** → `A` on the county map) to load **Memento Mile**, press `X` through the Content Curator dialogue, and use the left stick to pan the camera.
 
+## Found on this game
+
+- [Mid-pass full depth-stencil clears ending unused-load scans, deferred uniform conflict caching, and buffer-texture fast skip](../../../docs/reference/rendering.md#mid-pass-full-depth-stencil-clears-ending-unused-load-scans-deferred-uniform-conflict-caching-and-buffer-texture-fast-skip) — cut Memento Mile `60 fps` attachment DRAM loads `66.2 → 56.4 MB/frame` (`−14.8%`) and submit-thread replay work `25.58 → 22.65–22.71 M` insns/frame (`1.762 → 1.604–1.615 ms` CPU).
+- [Recycled pool for retired standalone packaged `MTLTexture` allocations](../../../docs/reference/nvn-objects.md#recycled-pool-for-retired-standalone-packaged-mtltexture-allocations) — cut steady-state residency-set commits per 300 frames from `600 / 9.9–10.0 ms` to `0–2 / 0.0–0.1 ms`.
+
 ## Open
 
 - Extended museum gameplay (building rooms, hiring staff, running expeditions, crowded museums, sandbox mode), final Mac `.app` and iOS `.ipa` builds, and iOS device testing remain unverified.

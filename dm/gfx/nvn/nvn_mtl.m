@@ -2811,7 +2811,8 @@ static int ubd_covers_scan(uint64_t lo, uint64_t hi) {
 // 29,000 times a frame in Breath of the Wild, and consecutive draws bind mostly the same ranges between two updates: the scans of the list (up to 160 updates kept across passes) and its
 // page filter were about 8% of the submit thread's cycles. A small table remembers the last answers per range.
 static uint64_t g_ubd_ver = 1;
-static uint64_t g_ubd_hitn;   // incremented on nonzero ubd_hits / ubd_overlaps_phys / ubd_alias_hits (ubd_conflict_sh caches clean only when every lookup returned 0)
+static uint64_t g_ubd_hitn;   // incremented on nonzero ubd_hits / ubd_overlaps_phys / ubd_alias_hits
+static uint64_t g_ubd_partn;  // incremented on partial-cover ubp_get lookups in ubd_conflict_b (not cacheable because ubp_get depends on live GPU write hazards)
 static uint64_t g_vbuf_ubd_ver, g_vbuf_ubd_sgen; static uint16_t g_vbuf_ubd_clean;   // vertex stream slots (bit s) proven outside g_ubd for (g_vbuf_ubd_ver, g_vbuf_ubd_sgen)
 typedef struct { uint64_t lo, hi, ver, sgen, shadow; int8_t hits, covers, phits, ahits; } ubd_memo_ent;   // shadow: ubd_shadow's GPU address (frame arena, kept until the submission ends, when the list is landed), 0 = not made
 enum { UBD_MEMO = 512 };
@@ -7777,6 +7778,10 @@ void mem_census(const char *why) { @autoreleasepool {
     own_each_locked(^(uint64_t serial, id o, int ghost) { (void)serial; (void)ghost; census_one(o); });   // the serial tables (nvn_owner.m), then the sharing table
     own_alias_each_locked(^(const alias_key *k, id o) { (void)k; census_one(o); });
     os_unfair_lock_unlock(&g_smu);
+    pkg_pool_each(^(id<MTLTexture> t) {
+        id<MTLTexture> sp_ = census_base(t);
+        if (sp_) { [spares addObject:(__bridge id)(__bridge void *)sp_]; [named addObject:(__bridge id)(__bridge void *)sp_]; [keep addObject:sp_]; }
+    });
     // registered descriptors: their views' bases, and per storage address the distinct bases
     NSMapTable *by_mem = [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsOpaqueMemory | NSPointerFunctionsOpaquePersonality valueOptions:NSPointerFunctionsStrongMemory];
     NSMapTable *by_flags = [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsOpaqueMemory | NSPointerFunctionsOpaquePersonality valueOptions:NSPointerFunctionsStrongMemory];   // texture flags | pool flags << 32

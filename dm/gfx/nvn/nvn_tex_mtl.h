@@ -143,14 +143,14 @@ static inline void *tex_mtl_result(id<MTLTexture> texture, id<MTLTexture> __stro
 // ---------- Packaged textures (NvPkg), edge snapshots, dirtycheck, spares, sharing ----------
 typedef struct vc_set vc_set;
 @class NvWtAlias;
-@interface NvPkg : NSObject <NvOwnComposite> { @public id<MTLTexture> tex, spare, view, twin; vc_set *tex_views, *sample_views; uint64_t stamp, seen, hash, spare_fence, spare_t, vgen, vseen, wseen, sub, own, lost_gen, size, movie_gen; uintptr_t mem; const void *pool; uint32_t used_tu; _Atomic uint32_t hot_pos; const void *span; int fmt, sparse, vbase, part; uint8_t sp_untracked; _Atomic uint8_t retired; uint8_t hot_edge, edge_skips[2]; uint8_t *edge[2]; uint32_t edge_n[2], stored; id ps; id<MTLBuffer> eb; uint64_t *ph, up_frame, up_sub; uint32_t nph, missed; _Atomic int wt_ok; _Atomic uint64_t wt_gen, wt_own_gen, wt_stamp; uint64_t wt_flushed, wt_own_flushed; tex_t *wt_t; NvWtAlias *wt_alias; } @end
+@interface NvPkg : NSObject <NvOwnComposite> { @public id<MTLTexture> tex, spare, view, twin; vc_set *tex_views, *sample_views; uint64_t stamp, seen, hash, spare_fence, spare_t, vgen, vseen, wseen, sub, own, lost_gen, size, movie_gen; uintptr_t mem; const void *pool; uint32_t used_tu; _Atomic uint32_t hot_pos; const void *span; int fmt, sparse, vbase, part; uint8_t sp_untracked, no_pool; _Atomic uint8_t retired; uint8_t hot_edge, edge_skips[2]; uint8_t *edge[2]; uint32_t edge_n[2], stored; id ps; id<MTLBuffer> eb; uint64_t *ph, up_frame, up_sub; uint32_t nph, missed; _Atomic int wt_ok; _Atomic uint64_t wt_gen, wt_own_gen, wt_stamp; uint64_t wt_flushed, wt_own_flushed; tex_t *wt_t; NvWtAlias *wt_alias; } @end
 @interface NvPkgRef : NSObject { @public __weak NvPkg *pkg; } @end
 
 extern nvn_hmap g_pkg_share;
 extern uint64_t g_pkg_uploads, g_pkg_reuploads, g_pkg_miss, g_pkg_edge_skips;
 extern _Atomic uint64_t g_pkg_edge_bytes;
 extern uint64_t g_spare_idle_ns, g_spare_last;
-extern _Atomic uint64_t g_spare_trimmed;
+extern _Atomic uint64_t g_spare_trimmed, g_pkg_pool_hits;
 
 void pkg_replace_texture(NvPkg *pk, id<MTLTexture> texture);
 id<MTLTexture> pkg_tex_for_fmt(NvPkg *pk, int format, int off, int owned_ok);
@@ -159,6 +159,8 @@ static inline id<MTLTexture> pkg_tex_for(NvPkg *pk, const tex_t *t, int off, int
 }
 void spare_note(NvPkg *pk);
 uint64_t spare_trim(int all, unsigned *n_out);
+id<MTLTexture> pkg_pool_take(MTLTextureDescriptor *d);
+void pkg_pool_each(void (^fn)(id<MTLTexture> t));
 void pkg_share_compact(nvn_hmap *pm);
 alias_key tex_alias_key(const tex_t *t);
 alias_key pkg_share_key_from(const alias_key *ak);

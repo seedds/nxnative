@@ -804,6 +804,20 @@ static int ubd_conflict_textures(__unsafe_unretained NvShader *sh, int st) {
     if (sh->ubdt_agen == g_args_gen[st] && sh->ubdt_fgen == fgen) return 0;
     const uint8_t *texs; int ntexs = sh_tex_list(sh, &texs);
     if (!ntexs) { sh->ubdt_agen = g_args_gen[st]; sh->ubdt_fgen = fgen; return 0; }   // no texture binding: nothing to look up, and no lock
+    // Until any NVN_TEXTURE_TARGET_BUFFER texture is registered, no slot- or UBO-bound texture can be a buffer texture.
+    // Check only static pool/handle buffer-texture bindings without taking g_rmu; registering a buffer texture sets g_has_tbuf_tex
+    // (release) and bumps g_fbc_gen, invalidating every cached ubdt_fgen and ubsc_fgen.
+    if (!atomic_load_explicit(&g_has_tbuf_tex, memory_order_acquire)) {
+        int hit = 0;
+        for (int ti = 0; ti < ntexs && !hit; ti++) {
+            const nvn_rbind *b = &sh->rf.b[texs[ti]];
+            if (b->kind == NVN_RB_TEXP) hit = b->f1d || b->dtt == MTLTextureTypeTextureBuffer;
+            else if (b->kind == NVN_RB_TEXH || b->kind == NVN_RB_IMGP) hit = b->dtt == MTLTextureTypeTextureBuffer;
+        }
+        if (!hit) { sh->ubdt_agen = g_args_gen[st]; sh->ubdt_fgen = fgen; }
+        else sh->ubdt_agen = 0;
+        return hit;
+    }
     int hit = 0, keep = 1, is_tbuf = 0;
     os_unfair_lock_lock(&g_rmu);
     for (int ti = 0; ti < ntexs && !hit; ti++) {
@@ -855,14 +869,15 @@ static inline __attribute__((always_inline)) int ubd_conflict_b(__unsafe_unretai
     if (b->kind == NVN_RB_CBUF) { uint64_t g, ul = cb_len(sh, b->reg, u->size); const uint8_t *c;
         if (ul > UINT64_MAX - u->addr || ubd_alias_hits(u->addr, u->addr + ul)) return 1;
         if (ubd_hits(u->addr, u->addr + ul) && !ubd_covers(u->addr, u->addr + ul)) {
+            g_ubd_partn++;
             if (!ubp_get(u->addr, u->addr + ul, &g, &c)) { g_ubp_refused++; return 1; }
             if (ubp_check_on()) { ubp_check(u->addr, u->addr + ul, c); return 1; } } }
     else if (b->kind == NVN_RB_TEXU || b->kind == NVN_RB_SAMPU || b->kind == NVN_RB_SBUFU || b->kind == NVN_RB_IMGU || b->kind == NVN_RB_TBUFU) { uint64_t h = u->addr + (b->n ? 0 : b->off), n = b->n ? 8ull * b->n : b->kind == NVN_RB_SBUFU ? 8 : 4; uint64_t g; const uint8_t *c;   // an array: its handles at 8k
         if (n > UINT64_MAX - h || ubd_alias_hits(h, h + n)) return 1;
-        if (ubd_hits(h, h + n) && !ubd_covers(h, h + n) && !ubp_get(h, h + n, &g, &c)) { g_ubp_refused++; return 1; }
+        if (ubd_hits(h, h + n) && !ubd_covers(h, h + n)) { g_ubd_partn++; if (!ubp_get(h, h + n, &g, &c)) { g_ubp_refused++; return 1; } }
         if (b->soff && b->sreg < 16) { uint64_t h2 = S.ubo[st][b->sreg].addr + (b->soff - 1u);
             if (4ull > UINT64_MAX - h2 || ubd_alias_hits(h2, h2 + 4)) return 1;
-            if (ubd_hits(h2, h2 + 4) && !ubd_covers(h2, h2 + 4) && !ubp_get(h2, h2 + 4, &g, &c)) { g_ubp_refused++; return 1; } }
+            if (ubd_hits(h2, h2 + 4) && !ubd_covers(h2, h2 + 4)) { g_ubd_partn++; if (!ubp_get(h2, h2 + 4, &g, &c)) { g_ubp_refused++; return 1; } } }
         if (b->kind == NVN_RB_SBUFU) {
             if (b->n) { if (ubd_hits(0, UINT64_MAX)) return 1; }
             else { uint64_t addr = 0; ubo_read(st, b->reg, b->off, 8, &addr); if (ubd_sbuf_addr_hit(ucb_handle_addr(addr))) return 1; }
@@ -909,13 +924,15 @@ static int ubd_conflict_sh(__unsafe_unretained NvShader *sh, int st) {   // one 
         uint64_t cur_ugen = sh->ubsc_use_env && env_ok ? g_args_ubd_ugen[st] : g_args_ugen[st];
         if (sh->ubsc_ugen == cur_ugen) return 0;
         if (sh->ubd_nu != 0xff) {
-            uint64_t h0 = g_ubd_hitn; int r = ubd_conflict_ubo(sh, st, sh->ubsc_ugen);
-            if (!r && g_ubd_hitn == h0) sh->ubsc_ugen = cur_ugen; else sh->ubsc_ver = 0;
+            uint64_t p0 = g_ubd_partn; int r = ubd_conflict_ubo(sh, st, sh->ubsc_ugen);
+            if (!r && g_ubd_partn == p0) sh->ubsc_ugen = cur_ugen; else sh->ubsc_ver = 0;
             return r;
         }
     }
-    uint64_t h0 = g_ubd_hitn; int r = ubd_conflict_sh_(sh, st);
-    if (!r && g_ubd_hitn == h0 && sh->ubdt_agen == g_args_gen[st] && sh->ubdt_fgen == fgen) {
+    // Fully covered deferred updates (ubd_covers == 1) depend only on (g_ubd_ver, sgen, bindings) and never read host memory,
+    // so they are safe to cache across draws; only partial-cover ubp_get lookups (g_ubd_partn) depend on live GPU write hazards.
+    uint64_t p0 = g_ubd_partn; int r = ubd_conflict_sh_(sh, st);
+    if (!r && g_ubd_partn == p0 && sh->ubdt_agen == g_args_gen[st] && sh->ubdt_fgen == fgen) {
         int use_env = env_ok && args_cbuf_only(sh) && !sh->ab_hu_mask;   // a UBO holding handles or addresses (SBUFU) can move outside the updates' envelope while its target goes into it
         sh->ubsc_agen = g_args_gen[st]; sh->ubsc_ver = g_ubd_ver; sh->ubsc_sgen = sgen; sh->ubsc_fgen = fgen; sh->ubsc_use_env = (uint8_t)use_env;
         sh->ubsc_ugen = use_env ? g_args_ubd_ugen[st] : g_args_ugen[st];

@@ -3341,6 +3341,8 @@ static uint32_t pass_unused_load_mask(uint32_t load_mask) {
     memcpy(op.ret, g_ret, sizeof(*g_ret) * (size_t)g_ret_n);
     int can_unb = unb_on(), can_cont = rtc_on(), can_sub = rtsub_on() || rt_sub_depth_on();
     int unb = 0, draws = 0, dirty = 0;
+    p_scissor sc = R.sc; int has_sc = R.has_sc;
+    int rc_skip = g_rc_skip;
     uint32_t active_mask = 0x3ffu;
     const char *saved_diff = g_rt_diff;
     const uint8_t *q; op_hdr hq; const void *aq;
@@ -3419,11 +3421,36 @@ static uint32_t pass_unused_load_mask(uint32_t load_mask) {
             // These can do nothing (switched off, empty, no-op relocate) and leave the pass open
             case OP_DRAW_TEX: case OP_AS_BUILD: case OP_AS_COPY: case OP_RT_DISPATCH:
                 break;
-            case OP_CLEAR_COLOR: case OP_CLEAR_DS: case OP_TF_STATE:
+            case OP_SCISSOR:
+                sc = *(const p_scissor *)aq; has_sc = 1;
+                break;
+            case OP_RENDER_COND: {
+                const p_render_cond *rc = aq;
+                rc_skip = rc->mode == 2 ? 0 : 1;   // mode 3 skips; modes 0/1 are conditional and may skip OP_CLEAR_DS
+                break;
+            }
+            case OP_CLEAR_DS: {
+                // When conditional rendering is inactive, a full-scissor depth/stencil clear with an all-or-none stencil mask
+                // always calls rp_end() in mtl_exec and moves the clear to the next pass without touching this pass's depth/stencil.
+                if (rc_skip) goto bail;
+                const p_clear_ds *c = aq;
+                unsigned sm = (unsigned)c->stencil_mask & 0xffu;
+                const tex_t *dt = (active_mask & 0x300u) ? cur->depth : NULL;
+                if (!dt) goto ends;
+                if (sm && sm != 0xffu) goto bail;
+                if (has_sc) {
+                    NSUInteger lv = cur->has_dview && cur->dview.set_levels ? cur->dview.base_level : 0;
+                    uint32_t dw = 0, dh = 0; tex_lsize(dt, (unsigned)MIN(lv, 32ul), &dw, &dh, NULL);
+                    if (sc.x > 0 || sc.y > 0 || (int64_t)sc.x + sc.w < (int64_t)dw || (int64_t)sc.y + sc.h < (int64_t)dh)
+                        goto bail;
+                }
+                goto ends;
+            }
+            case OP_CLEAR_COLOR: case OP_TF_STATE:
                 goto bail;
-            case OP_UPDATE_UB: case OP_COPY_B2B: case OP_BARRIER: case OP_SCISSOR:
+            case OP_UPDATE_UB: case OP_COPY_B2B: case OP_BARRIER:
             case OP_REPORT_COUNTER: case OP_REPORT_VALUE: case OP_RESET_COUNTER:
-            case OP_SIGNAL_EVENT: case OP_FENCE_SYNC: case OP_RENDER_COND:
+            case OP_SIGNAL_EVENT: case OP_FENCE_SYNC:
             case OP_SET_TEX_POOL: case OP_SET_SAMP_POOL: case OP_COPY_STRIDE:
             case OP_TF_BIND: case OP_BIND_AS: case OP_BEGIN:
                 break;

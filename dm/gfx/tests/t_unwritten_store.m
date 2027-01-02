@@ -747,6 +747,67 @@ int main(int argc,char **argv) { @autoreleasepool {
             }
         }
         open_pass_checks(lib);
+
+        // Mid-pass full OP_CLEAR_DS ends the pass in mtl_exec, so pass_unused_load_mask elides unused depth/stencil loads;
+        // partial-stencil, partial-scissor, and conditional OP_CLEAR_DS must keep depth/stencil loads and preserve exact pixels.
+        for (int cv = 0; cv < 4; cv++) {
+            const float blue[] = {0, 0, 1, 1}, grey[] = {.3f, .4f, .5f, .6f};
+            nv_begin(&nv_color, &nv_depth, PW); P(nvnCommandBufferClearColor)(&nv_cmd, 0, blue, 15); P(nvnCommandBufferClearDepthStencil)(&nv_cmd, .75f, 1, 0x2d, 0xff);
+            NVNcommandHandle h = nv_end(); nv_submit(1, &h); nv_finish();
+            nv_begin(&other_color, &other_depth, OTHER); P(nvnCommandBufferClearColor)(&nv_cmd, 0, grey, 15); P(nvnCommandBufferClearDepthStencil)(&nv_cmd, .2f, 1, 0x11, 0xff);
+            nv_state(1, 1, 1, NVN_DEPTH_FUNC_LESS, 0); nv_draw(&nv_red); h = nv_end(); nv_submit(1, &h); nv_finish();
+
+            nv_begin(&nv_color, &nv_depth, PW);
+            nv_state(1, 0, 0, NVN_DEPTH_FUNC_ALWAYS, 0); nv_draw(&nv_red);   // pass 1 does not use depth/stencil
+            if (cv == 0) {
+                // Full-scissor all-mask ClearDepthStencil -> ends pass 1, elides pass 1 depth/stencil load
+                P(nvnCommandBufferClearDepthStencil)(&nv_cmd, .25f, 1, 0x55, 0xff);
+                nv_state(1, 1, 0, NVN_DEPTH_FUNC_GREATER, 1);
+                P(nvnCommandBufferSetStencilRef)(&nv_cmd, NVN_FACE_FRONT_AND_BACK, 0x55);
+                nv_draw(&nv_green);
+            } else if (cv == 1) {
+                // Partial stencil mask -> clear_ds_tri stays in pass 1, must keep stencil load so upper nibble 0x20 survives
+                P(nvnCommandBufferClearDepthStencil)(&nv_cmd, .25f, 0, 0x05, 0x0f);
+                nv_state(1, 0, 0, NVN_DEPTH_FUNC_ALWAYS, 1);
+                P(nvnCommandBufferSetStencilRef)(&nv_cmd, NVN_FACE_FRONT_AND_BACK, 0x25);
+                nv_draw(&nv_green);
+            } else if (cv == 2) {
+                // Partial scissor -> clear_ds_tri stays in pass 1, must keep depth load outside scissor
+                P(nvnCommandBufferSetScissor)(&nv_cmd, 0, 0, PW / 2, PH);
+                P(nvnCommandBufferClearDepthStencil)(&nv_cmd, .25f, 1, 0x55, 0xff);
+                P(nvnCommandBufferSetScissor)(&nv_cmd, 0, 0, PW, PH);
+                nv_state(1, 1, 0, NVN_DEPTH_FUNC_LESS, 0);   // 0.5 < 0.75 (right half) passes, 0.5 < 0.25 (left half) fails
+                nv_draw(&nv_green);
+            } else {
+                // Conditional rendering disabled -> ClearDepthStencil skipped, pass 1 stays open, later depth test reads 0.75
+                P(nvnCommandBufferSetRenderEnable)(&nv_cmd, 0);
+                P(nvnCommandBufferClearDepthStencil)(&nv_cmd, .25f, 1, 0x55, 0xff);
+                P(nvnCommandBufferSetRenderEnable)(&nv_cmd, 1);
+                nv_state(1, 1, 0, NVN_DEPTH_FUNC_LESS, 0);
+                nv_draw(&nv_green);
+            }
+            h = nv_end();
+            uint64_t p0 = g_stat_pass, l0 = g_bw_load;
+            nv_submit(1, &h); nv_finish();
+            uint64_t passes = g_stat_pass - p0, loaded = g_bw_load - l0;
+            const NVNcopyRegion region = {0, 0, 0, PW, PH, 1};
+            P(nvnCommandBufferBeginRecording)(&nv_cmd); P(nvnCommandBufferCopyTextureToBuffer)(&nv_cmd, &nv_color, NULL, &region, nv_out, 0); h = nv_end(); nv_submit(1, &h); nv_finish();
+            static const uint8_t green[4] = {0, 255, 0, 255}, red[4] = {255, 0, 0, 255};
+            int wrong = 0;
+            for (int y = 0; y < PH; y++) for (int x = 0; x < PW; x++) {
+                const uint8_t *want = (cv == 2 && x < PW / 2) ? red : green;
+                wrong += !!memcmp(nv_memory + OUT_OFF + (y * PW + x) * 4, want, 4);
+            }
+            if (cv == 0) {
+                CHECK(passes == 2 && loaded == 2 * PBYTES && wrong == 0, "mid-pass full OP_CLEAR_DS ends pass 1, elides pass 1 depth/stencil load, and clears for pass 2");
+            } else if (cv == 1) {
+                CHECK(loaded > PBYTES && wrong == 0, "mid-pass partial-stencil OP_CLEAR_DS keeps depth/stencil load and preserves unmasked stencil bits");
+            } else if (cv == 2) {
+                CHECK(loaded > PBYTES && wrong == 0, "mid-pass partial-scissor OP_CLEAR_DS keeps depth/stencil load outside scissor");
+            } else {
+                CHECK(passes == 1 && loaded > PBYTES && wrong == 0, "skipped conditional OP_CLEAR_DS keeps pass open and loads original depth");
+            }
+        }
     }
     printf("UNWRITTEN_STORE %d checks, %d failed\n",checks,failed); return failed!=0;
 } }

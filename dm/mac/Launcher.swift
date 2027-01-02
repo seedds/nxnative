@@ -176,6 +176,7 @@ struct LauncherView: View {
 
     private var advancedChangedCount: Int {
         m.settings.filter { !$0.basic && !m.fixed.contains($0.env) && !$0.isDefault(m.values[$0.env] ?? $0.def) }.count
+            + (m.audioDeviceChanged ? 1 : 0)
     }
 
     private func openAdvanced() {
@@ -403,6 +404,98 @@ private struct MicrophoneDeviceRow: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             devices = MicrophoneInputDevices.list()
         }
+    }
+}
+
+/// The game's audio output device, a row of Advanced settings on Mac. Held in LauncherModel so DM_SAVED_CHOICES=0 and Quit leave launcher.DM_AUDIO_DEVICE
+/// intact while Play exports DM_AUDIO_DEVICE (UID) for the run; a DM_AUDIO_DEVICE set at launch or by an env file wins, and is shown here.
+struct AudioOutputDeviceRow: View {
+    @ObservedObject var m: LauncherModel
+    @State private var devices = AudioOutputDevices.list()
+
+    private var locked: Bool { m.audioDeviceFixed }
+    private var fixedBy: String? {
+        locked ? (m.fromLaunch.contains("DM_AUDIO_DEVICE") ? "Set at launch" : "Set by an env file") : nil
+    }
+
+    private var options: [[String]] {
+        let value = m.audioDevice
+        let matched = devices.contains { $0.uid == value }
+        return [["default", "System Default"]]
+            + (value != "default" && !matched ? [[value, "Selected device unavailable"]] : [])
+            + devices.map { [$0.uid, $0.name] }
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            RowLabel(icon: "speaker.wave.2", changed: m.audioDeviceChanged, changedHelp: "Changed from System Default") {
+                HStack(spacing: 6) {
+                    Text("Audio output").opacity(locked ? 0.5 : 1)
+                    InfoButton(title: "Audio output", text: "Sends the game's audio to a specific output device instead of the system default (for example, to a TV while you use headphones on your Mac).")
+                }
+                if let fixedBy { Text(fixedBy).font(.footnote).foregroundStyle(.secondary) }
+            }
+            Spacer(minLength: 8)
+            MenuChoice(title: "Audio output", options: options, value: m.audioDevice, set: { m.audioDevice = $0 })
+                .disabled(locked)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            devices = AudioOutputDevices.list()
+        }
+    }
+}
+
+private struct AudioOutputDevice: Identifiable, Hashable {
+    let uid: String
+    let name: String
+    var id: String { uid }
+}
+
+private enum AudioOutputDevices {
+    static func list() -> [AudioOutputDevice] {
+        var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices,
+                                                 mScope: kAudioObjectPropertyScopeGlobal,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size) == noErr,
+              size >= UInt32(MemoryLayout<AudioDeviceID>.size) else { return [] }
+        var ids = [AudioDeviceID](repeating: kAudioObjectUnknown, count: Int(size) / MemoryLayout<AudioDeviceID>.stride)
+        let status = ids.withUnsafeMutableBytes { bytes in
+            AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, bytes.baseAddress!)
+        }
+        guard status == noErr else { return [] }
+        return ids.compactMap { device in
+            guard hasOutput(device), let uid = string(device, selector: kAudioDevicePropertyDeviceUID),
+                  let name = string(device, selector: kAudioObjectPropertyName), !uid.isEmpty else { return nil }
+            return AudioOutputDevice(uid: uid, name: name)
+        }.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    private static func hasOutput(_ device: AudioDeviceID) -> Bool {
+        var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreamConfiguration,
+                                                 mScope: kAudioDevicePropertyScopeOutput,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(device, &address, 0, nil, &size) == noErr,
+              size >= UInt32(MemoryLayout<AudioBufferList>.size) else { return false }
+        let data = UnsafeMutableRawPointer.allocate(byteCount: Int(size), alignment: MemoryLayout<AudioBufferList>.alignment)
+        defer { data.deallocate() }
+        guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, data) == noErr else { return false }
+        let buffers = UnsafeMutableAudioBufferListPointer(data.assumingMemoryBound(to: AudioBufferList.self))
+        return buffers.contains { $0.mNumberChannels > 0 }
+    }
+
+    private static func string(_ device: AudioDeviceID, selector: AudioObjectPropertySelector) -> String? {
+        var address = AudioObjectPropertyAddress(mSelector: selector,
+                                                 mScope: kAudioObjectPropertyScopeGlobal,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        var value: CFString?
+        var size = UInt32(MemoryLayout<CFString?>.size)
+        let status = withUnsafeMutablePointer(to: &value) { pointer in
+            AudioObjectGetPropertyData(device, &address, 0, nil, &size, UnsafeMutableRawPointer(pointer))
+        }
+        guard status == noErr, let value else { return nil }
+        return value as String
     }
 }
 
@@ -797,6 +890,7 @@ public func dmMacRecordLaunchKeys() {
     var keys = settings.map(\.env).filter { getenv($0) != nil }
     if getenv("DM_LAN_PEERS") != nil && !keys.contains("DM_LAN_PEERS") { keys.append("DM_LAN_PEERS") }
     if getenv("DM_MIC_DEVICE") != nil && !keys.contains("DM_MIC_DEVICE") { keys.append("DM_MIC_DEVICE") }
+    if getenv("DM_AUDIO_DEVICE") != nil && !keys.contains("DM_AUDIO_DEVICE") { keys.append("DM_AUDIO_DEVICE") }
     if getenv("DM_USER") != nil && !keys.contains("DM_USER") { keys.append("DM_USER") }
     if getenv("DM_KEYMAP") != nil && !keys.contains("DM_KEYMAP") { keys.append("DM_KEYMAP") }
     if getenv("DM_PAD_MAP") != nil && !keys.contains("DM_PAD_MAP") { keys.append("DM_PAD_MAP") }

@@ -333,25 +333,37 @@ static void au_dispose(AudioUnit au) {
     AudioUnitUninitialize(au); AudioComponentInstanceDispose(au);
 }
 #if !TARGET_OS_IPHONE
-// The Mac's output device. DM_AUDIO_DEVICE=<part of a device name> plays on that device instead of the system default output (a virtual device such as BlackHole 16ch
-// for tests); the unit then stays on it. Returns kAudioObjectUnknown when the variable is unset or matches nothing (the default output stands)
+// The Mac's output device. DM_AUDIO_DEVICE=<Core Audio UID or part of a device name> plays on that device instead of the system default output
+// ("default" or unset keeps the system default; a UID match wins over a name substring). Returns kAudioObjectUnknown when unset or unmatched.
 static AudioDeviceID env_out_device(void) {
     const char *want = getenv("DM_AUDIO_DEVICE");
-    if (!want || !*want) return kAudioObjectUnknown;
+    if (!want || !*want || !strcmp(want, "default")) return kAudioObjectUnknown;
     AudioObjectPropertyAddress pa = {kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
-    UInt32 sz = 0; AudioDeviceID found = kAudioObjectUnknown;
-    if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &pa, 0, NULL, &sz) || !sz) return kAudioObjectUnknown;
-    AudioDeviceID *ids = malloc(sz);
+    UInt32 sz = 0; AudioDeviceID found = kAudioObjectUnknown, by_name = kAudioObjectUnknown;
+    if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &pa, 0, NULL, &sz) || sz < sizeof(AudioDeviceID)) return kAudioObjectUnknown;
+    UInt32 cap = sz;
+    AudioDeviceID *ids = malloc(cap);
     if (!ids || AudioObjectGetPropertyData(kAudioObjectSystemObject, &pa, 0, NULL, &sz, ids)) { free(ids); return kAudioObjectUnknown; }
-    for (UInt32 i = 0; i < sz / sizeof *ids && found == kAudioObjectUnknown; i++) {
-        AudioObjectPropertyAddress na = {kAudioObjectPropertyName, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
-        CFStringRef name = NULL; UInt32 nsz = sizeof(CFStringRef); char buf[256] = {0};
-        if (!AudioObjectGetPropertyData(ids[i], &na, 0, NULL, &nsz, &name) && name) {
-            if (CFStringGetCString(name, buf, sizeof buf, kCFStringEncodingUTF8) && strstr(buf, want)) found = ids[i];
-            CFRelease(name);
+    UInt32 n = cap / sizeof *ids;
+    if (sz < cap) { UInt32 got = sz / sizeof *ids; if (got < n) n = got; }
+    for (UInt32 i = 0; i < n && found == kAudioObjectUnknown; i++) {
+        AudioObjectPropertyAddress ua = {kAudioDevicePropertyDeviceUID, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+        CFStringRef uid = NULL; UInt32 usz = sizeof(CFStringRef); char ubuf[256] = {0};
+        if (!AudioObjectGetPropertyData(ids[i], &ua, 0, NULL, &usz, &uid) && uid) {
+            if (CFStringGetCString(uid, ubuf, sizeof ubuf, kCFStringEncodingUTF8) && !strcmp(ubuf, want)) found = ids[i];
+            CFRelease(uid);
+        }
+        if (found == kAudioObjectUnknown && by_name == kAudioObjectUnknown) {
+            AudioObjectPropertyAddress na = {kAudioObjectPropertyName, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+            CFStringRef name = NULL; UInt32 nsz = sizeof(CFStringRef); char buf[256] = {0};
+            if (!AudioObjectGetPropertyData(ids[i], &na, 0, NULL, &nsz, &name) && name) {
+                if (CFStringGetCString(name, buf, sizeof buf, kCFStringEncodingUTF8) && strstr(buf, want)) by_name = ids[i];
+                CFRelease(name);
+            }
         }
     }
     free(ids);
+    if (found == kAudioObjectUnknown) found = by_name;
     static _Atomic int told;   // once: the route is read at every open, route check and resume
     if (found == kAudioObjectUnknown && !atomic_exchange(&told, 1)) LOG("[RED] audio: DM_AUDIO_DEVICE=\"%s\" names no output device: the default output plays", want);
     return found;

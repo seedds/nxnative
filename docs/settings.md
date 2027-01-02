@@ -319,6 +319,10 @@ On the Mac, the game's window stays above other apps' windows, on its own Space.
 
 During play, **Window › Keep on Top** toggles this setting for the current session.
 
+### Audio output
+
+On the Mac, **Audio output** under **Advanced settings** sends the game's audio to a chosen Core Audio output device instead of the system default — for example, to a TV while you use headphones on your Mac (works well with [Controllers in the background](#controllers-in-the-background)). **System Default**, the default, follows macOS's output device. In `env.txt`, set `DM_AUDIO_DEVICE=<Core Audio UID or part of a device name>` (an exact UID match wins over a name substring; `default` keeps the system default).
+
 ### User
 
 On both Mac and iPhone/iPad, **User** picks which local user plays when the game starts (up to 8 users, stored in `<DM_SAVE>.users`). Each user keeps separate account save data (`save/` for User 1, `save_user2/` through `save_user8/` beside it for Users 2–8), separate save backups, and separate cloud sync, while device saves stay console-wide just as on a Switch. **Add User…** registers a new local user with an optional nickname (up to 32 UTF-8 bytes) and **Rename…** updates the active user's nickname (leaving it blank restores `Player` / `Player N`); on the Mac, **Show Save in Finder** opens the active user's save folder. Users added or renamed here are the same Horizon accounts seen by in-game user pickers (`ShowUserSelector` / `ListAllUsers`), so two players can keep separate single-player saves and also join each other in local co-op. Quit the game before switching users. In an `env.txt`: `DM_USER=<1..8>` fixes the preselected user for that launch (and `DM_NICK=<name>` overrides User 1's nickname).
@@ -369,6 +373,7 @@ A line like `DM_PRESENT_SNAP=0` in `Documents/env.txt` (in the Files app, under 
 | TV resolution | `DM_DISPLAY_RES` | `auto`, `720`, `1080`, `1440`, `2160` (docked Switch 2 games: what `vi` and `oe` report as the TV) |
 | Game language | `DM_LANG` | a language code, such as `ja` |
 | Mute sound | `DM_AUDIO_MUTE` | `1` muted, `0` unmuted |
+| Audio output (Mac) | `DM_AUDIO_DEVICE` | `default` (system default), a Core Audio device UID, or part of a device name |
 | Display mode (Mac) | `DM_FULLSCREEN` | `1` fullscreen, `0` a window |
 | Pause when the game window loses focus (Mac) | `DM_PAUSE_ON_FOCUS_LOSS` | `1` on, `0` off |
 | Keep the game window on top (Mac) | `DM_WINDOW_TOP` | `1` on, `0` off |

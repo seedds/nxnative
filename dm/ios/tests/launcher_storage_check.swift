@@ -192,8 +192,13 @@ private func gzipTest(_ text: String) -> Data {
         expect(mm.sections(basic: true) == ["Game", "Controls"] && mm.sections(basic: false) == ["Game", "Controls", "Performance"], "Basic and Advanced keep the list's sections")
         expect(mm.rows(in: "Game", basic: true).map(\.env) == ["DM_FPS_TARGET", "DM_RENDER_SCALE", "DM_OPMODE", "DM_LANG", "DM_FULLSCREEN"], "Basic rows in the list's order")
         expect(!file.settings.contains { $0.env == "DM_FULLSCREEN" } && mm.values["DM_FULLSCREEN"] == "0", "Display mode is the Mac's, Window by default")
-        mm.values["DM_FULLSCREEN"] = "1"; mm.apply()
-        expect(String(cString: getenv("DM_FULLSCREEN")) == "1" && d.string(forKey: "launcher.DM_FULLSCREEN") == "1", "Fullscreen goes into the environment and is saved")
+        for mode in ["1", "2"] {
+            mm.values["DM_FULLSCREEN"] = mode; mm.apply()
+            expect(String(cString: getenv("DM_FULLSCREEN")) == mode && d.string(forKey: "launcher.DM_FULLSCREEN") == mode, "Display mode \(mode) goes into the environment and is saved")
+            unsetenv("DM_FULLSCREEN")
+            LauncherModel(mac.settings, defaults: d).apply(persist: false)
+            expect(ProcessInfo.processInfo.environment["DM_FULLSCREEN"] == mode, "Display mode \(mode) survives relaunch without the settings window")
+        }
         mm.values["DM_FULLSCREEN"] = "0"; mm.apply()
         expect(String(cString: getenv("DM_FULLSCREEN")) == "0" && d.string(forKey: "launcher.DM_FULLSCREEN") == nil, "Window is the default: set to 0, not saved")
         let macScale = mac.settings.first { $0.env == "DM_RENDER_SCALE" }!

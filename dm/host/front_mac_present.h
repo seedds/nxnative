@@ -86,6 +86,11 @@ static inline int front_mac_want_fullscreen(const char *fs_env, int window_top) 
     return window_top != FRONT_MAC_TOP_SPACES && fs_env && strcmp(fs_env, "0") != 0;
 }
 
+// Only an exact 2 opts out of macOS edge reveal. Other legacy nonzero values still start ordinary fullscreen.
+static inline int front_mac_immersive(const char *fs_env) {
+    return fs_env && !strcmp(fs_env, "2");
+}
+
 // Dedicated Metal 4 present queue policy (nvn_mtl.m DM_PRESENT_QUEUE, GitHub issue #2362):
 // - macOS default ("auto"): isolate waitForDrawable: onto g_pq4 only for NVN opaque (Direct-to-Display)
 //   fullscreen on an external display, avoiding g_pring[3] memory/copy cost in windowed mode, composited

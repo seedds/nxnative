@@ -1,6 +1,6 @@
 // Mac front end: with DM_WINDOW=1 open a window (CAMetalLayer, for the graphics backend to present frames) + keyboard and controllers → dm_input; the guest runs on a large-stack thread instead and the main thread belongs to AppKit.
 // Without DM_WINDOW: run the guest on the current thread with the default application task role (front_role.h).
-// The window is fullscreen-capable (the green button and ⌃⌘F); DM_FULLSCREEN=1 starts it that way. ⌘Q quits, and so does a controller's Home button held for 2 s and
+// The window is fullscreen-capable (the green button and ⌃⌘F); DM_FULLSCREEN=1 starts it that way, 2 hides the bars as well. ⌘Q quits, and so does a controller's Home button held for 2 s and
 // confirmed with A (home_quit.h); the left mouse button is the touchscreen.
 // Cheats (hle_cheats.c): the Cheats menu's rows toggle, reload (⌘R) and open the cheats folder; its first item "Show Cheats
 // Window" (⌘⇧C, or DM_CHEATS_WINDOW=1 at launch) opens a Cheats panel beside the game: sections, search, the master switch,
@@ -21,6 +21,7 @@
 #include "dm.h"
 #include "front_role.h"
 #include "front_mac_present.h"
+#import "front_mac_fullscreen.h"
 #include "front_mac_input.h"
 #import "front_hdr_apple.h"
 #import "front_text_apple.h"
@@ -125,6 +126,7 @@ static void screen_refresh(NSScreen *screen) {   // main thread: refresh capabil
     hdr_screen(screen);   // its EDR headroom (AppKit posts the screen parameters notification when the live headroom changes)
     hdr_menu_screen();    // the HDR menu's greyed-out items follow the screen
 }
+static int g_immersive;   // chosen before publishing g_has_window, applies on every native fullscreen entry
 static _Atomic int g_fullscreen;   // the window is in fullscreen (set when it has entered and when it has left)
 static _Atomic int g_has_window, g_fs_entering, g_fs_exiting;   // live Mac window and active native fullscreen transitions (for oe::ExecuteProgram hand-over)
 // Workaround for a macOS Direct-to-Display scanout artifact (GitHub issue #1821: a flickering purple/pink horizontal
@@ -1361,6 +1363,10 @@ static void request_app_terminate(void) {
 }
 @interface DmWinDelegate : NSObject <NSWindowDelegate> @end
 @implementation DmWinDelegate
+- (NSApplicationPresentationOptions)window:(NSWindow *)w willUseFullScreenPresentationOptions:(NSApplicationPresentationOptions)proposed {
+    (void)w;
+    return front_mac_fullscreen_options(proposed, g_immersive);
+}
 - (void)windowDidFailToEnterFullScreen:(NSWindow *)w { (void)w; atomic_store(&g_fs_entering, 0); void (^cb)(void) = g_fs_failed; if (cb) cb(); }
 - (void)windowDidFailToExitFullScreen:(NSWindow *)w { (void)w; atomic_store(&g_fs_exiting, 0); void (^cb)(void) = g_fs_exit_failed; if (cb) cb(); }
 - (BOOL)windowShouldClose:(NSWindow *)w { (void)w; request_app_terminate(); return NO; }
@@ -2524,6 +2530,7 @@ void front_run(void (*guest)(void)) {
         // FullScreenPrimary), so startup DM_FULLSCREEN is ignored while DM_WINDOW_TOP=spaces is set.
         int want_top = front_mac_window_top(getenv("DM_WINDOW_TOP"));
         const char *fs = getenv("DM_FULLSCREEN");   // 1 (or any value but 0): start in fullscreen; 0, the settings window's Window, or unset: a window
+        g_immersive = front_mac_immersive(fs);
         int asked_fs = front_mac_want_fullscreen(fs, 0);
         int want_fs = front_mac_want_fullscreen(fs, want_top);
         if (want_top == FRONT_MAC_TOP_SPACES) {
@@ -2940,7 +2947,8 @@ void front_gpu_lost(void) {
 int front_fullscreen_handoff(void) {
     if (!atomic_load(&g_has_window)) return -1;
     if (atomic_load(&g_fs_exiting)) return 0;
-    return (atomic_load(&g_fullscreen) || atomic_load(&g_fs_entering) || atomic_load(&g_fs_starting)) ? 1 : 0;
+    if (atomic_load(&g_fullscreen) || atomic_load(&g_fs_entering) || atomic_load(&g_fs_starting)) return g_immersive ? 2 : 1;
+    return 0;
 }
 
 void front_before_exec(void) {

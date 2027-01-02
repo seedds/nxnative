@@ -134,7 +134,7 @@ static void plan_checks(void) {
     pushed_users = 0x3;
     CHECK(oe_plan(7, "xyz", 3, 0, &P, "exec 7") && !strcmp(P.exe, "/h/p0") && !env_count(P.env, "DM_OPEN_USERS=", 1) && (lp = env_get(P.env, "DM_LAUNCH_PARAM")) && file_is(lp, "", 0),
           "ExecuteProgram(7), no such row: program 0, no open users, no parameters");
-    // Fullscreen handoff (front_fullscreen_handoff): -1 (no window) leaves DM_FULLSCREEN untouched; 1 / 0 replaces it with the live window state
+    // Fullscreen handoff (front_fullscreen_handoff): -1 (no window) leaves DM_FULLSCREEN untouched; the live window determines the mode otherwise
     fs_handoff = -1; setenv("DM_FULLSCREEN", "1", 1);
     CHECK(oe_plan(1, "fs", 2, 0, &P, "exec fs windowless") && env_count(P.env, "DM_FULLSCREEN=1", 0) == 1 && env_count(P.env, "DM_FULLSCREEN=", 1) == 1,
           "fullscreen handoff (-1, no window): keeps inherited DM_FULLSCREEN=1");
@@ -146,6 +146,14 @@ static void plan_checks(void) {
     fs_handoff = 0; setenv("DM_FULLSCREEN", "1", 1);
     CHECK(oe_plan(1, "fs", 2, 0, &P, "exec fs off") && env_count(P.env, "DM_FULLSCREEN=0", 0) == 1 && env_count(P.env, "DM_FULLSCREEN=", 1) == 1,
           "fullscreen handoff (0, windowed): replaces DM_FULLSCREEN=1 with DM_FULLSCREEN=0 once");
+    fs_handoff = 2; setenv("DM_FULLSCREEN", "2", 1);
+    CHECK(oe_plan(1, "fs", 2, 0, &P, "exec immersive") && env_count(P.env, "DM_FULLSCREEN=2", 0) == 1 && env_count(P.env, "DM_FULLSCREEN=", 1) == 1,
+          "ExecuteProgram preserves immersive fullscreen once");
+    CHECK(oe_plan(0, NULL, 0, 1, &P, "relaunch immersive") && env_count(P.env, "DM_FULLSCREEN=2", 0) == 1 && env_count(P.env, "DM_FULLSCREEN=", 1) == 1,
+          "relaunch preserves immersive fullscreen once");
+    fs_handoff = 0;
+    CHECK(oe_plan(0, NULL, 0, 1, &P, "relaunch after exit") && env_count(P.env, "DM_FULLSCREEN=0", 0) == 1 && env_count(P.env, "DM_FULLSCREEN=", 1) == 1,
+          "leaving immersive fullscreen before relaunch starts a window");
     fs_handoff = -1; unsetenv("DM_FULLSCREEN");
     // Save-sync choice handoff (save_sync_choice_used): unused choice passes through (menu program mounted no save);
     // once consumed by a save mount, one-shot cloud:/local: choices retire to DM_SAVE_SYNC_CHOICE=ask across execve

@@ -1,4 +1,5 @@
 // Check the Mac presentation policies (../front_mac_present.h): the layer's opacity (GitHub issue #1821) and the screen's mode in fullscreen.
+#import "../front_mac_fullscreen.h"
 #include "../front_mac_present.h"
 #include <stdio.h>
 #include <string.h>
@@ -84,6 +85,18 @@ int main(void) {
     CHECK(front_mac_want_fullscreen("0", FRONT_MAC_TOP_FLOAT) == 0, "DM_WINDOW_TOP=1 with DM_FULLSCREEN=0 -> window");
     CHECK(front_mac_want_fullscreen("1", FRONT_MAC_TOP_SPACES) == 0, "DM_WINDOW_TOP=spaces suppresses startup DM_FULLSCREEN=1");
     CHECK(front_mac_want_fullscreen("yes", FRONT_MAC_TOP_SPACES) == 0, "DM_WINDOW_TOP=spaces suppresses any startup DM_FULLSCREEN");
+
+    CHECK(front_mac_want_fullscreen("2", FRONT_MAC_TOP_OFF), "immersive starts in fullscreen");
+    CHECK(front_mac_want_fullscreen("2", FRONT_MAC_TOP_FLOAT), "Keep on Top allows immersive fullscreen");
+    CHECK(!front_mac_want_fullscreen("2", FRONT_MAC_TOP_SPACES), "all Spaces suppresses immersive fullscreen");
+
+    NSApplicationPresentationOptions keep = NSApplicationPresentationFullScreen | NSApplicationPresentationDisableHideApplication;
+    NSApplicationPresentationOptions proposed = keep | NSApplicationPresentationAutoHideDock | NSApplicationPresentationAutoHideMenuBar | NSApplicationPresentationAutoHideToolbar;
+    const char *ordinary[] = { NULL, "0", "1", "yes", "2x" };
+    for (size_t i = 0; i < sizeof ordinary / sizeof ordinary[0]; i++)
+        CHECK(front_mac_fullscreen_options(proposed, front_mac_immersive(ordinary[i])) == proposed, "ordinary entry keeps AppKit's proposal intact");
+    CHECK(front_mac_fullscreen_options(proposed, front_mac_immersive("2")) == (keep | NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar),
+          "immersive replaces only the auto-hide flags");
 
     // DM_SCREEN selection: all-ASCII digits = CGDirectDisplayID (NSScreenNumber), #<n> = 0-based index, else case-insensitive substring
     const front_mac_screen_info screens[] = {

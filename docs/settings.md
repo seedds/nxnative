@@ -305,7 +305,9 @@ Turn off **Show this window at launch** (the checkbox on the main page's last li
 
 ### Display mode
 
-**Window** or **Fullscreen**: how the game's window opens. ⌃⌘F or the green button changes it while you play. In an `env.txt`: `DM_FULLSCREEN=1` or `0`.
+**Window** (the default) opens the game in a window. **Fullscreen** opens it in a macOS fullscreen Space. Move the pointer to the top of the screen to reach the menus and window controls.
+
+**Immersive fullscreen** keeps the title bar, menu bar and Dock hidden even at the screen edges. Press **⌃⌘F** (Control-Command-F) to return to a window and use the menus. Enter fullscreen again with the green button or ⌃⌘F to use the same mode.
 
 ### Pause when the game window loses focus
 
@@ -369,7 +371,7 @@ A line like `DM_PRESENT_SNAP=0` in `Documents/env.txt` (in the Files app, under 
 | TV resolution | `DM_DISPLAY_RES` | `auto`, `720`, `1080`, `1440`, `2160` (docked Switch 2 games: what `vi` and `oe` report as the TV) |
 | Game language | `DM_LANG` | a language code, such as `ja` |
 | Mute sound | `DM_AUDIO_MUTE` | `1` muted, `0` unmuted |
-| Display mode (Mac) | `DM_FULLSCREEN` | `1` fullscreen, `0` a window |
+| Display mode (Mac) | `DM_FULLSCREEN` | `0` Window (default), `1` Fullscreen, `2` Immersive fullscreen |
 | Pause when the game window loses focus (Mac) | `DM_PAUSE_ON_FOCUS_LOSS` | `1` on, `0` off |
 | Keep the game window on top (Mac) | `DM_WINDOW_TOP` | `1` on, `0` off |
 | Screen (Mac) | `DM_SCREEN` | the screen the window opens and goes fullscreen on: its display ID (`NSScreenNumber`), `#<n>` for its 0-based index in macOS's screen list (`#0` the main one), or a part of its name, any case (`DELL`); unset, macOS places it |

@@ -32,6 +32,7 @@ static inline void mem_call_as_drop_pool(const void *pool) { if (g_mem_hooks.as_
 static inline void mem_call_reg_pool_bump(void) { if (g_mem_hooks.reg_pool_bump) g_mem_hooks.reg_pool_bump(); }
 static inline int mem_call_big_can_drain(void) { return g_mem_hooks.big_can_drain ? g_mem_hooks.big_can_drain() : 0; }
 static inline void mem_call_big_promote(const void *mem, const char *why) { if (g_mem_hooks.big_promote) g_mem_hooks.big_promote(mem, why); }
+static inline void mem_call_vspan_drain(uintptr_t lo, uintptr_t hi) { if (g_mem_hooks.vspan_drain) g_mem_hooks.vspan_drain(lo, hi); }
 
 static _Atomic(nvn_mem_realloc_fn) g_mem_realloc_fn;
 void nvn_mem_set_realloc(nvn_mem_realloc_fn fn) { atomic_store_explicit(&g_mem_realloc_fn, fn, memory_order_release); }
@@ -57,6 +58,65 @@ NSHashTable *g_dead_pools;
 uint64_t g_pool_adds;
 int g_pool_res_n;
 __thread int t_tex_upload_lookup;
+
+@interface NvDeadSpan : NSObject { @public uintptr_t lo, hi; uint64_t blen; __weak id<MTLBuffer> buf; uint8_t gpu_drained; } @end
+@implementation NvDeadSpan @end
+static NSMutableArray<NvDeadSpan *> *g_dead_spans;
+_Atomic unsigned g_dead_span_n;
+
+static void vspan_dead_add_locked(uintptr_t lo, uintptr_t hi, id<MTLBuffer> buf) {
+    if (!buf) return;
+    if (!g_dead_spans) g_dead_spans = [NSMutableArray array];
+    NvDeadSpan *s = [NvDeadSpan new];
+    s->lo = lo; s->hi = hi; s->blen = buf.length; s->buf = buf; s->gpu_drained = 0;
+    [g_dead_spans addObject:s];
+    atomic_store_explicit(&g_dead_span_n, (unsigned)g_dead_spans.count, memory_order_release);
+}
+void vspan_dead_refresh_locked(void) { @autoreleasepool {
+    if (!g_dead_spans.count) { atomic_store_explicit(&g_dead_span_n, 0, memory_order_release); return; }
+    for (NSUInteger i = g_dead_spans.count; i-- > 0;) {
+        if (!g_dead_spans[i]->buf) [g_dead_spans removeObjectAtIndex:i];
+    }
+    atomic_store_explicit(&g_dead_span_n, (unsigned)g_dead_spans.count, memory_order_release);
+} }
+int vspan_dead_query_locked(uintptr_t lo, uintptr_t hi, int *overlap_out, uint64_t *bytes_out, int *undrained_out) {
+    int count = 0;
+    @autoreleasepool {
+        vspan_dead_refresh_locked();
+        int ov = 0, und = 0; uint64_t bytes = 0;
+        for (NvDeadSpan *s in g_dead_spans) {
+            if (!s->buf) continue;
+            bytes += s->blen;
+            if (hi > lo && s->lo < hi && s->hi > lo) ov = 1;
+            if (!s->gpu_drained) und = 1;
+        }
+        if (overlap_out) *overlap_out = ov;
+        if (bytes_out) *bytes_out = bytes;
+        if (undrained_out) *undrained_out = und;
+        count = (int)g_dead_spans.count;
+    }
+    return count;
+}
+void vspan_dead_snapshot_locked(NSMutableArray<id<MTLBuffer>> *out) { @autoreleasepool {
+    vspan_dead_refresh_locked();
+    if (!out || !g_dead_spans.count) return;
+    for (NvDeadSpan *s in g_dead_spans) {
+        id<MTLBuffer> b = s->buf;
+        if (b) [out addObject:b];
+    }
+} }
+void vspan_dead_mark_drained_locked(void) { @autoreleasepool {
+    for (NvDeadSpan *s in g_dead_spans) if (s->buf) s->gpu_drained = 1;
+} }
+static int vspan_dead_has_buf_locked(id<MTLBuffer> buf) {
+    int found = 0;
+    @autoreleasepool {
+        if (buf && g_dead_spans.count) {
+            for (NvDeadSpan *s in g_dead_spans) if (s->buf == buf) { found = 1; break; }
+        }
+    }
+    return found;
+}
 
 static inline void mem_keep_add_locked(id<MTLBuffer> buf) {
     if (!g_keep) g_keep = [NSMutableArray array];
@@ -351,10 +411,155 @@ int vtouch_overlaps(uintptr_t lo, uintptr_t hi) {
     return i < g_nvtouch && g_vtouch[i].lo < hi;
 }
 static int pool_vtex_covers_locked(const pool_ent *p) { return vrange_covers(&g_vtex, p->lo, p->hi); }
-static int pool_vtex_skippable_locked(const pool_ent *p) {
+static int pool_vtex_base_eligible_locked(const pool_ent *p) {
     if (p->reach == REACH_SPAN) return 0;
     if (!(p->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) && (p->reach != REACH_END || big_of((uint64_t)p->lo) >= 0)) return 0;
-    return !p->n_other && !vrange_overlaps(&g_vbuf, p->lo, p->hi) && !vtouch_overlaps(p->lo, p->hi) && pool_vtex_covers_locked(p);
+    return !p->n_other && !vrange_overlaps(&g_vbuf, p->lo, p->hi) && !vtouch_overlaps(p->lo, p->hi);
+}
+static int pool_vtex_skippable_locked(const pool_ent *p) {
+    return pool_vtex_base_eligible_locked(p) && pool_vtex_covers_locked(p);
+}
+static int addr_range_cmp_lo(const void *a, const void *b) {
+    const addr_range *x = a, *y = b;
+    if (x->lo != y->lo) return x->lo < y->lo ? -1 : 1;
+    return x->hi > y->hi ? -1 : x->hi < y->hi ? 1 : 0;
+}
+static int addr_range_cmp_len_desc(const void *a, const void *b) {
+    const addr_range *x = a, *y = b;
+    uintptr_t lx = x->hi - x->lo, ly = y->hi - y->lo;
+    if (lx != ly) return lx > ly ? -1 : 1;
+    return x->lo < y->lo ? -1 : x->lo > y->lo ? 1 : 0;
+}
+// Compute the uncovered complement sub-ranges of [lo, hi) after punching out inward-page-aligned contiguous
+// g_vtex intervals of at least min_hole bytes. Every byte NOT strictly inside a live block-linear texture
+// (including any partially-occupied host VM page boundary) remains covered by an output sub-range.
+static int vrange_uncovered_locked(vrange_tab *t, uintptr_t lo, uintptr_t hi, uintptr_t pg, uintptr_t min_hole,
+                                   addr_range *out, int max_out, uintptr_t *saved_out) {
+    if (saved_out) *saved_out = 0;
+    if (hi <= lo || !t->n || max_out <= 0) return 0;
+    addr_range stack_buf[64];
+    addr_range *tmp = stack_buf;
+    size_t nt = 0, cap = 64;
+    #define PUSH_RNG(a_, b_) do { \
+        uintptr_t cl_ = MAX((a_), lo), ch_ = MIN((b_), hi); \
+        if (ch_ > cl_) { \
+            if (nt == cap) { \
+                size_t nc_ = cap * 2; \
+                addr_range *nb_ = (tmp == stack_buf) ? malloc(nc_ * sizeof *nb_) : realloc(tmp, nc_ * sizeof *nb_); \
+                if (!nb_) { if (tmp != stack_buf) free(tmp); return 0; } \
+                if (tmp == stack_buf) memcpy(nb_, stack_buf, nt * sizeof *nb_); \
+                tmp = nb_; cap = nc_; \
+            } \
+            tmp[nt++] = (addr_range){cl_, ch_}; \
+        } \
+    } while (0)
+    uint64_t c0 = (uint64_t)lo >> VRANGE_SHIFT, c1 = (uint64_t)(hi - 1) >> VRANGE_SHIFT;
+    if (c1 - c0 + 1 > VRANGE_LARGE_CELLS) {
+        for (size_t i = 0; i < t->n; i++) if (t->ent[i].lo < hi && t->ent[i].hi > lo) PUSH_RNG(t->ent[i].lo, t->ent[i].hi);
+    } else {
+        for (size_t i = 0; i < t->large_n; i++) if (t->large[i].lo < hi && t->large[i].hi > lo) PUSH_RNG(t->large[i].lo, t->large[i].hi);
+        for (uint64_t c = c0; c <= c1; c++) {
+            const vrange_cell *cell = nvn_hm_get(&t->cells, &c);
+            if (!cell) continue;
+            for (uint32_t i = 0; i < cell->n; i++) if (cell->e[i].lo < hi && cell->e[i].hi > lo) PUSH_RNG(cell->e[i].lo, cell->e[i].hi);
+        }
+    }
+    #undef PUSH_RNG
+    if (!nt) return 0;
+    if (nt <= 32) {
+        for (size_t i = 1; i < nt; i++) {
+            addr_range k = tmp[i];
+            size_t j = i;
+            while (j > 0 && (tmp[j - 1].lo > k.lo || (tmp[j - 1].lo == k.lo && tmp[j - 1].hi < k.hi))) { tmp[j] = tmp[j - 1]; j--; }
+            tmp[j] = k;
+        }
+    } else {
+        qsort(tmp, nt, sizeof *tmp, addr_range_cmp_lo);
+    }
+    size_t nm = 0;
+    for (size_t i = 0; i < nt; i++) {
+        if (nm && tmp[i].lo <= tmp[nm - 1].hi) {
+            if (tmp[i].hi > tmp[nm - 1].hi) tmp[nm - 1].hi = tmp[i].hi;
+        } else {
+            tmp[nm++] = tmp[i];
+        }
+    }
+    size_t nh = 0;
+    for (size_t i = 0; i < nm; i++) {
+        uintptr_t hlo = (tmp[i].lo + pg - 1) & ~(pg - 1);
+        uintptr_t hhi = tmp[i].hi & ~(pg - 1);
+        if (hhi > hlo && (hhi - hlo) >= min_hole) tmp[nh++] = (addr_range){hlo, hhi};
+    }
+    if (!nh) { if (tmp != stack_buf) free(tmp); return 0; }
+    if (nh > (size_t)(max_out - 1)) {
+        qsort(tmp, nh, sizeof *tmp, addr_range_cmp_len_desc);
+        nh = (size_t)(max_out - 1);
+        qsort(tmp, nh, sizeof *tmp, addr_range_cmp_lo);
+    }
+    uintptr_t cur = lo, saved = 0;
+    int nu = 0;
+    for (size_t k = 0; k < nh; k++) {
+        saved += tmp[k].hi - tmp[k].lo;
+        if (tmp[k].lo > cur && nu < max_out) out[nu++] = (addr_range){cur, tmp[k].lo};
+        cur = tmp[k].hi;
+    }
+    if (cur < hi && nu < max_out) out[nu++] = (addr_range){cur, hi};
+    if (tmp != stack_buf) free(tmp);
+    if (saved_out) *saved_out = saved;
+    return nu;
+}
+static int pool_vtex_will_carve_locked(const pool_ent *p) {
+    if (!pool_vtex_base_eligible_locked(p)) return 0;
+    if (!vrange_overlaps(&g_vtex, p->lo, p->hi)) return 0;
+    uintptr_t pg = (uintptr_t)getpagesize(), saved = 0;
+    addr_range uncov[GMEM_MAX_SUBS];
+    int nu = vrange_uncovered_locked(&g_vtex, p->lo, p->hi, pg, GMEM_VTEX_HOLE_MIN, uncov, GMEM_MAX_SUBS, &saved);
+    return nu > 0 && saved >= GMEM_VTEX_HOLE_MIN;
+}
+uint64_t pool_gsubs_bytes_locked(const pool_ent *p) {
+    uint64_t total = 0;
+    for (int j = 0; j < p->ngsubs; j++) total += p->gsubs[j].blen;
+    return total;
+}
+void pool_drop_gsubs_locked(pool_ent *p, NSMutableArray<id<MTLBuffer>> *gone) {
+    if (!p->gsubs) { p->ngsubs = 0; p->gsubs_dirty = 0; return; }
+    for (int j = 0; j < p->ngsubs; j++) {
+        id<MTLBuffer> b = p->gsubs[j].buf;
+        if (!b) continue;
+        [g_keep removeObject:b];
+        if (gone) [gone addObject:b];
+        g_pool_res_n--;
+        if (!g_dead_pools) g_dead_pools = [NSHashTable weakObjectsHashTable];
+        [g_dead_pools addObject:b];
+    }
+    free(p->gsubs);
+    p->gsubs = NULL;
+    p->ngsubs = 0;
+    p->gsubs_dirty = 0;
+}
+// Returns 1 if [qlo, qhi) overlaps a punched-out hole of p's carved sub-ranges that g_vtex no longer covers.
+static int pool_gsubs_hole_exposed_locked(const pool_ent *p, uintptr_t qlo, uintptr_t qhi) {
+    if (!p->ngsubs) return 0;
+    uintptr_t cur = MAX(qlo, p->lo), lim = MIN(qhi, p->hi);
+    if (cur >= lim) return 0;
+    for (int j = 0; j < p->ngsubs && cur < lim; j++) {
+        uintptr_t slo = p->gsubs[j].lo, shi = p->gsubs[j].hi;
+        if (shi <= cur) continue;
+        if (slo > cur) {
+            uintptr_t hhi = MIN(slo, lim);
+            if (!vrange_covers(&g_vtex, cur, hhi)) return 1;
+        }
+        cur = MAX(cur, shi);
+    }
+    if (cur < lim && !vrange_covers(&g_vtex, cur, lim)) return 1;
+    return 0;
+}
+int pool_gmem_whole_locked(const pool_ent *p) {
+    if (!pool_in_gmem(p)) return 0;
+    if (p->ngsubs > 0) return 0;
+    if (pool_gmem_skippable_locked(p)) return 0;
+    if (!p->res && pool_vtex_will_carve_locked(p)) return 0;
+    return 1;
 }
 static int pool_shcode_skippable_locked(const pool_ent *p) {
     if (!p->shcode || p->reach != REACH_END || (p->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL)) return 0;
@@ -506,9 +711,18 @@ static int vseg_clear_skip_locked(uintptr_t lo, uintptr_t hi, int only_if_no_vte
     for (int k = pidx_first_base_overlap(lo); k < g_npool; k++) {
         pool_ent *p = &g_pools[g_pidx[k]];
         if (p->lo >= hi) break;
-        if (p->reach == REACH_SPAN || !p->gmem_skip || p->hi <= lo) continue;
-        if (only_if_no_vtex && pool_gmem_skippable_locked(p)) continue;
-        p->gmem_skip = 0; woke = 1;
+        if (p->reach == REACH_SPAN || p->hi <= lo) continue;
+        if (p->gmem_skip) {
+            if (!only_if_no_vtex || !pool_gmem_skippable_locked(p)) {
+                p->gmem_skip = 0;
+                woke = 1;
+            }
+        } else if (p->ngsubs && !p->gsubs_dirty) {
+            if (!only_if_no_vtex || pool_gsubs_hole_exposed_locked(p, lo, hi)) {
+                p->gsubs_dirty = 1;
+                woke = 1;
+            }
+        }
     }
     return woke;
 }
@@ -613,8 +827,11 @@ void mtl_vtex_drop_pool(const void *pool) {
     if (vrange_drop_pool(&g_vtex, pool)) {
         atomic_store_explicit(&g_vtex_n, g_vtex.n, memory_order_relaxed);
         int woke = 0;
-        for (int i = 0; i < g_npool; i++)
-            if (g_pools[i].gmem_skip && !pool_gmem_skippable_locked(&g_pools[i])) { g_pools[i].gmem_skip = 0; woke = 1; }
+        for (int i = 0; i < g_npool; i++) {
+            pool_ent *p = &g_pools[i];
+            if (p->gmem_skip && !pool_gmem_skippable_locked(p)) { p->gmem_skip = 0; woke = 1; }
+            else if (p->ngsubs && !p->gsubs_dirty && pool_gsubs_hole_exposed_locked(p, p->lo, p->hi)) { p->gsubs_dirty = 1; woke = 1; }
+        }
         if (woke) atomic_fetch_add(&g_pool_gen, 1);
     }
     os_unfair_lock_unlock(&g_mu);
@@ -638,22 +855,47 @@ void vtex_add(uint64_t serial, const void *pool, uintptr_t lo, uintptr_t hi) {
         if (g_npool) {
             pidx_sort();
             int reclaimed = 0;
+            uintptr_t pg = (uintptr_t)getpagesize();
             for (int k = pidx_first_base_overlap(lo); k < g_npool; k++) {
                 pool_ent *p = &g_pools[g_pidx[k]];
                 if (p->lo >= hi) break;
                 if (p->hi <= lo) continue;
-                if (!p->res || p->n_other || p->n_tex_reads) continue;
-                if (!pool_vtex_skippable_locked(p)) continue;
-                id<MTLBuffer> b = p->buf;
-                p->buf = nil; p->gpu = 0; p->blen = 0; p->res = 0; p->gmem_skip = 1; g_pool_res_n--;
-                if (b) {
-                    [g_keep removeObject:b];
-                    if (!gone) gone = [NSMutableArray array];
-                    [gone addObject:b];
-                    if (!g_dead_pools) g_dead_pools = [NSHashTable weakObjectsHashTable];
-                    [g_dead_pools addObject:b];
+                if ((!p->res && !p->ngsubs) || p->n_other || p->n_tex_reads) continue;
+                if (pool_vtex_skippable_locked(p)) {
+                    if (p->ngsubs) {
+                        if (!gone) gone = [NSMutableArray array];
+                        pool_drop_gsubs_locked(p, gone);
+                    }
+                    if (p->res) {
+                        id<MTLBuffer> b = p->buf;
+                        p->buf = nil; p->gpu = 0; p->blen = 0; p->res = 0; g_pool_res_n--;
+                        if (b) {
+                            [g_keep removeObject:b];
+                            if (!gone) gone = [NSMutableArray array];
+                            [gone addObject:b];
+                            if (!g_dead_pools) g_dead_pools = [NSHashTable weakObjectsHashTable];
+                            [g_dead_pools addObject:b];
+                        }
+                    }
+                    p->gmem_skip = 1;
+                    reclaimed = 1;
+                } else if (!p->gsubs_dirty && pool_vtex_base_eligible_locked(p)) {
+                    uint64_t wired_now = p->ngsubs ? pool_gsubs_bytes_locked(p) : p->blen;
+                    uintptr_t saved = 0;
+                    addr_range uncov[GMEM_MAX_SUBS];
+                    int nu = vrange_uncovered_locked(&g_vtex, p->lo, p->hi, pg, GMEM_VTEX_HOLE_MIN, uncov, GMEM_MAX_SUBS, &saved);
+                    if (nu > 0 && saved >= GMEM_VTEX_HOLE_MIN) {
+                        uint64_t wired_new = 0;
+                        for (int j = 0; j < nu; j++) {
+                            uintptr_t a = uncov[j].lo & ~(pg - 1), b = (uncov[j].hi + pg - 1) & ~(pg - 1);
+                            wired_new += (uint64_t)(b - a);
+                        }
+                        if (wired_now > wired_new && (wired_now - wired_new) >= GMEM_VTEX_RECARVE_MIN) {
+                            p->gsubs_dirty = 1;
+                            reclaimed = 1;
+                        }
+                    }
                 }
-                reclaimed = 1;
             }
             if (reclaimed) atomic_fetch_add(&g_pool_gen, 1);
         }
@@ -736,13 +978,21 @@ int pool_res_note(id<MTLBuffer> buf, char *out, size_t n) {
     os_unfair_lock_lock(&g_mu);
     for (int i = 0; i < g_npool; i++) {
         const pool_ent *p = &g_pools[i];
-        if (p->buf != buf) continue;
+        int sub = 0;
+        if (p->buf != buf) {
+            for (int j = 0; j < p->ngsubs; j++) if (p->gsubs[j].buf == buf) { sub = 1; break; }
+            if (!sub) continue;
+        }
         int gm = pool_in_gmem(p);
         const char *use = gm && p->n_other ? "gmem_map+direct" : gm ? "gmem_map-only" : p->n_other ? "direct" : p->n_tex_reads ? "tex-upload" : "unlooked";
-        const char *span = p->reach == REACH_WHOLE ? ", whole-big" : p->reach == REACH_SPAN ? ", span" : (p->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) ? ", seg" : (p->reach == REACH_SHORT || big_of(p->lo) >= 0) ? ", chunk" : "";
+        const char *span = sub ? ", sub" : p->reach == REACH_WHOLE ? ", whole-big" : p->reach == REACH_SPAN ? ", span" : (p->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) ? ", seg" : (p->reach == REACH_SHORT || big_of(p->lo) >= 0) ? ", chunk" : "";
         snprintf(out, n, " [pool flags %#x, %s, other %u, tex %u%s]", p->flags, use, p->n_other, p->n_tex_reads, span);
         found = 1;
         break;
+    }
+    if (!found) {
+        if (vspan_dead_has_buf_locked(buf)) { snprintf(out, n, " [retired span]"); found = 1; }
+        else if (g_dead_pools && [g_dead_pools containsObject:buf]) { snprintf(out, n, " [retired pool]"); found = 1; }
     }
     os_unfair_lock_unlock(&g_mu);
     return found;
@@ -779,8 +1029,76 @@ void pool_materialize(pool_ent *p) {   // caller holds g_mu
 void pool_res(int i) {
     pool_ent *p = &g_pools[i];
     if (p->res) return;
+    if (p->ngsubs) {
+        @autoreleasepool {
+            NSMutableArray<id<MTLBuffer>> *gone = [NSMutableArray array];
+            pool_drop_gsubs_locked(p, gone);
+            if (gone.count) pool_gone_release(gone);
+        }
+    }
     pool_materialize(p);
     res_add(p->buf); res_commit(); p->res = 1; g_pool_res_n++;
+}
+int pool_gmem_prepare_carve_locked(pool_ent *p, NSMutableArray<id<MTLBuffer>> *gone) {
+    int eligible = pool_vtex_base_eligible_locked(p) && (!p->res || (!p->n_tex_reads && p->gsubs_dirty));
+    if (!eligible) {
+        if (p->ngsubs) pool_drop_gsubs_locked(p, gone);
+        p->gsubs_dirty = 0;
+        return 0;
+    }
+    if (p->ngsubs && !p->gsubs_dirty) return 1;
+    uintptr_t pg = (uintptr_t)getpagesize(), saved = 0;
+    addr_range uncov[GMEM_MAX_SUBS];
+    int nu = vrange_uncovered_locked(&g_vtex, p->lo, p->hi, pg, GMEM_VTEX_HOLE_MIN, uncov, GMEM_MAX_SUBS, &saved);
+    if (nu <= 0 || saved < GMEM_VTEX_HOLE_MIN) {
+        if (p->ngsubs) pool_drop_gsubs_locked(p, gone);
+        p->gsubs_dirty = 0;
+        return 0;
+    }
+    if (p->res) {
+        id<MTLBuffer> b = p->buf;
+        p->buf = nil; p->gpu = 0; p->blen = 0; p->res = 0; g_pool_res_n--;
+        if (b) {
+            [g_keep removeObject:b];
+            if (gone) [gone addObject:b];
+            if (!g_dead_pools) g_dead_pools = [NSHashTable weakObjectsHashTable];
+            [g_dead_pools addObject:b];
+        }
+    }
+    pool_gsub *ns = calloc((size_t)nu, sizeof *ns);
+    if (!ns) MDIE("the carved pool sub-buffer table");
+    uint8_t reused[GMEM_MAX_SUBS] = {0};
+    for (int j = 0; j < nu; j++) {
+        int hit = -1;
+        for (int o = 0; o < p->ngsubs; o++) {
+            if (!reused[o] && p->gsubs[o].lo == uncov[j].lo && p->gsubs[o].hi == uncov[j].hi) { hit = o; break; }
+        }
+        if (hit >= 0) {
+            ns[j] = p->gsubs[hit];
+            reused[hit] = 1;
+        } else {
+            uintptr_t a = uncov[j].lo & ~(pg - 1), b = (uncov[j].hi + pg - 1) & ~(pg - 1);
+            id<MTLBuffer> buf = pool_buf_made(p->key, uncov[j].hi - uncov[j].lo, a, b);
+            mem_keep_add_locked(buf);
+            res_add(buf);
+            g_pool_res_n++;
+            ns[j] = (pool_gsub){uncov[j].lo, uncov[j].hi, a, buf, buf.gpuAddress, buf.length};
+        }
+    }
+    for (int o = 0; o < p->ngsubs; o++) {
+        if (reused[o] || !p->gsubs[o].buf) continue;
+        id<MTLBuffer> ob = p->gsubs[o].buf;
+        [g_keep removeObject:ob];
+        if (gone) [gone addObject:ob];
+        g_pool_res_n--;
+        if (!g_dead_pools) g_dead_pools = [NSHashTable weakObjectsHashTable];
+        [g_dead_pools addObject:ob];
+    }
+    free(p->gsubs);
+    p->gsubs = ns;
+    p->ngsubs = nu;
+    p->gsubs_dirty = 0;
+    return 1;
 }
 static void pool_new_prep(pool_new *n, const void *mem, uint64_t size, int sparse_run, uint32_t flags) {
     uintptr_t pg = (uintptr_t)getpagesize(), lo = (uintptr_t)mem, hi = lo + size;
@@ -891,7 +1209,7 @@ int gsb_is_temp(uint64_t tex_va, uint64_t span_lo, uint64_t span_hi) {
     int use_temp = k >= 0 && !g_big[k].full && len <= UINT64_MAX - addr && addr + len <= g_big[k].hi;
     if (k < 0) {
         int i = pool_held(addr, len);
-        use_temp = i >= 0 && !g_pools[i].res && !pool_in_gmem(&g_pools[i]);
+        use_temp = i >= 0 && !g_pools[i].res && !pool_gmem_whole_locked(&g_pools[i]);
     }
     os_unfair_lock_unlock(&g_mu);
     return use_temp;
@@ -937,6 +1255,7 @@ int gsb_temp_dst(uint64_t tex_va, uint64_t span_lo, uint64_t span_hi, uint64_t *
 static void pool_take_out(const void *mem, NSMutableArray<id<MTLBuffer>> *gone, int record_run) {   // caller holds g_mu
     mem_call_as_drop_pool(mem);
     int bg = -1, noted = 0, removed_virt = 0, removed_ord = 0; uintptr_t rlo = 0, rhi = 0, olo = 0, ohi = 0;
+    NSMutableArray<id<MTLBuffer>> *retire_views = nil;
     for (int k = 0; k < g_nbig; k++) if (g_big[k].mem == mem) bg = k;
     for (int i = 0; i < g_npool; i++)
         if (g_pools[i].key == mem) {
@@ -951,10 +1270,15 @@ static void pool_take_out(const void *mem, NSMutableArray<id<MTLBuffer>> *gone, 
                 removed_ord = 1;
             }
             if (record_run) { prun_note_locked(g_pools[i].lo, g_pools[i].hi, b); noted = 1; }
+            if (g_pools[i].ngsubs) pool_drop_gsubs_locked(&g_pools[i], gone);
             if (b) {
                 [g_keep removeObject:b]; [gone addObject:b]; if (g_pools[i].res) g_pool_res_n--;
                 if (!g_dead_pools) g_dead_pools = [NSHashTable weakObjectsHashTable];
                 [g_dead_pools addObject:b];
+                if (record_run && (g_pools[i].flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL)) {
+                    if (!retire_views) retire_views = [NSMutableArray array];
+                    [retire_views addObject:b];
+                }
             }
             pidx_before_swap_remove_locked(i, g_npool - 1);
             g_pools[i] = g_pools[--g_npool]; g_plast = -1; atomic_fetch_add(&g_pool_gen, 1);
@@ -971,6 +1295,9 @@ static void pool_take_out(const void *mem, NSMutableArray<id<MTLBuffer>> *gone, 
                 [g_keep removeObject:b]; [gone addObject:b]; if (g_pools[i].res) g_pool_res_n--;
                 if (!g_dead_pools) g_dead_pools = [NSHashTable weakObjectsHashTable];
                 [g_dead_pools addObject:b];
+                vspan_dead_add_locked(g_pools[i].lo, g_pools[i].hi, b);
+                if (!retire_views) retire_views = [NSMutableArray array];
+                [retire_views addObject:b];
             }
             g_nspan--;
             pidx_before_swap_remove_locked(i, g_npool - 1);
@@ -979,6 +1306,7 @@ static void pool_take_out(const void *mem, NSMutableArray<id<MTLBuffer>> *gone, 
             i--;
         }
     }
+    if (retire_views.count) big_retire_chunks_note(retire_views);
     if (bg >= 0) {
         if (!removed_ord || g_big[bg].lo < olo) olo = g_big[bg].lo;
         if (!removed_ord || g_big[bg].hi > ohi) ohi = g_big[bg].hi;
@@ -1173,9 +1501,15 @@ static int vseg_contig_locked(uint64_t addr, uintptr_t *out_lo, uintptr_t *out_h
     if (out_base) *out_base = bi;
     return 1;
 }
-static int vspan_get_locked(uintptr_t lo, uintptr_t hi) {
-    if (g_nspan) for (int i = 0; i < g_npool; i++)
+static int vspan_find_existing_locked(uintptr_t lo, uintptr_t hi) {
+    if (!g_nspan) return -1;
+    for (int i = 0; i < g_npool; i++)
         if (g_pools[i].reach == REACH_SPAN && g_pools[i].lo <= lo && g_pools[i].hi >= hi) return i;
+    return -1;
+}
+static int vspan_get_locked(uintptr_t lo, uintptr_t hi) {
+    int ex = vspan_find_existing_locked(lo, hi);
+    if (ex >= 0) return ex;
     uintptr_t pg = (uintptr_t)getpagesize();
     uintptr_t a = lo & ~(pg - 1), b = (hi + pg - 1) & ~(pg - 1);
     id<MTLBuffer> buf = pool_buf_made((const void *)lo, hi - lo, a, b);
@@ -1192,13 +1526,17 @@ static int vspan_get_locked(uintptr_t lo, uintptr_t hi) {
             if (g_pools[i].res) g_pool_res_n--;
             if (!g_dead_pools) g_dead_pools = [NSHashTable weakObjectsHashTable];
             [g_dead_pools addObject:ob];
+            vspan_dead_add_locked(g_pools[i].lo, g_pools[i].hi, ob);
         }
         g_nspan--;
         g_pools[i] = g_pools[--g_npool]; g_pidx_ok = 0; g_plast = -1;
         if (i < g_npool) big_moved(i);
         i--;
     }
-    if (gone) pool_gone_release(gone);
+    if (gone) {
+        big_retire_chunks_note(gone);
+        pool_gone_release(gone);
+    }
     }
     if (g_npool < 0) MDIE("memory pool table underflow");
     if (g_npool >= g_cap) { g_cap = g_cap ? g_cap * 2 : 64; g_pools = realloc_or_die(g_pools, (size_t)g_cap * sizeof *g_pools, "the memory pool table"); }
@@ -1221,22 +1559,57 @@ static void vspan_reclaim_covered_locked(uintptr_t slo, uintptr_t shi) {
         pool_ent *p = &g_pools[i];
         if (!(p->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) || p->reach == REACH_SPAN) continue;
         if (p->lo < slo || p->hi > shi) continue;
-        if (!p->res || p->n_other || p->n_tex_reads) continue;
-        id<MTLBuffer> b = p->buf;
-        p->buf = nil; p->gpu = 0; p->blen = 0; p->res = 0; g_pool_res_n--;
-        if (b) {
-            [g_keep removeObject:b];
+        if ((!p->res && !p->ngsubs) || p->n_other || p->n_tex_reads) continue;
+        if (p->ngsubs) {
             if (!gone) gone = [NSMutableArray array];
-            [gone addObject:b];
-            if (!g_dead_pools) g_dead_pools = [NSHashTable weakObjectsHashTable];
-            [g_dead_pools addObject:b];
+            pool_drop_gsubs_locked(p, gone);
+        }
+        if (p->res) {
+            id<MTLBuffer> b = p->buf;
+            p->buf = nil; p->gpu = 0; p->blen = 0; p->res = 0; g_pool_res_n--;
+            if (b) {
+                [g_keep removeObject:b];
+                if (!gone) gone = [NSMutableArray array];
+                [gone addObject:b];
+                if (!g_dead_pools) g_dead_pools = [NSHashTable weakObjectsHashTable];
+                [g_dead_pools addObject:b];
+            }
         }
         atomic_fetch_add(&g_pool_gen, 1);
     }
-    if (gone) pool_gone_release(gone);
+    if (gone) {
+        big_retire_chunks_note(gone);
+        pool_gone_release(gone);
+    }
     }
 }
+static int vspan_should_drain_locked(uintptr_t lo, uintptr_t hi) {
+    if (hi <= lo || (hi - lo) < VSPAN_DRAIN_MIN) return 0;
+    if (!atomic_load_explicit(&g_dead_span_n, memory_order_relaxed)) return 0;
+    if (vspan_find_existing_locked(lo, hi) >= 0) return 0;
+    int ov = 0, und = 0; uint64_t bytes = 0;
+    return vspan_dead_query_locked(lo, hi, &ov, &bytes, &und) > 0 && und;
+}
+int vspan_needs_drain_addr(uint64_t addr, uintptr_t *lo_out, uintptr_t *hi_out) {
+    if (!addr || !atomic_load_explicit(&g_dead_span_n, memory_order_relaxed)) return 0;
+    int need = 0; uintptr_t wlo = 0, whi = 0;
+    os_unfair_lock_lock(&g_mu);
+    uintptr_t clo = 0, chi = 0; int bi = -1;
+    if (vseg_contig_locked(addr, &clo, &chi, &bi)) {
+        uintptr_t blo = 0, bhi = 0;
+        int has_buf = vrange_find_max(&g_vbuf, (uintptr_t)addr, &blo, &bhi);
+        uintptr_t want_lo = has_buf ? MAX(blo, clo) : (uintptr_t)addr;
+        uintptr_t want_hi = (has_buf && bhi < chi) ? bhi : chi;
+        if (!(want_lo >= g_pools[bi].lo && want_hi <= g_pools[bi].hi) && vspan_should_drain_locked(want_lo, want_hi)) {
+            need = 1; wlo = want_lo; whi = want_hi;
+        }
+    }
+    os_unfair_lock_unlock(&g_mu);
+    if (need) { if (lo_out) *lo_out = wlo; if (hi_out) *hi_out = whi; }
+    return need;
+}
 static int pool_find_ex_pc(uint64_t addr, uint64_t len, const char *why, const void **promote_mem,
+                           uintptr_t *drain_lo, uintptr_t *drain_hi,
                            uintptr_t *pc_lo, uintptr_t *pc_hi, int *pc_reach, int *pc_whole_ord) {
     if (g_nbig) { int b = big_of(addr); if (b >= 0) return big_lookup(&g_big[b], addr, len, why, promote_mem, pc_lo, pc_hi, pc_reach, pc_whole_ord); }
     int bi = pool_held_base(addr, 1);
@@ -1273,6 +1646,10 @@ static int pool_find_ex_pc(uint64_t addr, uint64_t len, const char *why, const v
                 if (pc_whole_ord) *pc_whole_ord = (buf_backed && min_lo >= g_pools[bi].lo && bhi <= g_pools[bi].hi);
                 return bi;
             }
+            if (drain_lo && drain_hi && vspan_should_drain_locked(want_lo, want_hi)) {
+                *drain_lo = want_lo; *drain_hi = want_hi;
+                return -3;
+            }
             int si = vspan_get_locked(want_lo, want_hi);
             if (si >= 0) {
                 if (pc_lo && pc_hi && pc_reach) {
@@ -1301,6 +1678,10 @@ static int pool_find_ex_pc(uint64_t addr, uint64_t len, const char *why, const v
         if (vrange_find_max(&g_vbuf, (uintptr_t)addr, &blo, &bhi) && blo <= slo && bhi >= shi) {
             slo = MAX(blo, clo); shi = MIN(bhi, chi);
         }
+        if (drain_lo && drain_hi && vspan_should_drain_locked(slo, shi)) {
+            *drain_lo = slo; *drain_hi = shi;
+            return -3;
+        }
         int si = vspan_get_locked(slo, shi);
         if (si >= 0 && pc_lo && pc_hi && pc_reach) {
             *pc_lo = g_pools[si].lo; *pc_hi = g_pools[si].hi; *pc_reach = REACH_SHORT;
@@ -1310,7 +1691,7 @@ static int pool_find_ex_pc(uint64_t addr, uint64_t len, const char *why, const v
     return pool_held(addr, len);
 }
 static int pool_find_ex(uint64_t addr, uint64_t len, const char *why, const void **promote_mem) {
-    return pool_find_ex_pc(addr, len, why, promote_mem, NULL, NULL, NULL, NULL);
+    return pool_find_ex_pc(addr, len, why, promote_mem, NULL, NULL, NULL, NULL, NULL, NULL);
 }
 int pool_find(uint64_t addr, uint64_t len) { return pool_find_ex(addr, len, NULL, NULL); }
 int pool_peek(uint64_t addr) {
@@ -1341,6 +1722,12 @@ uint64_t pool_wired_bytes_locked(uintptr_t lo, uintptr_t hi) {
                 }
         }
         if (is_res) wired += seg_hi - cur;
+        else if (g_pools[q].ngsubs) {
+            for (int j = 0; j < g_pools[q].ngsubs; j++) {
+                uintptr_t slo = MAX(cur, g_pools[q].gsubs[j].lo), shi = MIN(seg_hi, g_pools[q].gsubs[j].hi);
+                if (shi > slo) wired += shi - slo;
+            }
+        }
         cur = seg_hi > cur ? seg_hi : hi;
     }
     return wired;
@@ -1381,12 +1768,20 @@ int mtl_lookup_why_ex(uint64_t addr, uint64_t len, const char *why, void **buf, 
     }
     for (int pass = 0; pass < 2; pass++) {
         const void *promote_mem = NULL;
+        uintptr_t drain_lo = 0, drain_hi = 0;
         uintptr_t pc_lo = 0, pc_hi = 0; int pc_reach = -1, pc_whole_ord = -1;
         os_unfair_lock_lock(&g_mu);
-        int i = pool_find_ex_pc(addr, len, why, pass == 0 ? &promote_mem : NULL, &pc_lo, &pc_hi, &pc_reach, &pc_whole_ord);
+        int i = pool_find_ex_pc(addr, len, why, pass == 0 ? &promote_mem : NULL,
+                                pass == 0 ? &drain_lo : NULL, pass == 0 ? &drain_hi : NULL,
+                                &pc_lo, &pc_hi, &pc_reach, &pc_whole_ord);
         if (i == -2 && promote_mem) {
             os_unfair_lock_unlock(&g_mu);
             mem_call_big_promote(promote_mem, why);
+            continue;
+        }
+        if (i == -3) {
+            os_unfair_lock_unlock(&g_mu);
+            mem_call_vspan_drain(drain_lo, drain_hi);
             continue;
         }
         int ok = 0;
@@ -1396,8 +1791,20 @@ int mtl_lookup_why_ex(uint64_t addr, uint64_t len, const char *why, void **buf, 
                 g_pools[i].n_other++;
                 if (g_pools[i].gmem_skip) { g_pools[i].gmem_skip = 0; atomic_fetch_add(&g_pool_gen, 1); }
                 if (g_pools[i].reach == REACH_SPAN) {
-                    vtouch_add_locked(g_pools[i].lo, g_pools[i].hi);
-                    if (vseg_clear_skip_locked(g_pools[i].lo, g_pools[i].hi, 0)) atomic_fetch_add(&g_pool_gen, 1);
+                    // Mark only the accessed range in g_vtouch—not the entire REACH_SPAN (which can stretch hundreds of MB across unrelated texture segments).
+                    if (len != MTL_LEN_UNKNOWN) {
+                        uint64_t tlen = len ? len : 1;
+                        uintptr_t tlo = (uintptr_t)addr;
+                        uintptr_t thi = tlen <= UINT64_MAX - addr ? (uintptr_t)(addr + tlen) : g_pools[i].hi;
+                        if (thi > g_pools[i].hi) thi = g_pools[i].hi;
+                        if (thi > tlo) {
+                            vtouch_add_locked(tlo, thi);
+                            if (vseg_clear_skip_locked(tlo, thi, 0)) atomic_fetch_add(&g_pool_gen, 1);
+                        }
+                    } else if (!vrange_overlaps(&g_vbuf, (uintptr_t)addr, (uintptr_t)addr + 1)) {
+                        vtouch_add_locked((uintptr_t)addr, (uintptr_t)addr + 1);
+                        if (vseg_clear_skip_locked((uintptr_t)addr, (uintptr_t)addr + 1, 0)) atomic_fetch_add(&g_pool_gen, 1);
+                    }
                 }
             }
             int was_res = g_pools[i].res;

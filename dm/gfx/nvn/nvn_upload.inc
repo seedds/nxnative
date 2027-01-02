@@ -1079,7 +1079,7 @@ static uint64_t g_up_src_made;   // source buffers made (t_upload_src)
 static id<MTLBuffer> up_big_src(uint64_t addr, uint64_t len, uint64_t *off, int may_split) {
     // Not once the raw memory table holds the whole pool (big_full): the lookup finds that buffer. Ocarina of Time's first scene made 4,664 of these in one batch, 2.1 GB counted against the working set for pages already wired
     os_unfair_lock_lock(&g_mu); int k = big_of(addr), in = k >= 0 && !g_big[k].full;
-    if (k < 0 && len) { int i = pool_held(addr, len); in = i >= 0 && !g_pools[i].res && !pool_in_gmem(&g_pools[i]); }
+    if (k < 0 && len) { int i = pool_held(addr, len); in = i >= 0 && !g_pools[i].res && !pool_gmem_whole_locked(&g_pools[i]); }
     os_unfair_lock_unlock(&g_mu);
     if (!in || !len) return nil;
     uintptr_t pg = (uintptr_t)getpagesize(), a = (uintptr_t)addr & ~(pg - 1), b = ((uintptr_t)addr + len + pg - 1) & ~(pg - 1);

@@ -409,7 +409,7 @@ static int tess_prep_hoist(NvProg *pr, const p_draw *dw, const p_draw_idx *di, c
     // Avoid hoisting draws that need per-draw g_vbuf_need zero-padding (which shares global g_vbuf_need state across draws)
     // or would promote a chunked large pool (which drains g_cb and invalidates already-allocated run scratch).
     if (vbuf_need(&vs->rf, &range, NULL), g_vbuf_need_mask) { free(cpi); return 0; }
-    if (allocate && __builtin_expect(atomic_load_explicit(&g_big_chunked_n, memory_order_relaxed) != 0, 0) && big_prog_needs_promote(pr)) { free(cpi); return 0; }
+    if (allocate && __builtin_expect(big_or_vspan_pending(), 0) && big_prog_needs_promote(pr)) { free(cpi); return 0; }
     if (!allocate) { free(cpi); return 1; }
     // Sync lazy uncompressed texture aliases and deferred RT storage mirrors for every draw in the run before Phase 1
     // captures vertices and Phase 2 dispatches hulls (also covers draw 0 after lc_land/rp_flush/rp_end/ubd_land).

@@ -967,7 +967,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
         if (bound_pr && (dw ? dw->prim : di->prim) == 14 && bound_pr->sh[3] && bound_pr->sh[4]) {   // patches, with or without a geometry shader after the domain: nvn_tess.inc
             if (g_mdx_icb) { g_mdx_icb_reject = 1; return; }
             if ((dw && dw->mdi_cnt && !mdi_live(dw->mdi_cnt, dw->mdi_i)) || (di && di->mdi_cnt && !mdi_live(di->mdi_cnt, di->mdi_i))) return;
-            if (__builtin_expect(atomic_load_explicit(&g_big_chunked_n, memory_order_relaxed) != 0, 0)) big_prepare_draw(bound_pr, di);
+            if (__builtin_expect(big_or_vspan_pending(), 0)) big_prepare_draw(bound_pr, di);
             ua_prepare_prog(bound_pr, 0x1f);
             image_prepare(bound_pr, 0x1f);
             tess_draw(bound_pr, dw, di); return;
@@ -975,7 +975,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
         if (bound_pr && bound_pr->sh[2] && bound_pr->sh[2]->geo_vertices) {
             if (g_mdx_icb) { g_mdx_icb_reject = 1; return; }
             if ((dw && dw->mdi_cnt && !mdi_live(dw->mdi_cnt, dw->mdi_i)) || (di && di->mdi_cnt && !mdi_live(di->mdi_cnt, di->mdi_i))) return;
-            if (__builtin_expect(atomic_load_explicit(&g_big_chunked_n, memory_order_relaxed) != 0, 0)) big_prepare_draw(bound_pr, di);
+            if (__builtin_expect(big_or_vspan_pending(), 0)) big_prepare_draw(bound_pr, di);
             ua_prepare_prog(bound_pr, 0x1f);
             image_prepare(bound_pr, (1u << 0) | (1u << 2));
             geo_draw(bound_pr, dw, di, 0); return;
@@ -1104,7 +1104,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
             rp_end();
         }
     }
-    if (__builtin_expect(atomic_load_explicit(&g_big_chunked_n, memory_order_relaxed) != 0, 0)) big_prepare_draw(pr, di);
+    if (__builtin_expect(big_or_vspan_pending(), 0)) big_prepare_draw(pr, di);
     fb_prepare(pr);   // same-pass feedback sampling: copy the snapshot first (see fb_prepare)
     if (pr && __builtin_expect((pr->ad_ltex & 0x1du) != 0 || g_mtk.on || g_geo_mesh.on, 0)) vtx_feedback_split(pr);   // after fb_prepare (substituted depth snapshots keep the pass open) and before order_draw
     if (__builtin_expect(g_enc && pr && pr->c_sw != 1 && (g_rp.order || g_rp.vdraws), 0)) order_draw(pr, g_rp.sm_pass || g_geo_mesh.on || g_mtk.on || g_pvm.on);   // a write after an ordering barrier or earlier draws in the pass
@@ -1940,7 +1940,7 @@ static void dispatch_(const p_dispatch *dp) {
     g_c0_dim_buf = nil;
     // A sampled format view may upgrade its texture and copy its pixels. Prepare the compute table before dispatch_enc's copy-to-dispatch barrier,
     // so any upgrade copy lands before the barrier instead of racing the dispatch (#1743).
-    if (__builtin_expect(atomic_load_explicit(&g_big_chunked_n, memory_order_relaxed) != 0, 0)) big_prepare_shader(cs, 5);
+    if (__builtin_expect(big_or_vspan_pending(), 0)) big_prepare_shader(cs, 5);
     if (__builtin_expect(!pr->cs_ro_pub && S.cprog->serial, 0)) cs_ro_publish(S.cprog->serial, pr);
     g_sb_flip = 0;
     ub_padded_prepare_sh(cs, 5, 1);

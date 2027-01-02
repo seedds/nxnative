@@ -2858,6 +2858,7 @@ static id<MTLBuffer> gmem_map_ex(int commit_res) {
     g_gmem_active = 1;
     for (int k = 0; k < g_nbig; k++) if (!g_big[k].full && addr_meets(g_big[k].lo, g_big[k].hi)) big_full_locked(&g_big[k], "raw global memory's pool table");   // the pool table reaches all of a large pool
     gen = atomic_load(&g_pool_gen); pidx_sort();
+    NSMutableArray<id<MTLBuffer>> *gone = nil;
     for (int k = 0; k < g_npool; k++) {
         pool_ent *p = &g_pools[g_pidx[k]];
         if (p->reach == REACH_SPAN && !p->res) continue;   // emit already-resident REACH_SPANs so interior base segments are not double-wired
@@ -2865,12 +2866,35 @@ static id<MTLBuffer> gmem_map_ex(int commit_res) {
         // A sparse virtual segment or ordinary pool covered by live block-linear textures, or a dedicated SHADER_CODE pool
         // with shader programs placed by nvnProgramSetShaders and no GPU data use, needs no zero-copy buffer in gmem_map.
         if (pool_gmem_skippable_locked(p)) {
+            if (p->ngsubs) { if (!gone) gone = [NSMutableArray array]; pool_drop_gsubs_locked(p, gone); }
             p->gmem_skip = 1;
             continue;
         }
         p->gmem_skip = 0;
         uint64_t lo = MAX((uint64_t)p->lo, end), hi = p->hi;
         if (lo >= hi) continue;
+        if (!gone) gone = [NSMutableArray array];
+        if (pool_gmem_prepare_carve_locked(p, gone)) {
+            for (int j = 0; j < p->ngsubs; j++) {
+                const pool_gsub *s = &p->gsubs[j];
+                uint64_t slo = MAX((uint64_t)s->lo, end), shi = s->hi;
+                if (slo >= shi) continue;
+                uint64_t delta = s->gpu - s->base;
+                while (slo < shi) {
+                    if (n == DMSH_GMEM_MAP_ENTRIES) { over++; break; }
+                    uint64_t sub_hi = shi;
+                    uint64_t next4g = ((slo >> 32) + 1) << 32;
+                    if (next4g > slo && next4g < sub_hi) sub_hi = next4g;
+                    if (sub_hi - slo > UINT32_MAX) sub_hi = slo + (1ull << 31);
+                    uint8_t *entry = t + (size_t)n++ * DMSH_GMEM_MAP_ENTRY;
+                    uint64_t e[4] = {slo, sub_hi, delta, (uint64_t)(uint32_t)(sub_hi - slo) << 32};
+                    memcpy(entry, e, sizeof e);
+                    slo = sub_hi;
+                }
+                if (slo > end) end = slo;
+            }
+            continue;
+        }
         if (!p->res) { pool_materialize(p); res_add(p->buf); p->res = 1; g_pool_res_n++; }
         uint64_t delta = p->gpu - p->base;
         // Split ranges that cross a 4 GiB boundary (or span a full 4 GiB) into 4 GiB-aligned / 2 GiB sub-ranges so every entry carries a non-zero 32-bit span
@@ -2887,6 +2911,7 @@ static id<MTLBuffer> gmem_map_ex(int commit_res) {
         }
         if (lo > end) end = lo;
     }
+    if (gone && gone.count) pool_gone_release(gone);
     os_unfair_lock_unlock(&g_mu);
     for (int k = n; k < g_gmem_t_hi; k++) {
         uint64_t z[4] = {~0ull, 0, 0, 0};

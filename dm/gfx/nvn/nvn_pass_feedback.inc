@@ -137,9 +137,13 @@ static __attribute__((noinline)) void sh_lists_make(__unsafe_unretained NvShader
 static inline void sh_lists(__unsafe_unretained NvShader *sh) { if (__builtin_expect(__atomic_load_n(&sh->lists_nb, __ATOMIC_ACQUIRE) != sh->rf.nb + 1, 0)) sh_lists_make(sh); }
 static inline int sh_tex_list(__unsafe_unretained NvShader *sh, const uint8_t **l) { sh_lists(sh); *l = sh->tex_idx; return sh->tex_n; }
 static inline int sh_buf_list(__unsafe_unretained NvShader *sh, const uint8_t **l) { sh_lists(sh); *l = sh->buf_idx; return sh->buf_n; }
-// Pre-promote any chunked large pool that a shader's unknown-length bindings (size=0 SBUFP / SBUFU / SBUFQ / GMEM) will touch, before a render or compute encoder opens, so old chunks are drained and freed first.
+static inline int big_or_vspan_pending(void) {
+    return atomic_load_explicit(&g_big_chunked_n, memory_order_relaxed) != 0 ||
+           atomic_load_explicit(&g_dead_span_n, memory_order_relaxed) != 0;
+}
+// Pre-promote any chunked large pool (or drain retired REACH_SPANs) that a shader's unknown-length bindings (size=0 SBUFP / SBUFU / SBUFQ / GMEM) will touch, before a render or compute encoder opens, so old chunks/spans are drained and freed first.
 static void big_prepare_shader(__unsafe_unretained NvShader *sh, int nvn_stage) {
-    if (!sh || !atomic_load_explicit(&g_big_chunked_n, memory_order_relaxed)) return;
+    if (!sh || !big_or_vspan_pending()) return;
     sh_lists(sh);
     if (!sh->has_unk_buf) return;
     int gm = 0;
@@ -164,13 +168,13 @@ static void big_prepare_shader(__unsafe_unretained NvShader *sh, int nvn_stage) 
     if (gm) big_prepare_gmem();
 }
 static void big_prepare_draw(__unsafe_unretained NvProg *pr, const p_draw_idx *di) {
-    if (!atomic_load_explicit(&g_big_chunked_n, memory_order_relaxed)) return;
+    if (!big_or_vspan_pending()) return;
     if (di && di->ind) big_prepare_addr(di->ibuf, "indirect index buffer");
     if (!pr) return;
     for (int st = 0; st < 5; st++) if (pr->sh[st]) big_prepare_shader(pr->sh[st], st);
 }
 static int big_prog_needs_promote(__unsafe_unretained NvProg *pr) {
-    if (!pr || !atomic_load_explicit(&g_big_chunked_n, memory_order_relaxed)) return 0;
+    if (!pr || !big_or_vspan_pending()) return 0;
     for (int st = 0; st < 5; st++) {
         NvShader *sh = pr->sh[st];
         if (!sh) continue;
@@ -179,14 +183,17 @@ static int big_prog_needs_promote(__unsafe_unretained NvProg *pr) {
         for (int i = 0; i < sh->buf_n; i++) {
             const nvn_rbind *b = &sh->rf.b[sh->buf_idx[i]];
             if (b->kind == NVN_RB_SBUFP) {
-                if (b->reg < 16 && S.ssbo[st][b->reg].addr && !S.ssbo[st][b->reg].size && big_chunk_mem_for_addr(S.ssbo[st][b->reg].addr)) return 1;
+                if (b->reg < 16 && S.ssbo[st][b->reg].addr && !S.ssbo[st][b->reg].size &&
+                    (big_chunk_mem_for_addr(S.ssbo[st][b->reg].addr) || vspan_needs_drain_addr(S.ssbo[st][b->reg].addr, NULL, NULL))) return 1;
             } else if (b->kind == NVN_RB_SBUFU) {
                 uint64_t addr = 0; ubo_read(st, b->reg, b->off, 8, &addr);
-                if (big_chunk_mem_for_addr(ucb_handle_addr(addr))) return 1;
+                uint64_t a = ucb_handle_addr(addr);
+                if (big_chunk_mem_for_addr(a) || vspan_needs_drain_addr(a, NULL, NULL)) return 1;
             } else if (b->kind == NVN_RB_SBUFQ) {
                 uint64_t addr = 0; const uint8_t *pb = S.push[0];
                 if (b->off + 8u <= sizeof S.push[0]) memcpy(&addr, pb + b->off, 8);
-                if (big_chunk_mem_for_addr(ucb_handle_addr(addr))) return 1;
+                uint64_t a = ucb_handle_addr(addr);
+                if (big_chunk_mem_for_addr(a) || vspan_needs_drain_addr(a, NULL, NULL)) return 1;
             } else if (b->kind == NVN_RB_GMEM) {
                 if (big_gmem_needs_promote()) return 1;
             }

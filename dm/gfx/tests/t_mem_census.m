@@ -314,6 +314,32 @@ int main(void) { @autoreleasepool {
     settle();
     free(p_dir); free(p_gm); free(p_nr);
 
+    // 7. Carved partial-vtex pool census attribution & res_top ', sub' annotation (#4800)
+    void *p_carve = NULL;
+    if (posix_memalign(&p_carve, 16384, 8 << 20)) abort();
+    memset(p_carve, 0, 8 << 20);
+    pool_t carve_pool = {.magic = MAGIC('P','O','O','L'), .flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED, .mem = p_carve, .size = 8 << 20};
+    mtl_pool_add_flags(p_carve, carve_pool.size, carve_pool.flags);
+    // 1024x1024 RGBA8 block-linear = 4 MiB covering [0, 4 MiB) of the 8 MiB pool -> carved to 4 MiB sub-buffer over [4 MiB, 8 MiB)
+    tex_t carve_tex = {.magic = MAGIC('T','E','X',0), .serial = 96201, .pool = &carve_pool, .mem = (uint8_t *)p_carve, .off = 0};
+    carve_tex.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 1024, .height = 1024, .depth = 1, .levels = 1, .samples = 1};
+    nvn_tex_layout(&carve_tex.d, &carve_tex.L); mtl_tex_init(&carve_tex);
+    mtl_pool_addressed(p_carve, carve_pool.size);
+    CHECK(gmem_map() != nil, "gmem_map carves 8 MiB partial-vtex pool to 4 MiB sub-buffer");
+    nlines = census_capture("t_carve", ^{ res_top("t_carve"); mem_census("t_carve"); });
+    gmv_n = gmv_b = gmo_n = gmo_b = gmb_n = gmb_b = gmt_n = gmt_b = gmx_n = gmx_b = gme_n = gme_b = gmc_n = gmc_b = gmp_n = gmp_b = 0;
+    parsed_gm = sscanf(g_census_gm,
+        "virtual %llu (%llu MB), ordinary %llu (%llu MB); by reason: vbuf %llu (%llu MB), vtouch %llu (%llu MB), partial-vtex %llu (%llu MB), no-vtex %llu (%llu MB); flags: CPU_NO_ACCESS %llu (%llu MB), COMPRESSIBLE %llu (%llu MB)",
+        &gmv_n, &gmv_b, &gmo_n, &gmo_b, &gmb_n, &gmb_b, &gmt_n, &gmt_b, &gmx_n, &gmx_b, &gme_n, &gme_b, &gmc_n, &gmc_b, &gmp_n, &gmp_b);
+    CHECK(nlines >= 8 && parsed_gm == 16 && gmo_n == 1 && gmo_b == 4 && gmx_n == 1 && gmx_b == 4,
+          "census reports carved 4 MiB sub-buffer bytes (not 8 MiB whole pool) under partial-vtex");
+    CHECK(strstr(g_restop_bufs, ", sub]") != NULL, "res_top annotates carved sub-buffer with ', sub'");
+    if (failed) { fprintf(stderr, "  gm: %s", g_census_gm); fprintf(stderr, "  bufs:\n%s", g_restop_bufs); }
+    mtl_tex_release(&carve_tex);
+    mtl_pool_del(p_carve);
+    settle();
+    free(p_carve);
+
     mtl_sub_commit(); mtl_drain(); free(na_mem); free(cv_mem);
     printf("t_mem_census: %d checks, %d failed\n", checks, failed);
     return failed != 0;

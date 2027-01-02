@@ -876,15 +876,60 @@ static void big_drop_chunk_textures(NSArray<id<MTLBuffer>> *old_bufs, int gpu_dr
     if (dropped_objs) CFRelease(dropped_objs);
     CFRelease(buf_set);
 } }
-static void big_retired_chunks_flush(void) {
+static void big_retired_chunks_flush_ex(int gpu_drained) {
     if (!atomic_load_explicit(&g_big_retire_n, memory_order_acquire)) return;
     NSArray<id<MTLBuffer>> *bufs = nil;
     os_unfair_lock_lock(&g_big_retire_lk);
     if (g_big_retire.count) { bufs = [g_big_retire copy]; [g_big_retire removeAllObjects]; }
     atomic_store_explicit(&g_big_retire_n, 0, memory_order_release);
     os_unfair_lock_unlock(&g_big_retire_lk);
-    if (bufs.count) big_drop_chunk_textures(bufs, 0);
+    if (bufs.count) big_drop_chunk_textures(bufs, gpu_drained);
 }
+static void big_retired_chunks_flush(void) { big_retired_chunks_flush_ex(0); }
+static void vspan_drain(uintptr_t lo, uintptr_t hi) { @autoreleasepool {
+    if (!atomic_load_explicit(&g_dead_span_n, memory_order_acquire)) return;
+    int can_drain = big_can_drain_now();
+    if (can_drain) big_retired_chunks_flush();
+    defer_drain();
+    res_commit();
+    int ov = 0, und = 0; uint64_t bytes = 0;
+    os_unfair_lock_lock(&g_mu);
+    int alive = vspan_dead_query_locked(lo, hi, &ov, &bytes, &und);
+    os_unfair_lock_unlock(&g_mu);
+    if (!alive || !und || !can_drain) return;
+    uint64_t ws = g_dev ? (uint64_t)g_dev.recommendedMaxWorkingSetSize : 0;
+    if (!ov && bytes < (32ull << 20) && res_budget_pressure(res_alloc_bytes_total(), ws) < 1) return;
+    int drained = 1;
+    if (g_cb && on_sub_thread()) {
+        drained = gpu_read_wait(WS_DIAG);
+        up_wait_zero(&g_up_pending, WS_DIAG);
+        args_dirty_all();
+    } else if (!g_cb) {
+        mtl_finish_gpu();
+    } else {
+        drained = 0;
+    }
+    if (drained) {
+        @autoreleasepool {
+            NSMutableArray<id<MTLBuffer>> *dead_bufs = [NSMutableArray array];
+            os_unfair_lock_lock(&g_big_retire_lk);
+            if (g_big_retire.count) { [dead_bufs addObjectsFromArray:g_big_retire]; [g_big_retire removeAllObjects]; }
+            atomic_store_explicit(&g_big_retire_n, 0, memory_order_release);
+            os_unfair_lock_unlock(&g_big_retire_lk);
+            os_unfair_lock_lock(&g_mu);
+            vspan_dead_snapshot_locked(dead_bufs);
+            os_unfair_lock_unlock(&g_mu);
+            if (dead_bufs.count) big_drop_chunk_textures(dead_bufs, 1);
+            dead_bufs = nil;
+        }
+        defer_drain_wait();
+        res_commit();
+    }
+    os_unfair_lock_lock(&g_mu);
+    vspan_dead_refresh_locked();
+    if (drained) vspan_dead_mark_drained_locked();
+    os_unfair_lock_unlock(&g_mu);
+} }
 // Promote a large chunked pool (`mem`) to a single whole-pool buffer without double-wiring prior chunks alongside it:
 // drain in-flight GPU work, drop buffer-backed textures viewing the old chunks, remove and release the old chunks via res_commit(), and only then allocate and commit the whole-pool buffer.
 // Caller holds no locks and no active command encoder (outside rp_begin / dispatch_enc / enc_c_begin).
@@ -982,6 +1027,8 @@ static const void *big_chunk_mem_for_addr(uint64_t addr) {
 static void big_prepare_addr(uint64_t addr, const char *why) {
     const void *mem = big_chunk_mem_for_addr(addr);
     if (mem) big_promote(mem, why);
+    uintptr_t dlo = 0, dhi = 0;
+    if (vspan_needs_drain_addr(addr, &dlo, &dhi)) vspan_drain(dlo, dhi);
 }
 // On < 6 GiB working sets (8 GB iOS devices), avoid wiring a multi-GB chunked pool whole for DrawElementsIndirect
 // when its index buffer is not bounded by a compact NVNbuffer (raw nvnMemoryPoolGetBufferAddress or a giant mega-buffer).

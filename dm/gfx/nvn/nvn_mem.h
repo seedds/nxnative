@@ -34,6 +34,7 @@ typedef struct {
     void (*reg_pool_bump)(void);
     int (*big_can_drain)(void);
     void (*big_promote)(const void *mem, const char *why);
+    void (*vspan_drain)(uintptr_t lo, uintptr_t hi);
 } nvn_mem_hooks;
 
 void nvn_mem_set_runtime_hooks(const nvn_mem_hooks *hooks);
@@ -54,6 +55,13 @@ extern void (*g_pool_gone_between)(void);   // test hook (t_pool_retire): runs b
 //   REACH_SHORT  a chunk or segmented sparse run that ends before its contiguous pool does (answers only lookups with a known length in pc_holds)
 //   REACH_SPAN   a cross-segment zero-copy buffer over contiguous sparse segments
 enum { REACH_WHOLE, REACH_END, REACH_SHORT, REACH_SPAN };
+enum { GMEM_VTEX_HOLE_MIN = 128u << 10, GMEM_VTEX_RECARVE_MIN = 256u << 10, GMEM_MAX_SUBS = 16 };
+enum { VSPAN_DRAIN_MIN = 16u << 20 };
+typedef struct {
+    uintptr_t lo, hi, base;
+    __unsafe_unretained id<MTLBuffer> buf;
+    uint64_t gpu, blen;
+} pool_gsub;
 typedef struct {
     uintptr_t lo, hi;
     uintptr_t base;
@@ -69,6 +77,9 @@ typedef struct {
     uint32_t flags;
     int gmem_skip;
     uint8_t shcode;
+    uint8_t gsubs_dirty;
+    int ngsubs;
+    pool_gsub *gsubs;
 } pool_ent;
 
 extern pool_ent *g_pools;
@@ -172,6 +183,16 @@ extern addr_range *g_vtouch;
 int addr_meets(uintptr_t lo, uintptr_t hi);
 int pool_in_gmem(const pool_ent *p);
 int pool_gmem_skippable_locked(const pool_ent *p);
+int pool_gmem_whole_locked(const pool_ent *p);
+void pool_drop_gsubs_locked(pool_ent *p, NSMutableArray<id<MTLBuffer>> *gone);
+int pool_gmem_prepare_carve_locked(pool_ent *p, NSMutableArray<id<MTLBuffer>> *gone);
+uint64_t pool_gsubs_bytes_locked(const pool_ent *p);
+extern _Atomic unsigned g_dead_span_n;
+void vspan_dead_refresh_locked(void);
+int vspan_dead_query_locked(uintptr_t lo, uintptr_t hi, int *overlap_out, uint64_t *bytes_out, int *undrained_out);
+void vspan_dead_snapshot_locked(NSMutableArray<id<MTLBuffer>> *out);
+void vspan_dead_mark_drained_locked(void);
+int vspan_needs_drain_addr(uint64_t addr, uintptr_t *lo_out, uintptr_t *hi_out);
 int vrange_put(vrange_tab *t, uint64_t key, const void *pool, uintptr_t lo, uintptr_t hi);
 int vrange_del(vrange_tab *t, uint64_t key, uintptr_t *out_lo, uintptr_t *out_hi);
 int vrange_drop_pool(vrange_tab *t, const void *pool);

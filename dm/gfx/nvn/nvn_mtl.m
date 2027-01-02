@@ -871,6 +871,7 @@ static int reg_read(uint64_t g, int *id_, int *samp) {   // → 0 when note g is
 }
 static int big_can_drain_now(void);
 static void big_promote(const void *mem, const char *why);
+static void vspan_drain(uintptr_t lo, uintptr_t hi);
 static void big_retired_chunks_flush(void);
 static void mtl_mem_reg_pool_bump(void) { reg_bump(-1, REG_POOL); }
 static uint64_t mtl_sub_serial(void);
@@ -940,6 +941,7 @@ static __attribute__((constructor)) void mtl_mem_hooks_register(void) {
         .reg_pool_bump = mtl_mem_reg_pool_bump,
         .big_can_drain = big_can_drain_now,
         .big_promote = big_promote,
+        .vspan_drain = vspan_drain,
     };
     nvn_mem_set_runtime_hooks(&hooks);
     static const nvn_shader_hooks sh_hooks = {
@@ -1703,6 +1705,11 @@ void mtl_sub_begin(void) {
     movie_kept_flush();
     sub_cut_begin();
     defer_drain();
+    if (__builtin_expect(atomic_load_explicit(&g_dead_span_n, memory_order_relaxed) != 0, 0)) {
+        os_unfair_lock_lock(&g_mu);
+        vspan_dead_refresh_locked();
+        os_unfair_lock_unlock(&g_mu);
+    }
     rh_trim();
     pm_probe_sync();   // advance g_pm_probe_tu only once a complete mark-ON frame has finished on the GPU
     tu_clock_tick();   // advance g_tu_now before mem_trim and periodic sweeps
@@ -7784,9 +7791,19 @@ void mem_census(const char *why) { @autoreleasepool {
                 if (![by_flags objectForKey:(__bridge id)key]) [by_flags setObject:@(((uint64_t)(!r->gone && r->t.pool && r->t.pool->magic == MAGIC('P', 'O', 'O', 'L') ? r->t.pool->flags : 0) << 32) | r->t.d.flags) forKey:(__bridge id)key]; } } }
     os_unfair_lock_unlock(&g_rmu);
     NSHashTable *waiting = [NSHashTable hashTableWithOptions:NSPointerFunctionsOpaqueMemory | NSPointerFunctionsOpaquePersonality];
-    pthread_mutex_lock(&g_deferred_mu); for (NvDeferredRelease *d in g_deferred) { id<MTLTexture> b = census_base(d->object); if (b) { [waiting addObject:(__bridge id)(__bridge void *)b]; [keep addObject:b]; } } pthread_mutex_unlock(&g_deferred_mu);
+    NSHashTable *waiting_bufs = [NSHashTable hashTableWithOptions:NSPointerFunctionsOpaqueMemory | NSPointerFunctionsOpaquePersonality];
+    pthread_mutex_lock(&g_deferred_mu);
+    for (NvDeferredRelease *d in g_deferred) {
+        id<MTLTexture> b = census_base(d->object);
+        if (b) { [waiting addObject:(__bridge id)(__bridge void *)b]; [keep addObject:b]; }
+        else if (!d->keep_resident && [d->object conformsToProtocol:@protocol(MTLBuffer)]) {
+            [waiting_bufs addObject:(__bridge id)(__bridge void *)d->object];
+            [keep addObject:d->object];
+        }
+    }
+    pthread_mutex_unlock(&g_deferred_mu);
     uint64_t small_n[2][2] = {{0}}, small_b[2][2] = {{0}};   // [texture][shared storage]: residency objects of 64 KB or less
-    uint64_t n_ret = 0, b_ret = 0, n_named = 0, b_named = 0, n_wait = 0, b_wait = 0, n_none = 0, b_none = 0, n_buf = 0, b_buf = 0;
+    uint64_t n_ret = 0, b_ret = 0, n_named = 0, b_named = 0, n_wait = 0, b_wait = 0, n_none = 0, b_none = 0, n_buf = 0, b_buf = 0, n_buf_wait = 0, b_buf_wait = 0;
     enum { NF = 24 }; struct { unsigned long pf; uint64_t n, b; } fm[NF] = {{0}}; int nfm = 0;
     // Double-residency accounting by pool type (0: CPU_NO_ACCESS, 1: CPU-visible, 2: virtual/sparse)
     uint64_t dh_n[3] = {0}, dh_mtl[3] = {0}, dh_if_n[3] = {0}, dh_if_mtl[3] = {0};
@@ -7802,7 +7819,11 @@ void mem_census(const char *why) { @autoreleasepool {
     if (tres.count) res = res ? [res arrayByAddingObjectsFromArray:tres] : tres;
     for (id<MTLAllocation> o in res) { uint64_t z = res_bytes(o);
         if (z <= 65536) { int tx = [(id)o conformsToProtocol:@protocol(MTLTexture)], sh = ((id<MTLResource>)o).storageMode == MTLStorageModeShared; small_n[tx][sh]++; small_b[tx][sh] += z; }
-        if (![(id)o conformsToProtocol:@protocol(MTLTexture)]) { n_buf++; b_buf += z; continue; }
+        if (![(id)o conformsToProtocol:@protocol(MTLTexture)]) {
+            n_buf++; b_buf += z;
+            if ([waiting_bufs containsObject:(__bridge id)(__bridge void *)o]) { n_buf_wait++; b_buf_wait += z; }
+            continue;
+        }
         id<MTLTexture> t = (id)o; if (t.parentTexture) continue;
         unsigned long pf = (unsigned long)t.pixelFormat; int i = 0; while (i < nfm && fm[i].pf != pf) i++; if (i == nfm && nfm < NF) fm[nfm++].pf = pf; if (i < NF) { fm[i].n++; fm[i].b += z; }
         if ([named containsObject:(__bridge id)(__bridge void *)t]) { n_named++; b_named += z; }
@@ -7922,8 +7943,8 @@ void mem_census(const char *why) { @autoreleasepool {
           uint64_t span = (uint64_t)(p->hi - p->lo);
           int c = p->n_tex_reads && p->n_other ? 3 : p->n_other ? 1 : p->n_tex_reads ? 0 : 2;
           nb[c]++; bb[c] += span;
-          if (!p->res) { nr_n++; nr_b += span; continue; }
-          uint64_t rb = p->blen ? p->blen : span;
+          if (!p->res && !p->ngsubs) { nr_n++; nr_b += span; continue; }
+          uint64_t rb = p->res ? (p->blen ? p->blen : span) : pool_gsubs_bytes_locked(p);
           if (p->n_other) { r_dir_n++; r_dir_b += rb; }
           else if (pool_in_gmem(p)) {
               r_gm_n++; r_gm_b += rb;
@@ -7938,6 +7959,7 @@ void mem_census(const char *why) { @autoreleasepool {
           else { r_oth_n++; r_oth_b += rb; }
       }
       os_unfair_lock_unlock(&g_mu);
+      if (n_buf_wait) MLOG("%s census: deferred buffers %llu (%llu MB)", why, (unsigned long long)n_buf_wait, (unsigned long long)(b_buf_wait >> 20));
       MLOG("%s census: memory pools looked up only by texture uploads %llu, %llu MB; by other uses only %llu, %llu MB; by both %llu, %llu MB; by nothing %llu, %llu MB", why,
            (unsigned long long)nb[0], (unsigned long long)(bb[0] >> 20), (unsigned long long)nb[1], (unsigned long long)(bb[1] >> 20), (unsigned long long)nb[3], (unsigned long long)(bb[3] >> 20), (unsigned long long)nb[2], (unsigned long long)(bb[2] >> 20));
       MLOG("%s census: resident memory pools: direct %llu (%llu MB); gmem_map-only %llu (%llu MB); other %llu (%llu MB); non-resident %llu (%llu MB)", why,

@@ -373,7 +373,7 @@ static int pv_mesh_draw(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
         if (!nprims || !instances) return 1;
         groups_x = (nprims + P - 1u) / P;
     }
-    if (__builtin_expect(atomic_load_explicit(&g_big_chunked_n, memory_order_relaxed) != 0, 0)) big_prepare_draw(pr, di);
+    if (__builtin_expect(big_or_vspan_pending(), 0)) big_prepare_draw(pr, di);
 
     if (di && !strip) {
         if (ia) {

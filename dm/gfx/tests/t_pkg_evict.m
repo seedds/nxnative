@@ -97,16 +97,20 @@ int main(void) { @autoreleasepool {
     os_unfair_lock_lock(&g_rmu); seen_stamp_used(g_tu_now, 1); os_unfair_lock_unlock(&g_rmu);
     { NvPkg *p = tex_get(t[0].serial); if (p) p->used_tu = g_tu_now; } g_treg[ID0].used = g_tu_now;
     g_treg[ID0 + 1].used = g_tu_now; { NvPkg *p = tex_get(t[1].serial); if (p) p->used_tu = g_tu_now; }
-    // On macOS default mp_act_level() is 2: warn (1) alone does not trigger sustained sweep
+    // On macOS default mp_act_level() is 2, so warn (1) queues no mem_trim; the warn-level sweep still evicts once idle and past PKG_SWEEP_DS.
     mem_pressure_event(1);
     g_tu_now += PKG_IDLE_DS + PKG_SWEEP_DS;
     g_treg[ID0 + 1].used = g_tu_now; { NvPkg *p = tex_get(t[1].serial); if (p) p->used_tu = g_tu_now; }
-    was_n = g_evict_n; mtl_sub_begin(); finish();
-    CHECK("below mp_act_level sustained warn does not evict on macOS", TARGET_OS_IPHONE || (g_evict_n == was_n && tex_get(t[0].serial)));
+    was_n = g_evict_n; uint64_t mp_trims0 = atomic_load(&g_mp_trims), mp_freed0 = atomic_load(&g_mp_freed); sweep0 = atomic_load(&g_sweep_n); int want0 = atomic_load(&g_mp_want);
+    mtl_sub_begin(); finish();
+    CHECK("sustained warn sweeps idle texture without mem_trim on macOS", TARGET_OS_IPHONE || (want0 == 0 && g_evict_n == was_n + 1 && tex_get(t[0].serial) == nil && atomic_load(&g_mp_trims) == mp_trims0 + 1 && atomic_load(&g_mp_freed) > mp_freed0 && atomic_load(&g_sweep_n) == sweep0));
     // Critical (2) arrives while texture 0 is fresh: initial mem_trim evicts nothing and stamps g_sweep_last
+    ((uint32_t *)g_seen_buf.contents)[ID0 / 32] |= 1u << (ID0 % 32);
+    CHECK("reloaded after warn sweep", entry(ID0, NULL) != dummy && [tex_get(t[0].serial) isKindOfClass:[NvPkg class]]);
+    os_unfair_lock_lock(&g_rmu); seen_stamp_used(g_tu_now, 1); os_unfair_lock_unlock(&g_rmu);
     g_treg[ID0].used = g_tu_now; { NvPkg *p = tex_get(t[0].serial); if (p) p->used_tu = g_tu_now; }
     mem_pressure_event(2);
-    was_n = g_evict_n; uint64_t mp_trims0 = atomic_load(&g_mp_trims), mp_freed0 = atomic_load(&g_mp_freed); sweep0 = atomic_load(&g_sweep_n);
+    was_n = g_evict_n; mp_trims0 = atomic_load(&g_mp_trims); mp_freed0 = atomic_load(&g_mp_freed); sweep0 = atomic_load(&g_sweep_n);
     mtl_sub_begin(); finish();
     CHECK("fresh texture survives initial critical trim", g_evict_n == was_n && tex_get(t[0].serial) && atomic_load(&g_mp_trims) == mp_trims0 + 1 && g_sweep_last == g_tu_now);
     // Advance past PKG_IDLE_DS with no new OS event while g_mp_cur remains 2: sustained sweep evicts texture 0 and credits pressure counters

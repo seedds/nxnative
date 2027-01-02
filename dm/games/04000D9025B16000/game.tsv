@@ -1,0 +1,37 @@
+# Minecraft Dungeons II (Switch 2, base v0 / NUP v131072, display version 1.1.1.0)
+# Unreal Engine 5.6.1, Havok 2025.1, Wwise, NintendoSDK_movie, SDK 20.5.15 (Ounce), NVN2. Format: see dm/games/README.md.
+
+# ---- Identity ----
+title_id	04000D9025B16000
+program_id	04000D9025B16000
+
+# ---- App ----
+name	Minecraft Dungeons II
+ipa	MinecraftDungeonsII.ipa
+app_category	public.app-category.action-games
+
+# ---- Versions ----
+build	v0	1.1.1.0	main=65703912e2a501a5e0fa210acbc5bffd	subsdk0=2f1ad4154aecbb0c128030906af67685	sdk=820cd7d096aac448693f504400cc2375
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Dungeons/Content/Paks/Dungeons-Switch2.ucas
+zip_store	.cache:.headers:.mp4:.pak:.ttf:.txt:.ucas:.utoc:.metallib
+
+# ---- Memory ----
+# The NPDM declares 20 MiB of system resource (IsVirtualAddressMemoryEnabled). Unreal's 62 GiB engine
+# reservation and FMallocBinned3 are handled by the shared Unreal matchers; alias usage reached +2.00 GB.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x1400000
+
+# ---- Graphics ----
+# The game selects near-zero depth through nvnDeviceSetDepthMode at boot and runs natively at 60 fps.
+depth_mode	zero
+shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
+shader_note	Minecraft Dungeons II shaders

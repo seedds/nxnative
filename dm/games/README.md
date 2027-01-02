@@ -432,6 +432,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Mina the Hollower – Nintendo Switch 2 Edition](0400DCD01F306000/README.md) | `0400DCD01F306000` | 1.0.5 (Switch 2, Mac ship deck tested) | 21.4.3 (Ounce) | Yacht Club Games' engine | NVN2 | — |
 | [Minecraft Dungeons](01006C100EC08000/README.md) | `01006C100EC08000` | 1.17.0.0 (Mac offline opening checked) | 7.7.0 | Unreal Engine 4.22 | NVN | [60 fps target](01006C100EC08000/README.md#frame-rate) |
 | [Minecraft Dungeons II](0100A7C01B792000/README.md) | `0100A7C01B792000` | 1.1.3.0 | 20.5.15 | Unreal Engine 5, Wwise, Havok | NVN | 60 fps target, [120 fps option](0100A7C01B792000/README.md#frame-rate) |
+| [Minecraft Dungeons II](04000D9025B16000/README.md) | `04000D9025B16000` | 1.1.1.0 (Switch 2, Mac opening verified) | 20.5.15 (Ounce) | Unreal Engine 5.6.1, Havok, Wwise, NintendoSDK_movie | NVN2 | — |
 | [Minecraft for Nintendo Switch](0100D71004694000/README.md) | `0100D71004694000` | 1.26.62 | 20.5.14 | RenderDragon, FMOD | Vulkan | — |
 | [Minecraft: Nintendo Switch 2 Edition](04008A90274EC000/README.md) | `04008A90274EC000` | 26.60 (Switch 2, Mac Vibrant Visuals world tested) | 20.5.14 (Ounce) | RenderDragon, FMOD | Vulkan | — |
 | [Minecraft Legends](01007C6012CC8000/README.md) | `01007C6012CC8000` | 1.18.19068.0 (Mac campaign intro checked) | 14.3.0 | RenderDragon, FMOD, Bink 2 | NVN | — |

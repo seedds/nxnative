@@ -35,7 +35,8 @@ int save_sync_choice_used(void) { return choice_used; }
 static int checks, fails;
 #define CHECK(c, s) do { checks++; int ok = !!(c); fails += !ok; printf("%s %s\n", ok ? "✓" : "✗", s); } while (0)
 static void reset(void) {
-    g_mqh = g_mqn = 0; g_focus = 1; g_seen = 1; g_applets = 0; g_opmode = 1; g_ntf_opmode = g_ntf_perfmode = 0; g_focus_mode = -1;
+    g_mqh = g_mqn = 0; g_focus = 1; g_seen = 1; g_applets = 0; g_opmode = 1; g_ntf_opmode = g_ntf_perfmode = 0; g_focus_mode = 0;
+    applet_suspended = 0;
     pthread_mutex_lock(&g_exit_lock);
     g_exit_depth = g_exit_asked = g_exit_logs = 0; g_exit_done = NULL; g_exit_t0 = 0;
     pthread_mutex_unlock(&g_exit_lock);
@@ -61,7 +62,7 @@ static int child_burst(int kind) {
     fflush(stdout); pid_t p = fork(); if (p < 0) return 0;
     if (!p) {
         child_kind = kind; signal(SIGABRT, abort_exit); signal(SIGALRM, abort_exit); alarm(10); reset();
-        g_ntf_opmode = g_ntf_perfmode = 1;
+        g_ntf_opmode = g_ntf_perfmode = 1; h_oe_SetFocusMode(2);
         if (kind == 4) {
             pthread_t producer;
             pthread_create(&producer, NULL, mode_change, NULL);
@@ -243,6 +244,7 @@ static void exit_request_checks(void) {
 
     // Nested Enter/Leave: continuation fires only when depth drops to 0; MSG_EXIT is not merged with state notifications
     reset(); atomic_store(&exit_done_calls, 0);
+    h_oe_SetFocusMode(2);
     dm_focus_set(2);
     h_oe_EnterExit(); h_oe_EnterExit();
     CHECK(dm_oe_request_exit(exit_done_cb) == 1, "nested exit lock defers quit");
@@ -325,7 +327,17 @@ static void touch_mode_checks(void) {
     CHECK(touch_samp_ok, "touch: the sample numbers rise by one from read to read in both modes");
 }
 int main(void) {
-    unsetenv("DM_OE_SCRIPT"); reset();
+    unsetenv("DM_OE_SCRIPT");
+    // Startup default matches Horizon's oe::Initialize -> SetFocusHandlingMode(0) (SuspendHomeSleep: no focus notifications)
+    dm_focus_set(2);
+    CHECK(empty() && h_oe_GetFocus() == 2, "startup default (mode 0): focus loss queues no 15, state is queried as 2");
+    dm_focus_set(1);
+    CHECK(empty() && h_oe_GetFocus() == 1, "startup default (mode 0): focus return queues no 15");
+    dm_applet_enter("test");
+    CHECK(empty() && h_oe_GetFocus() == 2 && !applet_suspended, "startup default (mode 0): applet open queues no 15 and does not suspend");
+    dm_applet_leave();
+    CHECK(empty() && h_oe_GetFocus() == 1, "startup default (mode 0): applet close queues no 15");
+    reset();
     CHECK(h_oe_InactivityMode() == 0 && !h_oe_InactivityExtQ(), "inactivity extension starts disabled");
     h_oe_InactivityExtSafe(1);
     CHECK(h_oe_InactivityMode() == 1 && h_oe_InactivityExtQ(), "normal inactivity extension is mode 1");
@@ -345,18 +357,19 @@ int main(void) {
     dm_focus_set(1); dm_set_opmode(1); CHECK(empty(), "same state sends no notification"); CHECK(hid_moves == 0, "an unchanged mode moves no npad");
     dm_set_opmode(0); CHECK(hid_moves == 1, "to handheld: hid is told that the npads moved");
     dm_set_opmode(1); CHECK(hid_moves == 2 && empty(), "and back to console (no notification: the game has not turned it on)");
+    h_oe_SetFocusMode(2);
     dm_focus_set(3); CHECK(h_oe_GetFocus() == 3, "background state 3 can be queried before popping");
     CHECK(pop_is(15) && empty(), "background change notification 15 exactly once");
     dm_focus_set(2); dm_focus_set(1);
     CHECK(pop_is(15) && empty() && h_oe_GetFocus() == 1, "unpopped focus-lost/resume merged, final focus queried as 1");
-    reset(); g_ntf_opmode = g_ntf_perfmode = 1;
+    reset(); g_ntf_opmode = g_ntf_perfmode = 1; h_oe_SetFocusMode(2);
     dm_focus_set(2); dm_set_opmode(0); dm_focus_set(3); dm_set_opmode(1);
     CHECK(pop_is(15) && pop_is(30) && pop_is(31) && empty(), "first positions of the three kinds FIFO=15,30,31, repeats do not move them");
     CHECK(h_oe_GetFocus() == 3 && h_oe_GetOpMode() == 1 && h_oe_GetPerfMode() == 1, "repeated notifications keep no stale value, latest 3/1/1 queried");
-    reset(); g_ntf_opmode = g_ntf_perfmode = 1;
+    reset(); g_ntf_opmode = g_ntf_perfmode = 1; h_oe_SetFocusMode(2);
     dm_set_opmode(0); dm_focus_set(2); dm_set_opmode(1);
     CHECK(pop_is(30) && pop_is(31) && pop_is(15) && empty(), "when the mode changes first FIFO=30,31,15, the pair order is unchanged");
-    reset(); g_ntf_opmode = g_ntf_perfmode = 1;
+    reset(); g_ntf_opmode = g_ntf_perfmode = 1; h_oe_SetFocusMode(2);
     dm_focus_set(2); CHECK(pop_is(15), "focus notification pops first");
     dm_set_opmode(0); dm_focus_set(1);
     CHECK(pop_is(30) && pop_is(31) && pop_is(15) && empty(), "a resume after the pop notifies again and queues after the pending mode messages");
@@ -377,7 +390,7 @@ int main(void) {
     CHECK(child_burst(0), "34 focus changes across the old 32 slots, no abort, final resume 1 / one 15");
     CHECK(child_burst(1), "17 mode changes across the old 32 slots, no abort, final 0 / 30,31");
     CHECK(child_burst(2), "two concurrent producers, exactly one of each kind, 30 before 31, final focus 1 / mode 0");
-    reset(); g_ntf_opmode = g_ntf_perfmode = 1; int rotated = 1;
+    reset(); g_ntf_opmode = g_ntf_perfmode = 1; h_oe_SetFocusMode(2); int rotated = 1;
     for (int i = 0; i < 31; i++) { dm_focus_set(2 - i % 2); rotated &= pop_is(15) && empty(); }
     CHECK(rotated, "31 pops one at a time, moving the ring head to the last slot");
     dm_focus_set(1); dm_set_opmode(0); dm_focus_set(3); dm_set_opmode(1);
@@ -385,7 +398,7 @@ int main(void) {
     CHECK(child_burst(3), "new change after the consumer pops and before it queries: the new resume is not missed, final focus 1 / mode 0");
     // The notification event follows the queue, as the am service's does: signalled while a message is queued, cleared when the last one is popped. Monster Hunter Rise's
     // MessageSuperviseThread (main+0x6bc8fc4) waits on it with WaitAny, which does not clear it, then pops until the queue is empty: a signal left behind made it spin on a core
-    reset(); g_ntf_opmode = g_ntf_perfmode = 1;
+    reset(); g_ntf_opmode = g_ntf_perfmode = 1; h_oe_SetFocusMode(2);
     h_oe_GetMsgEv();
     CHECK(ev_bound && !ev_sig, "notification event: bound on first use, not signalled while the queue is empty");
     dm_focus_set(2);
@@ -396,11 +409,14 @@ int main(void) {
     CHECK(pop_is(30) && ev_sig && pop_is(31) && !ev_sig, "notification event: cleared only when the queue is empty");
     ev_sig = 1;
     CHECK(empty() && !ev_sig, "notification event: a pop from an empty queue clears a signal left behind");
-    // Focus handling modes 0 and 3 get no focus notifications (the system suspends the game instead); 1 and 2 do. Super Mario Galaxy 2 sets 3 and deadlocked in its own pause on focus 2
-    reset(); g_ntf_opmode = g_ntf_perfmode = 1; h_oe_SetFocusMode(3);
+    // Focus handling modes 0 (default) and 3 get no focus notifications (the system suspends the game instead); 1 and 2 do. Super Mario Galaxy 2 sets 3 and deadlocked in its own pause on focus 2
+    reset(); g_ntf_opmode = g_ntf_perfmode = 1;
+    dm_focus_set(2); dm_set_opmode(0); dm_focus_set(1);
+    CHECK(pop_is(30) && pop_is(31) && empty() && h_oe_GetFocus() == 1, "default focus mode (0): mode notifications queued, no 15");
+    h_oe_SetFocusMode(3);
     dm_focus_set(2); dm_focus_set(3);
     CHECK(empty() && h_oe_GetFocus() == 3, "focus mode 3: focus changes queue nothing, the state is still queried as 3");
-    dm_set_opmode(0); dm_focus_set(1);
+    dm_set_opmode(1); dm_focus_set(1);
     CHECK(pop_is(30) && pop_is(31) && empty() && h_oe_GetFocus() == 1, "focus mode 3: mode notifications still queued, no 15");
     h_oe_SetFocusMode(0); dm_focus_set(2);
     CHECK(empty(), "focus mode 0: no focus notification");
@@ -408,9 +424,11 @@ int main(void) {
     CHECK(pop_is(15) && empty(), "focus mode 2: focus notification 15");
     h_oe_SetFocusMode(1); dm_focus_set(2);
     CHECK(pop_is(15) && empty(), "focus mode 1: focus notification 15");
+    h_oe_SetFocusMode(4); dm_focus_set(1);
+    CHECK(empty(), "focus mode out of range: no focus notification");
     // Library applets (DM_APPLET): on Horizon an applet the application opens takes its focus, 15 with OutOfFocus on the way in and 15 with InFocus on the way out. Mario Kart 8
-    // Deluxe applies the controller applet's answer only after that InFocus notification (GitHub issue #550). The front end's own state is kept apart from the applet's
-    reset();
+    // Deluxe sets focus mode 2 and applies the controller applet's answer only after that InFocus notification (GitHub issue #550). The front end's own state is kept apart from the applet's
+    reset(); h_oe_SetFocusMode(2);
     dm_applet_enter("test"); CHECK(h_oe_GetFocus() == 2 && pop_is(15) && empty(), "applet opens over a game in focus: 15, state 2");
     dm_applet_leave(); CHECK(h_oe_GetFocus() == 1 && pop_is(15) && empty(), "applet closes: 15, state 1");
     dm_applet_enter("test"); dm_applet_leave();

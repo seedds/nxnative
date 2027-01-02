@@ -122,6 +122,7 @@ int main(int argc, char **argv) {
     r[0] = (uint64_t)&context; r[1] = handle;
     assert(svc_thread(0x33, r) && !r[0]);
     assert(context.r[19] == 0x1234 && context.sp == 0x5678 && context.pc == 0x100);
+    h_oe_SetFocusMode(2);
     dm_focus_set(2);
     assert(!atomic_load(&resumed));
     r[0] = handle; r[1] = 0;

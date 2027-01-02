@@ -146,12 +146,16 @@ void dm_set_opmode(int m) {   // called by the front end (overheat downgrade etc
 }
 // FocusState: 1 InFocus, 2 OutOfFocus, 3 Background. The front end calls dm_focus_set (iOS lifecycle / Mac window losing focus)
 static _Atomic int g_focus = 1; static _Atomic uint64_t g_focus_in_ns;   // the front end's state; time of its most recent entry into InFocus
-// Focus handling mode the game set (-1: none). The SDK's oe::SetFocusHandlingMode (SDK 18 sdk+0x3c5770) turns it into am's SetFocusHandlingMode(notify, ?, suspend) and
+// Focus handling mode (Horizon default: 0, FocusHandlingMode_SuspendHomeSleep). The SDK's oe::Initialize -> oe::InitializeApplet (SDK 21.4.4 sdk+0x58ef60; libnx appletInitialize)
+// calls oe::SetFocusHandlingMode(0) after AcquireForegroundRights; hle_sdkinit.c stubs oe::Initialize, so the host starts in mode 0.
+// The SDK's oe::SetFocusHandlingMode (SDK 18 sdk+0x3c5770; SDK 21.4.4 sdk+0x58f350) turns it into am's SetFocusHandlingMode(notify, background, suspend) and
 // SetOutOfFocusSuspendingEnabled: 0 → (0, 0, 1), 1 → (1, 1, 0), 2 → (1, 0, 1), 3 → (0, 0, 1) + out-of-focus suspending. Only 1 and 2 ask for focus notifications.
 // Mode 3 also suspends the application during foreground library applets. Super Mario Galaxy 2 sets 3, and
-// its Wii layer's pause on focus 2 (main+0x663ba0) never finished: the main loop waits for the GX thread to pause (main+0x5ce870), which waits for work the paused CPU never sends
-static _Atomic int g_focus_mode = -1;
-static int focus_notifies(void) { int m = atomic_load(&g_focus_mode); return m != 0 && m != 3; }   // no mode set: notify, as before
+// its Wii layer's pause on focus 2 (main+0x663ba0) never finished: the main loop waits for the GX thread to pause (main+0x5ce870), which waits for work the paused CPU never sends.
+// Xenoblade Chronicles 2 (Switch 1 #999, Switch 2 3.0.1 #4045/#4810) never calls SetFocusHandlingMode and stays in mode 0; unsolicited message 15 made its focus handler skip the
+// TextureStreamManager double-buffer flip while the render thread kept compacting and freeing pool blocks.
+static _Atomic int g_focus_mode = 0;
+static int focus_notifies(void) { int m = atomic_load(&g_focus_mode); return m == 1 || m == 2; }
 // Library applets the game has open (dm_applet_enter / dm_applet_leave, DM_APPLET in hle.h). On Horizon an applet the application starts takes its focus: am sends message 15
 // with OutOfFocus when it opens (libnx: AppletFocusState_OutOfFocus, "LibraryApplet open") and 15 with InFocus when it closes, and the application's Show call returns once it
 // has closed. The host's stand-ins answer on the caller's thread, so the game sees that pair around the call. Mario Kart 8 Deluxe applies the controller applet's answer only

@@ -243,7 +243,10 @@ static int bcp_up_blocks(id<MTLTexture> from, id<MTLTexture> to) {
 // Before a GPU write of side t into its host texture m: m is filled from the other side's texture when they are not equal yet. 1 when t has a pair (*o its other side)
 static int bcp_before(const tex_t *t, id<MTLTexture> mt, tex_t *o) {
     if (!mt || !bcp_find(t, o)) return 0;
-    if (!g_enc && g_nbcp && bcp_pend_hits_other(t)) bcp_flush();
+    if (g_nbcp && bcp_pend_hits_other(t)) {
+        if (g_enc) rp_end();
+        else bcp_flush();
+    }
     id<MTLTexture> m = mt; while (m.parentTexture) m = m.parentTexture;
     id<MTLTexture> om = bcp_have(o);
     if (om && om != m && !bcp_synced(m, om)) {
@@ -317,8 +320,55 @@ static void bcp_up_follow(const tex_t *t, id<MTLTexture> mt) {
 // Writes that land later in command order: image stores of a dispatch or a draw, render targets. Each side is filled before (bcp_before), and copied into the other side when the
 // pass ends (rp_end_at) or, across consecutive compute dispatches writing the same atlas, lazily before any reader/other-side writer/pass/copy/commit observes it (bcp_flush), coalescing
 // repeated tile dispatches (e.g. virtual-texture BC transcoding) into one whole-level copy + gsb_store instead of N.
+// Writes belonging to an upcoming draw or dispatch (image_prepare before rp_begin_ex / enc_c_dispatch) are staged in g_bcp_stage within a scoped frame and promoted into g_bcp_pend
+// only once the draw or dispatch actually commits, so pre-pass flushes (rp_begin_ex_, pass splits, cs_hoist_try, clear-only pre-passes) only flush already-completed / open-pass writes
+// and skipped draws never pollute g_bcp_pend.
 enum { BCP_PEND = 16 };
-static struct { tex_t written, other; uint32_t levels; uint64_t bar, sub; uint8_t gsb; } g_bcp_pend[BCP_PEND];   // pair found when noted: the flush runs in rp_end_at and may hold g_rmu
+typedef struct { tex_t written, other; uint32_t levels; uint64_t bar, sub; uint8_t gsb; } bcp_pend_ent;
+static bcp_pend_ent g_bcp_pend[BCP_PEND];   // pair found when noted: the flush runs in rp_end_at and may hold g_rmu
+static bcp_pend_ent g_bcp_stage[BCP_PEND];
+static int g_nbcp_stage, g_bcp_stage_depth, g_bcp_stage_base;
+static bcp_stage_frame bcp_stage_push(void) {
+    bcp_stage_frame f = {g_nbcp_stage, g_bcp_stage_base};
+    g_bcp_stage_base = g_nbcp_stage;
+    g_bcp_stage_depth++;
+    return f;
+}
+static void bcp_pend_add(const tex_t *t, const tex_t *o, uint32_t levels, uint8_t gsb) {
+    for (int i = 0; i < g_nbcp; i++)
+        if (g_bcp_pend[i].written.serial == t->serial && g_bcp_pend[i].written.mem == t->mem) {
+            g_bcp_pend[i].levels |= levels;
+            g_bcp_pend[i].bar = g_fb_bar;
+            g_bcp_pend[i].sub = g_sub_serial;
+            g_bcp_pend[i].gsb |= gsb;
+            return;
+        }
+    if (g_nbcp == BCP_PEND) {
+        if (!g_enc) bcp_flush();
+        else { RED_ONCE(202, "compressed alias: more than %d sides written in one pass; ser=%llu is not copied into its other side", BCP_PEND, (unsigned long long)t->serial); return; }
+    }
+    g_bcp_pend[g_nbcp++] = (bcp_pend_ent){*t, *o, levels, g_fb_bar, g_sub_serial, gsb};
+}
+static void bcp_stage_commit(void) {
+    if (g_bcp_stage_depth <= 0 || g_nbcp_stage <= g_bcp_stage_base) return;
+    int base = g_bcp_stage_base, cnt = g_nbcp_stage - base;
+    bcp_pend_ent tmp[BCP_PEND];
+    memcpy(tmp, g_bcp_stage + base, (size_t)cnt * sizeof tmp[0]);
+    g_nbcp_stage = base;
+    for (int i = 0; i < cnt; i++) bcp_pend_add(&tmp[i].written, &tmp[i].other, tmp[i].levels, tmp[i].gsb);
+}
+static void bcp_stage_commit_keep(void) {
+    if (g_bcp_stage_depth <= 0 || g_nbcp_stage <= g_bcp_stage_base) return;
+    int cnt = g_nbcp_stage - g_bcp_stage_base;
+    bcp_pend_ent tmp[BCP_PEND];
+    memcpy(tmp, g_bcp_stage + g_bcp_stage_base, (size_t)cnt * sizeof tmp[0]);
+    for (int i = 0; i < cnt; i++) bcp_pend_add(&tmp[i].written, &tmp[i].other, tmp[i].levels, tmp[i].gsb);
+}
+static void bcp_stage_pop(bcp_stage_frame f) {
+    g_nbcp_stage = f.base;
+    g_bcp_stage_base = f.prev_base;
+    g_bcp_stage_depth--;
+}
 static int bcp_pend_hits_other(const tex_t *t) {
     if (!g_nbcp || !t || !t->mem) return 0;
     for (int i = 0; i < g_nbcp; i++)
@@ -343,16 +393,24 @@ static int bcp_pend_hits_range(uint64_t lo, uint64_t hi) {
 }
 static int bcp_pend_any_gsb(void) { for (int i = 0; i < g_nbcp; i++) if (g_bcp_pend[i].gsb) return 1; return 0; }
 static int bcp_pend_any_bar(void) { for (int i = 0; i < g_nbcp; i++) if (g_bcp_pend[i].bar != g_fb_bar || g_bcp_pend[i].sub != g_sub_serial) return 1; return 0; }
+static void bcp_wrote_pass(const tex_t *t, id<MTLTexture> m, unsigned level) {
+    if (!g_bcp_idx.n || level >= 32 || !bcp_kind(t)) return;
+    tex_t o; if (!bcp_before(t, m, &o)) return;
+    bcp_pend_add(t, &o, 1u << level, (uint8_t)(gsb_target(&o) != 0));
+}
 static void bcp_wrote(const tex_t *t, id<MTLTexture> m, unsigned level) {
     if (!g_bcp_idx.n || level >= 32 || !bcp_kind(t)) return;
     tex_t o; if (!bcp_before(t, m, &o)) return;
     uint32_t bit = 1u << level;
-    for (int i = 0; i < g_nbcp; i++) if (g_bcp_pend[i].written.serial == t->serial && g_bcp_pend[i].written.mem == t->mem) { g_bcp_pend[i].levels |= bit; return; }
-    if (g_nbcp == BCP_PEND) {
-        if (!g_enc) bcp_flush();
-        else { RED_ONCE(202, "compressed alias: more than %d sides written in one pass; ser=%llu is not copied into its other side", BCP_PEND, (unsigned long long)t->serial); return; }
+    uint8_t gsb = (uint8_t)(gsb_target(&o) != 0);
+    if (g_bcp_stage_depth <= 0) { bcp_pend_add(t, &o, bit, gsb); return; }
+    for (int i = g_bcp_stage_base; i < g_nbcp_stage; i++)
+        if (g_bcp_stage[i].written.serial == t->serial && g_bcp_stage[i].written.mem == t->mem) { g_bcp_stage[i].levels |= bit; return; }
+    if (g_nbcp_stage == BCP_PEND) {
+        RED_ONCE(202, "compressed alias: more than %d sides written in one pass; ser=%llu is not copied into its other side", BCP_PEND, (unsigned long long)t->serial);
+        return;
     }
-    g_bcp_pend[g_nbcp++] = (typeof(g_bcp_pend[0])){*t, o, bit, g_fb_bar, g_sub_serial, (uint8_t)(gsb_target(&o) != 0)};
+    g_bcp_stage[g_nbcp_stage++] = (bcp_pend_ent){*t, o, bit, g_fb_bar, g_sub_serial, gsb};
 }
 static void bcp_flush(void) {
     int n = g_nbcp; g_nbcp = 0;

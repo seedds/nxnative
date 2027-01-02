@@ -322,6 +322,171 @@ static void check_deferred_coalesce(NvProg *pr) {
     CHECK(ok, "coalesced 8-layer batched copy matches every layer byte for byte");
 }
 
+static void check_draw_image_sync(void) {
+    // Real Metal render-pass image stores into an RGBA32UI texture aliasing a BC3 partner:
+    // 1. Opening a new render pass (!g_enc): rp_begin_ex_() must not flush the upcoming draw's image write before the draw runs.
+    // 2. Prior deferred compute write on pair A + render-pass draw writing pair B: rp_begin_ex_() flushes A while keeping B staged until draw commit -> rp_end().
+    // 3. Pass split on an already-open pass (g_enc != nil -> rp_end() -> rp_begin_ex(0)): the split must not lose the upcoming draw's staged write.
+    // 4. Skipped draw (both faces culled): staged writes are discarded without polluting g_bcp_pend or triggering copies.
+    static uint8_t storage_a[W * W], storage_b[W * W], rt_mem[W * W * 4];
+    tex_t bc_a = tex2d(NVN_FORMAT_RGBA_DXT5, W, storage_a), alias_a = tex2d(NVN_FORMAT_RGBA32UI, BLOCKS, storage_a);
+    tex_t bc_b = tex2d(NVN_FORMAT_RGBA_DXT5, W, storage_b), alias_b = tex2d(NVN_FORMAT_RGBA32UI, BLOCKS, storage_b);
+    tex_t rt_col = tex2d(NVN_FORMAT_RGBA8, BLOCKS, rt_mem);
+    alias_a.d.flags |= NVN_TEXTURE_FLAGS_IMAGE;
+    alias_b.d.flags |= NVN_TEXTURE_FLAGS_IMAGE;
+    mtl_tex_init(&bc_a); mtl_tex_init(&alias_a);
+    mtl_tex_init(&bc_b); mtl_tex_init(&alias_b);
+    mtl_tex_init(&rt_col);
+    mtl_reg_tex(30, &bc_a, NULL); mtl_reg_tex(31, &alias_a, NULL);
+    mtl_reg_tex(32, &bc_b, NULL); mtl_reg_tex(33, &alias_b, NULL);
+
+    id<MTLTexture> mbc_a = tex_mtl(&bc_a), malias_a = tex_mtl(&alias_a);
+    id<MTLTexture> mbc_b = tex_mtl(&bc_b), malias_b = tex_mtl(&alias_b);
+    id<MTLTexture> mrt = tex_mtl(&rt_col);
+    while (mbc_a.parentTexture) mbc_a = mbc_a.parentTexture;
+    while (malias_a.parentTexture) malias_a = malias_a.parentTexture;
+    while (mbc_b.parentTexture) mbc_b = mbc_b.parentTexture;
+    while (malias_b.parentTexture) malias_b = malias_b.parentTexture;
+    CHECK(mbc_a && malias_a && mbc_b && malias_b && mrt, "draw-image sync textures created");
+    mtl_sub_begin(); CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "draw-image initial fills land");
+
+    NSError *err = nil;
+    id<MTLLibrary> lib = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
+        "struct VOut { float4 pos [[position]]; uint layer [[render_target_array_index]]; };\n"
+        "vertex float4 vs_tri(uint n [[vertex_id]]) { return float4(n == 1 ? 3.0 : -1.0, n == 2 ? 3.0 : -1.0, 0.0, 1.0); }\n"
+        "vertex VOut vs_tri_layered(uint n [[vertex_id]]) { VOut o; o.pos = float4(n == 1 ? 3.0 : -1.0, n == 2 ? 3.0 : -1.0, 0.0, 1.0); o.layer = 0; return o; }\n"
+        "struct A { texture2d<uint, access::write> image [[id(0)]]; };\n"
+        "fragment float4 fs_w41(float4 p [[position]], constant A &a [[buffer(0)]]) { a.image.write(uint4(41u, 42u, 43u, 44u), uint2(p.xy)); return float4(0, 1, 0, 1); }\n"
+        "fragment float4 fs_w77(float4 p [[position]], constant A &a [[buffer(0)]]) { a.image.write(uint4(77u, 78u, 79u, 80u), uint2(p.xy)); return float4(1, 0, 0, 1); }\n"
+        "fragment float4 fs_plain(float4 p [[position]]) { return float4(0, 0, 1, 1); }\n"
+        "kernel void cs_w99(uint2 gid [[thread_position_in_grid]], constant A &a [[buffer(0)]]) { if (gid.x < 8u && gid.y < 8u) a.image.write(uint4(99u, 100u, 101u, 102u), gid); }\n"
+        options:nil error:&err];
+    CHECK(lib != nil, "draw-image sync shaders compile");
+    if (!lib) { fprintf(stderr, "%s\n", err.localizedDescription.UTF8String); return; }
+
+    prog_t p_w41 = {.serial = nvn_new_serial()}, p_w77 = {.serial = nvn_new_serial()}, p_plain = {.serial = nvn_new_serial()}, p_cs = {.serial = nvn_new_serial()};
+    NvProg *pr41 = [NvProg new], *pr77 = [NvProg new], *pr_plain = [NvProg new], *pr_cs = [NvProg new];
+    pr41->sh[0] = [NvShader new]; pr41->sh[0]->stage = 0; pr41->sh[0]->fn = [lib newFunctionWithName:@"vs_tri"];
+    pr41->sh[1] = [NvShader new]; pr41->sh[1]->stage = 1; pr41->sh[1]->fn = [lib newFunctionWithName:@"fs_w41"];
+    pr41->sh[1]->rf.color_known = 1; pr41->sh[1]->rf.color_mask = 1; pr41->sh[1]->rf.nb = 1;
+    pr41->sh[1]->rf.b[0] = (nvn_rbind){.kind = NVN_RB_IMG, .aid = 0, .reg = 0, .rw = 1, .dtt = MTLTextureType2D, .dpf = NVN_DPF_UINT};
+    pr41->sh[1]->ae = [pr41->sh[1]->fn newArgumentEncoderWithBufferIndex:0]; pr41->sh[1]->arg_len = pr41->sh[1]->ae.encodedLength;
+    serial_put(p_w41.serial, pr41);
+
+    pr77->sh[0] = [NvShader new]; pr77->sh[0]->stage = 0; pr77->sh[0]->fn = [lib newFunctionWithName:@"vs_tri_layered"]; pr77->sh[0]->layer_out = 1;
+    pr77->sh[1] = [NvShader new]; pr77->sh[1]->stage = 1; pr77->sh[1]->fn = [lib newFunctionWithName:@"fs_w77"];
+    pr77->sh[1]->rf.color_known = 1; pr77->sh[1]->rf.color_mask = 1; pr77->sh[1]->rf.nb = 1;
+    pr77->sh[1]->rf.b[0] = (nvn_rbind){.kind = NVN_RB_IMG, .aid = 0, .reg = 0, .rw = 1, .dtt = MTLTextureType2D, .dpf = NVN_DPF_UINT};
+    pr77->sh[1]->ae = [pr77->sh[1]->fn newArgumentEncoderWithBufferIndex:0]; pr77->sh[1]->arg_len = pr77->sh[1]->ae.encodedLength;
+    serial_put(p_w77.serial, pr77);
+
+    pr_plain->sh[0] = [NvShader new]; pr_plain->sh[0]->stage = 0; pr_plain->sh[0]->fn = [lib newFunctionWithName:@"vs_tri"];
+    pr_plain->sh[1] = [NvShader new]; pr_plain->sh[1]->stage = 1; pr_plain->sh[1]->fn = [lib newFunctionWithName:@"fs_plain"];
+    pr_plain->sh[1]->rf.color_known = 1; pr_plain->sh[1]->rf.color_mask = 1;
+    serial_put(p_plain.serial, pr_plain);
+
+    pr_cs->sh[5] = [NvShader new]; pr_cs->sh[5]->stage = 5; pr_cs->sh[5]->fn = [lib newFunctionWithName:@"cs_w99"];
+    pr_cs->sh[5]->rf.tg[0] = 8; pr_cs->sh[5]->rf.tg[1] = 8; pr_cs->sh[5]->rf.tg[2] = 1;
+    pr_cs->sh[5]->rf.nb = 1;
+    pr_cs->sh[5]->rf.b[0] = (nvn_rbind){.kind = NVN_RB_IMG, .aid = 0, .reg = 0, .rw = 1, .dtt = MTLTextureType2D, .dpf = NVN_DPF_UINT};
+    pr_cs->sh[5]->ae = [pr_cs->sh[5]->fn newArgumentEncoderWithBufferIndex:0]; pr_cs->sh[5]->arg_len = pr_cs->sh[5]->ae.encodedLength;
+    serial_put(p_cs.serial, pr_cs);
+
+    // Seed both pairs with a distinct stale sentinel (0x7069800b = 1,885,954,651) and mark synced.
+    id<MTLBuffer> stale = buffer(BLOCKS * BLOCKS * BLOCK);
+    for (int i = 0; i < BLOCKS * BLOCKS * 4; i++) ((uint32_t *)stale.contents)[i] = 1885954651u;
+    run(^(id<MTLBlitCommandEncoder> b) {
+        [b copyFromBuffer:stale sourceOffset:0 sourceBytesPerRow:BLOCKS * BLOCK sourceBytesPerImage:BLOCKS * BLOCKS * BLOCK sourceSize:MTLSizeMake(BLOCKS, BLOCKS, 1) toTexture:malias_a destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [b copyFromBuffer:stale sourceOffset:0 sourceBytesPerRow:BLOCKS * BLOCK sourceBytesPerImage:BLOCKS * BLOCKS * BLOCK sourceSize:MTLSizeMake(W, W, 1) toTexture:mbc_a destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [b copyFromBuffer:stale sourceOffset:0 sourceBytesPerRow:BLOCKS * BLOCK sourceBytesPerImage:BLOCKS * BLOCKS * BLOCK sourceSize:MTLSizeMake(BLOCKS, BLOCKS, 1) toTexture:malias_b destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [b copyFromBuffer:stale sourceOffset:0 sourceBytesPerRow:BLOCKS * BLOCK sourceBytesPerImage:BLOCKS * BLOCKS * BLOCK sourceSize:MTLSizeMake(W, W, 1) toTexture:mbc_b destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+    });
+    bcp_mark(malias_a, mbc_a);
+    bcp_mark(malias_b, mbc_b);
+
+    // 1. Draw opening a new render pass (!g_enc) writes uint4(41, 42, 43, 44) to alias_a via fragment image store.
+    state_reset(); memset(&R, 0, sizeof R);
+    R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &rt_col;
+    S.prog = &p_w41; S.img[1][0] = 31;
+    p_draw tri = {.prim = NVN_DRAW_PRIMITIVE_TRIANGLES, .first = 0, .count = 3, .instances = 1};
+    mtl_sub_begin();
+    draw_(&tri, NULL);
+    CHECK(g_nbcp == 1 && !g_nbcp_stage && !g_bcp_stage_depth, "pass-opening draw commits its staged bcp write after rp_begin_ex");
+    rp_end();
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "pass-opening draw submission completes");
+    {
+        id<MTLBuffer> ta = texels_of(malias_a), ba = blocks_of(mbc_a);
+        const uint32_t *tv = (const uint32_t *)ta.contents, *bv = (const uint32_t *)ba.contents;
+        int ok_t = 1, ok_b = 1;
+        for (int i = 0; i < BLOCKS * BLOCKS; i++) {
+            ok_t &= tv[i * 4 + 0] == 41u && tv[i * 4 + 1] == 42u && tv[i * 4 + 2] == 43u && tv[i * 4 + 3] == 44u;
+            ok_b &= bv[i * 4 + 0] == 41u && bv[i * 4 + 1] == 42u && bv[i * 4 + 2] == 43u && bv[i * 4 + 3] == 44u;
+        }
+        CHECK(ok_t, "pass-opening draw writes 41..44 into the uncompressed image");
+        CHECK(ok_b, "pass-opening draw propagates 41..44 to the BC3 partner after the pass ends");
+    }
+
+    // 2. Deferred compute write on pair A followed by pass-opening draw writing pair B:
+    //    rp_begin_ex_() must flush A's completed compute write (99..102) while preserving B's staged draw write (41..44).
+    state_reset(); memset(&R, 0, sizeof R);
+    R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &rt_col;
+    S.cprog = &p_cs; S.img[5][0] = 31;
+    S.prog = &p_w41; S.img[1][0] = 33;
+    p_dispatch dp = {.x = 1, .y = 1, .z = 1};
+    mtl_sub_begin();
+    dispatch(&dp);
+    CHECK(g_nbcp == 1 && !g_nbcp_stage, "compute dispatch leaves pair A pending in g_bcp_pend");
+    draw_(&tri, NULL);
+    CHECK(g_nbcp == 1 && !g_nbcp_stage, "after rp_begin_ex flushed A, only pair B is pending for the open render pass");
+    rp_end();
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "compute-then-draw submission completes");
+    {
+        id<MTLBuffer> ba = blocks_of(mbc_a), bb = blocks_of(mbc_b);
+        const uint32_t *va = (const uint32_t *)ba.contents, *vb = (const uint32_t *)bb.contents;
+        int ok_a = 1, ok_b = 1;
+        for (int i = 0; i < BLOCKS * BLOCKS; i++) {
+            ok_a &= va[i * 4 + 0] == 99u && va[i * 4 + 1] == 100u && va[i * 4 + 2] == 101u && va[i * 4 + 3] == 102u;
+            ok_b &= vb[i * 4 + 0] == 41u && vb[i * 4 + 1] == 42u && vb[i * 4 + 2] == 43u && vb[i * 4 + 3] == 44u;
+        }
+        CHECK(ok_a, "deferred compute write on pair A flushes to BC3 partner before the render pass");
+        CHECK(ok_b, "pass-opening draw write on pair B still reaches its BC3 partner after the pass");
+    }
+
+    // 3. Pass split on an already-open pass: plain draw opens non-layered pass, then layered draw splits (rp_end -> rp_begin_ex(0)) and writes 77..80 to pair B.
+    state_reset(); memset(&R, 0, sizeof R);
+    R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &rt_col;
+    mtl_sub_begin();
+    S.prog = &p_plain;
+    draw_(&tri, NULL);
+    CHECK(g_enc != nil, "plain draw leaves a non-layered render pass open");
+    S.prog = &p_w77; S.img[1][0] = 33;
+    draw_(&tri, NULL);
+    CHECK(g_enc != nil && g_nbcp == 1 && !g_nbcp_stage, "mid-pass split preserves and commits the layered draw's bcp write in the new pass");
+    rp_end();
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "mid-pass split submission completes");
+    {
+        id<MTLBuffer> bb = blocks_of(mbc_b);
+        const uint32_t *vb = (const uint32_t *)bb.contents;
+        int ok = 1;
+        for (int i = 0; i < BLOCKS * BLOCKS; i++)
+            ok &= vb[i * 4 + 0] == 77u && vb[i * 4 + 1] == 78u && vb[i * 4 + 2] == 79u && vb[i * 4 + 3] == 80u;
+        CHECK(ok, "mid-pass split draw propagates 77..80 to the BC3 partner");
+    }
+
+    // 4. Skipped draw (both faces culled) must discard staged writes without polluting g_bcp_pend or copying.
+    state_reset(); memset(&R, 0, sizeof R);
+    R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &rt_col;
+    S.prog = &p_w41; S.img[1][0] = 33; S.poly.cull = NVN_FACE_FRONT_AND_BACK;
+    uint64_t copies0 = g_bcp_copies;
+    mtl_sub_begin();
+    draw_(&tri, NULL);
+    CHECK(g_enc == nil && g_nbcp == 0 && g_nbcp_stage == 0 && g_bcp_stage_depth == 0, "culled draw discards staged bcp writes");
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "culled draw submission completes");
+    CHECK(g_bcp_copies == copies0, "culled draw triggers no compressed-alias copy");
+
+    state_reset(); memset(&R, 0, sizeof R);
+}
+
 int main(void) { @autoreleasepool {
     mtl_init();
     static uint8_t storage[W * W], other[BLOCKS * BLOCKS * BLOCK];   // the compressed texture's guest storage (BC3: one byte per texel), and storage nothing else shares
@@ -469,6 +634,7 @@ int main(void) { @autoreleasepool {
     check_array(pr);
     check_tail_levels();
     check_deferred_coalesce(pr);
+    check_draw_image_sync();
 
     printf("t_bc_alias: %d checks, %d failed\n", checks, failed);
     return failed != 0;

@@ -329,6 +329,7 @@ static void tess_raster(const tess_job *j) {
     args_dirty_all();
     p_draw synthetic = {.prim = 4, .first = 0, .count = (int32_t)g_tess_count, .instances = 1, .base_instance = (int32_t)j->binst};
     draw(&synthetic, NULL);
+    bcp_stage_commit();
     g_geo_program = nil; g_tess_buf = g_tess_info = 0; g_tess_count = 0; g_tess_ind = 0; args_dirty_all();
     tess_log_draw(pr, j->vs, j->hs, j->ds, j->np, j->np1, j->ni, (int)j->ps, j->K, j->md, j->indexed);
 }
@@ -720,7 +721,7 @@ static void tess_draw(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0) {
     if (gpu_idx) enc_r_draw_indirect(re, MTLPrimitiveTypePoint, g_cap_args);
     else enc_r_draw_instanced(re, MTLPrimitiveTypePoint, lo, span, ni, binst);
     side_end();
-    if (tess_stages() < 2) { g_tess_draws++; return; }
+    if (tess_stages() < 2) { bcp_stage_commit(); g_tess_draws++; return; }
     // 2. the hull shader, one threadgroup per patch
     uint32_t threads = (uint32_t)(ps > (int)K ? ps : (int)K);
     if (!geo_pso_for(hs, "hull compute", threads, 1)) { tess_refuse(pr, dw, di, "hull pipeline"); return; }
@@ -748,7 +749,7 @@ static void tess_draw(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0) {
     args_dirty_all();
     enc_close_blit();   // the draw's render pass follows; its full barrier orders it after the kernels
     swrite_note(pr); g_wr_epoch++; g_mdx_epoch++;
-    if (tess_stages() < 3) { g_tess_draws++; return; }
+    if (tess_stages() < 3) { bcp_stage_commit(); g_tess_draws++; return; }
     if (ggs) {   // 4. a geometry shader after the domain: the domain's capture of every listed vertex, the geometry kernel and compaction, the geometry path's draw
         ub_padded_prepare_sh(ds, 4, 1);
         id<MTL4RenderCommandEncoder> ge;
@@ -764,6 +765,7 @@ static void tess_draw(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0) {
         enc_r_draw_indirect(ge, MTLPrimitiveTypePoint, g_ka); side_end();
         side_compute(); geo_gs_gpu(&gj, gpack); side_end();
         args_dirty_all(); g_enc_pso = nil; g_enc_dss = nil; g_ed.ok = 0;
+        bcp_stage_commit();
         geo_raster(&gj, 1);
         g_tess_draws++; g_tess_patches += np;
         static int gonce; if (gonce++ < 4) MLOG("tessellation (frame %lu) into geometry %s: vertex %s hull %s domain %s fragment %s, %u patches of %d control points, at most %u entries (%u triangles), %s %s%s%s",
@@ -779,6 +781,7 @@ static void tess_draw(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0) {
     args_dirty_all();
     p_draw synthetic = {.prim = 4, .first = 0, .count = (int32_t)g_tess_count, .instances = 1, .base_instance = (int32_t)binst};
     draw(&synthetic, NULL);
+    bcp_stage_commit();
     g_geo_program = nil; g_tess_buf = g_tess_info = 0; g_tess_count = 0; g_tess_ind = 0; args_dirty_all();
     tess_log_draw(pr, vs, hs, ds, np, np1, ni, ps, K, md, di != NULL);
 }

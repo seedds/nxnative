@@ -4855,7 +4855,9 @@ static void rt_mirror_defer(void) {
     }
     if (immediate && g_blit) { enc_b_end(g_blit); g_blit = nil; }
 }
-static int bcp_on(void); static void bcp_wrote(const tex_t *t, id<MTLTexture> m, unsigned level); static void bcp_idx(int id_, const tex_t *t, int add); static void bcp_img_seen_scan(void);
+static int bcp_on(void); static void bcp_wrote(const tex_t *t, id<MTLTexture> m, unsigned level); static void bcp_wrote_pass(const tex_t *t, id<MTLTexture> m, unsigned level); static void bcp_idx(int id_, const tex_t *t, int add); static void bcp_img_seen_scan(void);
+typedef struct { int base, prev_base; } bcp_stage_frame;
+static bcp_stage_frame bcp_stage_push(void); static void bcp_stage_commit(void); static void bcp_stage_commit_keep(void); static void bcp_stage_pop(bcp_stage_frame f);
 static _Atomic uint64_t g_bcp_pair_gen;   // incremented whenever a compressed↔uncompressed alias pair is added to g_bcp_idx
 static int bcp_before(const tex_t *t, id<MTLTexture> m, tex_t *o); static void bcp_after(const tex_t *t, unsigned level, unsigned first, const NVNcopyRegion *r); static void bcp_after_to(const tex_t *t, const tex_t *op, unsigned level, unsigned first, const NVNcopyRegion *r);   // compressed-alias pairs: sides written in this pass or dispatch (bcp_wrote)
 @class NvShader, NvProg;
@@ -5111,7 +5113,7 @@ static MTLPixelFormat rt_view_fmt_predict(const tex_t *t, id<MTLTexture> base, c
     return pso_color_valid((uint32_t)pf) ? pf : MTLPixelFormatInvalid;
 }
 static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const view_t *v, int has_v, int is_color) {
-    id<MTLTexture> base = tex_mtl_replay(t); sparse_gpu_wrote(t); tu_wrote(base); bcp_wrote(t, base, has_v && v->set_levels ? v->base_level : 0);
+    id<MTLTexture> base = tex_mtl_replay(t); sparse_gpu_wrote(t); tu_wrote(base); bcp_wrote_pass(t, base, has_v && v->set_levels ? v->base_level : 0);
     // A texture made without render-target use (packaged or CPU-written, uploaded from its storage) drawn into: give it that use, as a clear of one does (clear_tex). Metal's validation
     // stops at such an attachment; without it Tears of the Kingdom drew its terrain normal maps into textures made for reading only
     if (base && !(base.usage & MTLTextureUsageRenderTarget) && !mtl_fmt_block(base.pixelFormat) && base.sampleCount == 1) base = tex_upgrade(t, base, MTLTextureUsageRenderTarget, base.pixelFormat);

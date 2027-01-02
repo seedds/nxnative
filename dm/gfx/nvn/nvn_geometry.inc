@@ -912,7 +912,7 @@ static void mtk_encode(id<MTLRenderCommandEncoder> en_) {
 // GPU (and the object blocks of a mesh shader with no task, mtk_encode), before the render pass and for every such draw up to the next write, and the task or object function reads
 // {count, first} from the record itself. Reading the record on the CPU instead took a wait for the GPU at each hazard:
 // 73 % of the submit thread in Ocarina of Time's Kokiri Forest, frames of 90 ms and more against 25 ms of GPU work
-static void mesh_tasks_draw(const p_draw *dw) {
+static void mesh_tasks_draw_(const p_draw *dw) {
     if (!S.prog || (!dw->ind && dw->count <= 0)) return;
     // Diagnostic DM_NVN_SKIP_MESH=1 (off by default): drops every task / mesh draw, as DM_NVN_SKIP_FS drops draws by fragment shader, to measure what they cost in all (the picture is wrong)
     { static int skip = -1; if (skip < 0) { const char *e = getenv("DM_NVN_SKIP_MESH"); skip = e && atoi(e); if (skip) MLOG("DM_NVN_SKIP_MESH: task / mesh draws dropped (diagnostic; the picture is wrong)"); } if (skip) return; }
@@ -985,7 +985,13 @@ static void mesh_tasks_draw(const p_draw *dw) {
     g_mtk_c0_buf = NULL; g_mtk_c0_gpu = 0; g_mtk_c0_cpu = NULL;
     if (g_mtk.miss) { g_mtk_wait++; return; }
     swrite_note(pr);
+    bcp_stage_commit();
     if (!g_mtk_n++) MLOG("task / mesh: first draw, task %s mesh %s fragment %s, %u workgroups from %u%s", ts ? ts->key : "-", ms->key, pr->sh[1] ? pr->sh[1]->key : "-", g_mtk.count, g_mtk.first, ind ? " (indirect)" : "");
+}
+static void mesh_tasks_draw(const p_draw *dw) {
+    bcp_stage_frame bcp_f = bcp_stage_push();
+    mesh_tasks_draw_(dw);
+    bcp_stage_pop(bcp_f);
 }
 static uint64_t g_geo_mesh_n, g_geo_mesh_wait;   // mesh draws; draws the compute path drew while their mesh pipeline was built
 static int geo_mesh_draw(__unsafe_unretained NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
@@ -1016,7 +1022,7 @@ static int geo_mesh_draw(__unsafe_unretained NvProg *pr, const p_draw *dw, const
     g_geo_program = nil; g_geo_mesh.on = 0;
     if (g_geo_mesh.miss) { g_gme.gen = 0; g_geo_mesh_wait++; g_geo_why = GCP_PSO; return 0; }
     // the kernel's storage writes, noted as its arguments were encoded (always: geo_mesh_encode), so a drain's list of later writes holds them (g_wr_tracked, drw_valid)
-    swrite_note(pr); udc_note_draw(pr, 0); g_wr_epoch++; g_wr_tracked++; g_mdx_epoch++;
+    swrite_note(pr); bcp_stage_commit(); udc_note_draw(pr, 0); g_wr_epoch++; g_wr_tracked++; g_mdx_epoch++;
     if (!g_geo_mesh_n++) MLOG("geometry mesh: first mesh draw, vertex %s kernel %s, %u triangles", pr->sh[0]->key, g_geo_mesh.lean->key, g_geo_mesh.a.count / 3);
     return 1;
 }
@@ -1739,6 +1745,7 @@ static int geo_draw_gpu(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0, ui
     side_end();
 
     args_dirty_all(); g_enc_pso = nil; g_enc_dss = nil; g_ed.ok = 0;
+    bcp_stage_commit();
     geo_raster(&j, 1);
     if (cp_on()) g_cp_geo_safe++;
     static int once;
@@ -1808,5 +1815,6 @@ static __attribute__((noinline)) void geo_draw_compute(__unsafe_unretained NvPro
     }
     side_end();
     args_dirty_all(); g_enc_pso = nil; g_enc_dss = nil; g_ed.ok = 0;
+    bcp_stage_commit();
     geo_raster(j0, n == 1);
 }

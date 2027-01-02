@@ -659,7 +659,9 @@ static void ad_draw_ex(__unsafe_unretained NvProg *pr, int indirect) {
 }
 static void ad_draw(__unsafe_unretained NvProg *pr) { ad_draw_ex(pr, 0); }
 static void draw_(const p_draw *dw, const p_draw_idx *di) {
+    bcp_stage_frame bcp_f = bcp_stage_push();
     draw_body(dw, di);
+    bcp_stage_pop(bcp_f);
     if (__builtin_expect(g_ks_armed, 0)) ks_finish();
 }
 // The draw itself, once its pass, pipeline and state are set: draw_body, and pm_mark_draw for a probe frame's read marks.
@@ -1003,9 +1005,9 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
     if (__builtin_expect(pr && pr->c_img != 1, 0)) image_prepare(pr, 0x1f);
     if (__builtin_expect(pr && (pr->gs_miss[0] || pr->sh[2]), 0)) draw_gs_check(pr);   // a geometry stage left with no function (see prog_fold_gs)
     if (g_mdx_icb && (S.tf_on || S.rast_discard)) { g_mdx_icb_reject = 1; return; }
-    if (!g_geo_program && S.rast_discard && S.tf_on) { tf_draw(pr, dw, di); return; }
+    if (!g_geo_program && S.rast_discard && S.tf_on) { if (tf_draw(pr, dw, di)) bcp_stage_commit(); return; }
     // Feedback captures rasterized draws too (Donkey Kong Country: Tropical Freeze's fur).
-    if (!g_geo_program && S.tf_on && pr && pr->sh[0] && pr->sh[0]->tf_fn) tf_draw(pr, dw, di);
+    if (!g_geo_program && S.tf_on && pr && pr->sh[0] && pr->sh[0]->tf_fn && tf_draw(pr, dw, di)) bcp_stage_commit_keep();
     // Rasterizer discard suppresses fragments, not vertex execution or its storage and image writes (the build gives such a vertex shader main0_discard).
     // Xenoblade Chronicles 3 uses vertex-only work before its skinned-model draws; Metroid Prime Remastered fills its fog volume with image stores from points.
     if (S.rast_discard && (!pr->sh[0] || !pr->sh[0]->discard_fn)) { PD("Z %llu draw skipped: rasterizer discard with no vertex storage or image writes vs=%s", g_stat_pass + !g_enc, pr->sh[0] ? pr->sh[0]->key : "-"); return; }
@@ -1478,6 +1480,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
     fbd_draw_note(pr, mp, g_ed.sc, g_mtk.on);
     if (__builtin_expect(pr && pr->c_sw != 1, 0)) swrite_note(pr);
     if (__builtin_expect(!g_rp.late_res, 0)) order_note(pr);
+    bcp_stage_commit();
     g_rp.vdraws |= (g_mtk.on || g_geo_mesh.on || g_pvm.on) ? 2 : 1;
     if (g_rp.fsp_pass) { fsp_encode(en, mp, dw, di); if (g_fsm_na) fsm_run((id<MTL4RenderCommandEncoder>)en); rp_end(); return; }
     if (g_mtk.on) { mtk_encode(en); return; }
@@ -1984,11 +1987,14 @@ static void dispatch_(const p_dispatch *dp) {
         enc_c_dispatch_indirect(ce, ig, MTLSizeMake(tg[0], tg[1], tg[2]));
     } else enc_c_dispatch(ce, MTLSizeMake(dp->x, dp->y, dp->z), MTLSizeMake(tg[0], tg[1], tg[2]));
     bufsnap_after(cs, ce);
+    bcp_stage_commit();
 }
 // Image stores into a side of a compressed-alias pair (image_prepare noted them) stay coalesced in g_bcp_pend across consecutive dispatches writing the same atlas,
 // and flush lazily before any reader, other-side writer, render pass, copy, clear, or submission boundary observes the pair (bcp_conflict_cs / rp_begin_ex_ / sub_quiesce_encoders).
 static void dispatch(const p_dispatch *dp) {
+    bcp_stage_frame bcp_f = bcp_stage_push();
     dispatch_(dp);
+    bcp_stage_pop(bcp_f);
     if (g_enc && !dispatch_empty(dp)) rp_end();   // one skipped for an error ends the pass too, matching pass_unused_load_mask
     if (g_nua_pend && !g_enc) ua_flush(0);
 }

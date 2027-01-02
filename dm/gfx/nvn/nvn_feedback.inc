@@ -160,18 +160,18 @@ static int tf_order(NvProg *pr, const p_draw *dw, const nvn_tf_job *j, int wild,
     for (int k = 0; k < g_tf_nr; k++) for (int i = nr; i < nm; i++) if (m[i].lo < g_tf_r[k].hi && g_tf_r[k].lo < m[i].hi) return 1;
     return 0;
 }
-static void tf_draw(NvProg *pr,const p_draw *dw,const p_draw_idx *di) {
+static int tf_draw(NvProg *pr,const p_draw *dw,const p_draw_idx *di) {
     NvShader *vs=pr?pr->sh[0]:nil;
     if(!dw||dw->ind||dw->mdi_cnt||!(dw->prim==0||dw->prim==1||dw->prim==4)) {
-        RED_ONCE(101,"transform feedback array capture requires a point, line or triangle list (vertex %s)",vs?vs->key:"-");return; }
-    if(dw->count<=0||dw->instances<0)return;
+        RED_ONCE(101,"transform feedback array capture requires a point, line or triangle list (vertex %s)",vs?vs->key:"-");return 0; }
+    if(dw->count<=0||dw->instances<0)return 0;
     unsigned instances=MAX(dw->instances,1);uint64_t count=(uint64_t)dw->count*instances;
-    if(count>UINT32_MAX)return;
-    id<MTLRenderPipelineState> ps=vs&&vs->tf_fn?tf_pso(vs):nil;if(!ps)return;
+    if(count>UINT32_MAX)return 0;
+    id<MTLRenderPipelineState> ps=vs&&vs->tf_fn?tf_pso(vs):nil;if(!ps)return 0;
     uint32_t primitive=dw->prim==0?1:dw->prim==1?2:3;
     uint64_t dst[4]={0},wl[4]={0},wh[4]={0};uint64_t job=0;int cpu=tf_cpu_on()&&g_tf_known&&g_tf_state,nw=0,wild=0,nm=0,nr=0;tf_rng m[52];
     if(cpu) {
-        nvn_tf_job j;if(!tf_job_cpu(vs,(uint32_t)count,primitive,dw,&j,dst))return;
+        nvn_tf_job j;if(!tf_job_cpu(vs,(uint32_t)count,primitive,dw,&j,dst))return 0;
         wild=tf_vs_wild(vs);nm=tf_ranges(&j,m,&nr);
         int o=g_tf_enc?tf_order(pr,dw,&j,wild,m,nm,nr):0;
         if(o==2)tf_pass_end();
@@ -185,7 +185,7 @@ static void tf_draw(NvProg *pr,const p_draw *dw,const p_draw_idx *di) {
         g_tf_ncpu++;
     } else {
         tf_pass_end();
-        job=tf_prepare(vs,0,0,(uint32_t)count,primitive,dw->first,dw->count,dw->base_instance,dst);if(!job)return;
+        job=tf_prepare(vs,0,0,(uint32_t)count,primitive,dw->first,dw->count,dw->base_instance,dst);if(!job)return 0;
     }
     if(!g_tf_enc){rp_end();ubd_land();}
     vbuf_prepare(vs?&vs->rf:NULL,dw,NULL);   // a copy or a conversion it makes ends the open capture pass (tf_pass_end where the encoders begin)
@@ -199,12 +199,12 @@ static void tf_draw(NvProg *pr,const p_draw *dw,const p_draw_idx *di) {
             g_tf_enc=enc_r_begin(rd);g_tf_npass++;
         }
         en=g_tf_enc;enc_r_pso(en,ps);
-        {int bad=bind_vbufs(en,&vs->rf,dw,NULL);if(bad>=0){RED_ONCE(158,"vertex stream %d's buffer %#llx is in no memory pool; draw skipped",bad,(unsigned long long)S.vbuf[bad].address);tf_pass_end();return;}}
+        {int bad=bind_vbufs(en,&vs->rf,dw,NULL);if(bad>=0){RED_ONCE(158,"vertex stream %d's buffer %#llx is in no memory pool; draw skipped",bad,(unsigned long long)S.vbuf[bad].address);tf_pass_end();return 0;}}
         vconv_bind(en,vs,1,dw,NULL);
         args_dirty_all();encode_args(en,vs,0,1);
         if(!capture_enc_lost(g_tf_enc,tries))break;
     }
-    if(!g_tf_enc)return;
+    if(!g_tf_enc)return 0;
     if(__builtin_expect(g_sb_flip,0)){g_sb_flip=0;id<MTLRenderPipelineState> rps=tf_pso(vs);if(rps)enc_r_pso(en,rps);}
     enc_r_vbuf(en,14,job);
     for(int b=0;b<4;b++)if(vs->tf_stride[b])enc_r_vbuf(en,TF_SLOT+b,dst[b]);
@@ -214,6 +214,7 @@ static void tf_draw(NvProg *pr,const p_draw *dw,const p_draw_idx *di) {
     if(!cpu)tf_pass_end();
     swrite_note(pr);tf_note(vs);
     PD("T %llu tf capture vs=%s first=%d count=%d instances=%u%s",g_stat_pass,vs->key,dw->first,dw->count,instances,cpu?" (state on the CPU)":"");
+    return 1;
 }
 static void tf_geometry(NvShader *reader,uint64_t indices,uint64_t args,uint32_t primitive,uint32_t base_instance) {
     if(!reader->tf_fn){RED_ONCE(104,"geometry feedback reader %s has no capture entry",reader->key);return;}

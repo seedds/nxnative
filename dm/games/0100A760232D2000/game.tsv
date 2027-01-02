@@ -1,0 +1,41 @@
+# LEGO Party! 1.6.62 (v524288), Nintendo SDK 21.4.7, Unity IL2CPP and NVN.
+# The Mac playtest used these settings. See README.md.
+
+# ---- Identity ----
+title_id	0100A760232D2000
+program_id	0100A760232D2000
+
+# ---- App ----
+name	LEGO Party
+ipa	LegoParty.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v524288	1.6.62	main=f7f9109f07a1acf222a2fc9258b63fe3	subsdk0=92a5f1a1e8d50e4d05b2212f564bf226	sdk=ab3835b2a37b1916e296f27e82dd4e36
+package	v524288
+shader_versions	v524288
+
+# ---- Files ----
+# every module main imports from
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/Music.bank
+zip_store	.assets:.bank:.bin:.bundle:.dat:.ress:.metallib
+
+# ---- Memory ----
+# the NPDM declares 256 MB of system resource (virtual address memory) and main never sets a heap: a 5 GB block with a 4.375 GB alias region, where the game maps its memory itself
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# the NPDM declares 256 MB of system resource
+sys_resource	0x10000000
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	LEGO Party shaders
+
+# ---- Address region check ----
+# the game calls nvnDeviceSetDepthMode with near = 0 in the check boot: the pipeline bases made before it runs are made for that mode
+depth_mode	zero
+
+# address regions: 2026-12-01, in its first 15 s in nnMain the game's regions reach alias +1.84 GB, within the profile's 4.38 GB alias region (what it takes later in play is not measured here) (rewrite e1e04a32e2a8)

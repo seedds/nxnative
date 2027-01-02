@@ -1120,7 +1120,16 @@ static int draw_samples_rt(NvProg *pr) {   // Keep storage-alias guards for reso
             if (sh->dsr_ubo_mask && sh->dsr_c_ugen != g_args_ugen[st]) {
                 for (unsigned m = sh->dsr_ubo_mask; m; m &= m - 1)
                     if (g_ubo_sgen[st][__builtin_ctz(m)] > sh->dsr_c_ugen) { ubo_ok = 0; break; }
-                if (ubo_ok) sh->dsr_c_ugen = g_args_ugen[st];
+                if (ubo_ok) {
+                    sh->dsr_c_ugen = g_args_ugen[st];
+                } else {
+                    sh_hu_snap *sp = sh->ab_hu_snap;
+                    if (sp && sp->valid && (sh->dsr_c_ugen == sp->first_ugen || (sh->dsr_c_huid && sh->dsr_c_huid == sp->id)) && sh_hu_snap_match(sh, st)) {
+                        sh->dsr_c_ugen = g_args_ugen[st];
+                        sh->dsr_c_huid = sp->id;
+                        ubo_ok = 1;
+                    }
+                }
             }
             if (ubo_ok) continue;
         }
@@ -1201,6 +1210,10 @@ static int draw_samples_rt(NvProg *pr) {   // Keep storage-alias guards for reso
             sh->dsr_c_rcg = cur_rcg; sh->dsr_c_ubdv = cur_ubdv;
             sh->dsr_c_rg = cur_rg; sh->dsr_c_sg = cur_sg; sh->dsr_c_pg = cur_pg; sh->dsr_c_pgen = cur_pgen;
             sh->dsr_c_agen = g_args_gen[st]; sh->dsr_c_ugen = g_args_ugen[st];
+            sh_hu_snap *sp = sh->ab_hu_snap;
+            sh->dsr_c_huid = (sp && sp->valid && sp->stage == (uint8_t)st && sp->match_ugen == g_args_ugen[st] &&
+                              sp->match_dgen == g_hu_gen && sp->match_rcg == cur_rcg && sp->match_ubdv == cur_ubdv &&
+                              sp->match_pgen == cur_pgen && sp->match_np == cur_np) ? sp->id : 0;
         }
     }
     return 0;

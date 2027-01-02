@@ -41,6 +41,10 @@ The Switch 2 build runs natively at a locked `60 fps` (`rhi.SyncInterval = 1`) i
 | Opening in-engine cutscene (4K 3D) | Native (`24 fps`, frames 19,800–20,100) | 23.5–24.0 | 41.71–41.72 / 43.54–43.71 | 9.32–10.02 / 13.65–14.27 |
 | Escape from Squid Coast (4K 3D gameplay) | Native (`60 fps`, frames 21,300–21,900; 24,600–26,400) | 60.0 | 16.65–16.67 / 17.83–17.98 | 6.84–7.03 / 8.14–9.01 |
 
+## Found on this game
+
+- [Clear-only attachment load elision, inactive depth-bounds load elision, buffer-backed texture residency redirect, and bindless-in-UBO handle-word reuse](../../../docs/reference/frame-rate.md#clear-only-attachment-load-elision-inactive-depth-bounds-load-elision-buffer-backed-texture-residency-redirect-and-bindless-in-ubo-handle-word-reuse) — cut Escape from Squid Coast attachment DRAM loads `305 → 275–276 MB/frame`, residency commits `509 → 38` per 300 frames (`−92.5%`), GPU p50/p95 `8.70/11.76 → 7.56/10.27 ms`, and NVN replay `10.15M → 9.70M` instructions/frame (`−4.4%`).
+
 ## Open
 
 - Final Mac app (`--platform mac-app`) and iOS IPA (`--platform ios`) builds were skipped.

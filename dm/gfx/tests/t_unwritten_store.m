@@ -808,6 +808,56 @@ int main(int argc,char **argv) { @autoreleasepool {
                 CHECK(passes == 1 && loaded > PBYTES && wrong == 0, "skipped conditional OP_CLEAR_DS keeps pass open and loads original depth");
             }
         }
+        // Clear-only stencil pass on Depth32Float_Stencil8 (rp_begin_ex(1) / lc_land_group) elides depth load/store and preserves DRAM depth.
+        {
+            static uint64_t f_cs = 4000; mtl_set_frame(++f_cs);
+            state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin(); seed();
+            struct { op_hdr rt_h; p_set_rt rt; op_hdr cl_h; p_clear_ds cl; op_hdr end; } code = {0};
+            code.rt_h = (op_hdr){OP_SET_RT, sizeof(op_hdr) + sizeof(p_set_rt)};
+            code.rt = (p_set_rt){.n = 0, .depth = &depth};
+            code.cl_h = (op_hdr){OP_CLEAR_DS, sizeof(op_hdr) + sizeof(p_clear_ds)};
+            code.cl = (p_clear_ds){.depth = 0.0f, .depth_mask = 0, .stencil = 0x5a, .stencil_mask = 0xff};
+            code.end = (op_hdr){OP_END, sizeof(op_hdr)};
+            uint64_t l0 = g_bw_load;
+            mtl_exec((const uint8_t *)&code);
+            rp_flush();
+            uint64_t loaded = g_bw_load - l0;
+            id<MTLBuffer> db = [g_dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> sb = [g_dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+            [blit() copyFromTexture:tex_mtl(&depth) sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(8,8,1) toBuffer:db destinationOffset:0 destinationBytesPerRow:32 destinationBytesPerImage:256 options:MTLBlitOptionDepthFromDepthStencil];
+            [blit() copyFromTexture:tex_mtl(&depth) sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(8,8,1) toBuffer:sb destinationOffset:0 destinationBytesPerRow:8 destinationBytesPerImage:64 options:MTLBlitOptionStencilFromDepthStencil];
+            CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "clear-only stencil pass submission completes");
+            CHECK(loaded == 0, "clear-only stencil pass elides un-cleared depth load (0 bytes loaded)");
+            CHECK(((const float *)db.contents)[0] == 0.75f && ((const uint8_t *)sb.contents)[0] == 0x5a,
+                  "clear-only stencil pass writes stencil 0x5a while preserving untouched DRAM depth 0.75");
+        }
+        // dbnd_reads_depth: full-range [0, 1] bounds never read depth; nontrivial bounds read depth only when dbnd_hw() is supported.
+        {
+            p_depth_bounds off = {.on = 0, .lo = 0.2f, .hi = 0.8f};
+            p_depth_bounds full = {.on = 1, .lo = 0.0f, .hi = 1.0f};
+            p_depth_bounds sub = {.on = 1, .lo = 0.2f, .hi = 0.8f};
+            CHECK(!dbnd_reads_depth(&off), "dbnd_reads_depth is 0 when depth bounds are disabled");
+            CHECK(!dbnd_reads_depth(&full), "dbnd_reads_depth is 0 for full-range [0, 1] bounds");
+            CHECK(dbnd_reads_depth(&sub) == (dbnd_on() && dbnd_hw()), "dbnd_reads_depth matches hardware depth-bounds support");
+            // On a draw with dt=0, dw=0, st=0 and full-range [0, 1] depth bounds enabled, depth load is elided.
+            static uint64_t f_db = 4100; mtl_set_frame(++f_db);
+            state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin(); seed();
+            S.ds = (ds_st){0}; S.dbnd = full;
+            struct { op_hdr rt_h; p_set_rt rt; op_hdr pr_h; p_bind_program pr; op_hdr draw_h; p_draw draw; op_hdr end; } code = {0};
+            code.rt_h = (op_hdr){OP_SET_RT, sizeof(op_hdr) + sizeof(p_set_rt)};
+            code.rt = (p_set_rt){.n = 1, .depth = &depth}; code.rt.color[0] = &color;
+            code.pr_h = (op_hdr){OP_BIND_PROGRAM, sizeof(op_hdr) + sizeof(p_bind_program)};
+            code.pr = (p_bind_program){&program, 3};
+            code.draw_h = (op_hdr){OP_DRAW, sizeof(op_hdr) + sizeof(p_draw)};
+            code.draw = (p_draw){NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3, 1, 0, 0};
+            code.end = (op_hdr){OP_END, sizeof(op_hdr)};
+            uint64_t l0 = g_bw_load;
+            mtl_exec((const uint8_t *)&code);
+            rp_end();
+            uint64_t loaded = g_bw_load - l0;
+            CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "full-range depth-bounds draw completes");
+            CHECK(loaded == 256, "full-range [0, 1] depth bounds elides depth+stencil load when dt=0 dw=0 (only 256 B color loaded)");
+        }
     }
     printf("UNWRITTEN_STORE %d checks, %d failed\n",checks,failed); return failed!=0;
 } }

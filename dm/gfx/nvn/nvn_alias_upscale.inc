@@ -3025,7 +3025,7 @@ static uint32_t pass_draw_used_mask_shaders(__unsafe_unretained NvShader *vs, __
         }
         if (fs->rf.writes_depth) used |= load_mask & (1u << 8);
     }
-    if ((ds->dt && (ds->df != NVN_DEPTH_FUNC_ALWAYS || ds->dw)) || dbnd->on) used |= load_mask & (1u << 8);
+    if ((ds->dt && (ds->df != NVN_DEPTH_FUNC_ALWAYS || ds->dw)) || dbnd_reads_depth(dbnd)) used |= load_mask & (1u << 8);
     if (ds->st) used |= load_mask & (1u << 9);
     return used;
 }
@@ -3266,7 +3266,7 @@ static uint32_t pass_first_draw_cover_mask(MTL4RenderPassDescriptor *pd, uint32_
     }
     if (!load_mask) return 0;
     if (S.rast_discard || S.ms.a2c || S.poly.mode != NVN_POLYGON_MODE_FILL || atest_on() || lop_on()) return 0;
-    if (R.rt.depth && ((S.ds.dt && S.ds.df != NVN_DEPTH_FUNC_ALWAYS) || S.ds.st || S.dbnd.on)) return 0;
+    if (R.rt.depth && ((S.ds.dt && S.ds.df != NVN_DEPTH_FUNC_ALWAYS) || S.ds.st || dbnd_reads_depth(&S.dbnd))) return 0;
     if (S.poly.cull == NVN_FACE_FRONT_AND_BACK) return 0;
     int use_fs_tri = (vs->rf.fs_tri & 1u) && vs->rf.nv == 0 && g_fd_dw && !g_fd_dw->ind && !g_fd_dw->mdi_cnt &&
                      (g_fd_dw->prim == NVN_DRAW_PRIMITIVE_TRIANGLES || g_fd_dw->prim == NVN_DRAW_PRIMITIVE_TRIANGLE_STRIP) &&
@@ -3345,7 +3345,7 @@ static uint32_t pass_first_draw_cover_mask(MTL4RenderPassDescriptor *pd, uint32_
         if (dt && dt.sampleCount == 1 && dt.textureType != MTLTextureType3D &&
             mip_extent(dt.width, pd.depthAttachment.level) <= tw &&
             mip_extent(dt.height, pd.depthAttachment.level) <= th &&
-            S.ds.dt && S.ds.dw && S.ds.df == NVN_DEPTH_FUNC_ALWAYS && !S.ds.st && !S.dbnd.on)
+            S.ds.dt && S.ds.dw && S.ds.df == NVN_DEPTH_FUNC_ALWAYS && !S.ds.st && !dbnd_reads_depth(&S.dbnd))
             cover |= 1u << 8;
     }
     return cover;

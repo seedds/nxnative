@@ -419,7 +419,7 @@ static void ad_dump(MTL4RenderPassDescriptor *d, int need, int relaxed) {
            (unsigned long)t.pixelFormat, (unsigned long)la, (unsigned long)sa, o ? "in a heap" : bb == 2 ? "sparse" : bb ? "buffer-backed" : "own storage", t.parentTexture ? " (a view)" : "", o,
            !hit ? "" : same ? ", heap dirty by this texture" : ", HEAP DIRTY BY ANOTHER TEXTURE"); }
 }
-// ad_sh_flags bits: 0..2 = lw (1 imgw, 2 sbufw, 4 gmemw), 3 = has_bl (resources host cannot name), 4 = has_tex (NVN_RB_TEX), 7 = computed.
+// ad_sh_flags bits: 0..2 = lw (1 imgw, 2 sbufw, 4 gmemw), 3 = has_bl (resources host cannot name), 4 = has_tex (NVN_RB_TEX or NVN_RB_TEXU), 5 = has_tex_slot (NVN_RB_TEX only), 7 = computed.
 static __attribute__((noinline)) uint8_t ad_sh_flags_build(__unsafe_unretained NvShader *sh) {
     uint8_t f = 0x80u;
     for (int i = 0; i < sh->rf.nb; i++) { const nvn_rbind *b = &sh->rf.b[i]; int k = b->kind;
@@ -428,7 +428,8 @@ static __attribute__((noinline)) uint8_t ad_sh_flags_build(__unsafe_unretained N
             else if ((k == NVN_RB_SBUFP && !(b->reg < 32 && (sh->sb_ro >> b->reg & 1))) || k == NVN_RB_SBUFU || k == NVN_RB_SBUFQ) f |= 2u;
             else if (k == NVN_RB_GMEM) f |= 4u;
         }
-        if ((k == NVN_RB_TEX && b->reg < NTEX) || (k == NVN_RB_TEXU && !b->n && b->reg < 16 && (!b->soff || b->sreg < 16))) f |= 16u;
+        if (k == NVN_RB_TEX && b->reg < NTEX) f |= 16u | 32u;
+        else if (k == NVN_RB_TEXU && !b->n && b->reg < 16 && (!b->soff || b->sreg < 16)) f |= 16u;
         else if (k == NVN_RB_TEXU || k == NVN_RB_TEXD || k == NVN_RB_TEXA || k == NVN_RB_TEXP || k == NVN_RB_TEXH || k == NVN_RB_IMG || k == NVN_RB_IMGU || k == NVN_RB_IMGQ || k == NVN_RB_IMGP || k == NVN_RB_TBUF || k == NVN_RB_TBUFU || k == NVN_RB_GMEM) f |= 8u;
     }
     sh->ad_sh_flags = f;
@@ -442,9 +443,14 @@ static inline void ad_sh_scan(__unsafe_unretained NvShader *sh, int is_fs, int s
     if (f & 16u) *ltex |= (uint16_t)(1u << slot_bit);
 }
 static __attribute__((noinline)) void ad_prog_build(__unsafe_unretained NvProg *pr) {
-    uint8_t lw = 0, lbl = 0; uint16_t ltex = 0;
-    for (int st = 0; st < 6; st++) { __unsafe_unretained NvShader *s = pr->sh[st]; if (s) ad_sh_scan(s, st == 1, st, &lw, &lbl, &ltex); }
-    pr->ad_lw = lw; pr->ad_lbl = lbl; pr->ad_ltex = ltex; pr->ad_built = 1;
+    uint8_t lw = 0, lbl = 0; uint16_t ltex = 0, ltex_slot = 0;
+    for (int st = 0; st < 6; st++) {
+        __unsafe_unretained NvShader *s = pr->sh[st];
+        if (!s) continue;
+        ad_sh_scan(s, st == 1, st, &lw, &lbl, &ltex);
+        if (s->ad_sh_flags & 32u) ltex_slot |= (uint16_t)(1u << st);
+    }
+    pr->ad_lw = lw; pr->ad_lbl = lbl; pr->ad_ltex = ltex; pr->ad_ltex_slot = ltex_slot; pr->ad_built = 1;
 }
 static inline int ad_texu_tid(int st, const nvn_rbind *b, int *unknown) {
     uint64_t usz = 0; const uint8_t *ubase = ubo_rc_base(st, b->reg, &usz);
@@ -547,7 +553,7 @@ static void fb_prefrag_depth_stage(__unsafe_unretained NvShader *sh, int st, uin
 static void fb_prefrag_depth(__unsafe_unretained NvProg *pr, uint32_t dsw) {
     if (!R.rt.depth || !dsw || !fb_depth_on()) return;
     if (__builtin_expect(!pr->ad_built, 0)) ad_prog_build(pr);
-    uint16_t mask = pr->ad_ltex & 0x1du;
+    uint16_t mask = pr->ad_ltex_slot & 0x1du;
     if (!mask && !g_mtk.on && !(g_geo_mesh.on && g_geo_mesh.lean)) return;
     uint64_t dser = R.rt.depth->serial, dloc = tex_loc_tag(R.rt.depth);
     const void *droot = NULL;
@@ -596,7 +602,7 @@ static __attribute__((noinline)) void vtx_feedback_split(__unsafe_unretained NvP
     }
     if (!color && !ds) return;
     if (__builtin_expect(!pr->ad_built, 0)) ad_prog_build(pr);
-    for (uint16_t m = pr->ad_ltex & 0x1du; m; m &= (uint16_t)(m - 1)) {
+    for (uint16_t m = pr->ad_ltex_slot & 0x1du; m; m &= (uint16_t)(m - 1)) {
         int st = __builtin_ctz(m); __unsafe_unretained NvShader *sh = pr->sh[st];
         if (sh && vtx_split_stage(sh, st == 0 && sh->stage == 4 ? 4 : st, color, ds)) return;
     }
@@ -1106,7 +1112,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
     }
     if (__builtin_expect(big_or_vspan_pending(), 0)) big_prepare_draw(pr, di);
     fb_prepare(pr);   // same-pass feedback sampling: copy the snapshot first (see fb_prepare)
-    if (pr && __builtin_expect((pr->ad_ltex & 0x1du) != 0 || g_mtk.on || g_geo_mesh.on, 0)) vtx_feedback_split(pr);   // after fb_prepare (substituted depth snapshots keep the pass open) and before order_draw
+    if (pr && __builtin_expect((pr->ad_ltex_slot & 0x1du) != 0 || g_mtk.on || g_geo_mesh.on, 0)) vtx_feedback_split(pr);   // after fb_prepare (substituted depth snapshots keep the pass open) and before order_draw
     if (__builtin_expect(g_enc && pr && pr->c_sw != 1 && (g_rp.order || g_rp.vdraws), 0)) order_draw(pr, g_rp.sm_pass || g_geo_mesh.on || g_mtk.on || g_pvm.on);   // a write after an ordering barrier or earlier draws in the pass
     if (R.has_sc && !g_enc && !S.rast_discard && !(R.sc.x <= 0 && R.sc.y <= 0 && (long)R.sc.x + R.sc.w > 0 && (long)R.sc.y + R.sc.h > 0)) {
         NSUInteger tw0 = 0, th0 = 0; rt_dims(&tw0, &th0);

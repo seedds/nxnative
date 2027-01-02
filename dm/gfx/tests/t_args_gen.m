@@ -944,5 +944,55 @@ int main(void) { @autoreleasepool {
             CHECK(o3[0] == 22u + 9u + 1000u, "post-dirty compute dispatch read u2 + dim 9 + sblen");
         }
     }
+    // Bindless-in-UBO (SBUFU) content-verified patching (sh_hu_snap): rebinding a handle-bearing UBO to a new ring-buffer address
+    // with the same SBUFU address patches CBUF without falling back to encode_args_slow; changing the SBUFU address re-encodes.
+    {
+        id<MTLLibrary> lib_hu = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
+            "struct ArgsHu { device uint *dst [[id(0)]]; constant uint *cb [[id(1)]]; };\n"
+            "kernel void vhu(constant ArgsHu &a [[buffer(0)]]) { a.dst[0] += a.cb[2]; }\n" options:nil error:&error];
+        CHECK(lib_hu != nil, "synthetic handle-UBO shader compiles");
+        NvShader *shu = [NvShader new]; shu->stage = 2; shu->fn = [lib_hu newFunctionWithName:@"vhu"]; shu->rf.nb = 2;
+        snprintf(shu->key, sizeof shu->key, "72000000000000c2_c");
+        shu->rf.b[0] = (nvn_rbind){.kind = NVN_RB_SBUFU, .rw = 1, .reg = 0, .off = 0, .aid = 0};
+        shu->rf.b[1] = (nvn_rbind){.kind = NVN_RB_CBUF, .reg = 0, .aid = 1};
+        id<MTLComputePipelineState> phu = [g_dev newComputePipelineStateWithFunction:shu->fn error:&e];
+        CHECK(phu != nil, "handle-UBO pipeline");
+        if (phu) {
+            uint32_t *dst1 = (uint32_t *)(data + 20480), *dst2 = (uint32_t *)(data + 24576);
+            uint8_t *hb1 = data + 8192, *hb2 = data + 12288, *hb3 = data + 16384;
+            dst1[0] = 0; dst2[0] = 0;
+            uint64_t a1 = (uint64_t)(uintptr_t)dst1, a2 = (uint64_t)(uintptr_t)dst2;
+            uint32_t p1 = 10, p2 = 25, p3 = 77;
+            memcpy(hb1, &a1, 8); memcpy(hb1 + 8, &p1, 4);
+            memcpy(hb2, &a1, 8); memcpy(hb2 + 8, &p2, 4);   // new UBO address, same SBUFU target, new uniform payload
+            memcpy(hb3, &a2, 8); memcpy(hb3 + 8, &p3, 4);   // new UBO address, different SBUFU target
+            mtl_sub_begin(); state_reset();
+            id<MTL4ComputeCommandEncoder> enhu = enc_c_begin(); args_dirty_all();
+            p_bind_buf bu = {.stage = 2, .index = 0, .addr = (uint64_t)(uintptr_t)hb1, .size = 16};
+            state_op(OP_BIND_UBO, &bu);
+            uint64_t eh0 = enc_n(), ph0 = patch_n();
+            CHECK(encode_args((id<MTLCommandEncoder>)enhu, shu, 2, 0), "handle-UBO initial encode");
+            CHECK(enc_n() == eh0 + 1, "handle-UBO initial encode uses full path");
+            enc_c_pso(enhu, phu); enc_c_dispatch(enhu, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
+            [enhu barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+            // Rebind to hb2 (different address, same SBUFU address a1, new CBUF payload p2): must patch CBUF without full re-encode.
+            bu.addr = (uint64_t)(uintptr_t)hb2; state_op(OP_BIND_UBO, &bu);
+            eh0 = enc_n(); ph0 = patch_n();
+            CHECK(encode_args((id<MTLCommandEncoder>)enhu, shu, 2, 0), "handle-UBO same-handle rebind");
+            CHECK(enc_n() == eh0 && patch_n() == ph0 + 1, "handle-UBO rebind with identical handle word takes CBUF patch path");
+            enc_c_dispatch(enhu, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
+            [enhu barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+            // Rebind to hb3 (different SBUFU address a2): must miss sh_hu_snap and run full encode.
+            bu.addr = (uint64_t)(uintptr_t)hb3; state_op(OP_BIND_UBO, &bu);
+            eh0 = enc_n(); ph0 = patch_n();
+            CHECK(encode_args((id<MTLCommandEncoder>)enhu, shu, 2, 0), "handle-UBO changed-handle rebind");
+            CHECK(enc_n() == eh0 + 1 && patch_n() == ph0, "handle-UBO rebind with changed handle word falls back to full encode");
+            enc_c_dispatch(enhu, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
+            enc_c_end(enhu);
+            CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "handle-UBO submission completed"); mtl_drain();
+            CHECK(dst1[0] == 35u, "initial + CBUF-patched dispatches both wrote dst1 with payloads 10 + 25");
+            CHECK(dst2[0] == 77u, "changed-handle dispatch wrote dst2 with payload 77");
+        }
+    }
     printf("t_args_gen: %d checks, %d failed\n", checks, failed); return failed != 0;
 } }

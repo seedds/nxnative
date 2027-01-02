@@ -4143,6 +4143,14 @@ static int dbnd_hw(void) {
     else MLOG("depth bounds test: requested, but this GPU lacks Metal's depth bounds test (Apple10 GPUs and later); ignored, every draw runs as if it were off");
     return g_dbnd_hw;
 }
+// Whether depth bounds actually test or cull fragments on this GPU (matching draw_ / geo_mesh_run_fits):
+// stays lazy (never queries g_dbnd_hw) when dbnd->on is 0 or the range is a no-op (DBND_OFF).
+static inline int dbnd_reads_depth(const p_depth_bounds *dbnd) {
+    if (!dbnd->on) return 0;
+    float b[2];
+    if (dbnd_resolve(1, dbnd->lo, dbnd->hi, b) == DBND_OFF) return 0;
+    return dbnd_on() && dbnd_hw();
+}
 static void enc_dbnd(id en, const float b[2]) {   // id: draw_ holds its encoder under the classic protocol's type
     if ((g_ed.ok & ED_DBND) && g_ed.dbnd[0] == b[0] && g_ed.dbnd[1] == b[1]) return;
     if (g_dbnd_test_enc) g_dbnd_test_enc(b[0], b[1]); else enc_r_depth_bounds(en, b[0], b[1]);
@@ -5514,7 +5522,26 @@ static void *rp_begin_ex_(int clear_only) {
     // Elide DRAM tile loads for attachments proven neither read nor written anywhere in this pass
     // (their stores are already elided to DontCare by sd_finish, keeping DRAM contents and PSO formats unchanged).
     uint32_t unused_dc = 0;
-    if (!clear_only && !bare && !g_rp_whole && !g_geo_omit_colors && !g_dual_c0 && !g_rp.sm_pass && !g_rp.fsp_pass &&
+    if (clear_only == 1 && !bare) {
+        // Clear-only passes (lc_land_group, rp_flush) execute zero draws: any attached un-cleared plane
+        // (such as depth during a stencil-only clear on Depth32Float_Stencil8, or a clean-clear-elided plane)
+        // is never read or written, so loading it only wastes TBDR DRAM bandwidth.
+        for (int i = 0; i < R.rt.n && i < 8; i++)
+            if ((att_mask >> i & 1) && pd.colorAttachments[i].texture && !bcrt_is(pd.colorAttachments[i].texture) &&
+                !fam_san_c[i] && pd.colorAttachments[i].loadAction == MTLLoadActionLoad) {
+                pd.colorAttachments[i].loadAction = MTLLoadActionDontCare;
+                unused_dc |= 1u << i;
+            }
+        if ((att_mask & AD_MASK_DEPTH) && pd.depthAttachment.texture && !fam_san_d && pd.depthAttachment.loadAction == MTLLoadActionLoad) {
+            pd.depthAttachment.loadAction = MTLLoadActionDontCare;
+            unused_dc |= 1u << 8;
+        }
+        if ((att_mask & AD_MASK_STENCIL) && pd.stencilAttachment.texture && !fam_san_s && pd.stencilAttachment.loadAction == MTLLoadActionLoad) {
+            pd.stencilAttachment.loadAction = MTLLoadActionDontCare;
+            unused_dc |= 1u << 9;
+        }
+        g_rp.unused_dc = (uint16_t)unused_dc;
+    } else if (!clear_only && !bare && !g_rp_whole && !g_geo_omit_colors && !g_dual_c0 && !g_rp.sm_pass && !g_rp.fsp_pass &&
         !g_rp_layered && !pre_depth) {
         uint32_t load_mask = 0;
         for (int i = 0; i < R.rt.n && i < 8; i++)

@@ -209,6 +209,14 @@ static void tmp_res_q_put(id<MTLAllocation> r, int add) {   // Caller holds g_re
 
 static void res_add_impl(id<MTLAllocation> allocation, const char *file, int line, int transient) { @autoreleasepool {
     if (!allocation) return;
+    // A buffer-backed texture (texture buffer, 2D-row view, linear pool view) allocates 0 bytes of its own and
+    // inherits GPU residency from its backing MTLBuffer (matching res_check_at, tbuf_rows_copy, and tbuf_shadow).
+    // Redirecting to the backing buffer avoids adding/removing 0-byte transient views in g_res every frame.
+    if ([(id)allocation respondsToSelector:@selector(parentTexture)]) {
+        id<MTLTexture> t = (id<MTLTexture>)allocation;
+        while (t.parentTexture) t = t.parentTexture;
+        if (t.buffer) { res_add_impl(t.buffer, file, line, transient); return; }
+    }
     if ([(id)allocation conformsToProtocol:@protocol(MTLResource)] && ((id<MTLResource>)allocation).heap)
         res_add_impl(((id<MTLResource>)allocation).heap, file, line, 0);
     id<MTLAllocation> r = allocation;

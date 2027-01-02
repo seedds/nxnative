@@ -604,21 +604,33 @@ static int fb_depth_snap(__unsafe_unretained NvShader *fs, const nvn_rbind *b, i
 }
 // The depth rule (above) for a draw whose pass has a depth attachment; dsw holds the planes written by this draw. Run before the colour attachments' snapshots and tile reads, which need the pass
 // this decides on
-static inline int fb_texu_clean(__unsafe_unretained NvShader *fs, uint64_t *kept_ugen, uint64_t rcg, uint64_t ubdv, uint64_t pgen, int np, int tb) {
+static inline int fb_texu_clean(__unsafe_unretained NvShader *fs, uint64_t *kept_ugen, uint64_t *kept_huid, uint64_t rcg, uint64_t ubdv, uint64_t pgen, int np, int tb) {
     if (!fs->fb_texu_mask) return 1;
     if (g_pend_over || g_sbw_over || rcg != g_ubo_rc_gen || ubdv != g_ubd_ver || pgen != pool_gen_cur() || np != g_npend || tb != S.tex_base) return 0;
     if (*kept_ugen != g_args_ugen[1]) {
+        int dirty = 0;
         for (unsigned m = fs->fb_texu_mask; m; m &= m - 1)
-            if (g_ubo_sgen[1][__builtin_ctz(m)] > *kept_ugen) return 0;
+            if (g_ubo_sgen[1][__builtin_ctz(m)] > *kept_ugen) { dirty = 1; break; }
+        if (dirty) {
+            sh_hu_snap *sp = fs->ab_hu_snap;
+            if (!sp || !sp->valid || (*kept_ugen != sp->first_ugen && (!*kept_huid || *kept_huid != sp->id)) || !sh_hu_snap_match(fs, 1)) return 0;
+            *kept_huid = sp->id;
+        }
         *kept_ugen = g_args_ugen[1];
     }
     return 1;
+}
+static inline uint64_t fb_cur_huid(__unsafe_unretained NvShader *fs) {
+    sh_hu_snap *sp = fs->ab_hu_snap;
+    return (sp && sp->valid && sp->stage == 1 && sp->match_ugen == g_args_ugen[1] &&
+            sp->match_dgen == g_hu_gen && sp->match_rcg == g_ubo_rc_gen && sp->match_ubdv == g_ubd_ver &&
+            sp->match_pgen == pool_gen_cur() && sp->match_np == g_npend) ? sp->id : 0;
 }
 static void fb_depth_rule(ubo_local_rc *urc, __unsafe_unretained NvShader *fs, uint32_t dsw) {
     sh_lists(fs);
     uint64_t dser = R.rt.depth->serial, dloc = tex_loc_tag(R.rt.depth), fgen = fbc_gen_load();
     if (fs->fb_texu_ok && dser && fs->fbd_dser == dser && fs->fbd_agen == g_args_gen[1] && fs->fbd_fgen == fgen &&
-        fb_texu_clean(fs, &fs->fbd_ugen, fs->fbd_rcg, fs->fbd_ubdv, fs->fbd_pgen, fs->fbd_np, fs->fbd_tb)) return;
+        fb_texu_clean(fs, &fs->fbd_ugen, &fs->fbd_huid, fs->fbd_rcg, fs->fbd_ubdv, fs->fbd_pgen, fs->fbd_np, fs->fbd_tb)) return;
     int slot[4], stid[4], ns = 0;
     const void *droot = NULL;
     uint32_t direct = fs->rf.bindless ? fb_texu_reads(urc, fs, R.rt.depth, dloc, &droot, R.rt.n > 0) : 0;
@@ -641,7 +653,7 @@ static void fb_depth_rule(ubo_local_rc *urc, __unsafe_unretained NvShader *fs, u
     if (!ns && !direct) {
         if (fs->fb_texu_ok && dser && (!fs->fb_texu_mask || (!g_pend_over && !g_sbw_over))) {
             fs->fbd_dser = dser; fs->fbd_agen = g_args_gen[1]; fs->fbd_fgen = fgen;
-            fs->fbd_ugen = g_args_ugen[1]; fs->fbd_rcg = g_ubo_rc_gen; fs->fbd_ubdv = g_ubd_ver;
+            fs->fbd_ugen = g_args_ugen[1]; fs->fbd_huid = fb_cur_huid(fs); fs->fbd_rcg = g_ubo_rc_gen; fs->fbd_ubdv = g_ubd_ver;
             fs->fbd_pgen = pool_gen_cur(); fs->fbd_np = g_npend; fs->fbd_tb = S.tex_base;
         }
         return;
@@ -936,7 +948,7 @@ static id<MTLTexture> fb_view(int tid, uint64_t ser, id<MTLTexture> base, id<MTL
 static struct {
     const NvShader *fs;
     uint64_t agen, fgen, pass, setrt_n, dser, cser[8];
-    uint64_t ugen, rcg, ubdv, pgen;
+    uint64_t ugen, huid, rcg, ubdv, pgen;
     int n, np, tb;
     uint32_t cmask;
     uint8_t dup_omit;
@@ -951,7 +963,7 @@ static inline int fbc_rt_same(uint64_t fgen, uint8_t dup_omit) {
 static void fbc_keep(__unsafe_unretained NvShader *fs, uint64_t fgen, uint32_t cmask, uint8_t dup_omit) {
     g_fbsc.fs = fs; g_fbsc.agen = g_args_gen[1]; g_fbsc.fgen = fgen;
     g_fbsc.pass = g_pass.serial; g_fbsc.setrt_n = g_setrt_n;
-    g_fbsc.ugen = g_args_ugen[1]; g_fbsc.rcg = g_ubo_rc_gen; g_fbsc.ubdv = g_ubd_ver;
+    g_fbsc.ugen = g_args_ugen[1]; g_fbsc.huid = fb_cur_huid(fs); g_fbsc.rcg = g_ubo_rc_gen; g_fbsc.ubdv = g_ubd_ver;
     g_fbsc.pgen = pool_gen_cur(); g_fbsc.np = g_npend; g_fbsc.tb = S.tex_base;
     g_fbsc.n = R.rt.n; g_fbsc.cmask = cmask; g_fbsc.dup_omit = dup_omit; g_fbsc.dser = R.rt.depth ? R.rt.depth->serial : UINT64_MAX;
     for (int k = 0; k < R.rt.n && k < 8; k++) g_fbsc.cser[k] = R.rt.color[k] ? R.rt.color[k]->serial : UINT64_MAX;
@@ -966,8 +978,9 @@ static inline void fb_rebind_dirty(uint8_t mask) {
 static __attribute__((noinline)) void fb_prepare_slow(__unsafe_unretained NvProg *pr);
 static inline __attribute__((always_inline)) void fb_prepare(__unsafe_unretained NvProg *pr) {
     __unsafe_unretained NvShader *fs = pr ? pr->sh[1] : nil;
-    if (__builtin_expect(!fs && pr && g_enc &&
-        !(R.rt.depth && (!pr->ad_built || (pr->ad_ltex & 0x1du) || geo_drawing() || mtk_drawing())) &&
+    int prefrag_ds = R.rt.depth && !S.rast_discard && ((S.ds.dt && S.ds.dw) || S.ds.st) &&
+        (!pr || !pr->ad_built || (pr->ad_ltex_slot & 0x1du) || geo_drawing() || mtk_drawing());
+    if (__builtin_expect(!fs && pr && g_enc && !prefrag_ds &&
         g_fb_pass == g_stat_pass && !(g_fb_dread | g_fb_rebind) &&
         !(g_fb_pool_seq && g_fb_pool_seq == g_draw_seq), 0)) {
         g_draw_seq++; g_fb_n = 0; g_fb_stages = 0;
@@ -977,14 +990,13 @@ static inline __attribute__((always_inline)) void fb_prepare(__unsafe_unretained
         }
         return;
     }
-    if (__builtin_expect(fs && g_enc &&
-        !(R.rt.depth && (!pr->ad_built || (pr->ad_ltex & 0x1du) || geo_drawing() || mtk_drawing())) &&
+    if (__builtin_expect(fs && g_enc && !prefrag_ds &&
         fs->fb_c_pass == g_pass.serial && fs->fb_c_setrt == g_setrt_n &&
         fs->fb_c_agen == g_args_gen[1] && fs->fb_c_fgen == fbc_gen_load() &&
         fs->fb_c_spass == g_fb_pass && g_fb_pass == g_stat_pass &&
         !(g_fb_rmask | g_fb_dread | g_fb_rebind) &&
         !(g_fb_pool_seq && g_fb_pool_seq == g_draw_seq) &&
-        fb_texu_clean(fs, &fs->fb_c_ugen, fs->fb_c_rcg, fs->fb_c_ubdv, fs->fb_c_pgen, fs->fb_c_np, fs->fb_c_tb), 1)) {
+        fb_texu_clean(fs, &fs->fb_c_ugen, &fs->fb_c_huid, fs->fb_c_rcg, fs->fb_c_ubdv, fs->fb_c_pgen, fs->fb_c_np, fs->fb_c_tb), 1)) {
         g_draw_seq++; g_fb_n = 0; g_fb_stages = 0;
         if (__builtin_expect((fs->fb_c_cmask & ~g_fb_wmask) != 0 && !S.rast_discard, 0)) {   // a discarding draw writes no attachment
             uint32_t chm = S.chmask.mask;
@@ -1061,7 +1073,7 @@ static __attribute__((noinline)) void fb_prepare_slow(__unsafe_unretained NvProg
     if (pool_was_active != (g_fb_pool_seq == g_draw_seq)) args_dirty(1);
     sh_lists(fs);
     int fbc_hit = rt_same && g_fbsc.fs == fs && g_fbsc.agen == g_args_gen[1] && g_fbsc.fgen == fgen &&
-                  fs->fb_texu_ok && fb_texu_clean(fs, &g_fbsc.ugen, g_fbsc.rcg, g_fbsc.ubdv, g_fbsc.pgen, g_fbsc.np, g_fbsc.tb);
+                  fs->fb_texu_ok && fb_texu_clean(fs, &g_fbsc.ugen, &g_fbsc.huid, g_fbsc.rcg, g_fbsc.ubdv, g_fbsc.pgen, g_fbsc.np, g_fbsc.tb);
     int fbc_keepable = fs->fb_texu_ok && (!fs->fb_texu_mask || (!g_pend_over && !g_sbw_over));
     // When fbc_hit is true, no binding of fs names any color attachment of R.rt, so fb_tile_plan cannot find a tile-read attachment either.
     uint64_t tile[4]; int ntile = fbc_hit ? 0 : fb_tile_plan(pr, wm, tile);
@@ -1235,10 +1247,10 @@ static __attribute__((noinline)) void fb_prepare_slow(__unsafe_unretained NvProg
         g_fbsc.fs == fs && g_fbsc.pass == g_pass.serial && g_fbsc.setrt_n == g_setrt_n && g_setrt_n &&
         g_fb_pass == g_stat_pass && fs->fb_texu_ok && (!fs->fb_texu_mask || (!g_pend_over && !g_sbw_over)) &&
         (!R.rt.depth || (R.rt.depth->serial && fs->fbd_dser == R.rt.depth->serial && fs->fbd_agen == g_args_gen[1] && fs->fbd_fgen == fgen &&
-                         fb_texu_clean(fs, &fs->fbd_ugen, fs->fbd_rcg, fs->fbd_ubdv, fs->fbd_pgen, fs->fbd_np, fs->fbd_tb)))) {
+                         fb_texu_clean(fs, &fs->fbd_ugen, &fs->fbd_huid, fs->fbd_rcg, fs->fbd_ubdv, fs->fbd_pgen, fs->fbd_np, fs->fbd_tb)))) {
         fs->fb_c_pass = g_pass.serial; fs->fb_c_setrt = g_setrt_n;
         fs->fb_c_agen = g_args_gen[1]; fs->fb_c_fgen = fgen; fs->fb_c_spass = g_fb_pass;
-        fs->fb_c_ugen = g_args_ugen[1]; fs->fb_c_rcg = g_ubo_rc_gen; fs->fb_c_ubdv = g_ubd_ver;
+        fs->fb_c_ugen = g_args_ugen[1]; fs->fb_c_huid = fb_cur_huid(fs); fs->fb_c_rcg = g_ubo_rc_gen; fs->fb_c_ubdv = g_ubd_ver;
         fs->fb_c_pgen = pool_gen_cur(); fs->fb_c_np = g_npend; fs->fb_c_tb = S.tex_base;
         fs->fb_c_cmask = (uint8_t)rt_cmask; fs->fb_c_has_depth = R.rt.depth != NULL;
     } else fs->fb_c_pass = 0;

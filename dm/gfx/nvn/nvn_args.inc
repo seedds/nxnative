@@ -4192,7 +4192,9 @@ static inline __attribute__((always_inline)) uint64_t cbuf_slot_u(__unsafe_unret
         *use = (__bridge id<MTLBuffer>)mb;
         uint64_t clen = cb_len(sh, reg, u->size);
         if (__builtin_expect(mtl_ub_snap_mode() != 0, 1)) {
-            if (__builtin_expect((unsigned)nvn_stage < NVN_RESOURCE_STAGES && pc_tp() == g_pc_rep_tp && !g_sbw_over && !g_pend_over, 1)) {
+            uint64_t need = clen < u->size ? clen : ub_bound(u->size);
+            if (__builtin_expect(!clen || need > UBS_MAX || g_sbw_over, 0)) { g_ubs_direct++; return gpu; }
+            if (__builtin_expect((unsigned)nvn_stage < NVN_RESOURCE_STAGES && pc_tp() == g_pc_rep_tp && !g_pend_over, 1)) {
                 __typeof__(g_cbm[0][0]) *m = &g_cbm[nvn_stage][reg];
                 if (m->snap_buf && m->snap_clen == clen && m->snap_sub == g_sub_serial && m->snap_fence == g_fence &&
                     m->snap_epoch == g_arena_epoch && m->snap_ubq == g_ubq_cur_tab && m->snap_pend == g_npend &&
@@ -4512,12 +4514,86 @@ static inline __attribute__((always_inline)) int args_pool_patchable(__unsafe_un
     if (__builtin_expect(sh->ab_pool_ok != 0, 1)) return sh->ab_pool_ok == 1;
     return args_pool_patchable_build(sh);
 }
+static uint64_t g_hu_snap_id;
+static inline int hu_bind_word(const nvn_rbind *b, const uint8_t *const base[16], const uint64_t sz[16], uint64_t *out) {
+    int r = b->reg;
+    if ((unsigned)r >= 16 || !base[r] || b->off < 0) return 0;
+    if (b->kind == NVN_RB_SBUFU) {
+        if ((uint64_t)b->off + 8u > sz[r]) return 0;
+        uint64_t a = 0; memcpy(&a, base[r] + b->off, 8);
+        *out = a; return 1;
+    }
+    if ((uint64_t)b->off + 4u > sz[r]) return 0;
+    uint32_t w0 = 0, w1 = 0; memcpy(&w0, base[r] + b->off, 4);
+    if (b->soff) {
+        int sr = b->sreg, so = b->soff - 1;
+        if ((unsigned)sr >= 16 || !base[sr] || so < 0 || (uint64_t)so + 4u > sz[sr]) return 0;
+        memcpy(&w1, base[sr] + so, 4);
+    }
+    *out = (uint64_t)w0 | ((uint64_t)w1 << 32);
+    return 1;
+}
+static __attribute__((noinline)) void ab_hu_snap_build(__unsafe_unretained NvShader *sh) {
+    uint8_t bix[SH_HU_MAX]; int n = 0;
+    for (int i = 0; i < sh->rf.nb; i++) {
+        const nvn_rbind *b = &sh->rf.b[i];
+        switch (b->kind) {
+            case NVN_RB_TEXU: case NVN_RB_SAMPU: case NVN_RB_TBUFU: case NVN_RB_SBUFU: case NVN_RB_IMGU:
+                if (b->n || (unsigned)b->reg >= 16 || (b->soff && (unsigned)b->sreg >= 16) || n >= SH_HU_MAX) { sh->ab_hu_ok = 2; return; }
+                bix[n++] = (uint8_t)i;
+                break;
+            default: break;
+        }
+    }
+    if (!n) { sh->ab_hu_ok = 2; return; }
+    sh_hu_snap *sp = calloc(1, sizeof *sp);
+    if (!sp) { sh->ab_hu_ok = 2; return; }
+    sp->n = (uint8_t)n;
+    memcpy(sp->bix, bix, (size_t)n);
+    sh->ab_hu_snap = sp;
+    sh->ab_hu_ok = 1;
+}
+// Content check for bindless-in-UBO shaders (TEXU/SAMPU/TBUFU/SBUFU/IMGU): when a handle-bearing UBO moves to a new ring-buffer address
+// without changing the actual handle/address words, preserve argument-block patching and draw_samples_rt / fb_prepare memoization.
+static __attribute__((noinline)) int sh_hu_snap_match_slow(__unsafe_unretained NvShader *sh, int nvn_stage) {
+    sh_hu_snap *sp = sh->ab_hu_snap;
+    if (!sp || !sp->valid || sp->stage != (uint8_t)nvn_stage || g_sbw_over || g_pend_over || !sh->ab_hu_mask) return 0;
+    uint64_t ugen = g_args_ugen[nvn_stage], dgen = g_hu_gen, rcg = g_ubo_rc_gen, ubdv = g_ubd_ver, pgen = pool_gen_cur(), sgen = nvn_sparse_gen_fast();
+    int np = g_npend;
+    const uint8_t *base[16]; uint64_t sz[16];
+    for (unsigned m = sh->ab_hu_mask; m; m &= m - 1) {
+        int r = __builtin_ctz(m);
+        base[r] = ubo_rc_base(nvn_stage, r, &sz[r]);
+        if (!base[r]) return 0;
+    }
+    const nvn_rbind *rb = sh->rf.b;
+    for (int k = 0; k < sp->n; k++) {
+        uint64_t w = 0;
+        if (!hu_bind_word(&rb[sp->bix[k]], base, sz, &w) || w != sp->val[k]) return 0;
+    }
+    sp->match_ugen = ugen; sp->match_dgen = dgen; sp->match_rcg = rcg; sp->match_ubdv = ubdv;
+    sp->match_pgen = pgen; sp->match_sgen = sgen; sp->match_np = np;
+    return 1;
+}
+static inline int sh_hu_snap_match(__unsafe_unretained NvShader *sh, int nvn_stage) {
+    sh_hu_snap *sp = sh->ab_hu_snap;
+    if (!sp || !sp->valid || sp->stage != (uint8_t)nvn_stage || g_sbw_over || g_pend_over) return 0;
+    if (__builtin_expect(sp->match_ugen == g_args_ugen[nvn_stage] && sp->match_dgen == g_hu_gen &&
+                         sp->match_rcg == g_ubo_rc_gen && sp->match_ubdv == g_ubd_ver &&
+                         sp->match_pgen == pool_gen_cur() && sp->match_sgen == nvn_sparse_gen_fast() &&
+                         sp->match_np == g_npend, 1)) return 1;
+    return sh_hu_snap_match_slow(sh, nvn_stage);
+}
 static inline int args_hu_clean(__unsafe_unretained NvShader *sh, int nvn_stage, uint64_t kept_ugen) {
     if (__builtin_expect(sh->ab_hu_mask == 0, 1)) return 1;
     if (g_sbw_over || g_pend_over || sh->ab_hu_dgen != g_hu_gen || sh->ab_hu_pgen != pool_gen_cur()) return 0;
+    int dirty = 0;
     for (unsigned m = sh->ab_hu_mask; m; m &= m - 1)
-        if (g_ubo_sgen[nvn_stage][__builtin_ctz(m)] > kept_ugen) return 0;
-    return 1;
+        if (g_ubo_sgen[nvn_stage][__builtin_ctz(m)] > kept_ugen) { dirty = 1; break; }
+    if (!dirty) return 1;
+    sh_hu_snap *sp = sh->ab_hu_snap;
+    if (sp && sp->valid && sp->tb2_gen == atomic_load_explicit(&g_tb2_retire_gen, memory_order_relaxed) && sh_hu_snap_match(sh, nvn_stage)) return 1;
+    return 0;
 }
 static __attribute__((noinline)) void ab_ix_build(__unsafe_unretained NvShader *sh) {
     int n = 0; uint16_t cb_mask = 0; uint8_t has_cbs = 0, cb_other = 0;
@@ -6204,6 +6280,26 @@ static __attribute__((noinline)) int encode_args_slow(__unsafe_unretained id<MTL
     sh->ab_drv0_cpu = drv0_cpu; sh->ab_drv0_epoch = drv0_cpu ? g_arena_epoch : 0;
     sh->ab_hu_dgen = g_hu_gen;
     sh->ab_hu_pgen = pgen;
+    if (nvn_stage != NVN_RT_RESOURCE_STAGE && !g_sbw_over && !g_pend_over && !g_res_check_on && args_cbuf_only(sh) && sh->ab_hu_mask) {
+        if (!sh->ab_hu_ok) ab_hu_snap_build(sh);
+        if (sh->ab_hu_ok == 1 && sh->ab_hu_snap) {
+            sh_hu_snap *sp = sh->ab_hu_snap;
+            int ok = 1;
+            for (unsigned m = sh->ab_hu_mask; m; m &= m - 1) {
+                int r = __builtin_ctz(m);
+                if (!(urc.probed & (1u << r))) { urc.probed |= (uint16_t)(1u << r); urc.base[r] = ubo_rc_base(nvn_stage, r, &urc.sz[r]); }
+                if (!urc.base[r]) { ok = 0; break; }
+            }
+            for (int k = 0; ok && k < sp->n; k++) ok = hu_bind_word(&sh->rf.b[sp->bix[k]], urc.base, urc.sz, &sp->val[k]);
+            if (ok) {
+                sp->stage = (uint8_t)nvn_stage; sp->first_ugen = g_args_ugen[nvn_stage];
+                sp->id = ++g_hu_snap_id; sp->tb2_gen = atomic_load_explicit(&g_tb2_retire_gen, memory_order_relaxed);
+                sp->match_ugen = 0; sp->valid = 1;
+            } else sp->valid = 0;
+        }
+    } else if (sh->ab_hu_snap) {
+        sh->ab_hu_snap->valid = 0;
+    }
     g_args_wrote[nvn_stage] = g_args_seq;
     g_stat_args_enc++;
     return 1;

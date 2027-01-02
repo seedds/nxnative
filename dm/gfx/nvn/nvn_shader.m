@@ -702,6 +702,7 @@ static void shmap_read(void) {
 - (void)dealloc {
     nvn_refl_free(&rf);
     free(ab_rw);
+    free(ab_hu_snap);
     free(lists_buf);
     free(cb_ext);
     free(geo_slot);

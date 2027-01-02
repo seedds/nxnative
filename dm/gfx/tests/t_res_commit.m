@@ -205,6 +205,35 @@ int main(void) { @autoreleasepool {
         res_commit();
     }
 
+    // Buffer-backed MTLTexture views inherit residency from their backing MTLBuffer without adding 0-byte views to g_res.
+    {
+        char rs[512];
+        mtl_res_stats(rs, sizeof rs);
+        id<MTLBuffer> backing = buf(64u << 10);
+        MTLTextureDescriptor *td = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:MTLPixelFormatR32Float
+                                                                                          width:256
+                                                                                resourceOptions:backing.resourceOptions
+                                                                                          usage:MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView];
+        id<MTLTexture> tbuf = [backing newTextureWithDescriptor:td offset:0 bytesPerRow:1024];
+        id<MTLTexture> tview = [tbuf newTextureViewWithPixelFormat:MTLPixelFormatR32Uint];
+        CHECK("created buffer-backed texture and view", tbuf != nil && tview != nil);
+        res_add(tview);
+        res_commit();
+        CHECK("res_add on buffer-backed texture view makes backing MTLBuffer resident", [g_res containsAllocation:backing]);
+        CHECK("res_add on buffer-backed texture view does not add 0-byte views to g_res",
+              ![g_res containsAllocation:tbuf] && ![g_res containsAllocation:tview]);
+        // Second view on the same already-resident backing buffer must trigger zero new residency commits.
+        id<MTLTexture> tbuf2 = [backing newTextureWithDescriptor:td offset:1024 bytesPerRow:1024];
+        mtl_res_stats(rs, sizeof rs);
+        res_add(tbuf2);
+        res_commit();
+        mtl_res_stats(rs, sizeof rs);
+        CHECK("second buffer-backed texture on resident backing buffer triggers zero residency commits",
+              strstr(rs, "commits 0") != NULL && strstr(rs, "added 0, 0 MB") != NULL);
+        res_remove(backing);
+        res_commit();
+    }
+
     printf("t_res_commit: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 } }

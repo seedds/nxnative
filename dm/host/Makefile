@@ -13,8 +13,9 @@ GAME_PROFILE = gen/$(GAME)/game_profile.tsv
 endif
 include ../mac/min_os.mk
 # -O2 as the other native code here (libvpx, dav1d, the launcher; the iOS host builds at Xcode Release's -Os). Not -O3 (no measured gain over -O2) and not -flto, which moves
-# hle_bigstack.c's inline-assembly entry apart from its return path (SIGBUS in dm_bigstack_enter on Breath of the Wild, PR #556)
-CFLAGS=-O2 -g -Wall -Wno-unused-function -mmacosx-version-min=$(MACOS_MIN)
+# hle_bigstack.c's inline-assembly entry apart from its return path (SIGBUS in dm_bigstack_enter on Breath of the Wild, PR #556).
+# Cap individual host/gfx stack frames at 64 KB: catches large stack scratch arrays and -O2 inlining bloat before they can overflow 512 KB dm_bigstack or secondary stacks (#4822).
+CFLAGS=-O2 -g -Wall -Wno-unused-function -Wframe-larger-than=65536 -Werror=frame-larger-than -mmacosx-version-min=$(MACOS_MIN)
 # One job per core unless the command line sets -j: the host and the libraries below build one object per source (GNU make 3.81, the system's, takes -j from MAKEFLAGS set here)
 ifeq ($(filter -j%,$(MAKEFLAGS)),)
 MAKEFLAGS += -j$(shell getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)

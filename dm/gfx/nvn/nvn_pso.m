@@ -258,7 +258,7 @@ static NSData *pso_manifest_read_data(NSString *path) {
         if (inflateInit2(&zs, 15 + 32) != Z_OK) return nil;
         zs.next_in = (Bytef *)b;
         zs.avail_in = (uInt)raw.length;
-        uint8_t chunk[65536];
+        uint8_t chunk[16384];
         int rc = Z_OK;
         for (;;) {
             zs.next_out = chunk;

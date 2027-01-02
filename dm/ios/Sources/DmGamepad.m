@@ -214,6 +214,21 @@ typedef NS_ENUM(NSInteger, DmMenuMode) { DmMenuModeDim = 0, DmMenuModeFade = 1, 
 static const int k_btns[] = {B_ZL, B_L, B_ZR, B_R, B_MINUS, B_PLUS, B_LS, B_RS};   // keys locked at touch-down
 static NSString *const k_layout_key = @"DmPadLayout";   // NSUserDefaults: 2 = Tap, any other value = touch gamepad (keeps earlier 0/1 saves compatible)
 static NSString *const k_menu_position_key = @"DmMenuPosition";
+// DM_TOUCH_HAPTICS_STRENGTH: 0.1 to 1, default 0.6 (the light tap at 0.6 that touch feedback always played before the setting). A light
+// generator at full intensity is still a faint tap, so the top of the range moves to the medium and heavy styles: up to 0.6 light, up to 0.8
+// medium, above that heavy, each at the strength as its intensity.
+static double touch_feedback_strength(const char *value) {
+    if (!value || !*value) return 0.6;
+    char *end; double v = strtod(value, &end);
+    if (end == value || !isfinite(v)) return 0.6;
+    return fmin(fmax(v, 0.1), 1);
+}
+static UIImpactFeedbackStyle touch_feedback_style(double strength, CGFloat *intensity) {
+    *intensity = strength;
+    if (strength <= 0.6 + 1e-6) return UIImpactFeedbackStyleLight;
+    if (strength <= 0.8 + 1e-6) return UIImpactFeedbackStyleMedium;
+    return UIImpactFeedbackStyleHeavy;
+}
 static NSString *const k_swap_face_key = @"DmPadSwapFace";   // NSUserDefaults: YES swaps A/B and X/Y on the touch diamond
 static NSString *const k_show_key = @"DmPadShow";            // NSUserDefaults: 4 ints [ls, dpad, rs, l3r3], 1 = shown (default), 0 = hidden
 static NSString *const k_scale_key = @"DmPadScale";          // NSUserDefaults: 80, 100 (absent), or 120 (percent)
@@ -261,6 +276,8 @@ static int cp_handle_key(GCKeyCode code, BOOL pressed);   // Controller applet p
     CGPoint _menuPosition;                         // saved fractions [0, 1] of the safe travel area, independent of drag preview
     BOOL _menuMoved;
     UIImpactFeedbackGenerator *_touchFeedback;       // one short feedback per touch-control press edge
+    double _touchFeedbackStrength;                   // DM_TOUCH_HAPTICS_STRENGTH (0.1 to 1, default 0.6)
+    CGFloat _touchFeedbackIntensity;                 // the generator's intensity for that strength (touch_feedback_style)
     unsigned _hapticSticks;
     BOOL _stickShown;                              // the left stick was held at the last refresh
     BOOL _tap;                                     // Tap mode (no controls, every touch to the game)
@@ -317,10 +334,8 @@ static BOOL parseMenuPosition(NSString *value, CGPoint *out) {
         }];
         self.multipleTouchEnabled = YES; self.opaque = NO; self.backgroundColor = UIColor.clearColor;
         const char *feedback = getenv("DM_TOUCH_HAPTICS");
-        if (!feedback || atoi(feedback)) {
-            _touchFeedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
-            [_touchFeedback prepare];
-        }
+        _touchFeedbackStrength = touch_feedback_strength(getenv("DM_TOUCH_HAPTICS_STRENGTH"));
+        if (!feedback || atoi(feedback)) [self setTouchFeedback:YES];
         _owner = [NSMapTable strongToStrongObjectsMapTable]; _faceOf = [NSMapTable strongToStrongObjectsMapTable];
         _textEditing = [NSHashTable weakObjectsHashTable];
         static dispatch_once_t once;
@@ -546,7 +561,9 @@ static BOOL parseMenuPosition(NSString *value, CGPoint *out) {
 - (void)menuOpen:(BOOL)open { _menuIsOpen = open; if (open) kbd_reset(); [self showMenu]; }
 - (void)setTouchFeedback:(BOOL)on {
     if (!on) { _touchFeedback = nil; return; }
-    if (!_touchFeedback) { _touchFeedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight]; [_touchFeedback prepare]; }
+    if (_touchFeedback) return;
+    UIImpactFeedbackStyle style = touch_feedback_style(_touchFeedbackStrength, &_touchFeedbackIntensity);
+    _touchFeedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:style]; [_touchFeedback prepare];
 }
 
 // ---- Layout (points; computed inside the safe area) ----
@@ -753,7 +770,7 @@ static CGFloat rectDist(CGPoint p, CGRect r) {
     uint64_t pressed = (face | dpad | btn) & ~(_faceBits | _dpadBits | _btnBits);
     unsigned gripping = (_stick[0] ? 1u : 0) | (_stick[1] ? 2u : 0);
     if (pressed || (gripping & ~_hapticSticks)) {
-        [_touchFeedback impactOccurredWithIntensity:0.6]; [_touchFeedback prepare];
+        [_touchFeedback impactOccurredWithIntensity:_touchFeedbackIntensity]; [_touchFeedback prepare];
     }
     _hapticSticks = gripping;
     _faceBits = face; _dpadBits = dpad; _btnBits = btn;

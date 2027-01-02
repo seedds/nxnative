@@ -1694,9 +1694,11 @@ static inline int rpw_has(void *root) {
 }
 static int g_last_end_relaxed, g_game_barrier;   // the last encoder ended was a draw pass with the relaxed end barrier (nothing else since); the bits of the game's nvnCommandBufferBarrier calls since the last draw pass began
 static int g_prim_pend, g_rp_wrote_buf;   // deferred ORDER_PRIMITIVES pre-fragment barrier; any draw pass since the last full barrier wrote a storage buffer/image, global memory, transform feedback or buffer-backed/sparse attachment
+static int g_pass_swrite;   // the open draw pass had shader writes (swrite_note; cleared on rp_end / rp_begin_ex; also checked by mtl_sub_can_coalesce)
+static int g_pass_swst;     // the stages those writes came from (prog_swrites bits: 1 vertex, 2 fragment, 4 another)
 static int g_fb_tiled_bar;   // the last fragment-ordering barrier in this pass's target sequence had ORDER_FRAGMENTS_TILED without ORDER_FRAGMENTS or ORDER_PRIMITIVES (fb_tile_plan 'tiled' calls)
 void mtl_sub_begin(void) {
-    mtl_init(); g_sub_serial++; g_pkg_sub_serial++; atomic_store_explicit(&g_sub_serial_pub, g_sub_serial, memory_order_relaxed); g_seg = 0; g_seg_work = 0; g_vis_need = 1; g_fb_tiled_bar = 0;   // until its first samples-passed reset or report (vis_need_scan)
+    mtl_init(); g_sub_serial++; g_pkg_sub_serial++; atomic_store_explicit(&g_sub_serial_pub, g_sub_serial, memory_order_relaxed); g_seg = 0; g_seg_work = 0; g_vis_need = 1; g_fb_tiled_bar = 0; g_pass_swrite = g_pass_swst = 0;   // until its first samples-passed reset or report (vis_need_scan)
     big_retired_chunks_flush();   // buffer-backed textures over chunks retired by lengthening or fallback promotion
     { void nvn_shadow_sync(void); void nvn_shadow_sub_begin(uint64_t, uint64_t); uint64_t nvn_shadow_trim(uint64_t, uint64_t, uint64_t);
       nvn_shadow_sync();   // CPU writes behind per-run shadowed sparse mappings, before any texture or shader read of this submission
@@ -1784,8 +1786,6 @@ static void rp_end_at(const char *fn, int line);
 static void geo_mesh_flush_pass(void);   // a waiting run of mesh draws is drawn before its pass ends (nvn_geometry.inc)
 // Metal 4 conservative barriers (first version): a consumer barrier at the start of an encoder (all prior work → this encoder) and a producer barrier at the end (this encoder and earlier → later encoders).
 // Only the one at the start is not enough: t_rt_range 'pass 1 → pass 2 → copy' read back black, and after adding the end barrier it is 19/19. Old-queue encoders (upload / diagnostics / present) do not go through these barriers.
-static int g_pass_swrite;   // the open (or most recent) draw pass had shader writes (swrite_note; also checked by mtl_sub_can_coalesce)
-static int g_pass_swst;     // the stages those writes came from (prog_swrites bits: 1 vertex, 2 fragment, 4 another)
 // Open-render-pass state: live only while g_enc != nil and cleared in one shot by rp_state_reset()
 // at rp_end_at() / rp_begin_ex_() so pass-end and pass-begin cannot drift or leak stale flags.
 typedef struct {
@@ -4876,6 +4876,7 @@ static inline void rp_state_reset(void) {
     g_enc = nil;
     g_ad_pd = nil;
     memset(&g_rp, 0, sizeof g_rp);
+    g_pass_swrite = g_pass_swst = 0;
 }
 static void rp_end_at(const char *fn, int line) { if (__builtin_expect(g_side_enc != nil, 0)) side_end(); if (g_enc) { AP_B; geo_mesh_flush_pass(); PD("E %llu pass ends in %s:%d", g_stat_pass, fn, line);
     if (enc_label_on()) { static uint64_t lf = ~0ull, base; uint64_t f = atomic_load(&g_cur_frame); if (f != lf) { lf = f; base = g_stat_pass - 1; }   // Intra-frame serial: the same pass has the same name every frame, so the table can aggregate by name
@@ -7202,7 +7203,7 @@ int mtl_sub_can_coalesce(int has_write) {
     // bindless alias, or pending mtl_sub_begin() CPU->GPU sync requires a submission boundary.
     // Open compute/blit encoders (g_blit) coalesce cleanly: mtl_sub_coalesce_step() arms an
     // intra-encoder barrier (g_dsp_game_bar + full copy ranges) before the next dispatch or copy.
-    if (g_tf_enc || g_b2b_n || g_b2b_notes_pend || g_pass_swrite || g_nua_bdirty || g_pkg_kept || g_nmovie_kept) return 0;
+    if (g_tf_enc || g_b2b_n || g_b2b_notes_pend || (g_enc && g_pass_swrite) || g_nua_bdirty || g_pkg_kept || g_nmovie_kept) return 0;
     if (has_write && !g_enc) return 0;
     if (atomic_load_explicit(&g_wt_pending, memory_order_acquire)) return 0;
     if (atomic_load_explicit(&g_big_retire_n, memory_order_acquire)) return 0;
@@ -7217,6 +7218,7 @@ void mtl_sub_coalesce_step(int sync_barrier, int ub_changed, int queue_switch, i
         g_pkg_sub_serial++;
         pkg_hot_edges_poll();
         treg_sampled_pkg_notes(0);
+        if (g_rp_wrote_buf) g_game_barrier |= GAME_BARRIER_FULL;
     }
     g_mdx_epoch++; g_mdx_stop = NULL; g_trst_scan_gen++;
     if (sync_barrier) {

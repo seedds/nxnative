@@ -1760,17 +1760,17 @@ static int dbar_game(void) {
 static geo_access cs_access_of(NvShader *sh, uint64_t ind) {   // the guest memory a dispatch reads and writes through its bindings and its indirect record; unknown when a binding's reach is no range
     geo_access a = {0};
     if (ind) geo_access_add(&a, ind, 12, 0);
-    for (int i = 0; i < sh->rf.nb && !a.unknown; i++) {
+    for (int i = 0; i < sh->rf.nb && !a.unknown_read && !a.unknown_write; i++) {
         const nvn_rbind *b = &sh->rf.b[i];
         switch (b->kind) {
         case NVN_RB_CBUF: case NVN_RB_UBOP: case NVN_RB_SBUFP: {
-            if (b->reg >= 16) { a.unknown = 1; break; }
+            if (b->reg >= 16) { a.unknown_write = 1; break; }
             const p_bind_buf *u = b->kind == NVN_RB_SBUFP ? &S.ssbo[5][b->reg] : &S.ubo[5][b->reg];
             geo_access_add(&a, u->addr, b->kind == NVN_RB_CBUF ? cb_len(sh, b->reg, u->size) : u->size, b->kind == NVN_RB_SBUFP && b->rw && !(sh->sb_ro >> b->reg & 1));
             break; }
         case NVN_RB_SUPPORT: case NVN_RB_C1: case NVN_RB_DRV0: case NVN_RB_DRV2: case NVN_RB_CBSIZE: case NVN_RB_TBIAS: case NVN_RB_SBLEN:
         case NVN_RB_BORDER: case NVN_RB_SAMP: case NVN_RB_SAMPT: break;
-        default: a.unknown = 1;
+        default: a.unknown_write = 1;
         }
     }
     return a;
@@ -1789,8 +1789,9 @@ void mtl_dispatch_barrier_stats(uint64_t *game, uint64_t *copy, uint64_t *unknow
 static id<MTL4ComputeCommandEncoder> dispatch_enc_cs(NvShader *cs, uint64_t ind) {
     if (!dbar_game()) { g_dsp_game_bar = 0; return dispatch_enc(); }
     geo_access a = cs_access_of(cs, ind);
-    if (a.unknown && !dbar_unknown_game()) { g_dbar_unknown++; g_dsp_game_bar = 0; return dispatch_enc(); }
-    if (a.unknown) {
+    int unknown = a.unknown_read || a.unknown_write;
+    if (unknown && !dbar_unknown_game()) { g_dbar_unknown++; g_dsp_game_bar = 0; return dispatch_enc(); }
+    if (unknown) {
         id<MTL4ComputeCommandEncoder> e = blit_open();
         if (g_blit_ops && (g_dsp_game_bar || g_bw_n || g_br_n)) { g_dbar_unknown++; blit_barrier(); } else g_dbar_ufree++;   // after the game's barrier or a copy: as before
         g_dsp_game_bar = 0;

@@ -449,6 +449,27 @@ int main(void) { @autoreleasepool {
             CHECK(pixels(0, 255, 0, 0) && pixels(BYTES, 255, 0, 0), "real coalesced submissions rendered hot-edge texture");
         }
 
+        // Case E: ended render pass with shader writes clears g_pass_swrite and stays coalescable;
+        // an open render pass with shader writes still blocks coalescing.
+        {
+            pthread_mutex_lock(&g_sub_mu);
+            mtl_sub_begin(); state_reset(); memset(&R, 0, sizeof R);
+            R.rt.n = 1; R.rt.color[0] = (const tex_t *)&rt0; R.has_rt = 1;
+            id<MTL4RenderCommandEncoder> enc = rp_begin_ex(0);
+            CHECK(enc != nil, "opened render pass for g_pass_swrite coalescing check");
+            g_pass_swrite = 1;
+            CHECK(!mtl_sub_can_coalesce(0), "open render pass with shader writes still blocks coalescing");
+            rp_end();
+            CHECK(g_pass_swrite == 0 && mtl_sub_can_coalesce(0), "ended render pass clears g_pass_swrite and allows coalescing");
+            g_rp_wrote_buf = 1; g_game_barrier = 0;
+            mtl_sub_coalesce_step(0, 0, 0, 1);
+            CHECK((g_game_barrier & GAME_BARRIER_FULL) != 0, "new coalesced job after ended buffer-writing pass arms full consumer barrier");
+            g_rp_wrote_buf = 0;
+            uint64_t f = mtl_sub_commit();
+            pthread_mutex_unlock(&g_sub_mu);
+            CHECK(mtl_wait(f, 5000000000ull), "g_pass_swrite coalescing check submission completed");
+        }
+
         P(nvnQueueFinish)(&queues[0]); P(nvnQueueFinish)(&queues[1]);
         mtl_reg_tex(1, NULL, NULL); mtl_reg_tex(2, NULL, NULL); mtl_reg_tex(3, NULL, NULL);
         P(nvnTextureFinalize)(&rt0); P(nvnTextureFinalize)(&rt1);

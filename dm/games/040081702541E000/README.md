@@ -34,7 +34,12 @@ The game runs natively at a locked `60 fps` with no frame-rate patch needed. Mea
 | Stage 1 intro cutscene (Chang Ban) | Native `60 fps` (`F52500–F53700`) | `59.6–60.0` | `16.66–16.67 / 16.79–16.95 ms` | `0.58–0.65 / 0.75–0.95 ms` | `0.92–0.95 / 2.00–2.06 ms` | `49–73%`, `1.59–2.50 W` |
 | 3D tactical map / battle prep | Native `60 fps` (`F57300–F59100`) | `59.8–60.0` | `16.65–16.67 / 17.82–18.76 ms` | `0.92–1.65 / 2.34–2.78 ms` | `7.05–7.93 / 8.88–12.61 ms` | `57–79%`, `0.67–1.02 W` |
 | Battle of Chang Ban (live 3D, unclamped) | Native `60 fps` (`F61800–F67500`) | `59.7–60.0` | `16.66–16.67 / 16.90–17.29 ms` | `4.53–5.51 / 5.20–6.71 ms` | `13.07–14.22 / 14.69–17.71 ms` | `192–217%`, `4.84–5.70 W` |
-| Battle of Chang Ban (live 3D, `DM_ALIAS_SIZE=0x158000000`) | Native `60 fps` (`F24300–F25500`) | `60.0` | `16.66–16.67 / 16.80–16.98 ms` | `3.07–5.07 / 4.88–7.16 ms` | `12.80–13.43 / 14.99–16.17 ms` | `143–200%`, `3.60–5.12 W` |
+| Battle of Chang Ban (live 3D, `DM_ALIAS_SIZE=0x158000000`, baseline) | Native `60 fps` (`F24600–F25500`) | `60.0` | `16.66–16.67 / 16.80–16.89 ms` | `4.36–5.07 / 4.88–5.52 ms` | `13.13–13.43 / 14.99–15.20 ms` | `197%`, `5.04–5.08 W` |
+| Battle of Chang Ban (live 3D, `DM_ALIAS_SIZE=0x158000000`, host NVN opts) | Native `60 fps` (`F40200–F42900`) | `60.0` | `16.67 / 16.82–16.96 ms` | `3.91–4.65 / 4.23–5.03 ms` | `12.31–12.51 / 14.17–14.76 ms` | `158–186%`, `3.95–4.76 W` |
+
+## Found on this game
+
+- [Read-only geometry hoisting, ended-pass coalescing, direct `treg_t.rows` retention, `ubwp_since` Bloom fast-reject, and per-pass `draw_samples_rt` safe caches](../../../docs/reference/frame-rate.md#read-only-geometry-hoisting-ended-pass-coalescing-direct-treg_trows-retention-ubwp_since-bloom-fast-reject-and-per-pass-draw_samples_rt-safe-caches): hoisted all `8` UE5 volumetric-fog geometry draws per frame into `1` run (`2,100` draws / `300` runs, `0` splits), cutting load-all store-all passes `27 → 20`, attachment DRAM traffic `136 / 195 → 118 / 177–178 MB/frame` (`−36 MB/frame`), full draw-pass entry barriers `−26.8%`, GPU p50 `13.13–13.43 → 12.31–12.51 ms`, replay CPU `3.81–3.95 → 3.42–3.51 ms/frame`, and encode CPU `1.53 → 1.25–1.38 ms/frame`.
 
 ## Shaders and pipeline prewarm
 

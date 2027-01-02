@@ -2780,9 +2780,19 @@ uint64_t sbq_trim(uint64_t idle, unsigned *n_out) {
 
 ubwp_ent *g_ubwp;
 uint64_t g_ubwp_cap, g_ubwp_all;
-static uint64_t g_ubwp_n;
+static uint64_t g_ubwp_n, g_ubwp_max_fence, g_ubwp_min_lo = UINT64_MAX, g_ubwp_max_hi;
+static uint64_t g_ubwp_bloom[512];   // 4 KiB L1-resident 2-bit/word page filter rebuilt on compaction
 gwi_set g_ubwp_wide;
 
+static inline void ubwp_bloom_set(uint64_t pg) {
+    uint64_t h = pg * 0x9E3779B97F4A7C15ull;
+    g_ubwp_bloom[(h >> 55) & 511] |= (1ull << ((h >> 49) & 63)) | (1ull << ((h >> 43) & 63));
+}
+static inline int ubwp_bloom_may_have(uint64_t pg) {
+    uint64_t h = pg * 0x9E3779B97F4A7C15ull;
+    uint64_t m = (1ull << ((h >> 49) & 63)) | (1ull << ((h >> 43) & 63));
+    return (g_ubwp_bloom[(h >> 55) & 511] & m) == m;
+}
 static void ubwp_page_range(uint64_t pg, uint64_t fence, unsigned lo, unsigned hi) {
     if (g_ubwp_n * 2 >= g_ubwp_cap) {
         uint64_t wm = g_ubwp_cap ? ubwp_watermark() : 0, live = 0;
@@ -2790,20 +2800,32 @@ static void ubwp_page_range(uint64_t pg, uint64_t fence, unsigned lo, unsigned h
         uint64_t nc = !g_ubwp_cap ? (1ull << 14) : (live * 2 >= g_ubwp_cap ? g_ubwp_cap * 2 : g_ubwp_cap);
         ubwp_ent *t = calloc(nc, sizeof *t);
         if (!t) { if (fence > g_ubwp_all) g_ubwp_all = fence; return; }
-        uint64_t nn = 0;
+        uint64_t nn = 0, mf = 0, mlo = UINT64_MAX, mhi = 0;
+        memset(g_ubwp_bloom, 0, sizeof g_ubwp_bloom);
         for (uint64_t i = 0; i < g_ubwp_cap; i++) if (g_ubwp[i].fence > wm) {
             uint64_t s = ubwp_slot(g_ubwp[i].page, nc);
             while (t[s].fence) s = (s + 1) & (nc - 1);
             t[s] = g_ubwp[i]; nn++;
+            ubwp_bloom_set(g_ubwp[i].page);
+            if (g_ubwp[i].fence > mf) mf = g_ubwp[i].fence;
+            uint64_t blo = g_ubwp[i].page << 12;
+            uint64_t bhi = g_ubwp[i].page < (UINT64_MAX >> 12) ? (g_ubwp[i].page + 1) << 12 : UINT64_MAX;
+            if (blo < mlo) mlo = blo;
+            if (bhi > mhi) mhi = bhi;
         }
         free(g_ubwp); g_ubwp = t; g_ubwp_cap = nc; g_ubwp_n = nn;
+        g_ubwp_max_fence = mf; g_ubwp_min_lo = mlo; g_ubwp_max_hi = mhi;
     }
     uint64_t m = ubwp_mask64(lo, hi);
     uint64_t s = ubwp_slot(pg, g_ubwp_cap);
     while (g_ubwp[s].fence && g_ubwp[s].page != pg) s = (s + 1) & (g_ubwp_cap - 1);
-    if (!g_ubwp[s].fence) { g_ubwp[s].page = pg; g_ubwp[s].lo = (uint16_t)lo; g_ubwp[s].hi = (uint16_t)hi; g_ubwp[s].mask = m; g_ubwp_n++; }
+    if (!g_ubwp[s].fence) { g_ubwp[s].page = pg; g_ubwp[s].lo = (uint16_t)lo; g_ubwp[s].hi = (uint16_t)hi; g_ubwp[s].mask = m; g_ubwp_n++; ubwp_bloom_set(pg); }
     else { if (lo < g_ubwp[s].lo) g_ubwp[s].lo = (uint16_t)lo; if (hi > g_ubwp[s].hi) g_ubwp[s].hi = (uint16_t)hi; g_ubwp[s].mask |= m; }
     if (fence > g_ubwp[s].fence) g_ubwp[s].fence = fence;
+    if (fence > g_ubwp_max_fence) g_ubwp_max_fence = fence;
+    uint64_t blo = pg << 12, bhi = pg < (UINT64_MAX >> 12) ? (pg + 1) << 12 : UINT64_MAX;
+    if (blo < g_ubwp_min_lo) g_ubwp_min_lo = blo;
+    if (bhi > g_ubwp_max_hi) g_ubwp_max_hi = bhi;
 }
 void ubwp_page(uint64_t pg, uint64_t fence) { ubwp_page_range(pg, fence, 0, 4096); }
 void ubwp_wide_prune(void) {
@@ -2830,8 +2852,9 @@ int ubwp_since(uint64_t lo, uint64_t hi, uint64_t done) {
     if (hi <= lo) return 0;
     if (g_gw_all > done || g_ubwp_all > done) return 1;
     if (gwi_live(&g_ubwp_wide, lo, hi, done)) return 1;
-    if (!g_ubwp_n) return 0;
+    if (!g_ubwp_n || g_ubwp_max_fence <= done || hi <= g_ubwp_min_lo || g_ubwp_max_hi <= lo) return 0;
     for (uint64_t pg = lo >> 12; pg <= (hi - 1) >> 12; pg++) {
+        if (!ubwp_bloom_may_have(pg)) continue;
         uint64_t s = ubwp_slot(pg, g_ubwp_cap);
         while (g_ubwp[s].fence) {
             if (g_ubwp[s].page == pg) { if (g_ubwp[s].fence > done) return 1; break; }
@@ -2844,9 +2867,10 @@ int ubwp_since_exact(uint64_t lo, uint64_t hi, uint64_t done) {
     if (hi <= lo) return 0;
     if (g_gw_all > done || g_ubwp_all > done) return 1;
     if (gwi_live(&g_ubwp_wide, lo, hi, done)) return 1;
-    if (!g_ubwp_n) return 0;
+    if (!g_ubwp_n || g_ubwp_max_fence <= done || hi <= g_ubwp_min_lo || g_ubwp_max_hi <= lo) return 0;
     uint64_t p0 = lo >> 12, p1 = (hi - 1) >> 12;
     for (uint64_t pg = p0; pg <= p1; pg++) {
+        if (!ubwp_bloom_may_have(pg)) continue;
         unsigned a = pg == p0 ? (unsigned)(lo & 4095) : 0;
         unsigned b = pg == p1 ? (unsigned)((hi - 1) & 4095) + 1 : 4096;
         uint64_t s = ubwp_slot(pg, g_ubwp_cap);

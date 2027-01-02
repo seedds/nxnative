@@ -7,7 +7,7 @@ typedef struct { int ok, view_pkg; void *view, *view_fam; const void *view_span;
                  void *palt[5], *palt_of[5]; uint64_t palt_rid[5];   // Four layered views (pool_lk) and the sampled buffer's float view. Pool snapshots can keep all of them at once.
                  void *alt, *alt_of; uint64_t alt_rid; uint8_t alt_type;   // alt: compatible view used when the shader's declared type differs from view (tex_fit), alt_of = the view it was built from
                  void *im, *im_of; uint64_t im_rid;                       // im: the view an image slot reads in the shader's pixel class (img_fit), im_of = the view it was built from
-                 void *rows, *rows_of; uint64_t rows_rid, rows_gen; uint32_t rows_lead, rows_w, rows_pf; uint8_t rows_dpf, rows_biased, rows_tt;   // rows: unretained cache of tbuf_as_2d's persistent 2D-row view (owned by g_vc/g_tb2_gone; valid only while rows_gen == g_tb2_retire_gen and rows_of == tv)
+                 void *rows, *rows_of; uint64_t rows_rid; uint32_t rows_lead, rows_w, rows_pf; uint8_t rows_dpf, rows_biased, rows_tt;   // rows: retained cache of tbuf_as_2d's persistent 2D-row view (dropped on treg_drop_views; valid while rows_of == tv)
                  int prev, next, pool_prev, pool_next, retired, gone; uint64_t transient_sub; uint8_t tt1, sp, evicted, in_transient, in_pool;   // prev / next: descriptor index + 1, by texture serial; pool_prev / pool_next: descriptor index + 1, by memory pool (g_treg_pool); gone: its memory pool was finalized (treg_finalize_pool); sp: in g_treg_sp; evicted: idle package freed (pkg_evict_idle); in_transient: tracked in g_treg_transient; in_pool: linked in g_treg_pool
                  void *stand; uint64_t stand_rid, stand_sum, reg_frame; uint8_t stand_tt1, stand_no, sampled_pkg;
                  uint32_t sampled_pkg_pos, sampled_pkg_aux_pos; uintptr_t sampled_pkg_lo, sampled_pkg_hi; uint64_t used_sub; } treg_t;   // stand: what its pool table entries hold while its texture is not made (pool_stand; retained), stand_tt1 its texture type + 1, stand_no: it can have none (STAND_NO), or none until a mapping notes its pages (STAND_WAIT); reg_frame: the frame of the registration; used_sub: g_sub_serial of last direct non-walk bind (for retired ghost LRU refresh)
@@ -430,7 +430,7 @@ static void treg_drop_views(treg_t *r) {
     if (r->view_tbuf_root) { own_treg_hold_serial(r->view_tbuf_root, -1, r->view_tbuf_ser); r->view_tbuf_root = NULL; r->view_tbuf_ser = 0; }
     if (r->view) { defer_obj_unref((__bridge id)r->view); CFRelease(r->view); r->view = NULL; r->view_fam = NULL; r->view_span = NULL; r->view_id = r->view_rid = r->view_fam_wh = r->view_rgen = 0; r->view_pf = 0; r->view_tt = 0; r->view_nl = 0; r->view_sw = 0; }
     if (r->alt) { defer_obj_unref((__bridge id)r->alt); CFRelease(r->alt); r->alt = r->alt_of = NULL; r->alt_rid = 0; }
-    if (r->rows) { r->rows = r->rows_of = NULL; r->rows_rid = r->rows_gen = 0; }
+    if (r->rows) { defer_obj_unref((__bridge id)r->rows); CFRelease(r->rows); r->rows = r->rows_of = NULL; r->rows_rid = 0; }
     for (unsigned k = 0; k < sizeof r->palt / sizeof r->palt[0]; k++) if (r->palt[k]) { defer_obj_unref((__bridge id)r->palt[k]); CFRelease(r->palt[k]); r->palt[k] = r->palt_of[k] = NULL; r->palt_rid[k] = 0; }
     treg_drop_im(r);
 }
@@ -1111,13 +1111,13 @@ static void big_prepare_gmem(void) {
     os_unfair_lock_unlock(&g_mu);
     for (int i = 0; i < nm; i++) big_promote(mems[i], "raw global memory's pool table");
 }
-static id<MTLTexture> tbuf_as_2d_ex(int tid, id<MTLTexture> t, int dpf, uint64_t *rid, uint32_t *bias, int *cacheable) {
+static id<MTLTexture> tbuf_as_2d_ex(int tid, id<MTLTexture> t, int dpf, uint64_t *rid, uint32_t *bias, int *cacheable, int lead_in) {
     if (cacheable) *cacheable = 0;
     if (tid < 0 || tid >= g_ntreg || !g_treg[tid].ok) return nil;
     const tex_t *tt = &g_treg[tid].t; MTLPixelFormat vf = tbuf_view_format(t.pixelFormat, dpf);
     // the texture's own offset and width: its view starts the elements of tbuf_lead before it
     id<MTLTexture> root = t; while (root.parentTexture) root = root.parentTexture;
-    int bw, bh; uint32_t bpb = (uint32_t)nvn_fmt_bpb(tt->d.format, &bw, &bh), lead = tbuf_lead(tid, t), w, h, row;
+    int bw, bh; uint32_t bpb = (uint32_t)nvn_fmt_bpb(tt->d.format, &bw, &bh), lead = lead_in >= 0 ? (uint32_t)lead_in : tbuf_lead(tid, t), w, h, row;
     id<MTLBuffer> buf = root.buffer;
     uint64_t goff = root.bufferOffset + (uint64_t)lead * bpb, gn = t.width - lead, gvf = vf; void *gbuf = (__bridge void *)buf;
     if (bias) { *bias = lead; goff = root.bufferOffset; gn = t.width; }   // live rows: the shader moves the linear coordinate before wrapping it
@@ -1171,20 +1171,24 @@ static id<MTLTexture> tbuf_as_2d_ex(int tid, id<MTLTexture> t, int dpf, uint64_t
     return v;
 }
 static id<MTLTexture> tbuf_as_2d(int tid, id<MTLTexture> t, int dpf, uint64_t *rid, uint32_t *bias) {
-    return tbuf_as_2d_ex(tid, t, dpf, rid, bias, NULL);
+    return tbuf_as_2d_ex(tid, t, dpf, rid, bias, NULL, -1);
 }
 static id<MTLTexture> tbuf_rows_binding(int tid, id<MTLTexture> t, const nvn_rbind *b, int k, uint32_t *tbias, uint64_t *rid) {
     if (!t || t.textureType != MTLTextureTypeTextureBuffer || b->dtt != MTLTextureType2D || !(b->f1d || b->kind == NVN_RB_TEXU)) return t;
     uint32_t *bias = tbias && b->tbx ? tbias + b->tbx - 1 + k : NULL;
-    uint32_t width = 0;
-    if (bias) { width = (uint32_t)(t.width - tbuf_lead(tid, t)); bias[b->n ? b->n : 1] = width; }
+    uint32_t lead = tbuf_lead(tid, t);
+    uint32_t width = (uint32_t)(t.width - lead);
+    if (bias) bias[b->n ? b->n : 1] = width;
     int cacheable = 0;
-    id<MTLTexture> v = tbuf_as_2d_ex(tid, t, b->dpf, rid, bias, &cacheable);
+    id<MTLTexture> v = tbuf_as_2d_ex(tid, t, b->dpf, rid, bias, &cacheable, (int)lead);
     if (v && cacheable && tid >= 0 && tid < g_ntreg && g_treg[tid].ok) {
         treg_t *r = &g_treg[tid];
-        r->rows = (__bridge void *)v; r->rows_of = (__bridge void *)t; r->rows_rid = *rid;
-        r->rows_gen = atomic_load_explicit(&g_tb2_retire_gen, memory_order_acquire);
-        r->rows_lead = bias ? bias[0] : 0; r->rows_w = width; r->rows_dpf = b->dpf; r->rows_biased = (uint8_t)(bias != NULL);
+        if (r->rows != (__bridge void *)v) {
+            if (r->rows) { defer_obj_unref((__bridge id)r->rows); CFRelease(r->rows); }
+            r->rows = (void *)CFBridgingRetain(v);
+        }
+        r->rows_of = (__bridge void *)t; r->rows_rid = *rid;
+        r->rows_lead = lead; r->rows_w = width; r->rows_dpf = b->dpf; r->rows_biased = (uint8_t)(bias != NULL);
         r->rows_tt = (uint8_t)v.textureType; r->rows_pf = (uint32_t)v.pixelFormat;
     }
     return v;
@@ -1193,8 +1197,8 @@ static inline __attribute__((always_inline)) void *tbuf_rows_fast(int tid, void 
     uint32_t *bias = tbias && b->tbx ? tbias + b->tbx - 1 + k : NULL;
     if (tid >= 0 && tid < g_ntreg && g_treg[tid].ok) {
         const treg_t *r = &g_treg[tid];
-        if (__builtin_expect(r->rows && r->rows_of == tv && r->rows_dpf == b->dpf && r->rows_biased == (uint8_t)(bias != NULL) &&
-                             r->rows_gen == atomic_load_explicit(&g_tb2_retire_gen, memory_order_acquire), 1)) {
+        if (__builtin_expect(r->rows && r->rows_of == tv && r->rows_dpf == b->dpf &&
+                             (!r->rows_lead || r->rows_biased == (uint8_t)(bias != NULL)), 1)) {
             if (bias) { bias[0] = r->rows_lead; bias[b->n ? b->n : 1] = r->rows_w; }
             *rid = r->rows_rid;
             if (vtt) *vtt = r->rows_tt;

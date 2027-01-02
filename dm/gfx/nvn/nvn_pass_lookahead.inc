@@ -924,26 +924,38 @@ static int g_samples_fb_left;   // draw_samples_rt: a fragment texture that is a
 static const char *g_dsr_why;   // what draw_samples_rt found (the pass dump's split line)
 static int rt_texu_mode(void) { static int m = -1; if (m < 0) { m = sw_mode("DM_NVN_RT_TEXU", 1); if (!m) MLOG("DM_NVN_RT_TEXU=0: continued passes keep conservative storage-buffer and TEXA/IMGU/TBUFU splits"); } return m; }
 static inline int rt_texu_on(void) { return sw_on(rt_texu_mode()); }
-static int dsr_pool_span(uint64_t addr, uint64_t *lo, uint64_t *hi) {
-    static uint64_t dm_lo[64], dm_hi[64], mru_lo[4], mru_hi[4], sp_pgen;
-    static unsigned mru_n, mru_next;
+static struct { uint64_t lo, hi, safe_ver; } g_dsr_dm[64];
+static uint64_t g_dsr_mru_lo[4], g_dsr_mru_hi[4], g_dsr_sp_pgen;
+static unsigned g_dsr_mru_n, g_dsr_mru_next;
+static int dsr_pool_span(uint64_t addr, uint64_t *lo, uint64_t *hi, uint64_t rt_ver, int *pool_safe) {
     uint64_t pgen = pool_gen_cur();
-    if (__builtin_expect(pgen != sp_pgen, 0)) {
-        memset(dm_hi, 0, sizeof dm_hi); mru_n = 0; sp_pgen = pgen;
+    if (__builtin_expect(pgen != g_dsr_sp_pgen, 0)) {
+        memset(g_dsr_dm, 0, sizeof g_dsr_dm); g_dsr_mru_n = 0; g_dsr_sp_pgen = pgen;
     }
     unsigned h = (unsigned)((addr >> 22) & 63u);
-    if (__builtin_expect(addr >= dm_lo[h] && addr < dm_hi[h], 1)) { *lo = dm_lo[h]; *hi = dm_hi[h]; return 1; }
-    for (unsigned k = 0; k < mru_n; k++) {
-        if (addr >= mru_lo[k] && addr < mru_hi[k]) {
-            dm_lo[h] = mru_lo[k]; dm_hi[h] = mru_hi[k];
-            *lo = mru_lo[k]; *hi = mru_hi[k]; return 1;
+    if (__builtin_expect(addr >= g_dsr_dm[h].lo && addr < g_dsr_dm[h].hi, 1)) {
+        *lo = g_dsr_dm[h].lo; *hi = g_dsr_dm[h].hi;
+        if (pool_safe) *pool_safe = g_dsr_dm[h].safe_ver == rt_ver;
+        return 1;
+    }
+    for (unsigned k = 0; k < g_dsr_mru_n; k++) {
+        if (addr >= g_dsr_mru_lo[k] && addr < g_dsr_mru_hi[k]) {
+            g_dsr_dm[h].lo = g_dsr_mru_lo[k]; g_dsr_dm[h].hi = g_dsr_mru_hi[k]; g_dsr_dm[h].safe_ver = 0;
+            *lo = g_dsr_mru_lo[k]; *hi = g_dsr_mru_hi[k];
+            if (pool_safe) *pool_safe = 0;
+            return 1;
         }
     }
     if (!mtl_pool_span(addr, lo, hi) || *hi <= *lo) return 0;
-    dm_lo[h] = *lo; dm_hi[h] = *hi;
-    unsigned slot = mru_n < 4 ? mru_n++ : (mru_next++ & 3u);
-    mru_lo[slot] = *lo; mru_hi[slot] = *hi;
+    g_dsr_dm[h].lo = *lo; g_dsr_dm[h].hi = *hi; g_dsr_dm[h].safe_ver = 0;
+    unsigned slot = g_dsr_mru_n < 4 ? g_dsr_mru_n++ : (g_dsr_mru_next++ & 3u);
+    g_dsr_mru_lo[slot] = *lo; g_dsr_mru_hi[slot] = *hi;
+    if (pool_safe) *pool_safe = 0;
     return 1;
+}
+static inline void dsr_pool_mark_safe(uint64_t addr, uint64_t plo, uint64_t phi, uint64_t rt_ver) {
+    unsigned h = (unsigned)((addr >> 22) & 63u);
+    if (g_dsr_dm[h].lo == plo && g_dsr_dm[h].hi == phi) g_dsr_dm[h].safe_ver = rt_ver;
 }
 static int dsr_range_hits_rt(uint64_t lo, uint64_t hi, int rt_n, const uint64_t *rt_lo, const uint64_t *rt_hi,
                              uint64_t min_lo, uint64_t max_hi, int has_mem, int any_bad, uint16_t rt_sa, uint16_t rt_sra) {
@@ -955,9 +967,9 @@ static int dsr_range_hits_rt(uint64_t lo, uint64_t hi, int rt_n, const uint64_t 
     if (rt_sa && nvn_sparse_read_alias(lo, hi)) return 1;
     return 0;
 }
-static int dsr_sbuf_hits_rt(ubo_local_rc *urc, int st, const nvn_rbind *b, int rt_n, const uint64_t *rt_lo, const uint64_t *rt_hi,
+static int dsr_sbuf_hits_rt(ubo_local_rc *urc, int st, const nvn_rbind *b, int rt_n, uint64_t rt_ver, const uint64_t *rt_lo, const uint64_t *rt_hi,
                             uint64_t min_lo, uint64_t max_hi, int has_mem, int any_bad, uint16_t rt_sa, uint16_t rt_sra) {
-    uint64_t lo = 0, hi = 0;
+    uint64_t lo = 0, hi = 0, plo = 0, phi = 0, paddr = 0;
     if (b->kind == NVN_RB_SBUFP) {
         if (b->reg >= 16) return 1;
         const p_bind_buf *u = &S.ssbo[st][b->reg];
@@ -967,9 +979,10 @@ static int dsr_sbuf_hits_rt(ubo_local_rc *urc, int st, const nvn_rbind *b, int r
             lo = u->addr; hi = u->addr + u->size;
         } else {
             if (!any_bad && !rt_sa && !rt_sra && (!has_mem || u->addr >= max_hi)) return 0;
-            uint64_t plo = 0, phi = 0;
-            if (!dsr_pool_span(u->addr, &plo, &phi) || phi <= u->addr) return 1;
-            lo = u->addr; hi = phi;
+            int psafe = 0;
+            if (!dsr_pool_span(u->addr, &plo, &phi, rt_ver, &psafe) || phi <= u->addr) return 1;
+            if (__builtin_expect(psafe, 1)) return 0;
+            paddr = u->addr; lo = u->addr; hi = phi;
         }
     } else if (b->kind == NVN_RB_SBUFU) {
         if (b->n || b->reg >= 16) return 1;
@@ -978,9 +991,10 @@ static int dsr_sbuf_hits_rt(ubo_local_rc *urc, int st, const nvn_rbind *b, int r
         addr = ucb_handle_addr(addr);
         if (!addr) return 1;
         if (!any_bad && !rt_sa && !rt_sra && (!has_mem || addr >= max_hi)) return 0;
-        uint64_t plo = 0, phi = 0;
-        if (!dsr_pool_span(addr, &plo, &phi) || phi <= addr) return 1;
-        lo = addr; hi = phi;
+        int psafe = 0;
+        if (!dsr_pool_span(addr, &plo, &phi, rt_ver, &psafe) || phi <= addr) return 1;
+        if (__builtin_expect(psafe, 1)) return 0;
+        paddr = addr; lo = addr; hi = phi;
     } else if (b->kind == NVN_RB_SBUFQ) {
         uint64_t addr = 0;
         if (b->off + 8u > sizeof S.push[0]) return 1;
@@ -988,20 +1002,29 @@ static int dsr_sbuf_hits_rt(ubo_local_rc *urc, int st, const nvn_rbind *b, int r
         addr = ucb_handle_addr(addr);
         if (!addr) return 1;
         if (!any_bad && !rt_sa && !rt_sra && (!has_mem || addr >= max_hi)) return 0;
-        uint64_t plo = 0, phi = 0;
-        if (!dsr_pool_span(addr, &plo, &phi) || phi <= addr) return 1;
-        lo = addr; hi = phi;
+        int psafe = 0;
+        if (!dsr_pool_span(addr, &plo, &phi, rt_ver, &psafe) || phi <= addr) return 1;
+        if (__builtin_expect(psafe, 1)) return 0;
+        paddr = addr; lo = addr; hi = phi;
     } else {
         return 1;
     }
-    return dsr_range_hits_rt(lo, hi, rt_n, rt_lo, rt_hi, min_lo, max_hi, has_mem, any_bad, rt_sa, rt_sra);
+    int hit = dsr_range_hits_rt(lo, hi, rt_n, rt_lo, rt_hi, min_lo, max_hi, has_mem, any_bad, rt_sa, rt_sra);
+    if (!hit && paddr && !dsr_range_hits_rt(plo, phi, rt_n, rt_lo, rt_hi, min_lo, max_hi, has_mem, any_bad, rt_sa, rt_sra))
+        dsr_pool_mark_safe(paddr, plo, phi, rt_ver);
+    return hit;
 }
 typedef struct { int tid; uint8_t fb_col; uint8_t fb_dep; } dsr_tid_ent;
-static const char *dsr_check_tids(const dsr_tid_ent *ents, int n, int rt_n, const uint64_t *c_ser, uint64_t c_ser_min, uint64_t c_ser_max,
+typedef struct { uint64_t gen; int tid; } dsr_safe_ent;
+static dsr_safe_ent g_dsr_safe[1024];
+static uint64_t g_dsr_safe_gen, g_dsr_safe_rtver, g_dsr_safe_rg;
+static const char *dsr_check_tids(const dsr_tid_ent *ents, int n, int rt_n, uint64_t safe_gen, uint64_t safe_rg,
+                                  const uint64_t *c_ser, uint64_t c_ser_min, uint64_t c_ser_max,
                                   const uint64_t *c_lo, const uint64_t *c_hi, uint64_t c_min_lo, uint64_t c_max_hi,
                                   int c_has_mem, int fast_disjoint, uint16_t rt_sa, uint16_t rt_sra) {
     uint64_t t_ser[64], t_mem[64], t_sz[64];
     os_unfair_lock_lock(&g_rmu);
+    int can_cache = atomic_load_explicit(&g_reg_gen, memory_order_relaxed) == safe_rg;
     for (int i = 0; i < n; i++) {
         int tid = ents[i].tid;
         if (tid < g_ntreg && g_treg[tid].ok) {
@@ -1018,9 +1041,12 @@ static const char *dsr_check_tids(const dsr_tid_ent *ents, int n, int rt_n, cons
         int t_bad = mem && (!sz || sz > UINT64_MAX - mem);
         uint64_t t_hi = mem && !t_bad ? mem + sz : 0;
         int skip_mem = !mem || (!t_bad && fast_disjoint && (!c_has_mem || t_hi <= c_min_lo || mem >= c_max_hi));
-        if (__builtin_expect(skip_mem && (ser < c_ser_min || ser > c_ser_max), 1)) continue;
+        if (__builtin_expect(skip_mem && (ser < c_ser_min || ser > c_ser_max), 1)) {
+            if (can_cache) g_dsr_safe[ents[i].tid & 1023] = (dsr_safe_ent){safe_gen, ents[i].tid};
+            continue;
+        }
         int t_sa = -1, t_sra = -1;
-        int colour_slot = 0;
+        int colour_slot = 0, depth_slot = 0;
         for (int j = 0; j < rt_n; j++) if (c_ser[j] || c_hi[j]) {
             if (c_ser[j] == ser) {
                 if (ents[i].fb_col) colour_slot = 1;
@@ -1034,7 +1060,7 @@ static const char *dsr_check_tids(const dsr_tid_ent *ents, int n, int rt_n, cons
         if (colour_slot) continue;
         if (c_ser[8] || c_hi[8]) {
             if (c_ser[8] == ser) {
-                if (ents[i].fb_dep) continue;   // fb_depth_rule orders only fragment reads
+                if (ents[i].fb_dep) { depth_slot = 1; continue; }   // fb_depth_rule orders only fragment reads
                 return "depth-alias";
             }
             if (!skip_mem && c_hi[8]) {
@@ -1043,6 +1069,7 @@ static const char *dsr_check_tids(const dsr_tid_ent *ents, int n, int rt_n, cons
                 if ((rt_sa >> 8) & 1) { if (t_sra < 0) t_sra = nvn_sparse_read_alias(mem, t_hi); if (t_sra) return "depth-alias"; }
             }
         }
+        if (can_cache && !depth_slot) g_dsr_safe[ents[i].tid & 1023] = (dsr_safe_ent){safe_gen, ents[i].tid};
     }
     return NULL;
 }
@@ -1111,16 +1138,19 @@ static int draw_samples_rt(NvProg *pr) {   // Keep storage-alias guards for reso
         && !g_pass_swrite && !g_nrtm && !g_nbcrt && !g_nbcp;
     int narrow = rt_texu_on();
     int dsr_flags = (g_samples_fb_left & 3) | (same_nobar << 2) | (narrow << 3) | ((fb_mode() != 0) << 4) | ((fb_depth_on() != 0) << 5);
-    uint64_t cur_rg = 0, cur_sg = 0, cur_pg = 0, cur_pgen = 0, cur_rcg = 0, cur_ubdv = 0;
+    uint64_t cur_rg = atomic_load_explicit(&g_reg_gen, memory_order_acquire), cur_sg = 0, cur_pg = 0, cur_pgen = 0, cur_rcg = 0, cur_ubdv = 0;
     int cur_np = 0, cur_nu = 0;
     int can_memo = g_enc && g_pass.serial && !g_pend_over && !g_sbw_over;
     if (can_memo) {
-        cur_rg = atomic_load_explicit(&g_reg_gen, memory_order_acquire);
         cur_sg = atomic_load_explicit(&g_ser_gen, memory_order_acquire);
         cur_pg = atomic_load_explicit(&g_prog_ser_gen, memory_order_acquire);
         cur_pgen = pool_gen_cur();
         cur_rcg = g_ubo_rc_gen; cur_ubdv = g_ubd_ver; cur_np = g_npend; cur_nu = g_nubd;
     }
+    if (__builtin_expect(c_rt_ver != g_dsr_safe_rtver || cur_rg != g_dsr_safe_rg, 0)) {
+        g_dsr_safe_gen++; g_dsr_safe_rtver = c_rt_ver; g_dsr_safe_rg = cur_rg;
+    }
+    uint64_t safe_gen = g_dsr_safe_gen;
     int fast_disjoint = !c_any_bad && !rt_sa && !rt_sra;
     dsr_tid_ent tids[64]; int ntids = 0;
     uint8_t st_checked = 0;
@@ -1155,7 +1185,7 @@ static int draw_samples_rt(NvProg *pr) {   // Keep storage-alias guards for reso
             // Without pool/dyn reflection the shader cannot index texture pools, so a disjoint [lo, hi) range proves no attachment alias.
             if (!same_nobar && (b->kind == NVN_RB_GMEM || b->kind == NVN_RB_SBUFP || b->kind == NVN_RB_SBUFU || b->kind == NVN_RB_SBUFQ)) {
                 if (!narrow || b->kind == NVN_RB_GMEM
-                    || dsr_sbuf_hits_rt(&urc, st, b, rt_n, c_lo, c_hi, c_min_lo, c_max_hi, c_has_mem, c_any_bad, rt_sa, rt_sra))
+                    || dsr_sbuf_hits_rt(&urc, st, b, rt_n, c_rt_ver, c_lo, c_hi, c_min_lo, c_max_hi, c_has_mem, c_any_bad, rt_sa, rt_sra))
                     DSR(sh->rf.bindless ? "bindless-buffer" : "storage-buffer");
                 continue;
             }
@@ -1200,10 +1230,11 @@ static int draw_samples_rt(NvProg *pr) {   // Keep storage-alias guards for reso
                     tid = bound_tex_id(h);
                 }
                 if (tid < 0) continue;   // an unbound handle reads the dummy, as in encode_args
+                if (__builtin_expect(g_dsr_safe[tid & 1023].gen == safe_gen && g_dsr_safe[tid & 1023].tid == tid, 1)) continue;
                 if (ntids && tids[ntids - 1].tid == tid && tids[ntids - 1].fb_col == fb_col && tids[ntids - 1].fb_dep == fb_dep) continue;
                 tids[ntids++] = (dsr_tid_ent){tid, fb_col, fb_dep};
                 if (ntids == 64) {
-                    const char *why = dsr_check_tids(tids, ntids, rt_n, c_ser, c_ser_min, c_ser_max, c_lo, c_hi, c_min_lo, c_max_hi, c_has_mem, fast_disjoint, rt_sa, rt_sra);
+                    const char *why = dsr_check_tids(tids, ntids, rt_n, safe_gen, cur_rg, c_ser, c_ser_min, c_ser_max, c_lo, c_hi, c_min_lo, c_max_hi, c_has_mem, fast_disjoint, rt_sa, rt_sra);
                     if (why) DSR(why);
                     ntids = 0;
                 }
@@ -1212,7 +1243,7 @@ static int draw_samples_rt(NvProg *pr) {   // Keep storage-alias guards for reso
         st_checked |= (uint8_t)(1u << st);
     }
     if (ntids) {
-        const char *why = dsr_check_tids(tids, ntids, rt_n, c_ser, c_ser_min, c_ser_max, c_lo, c_hi, c_min_lo, c_max_hi, c_has_mem, fast_disjoint, rt_sa, rt_sra);
+        const char *why = dsr_check_tids(tids, ntids, rt_n, safe_gen, cur_rg, c_ser, c_ser_min, c_ser_max, c_lo, c_hi, c_min_lo, c_max_hi, c_has_mem, fast_disjoint, rt_sa, rt_sra);
         if (why) DSR(why);
     }
     if (can_memo && st_checked && !g_pend_over && !g_sbw_over) {

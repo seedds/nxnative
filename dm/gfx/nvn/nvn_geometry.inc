@@ -312,14 +312,14 @@ static int geo_color_omit_(void) {
 // in one render pass, all GS and compaction dispatches in one compute pass,
 // then the raster draws in the open render pass as replay reaches each one.
 typedef struct { uint64_t lo, hi; int write; } geo_range;
-typedef struct { geo_range r[64]; uint64_t writes; int n, unknown; } geo_access;
+typedef struct { geo_range r[64]; uint64_t writes; int n, unknown_read, unknown_write; } geo_access;
 static void geo_access_add(geo_access *a, uint64_t lo, uint64_t size, int write) {
     if (!lo) return;
-    if (!size || lo > UINT64_MAX-size || nvn_sparse_alias(lo, lo + size)) { a->unknown=1; return; }
+    if (!size || lo > UINT64_MAX-size || nvn_sparse_alias(lo, lo + size)) { if (write) a->unknown_write=1; else a->unknown_read=1; return; }
     for (int i=0;i<a->n;i++) if (a->r[i].lo==lo && a->r[i].hi==lo+size) {
         a->r[i].write|=write; if(write)a->writes|=1ull<<i; return;
     }
-    if (a->n==64) { a->unknown=1; return; }
+    if (a->n==64) { if (write) a->unknown_write=1; else a->unknown_read=1; return; }
     a->r[a->n]=(geo_range){lo,lo+size,write};
     if(write)a->writes|=1ull<<a->n; a->n++;
 }
@@ -330,16 +330,22 @@ static geo_access geo_access_of(NvProg *pr, NvShader *gs) {
     for (int i=0;i<16;i++) if (S.vbuf[i].size) geo_access_add(&a,S.vbuf[i].address,S.vbuf[i].size,0);   // an empty stream reads no guest memory (an unknown range otherwise)
     for (int st=0;st<3;st++) {
         NvShader *sh=st==2?gs:pr->sh[st]; if (!sh) continue;
-        if (sh->rf.drv_read[0]) a.unknown=1;
+        if (sh->rf.drv_read[0]) a.unknown_read=1;
         for (int i=0;i<sh->rf.nb;i++) {
             const nvn_rbind *b=&sh->rf.b[i];
-            if ((b->kind==NVN_RB_TEX || b->kind==NVN_RB_TEXU || b->kind==NVN_RB_TEXD || b->kind==NVN_RB_TEXA) && b->dtt==MTLTextureTypeTextureBuffer) a.unknown=1;
+            if ((b->kind==NVN_RB_TEX || b->kind==NVN_RB_TEXU || b->kind==NVN_RB_TEXD || b->kind==NVN_RB_TEXA) && b->dtt==MTLTextureTypeTextureBuffer) a.unknown_read=1;
             if (b->kind==NVN_RB_CBUF || b->kind==NVN_RB_UBOP || b->kind==NVN_RB_SBUFP || b->kind==NVN_RB_TEXU || b->kind==NVN_RB_SAMPU) {
-                if (b->reg>=16) { a.unknown=1; continue; }
+                int write=b->kind==NVN_RB_SBUFP && b->rw && (b->reg>=32 || !(sh->sb_ro>>b->reg&1));
+                if (b->reg>=16) { if (write) a.unknown_write=1; else a.unknown_read=1; continue; }
                 const p_bind_buf *u=b->kind==NVN_RB_SBUFP?&S.ssbo[st][b->reg]:&S.ubo[st][b->reg];
-                int write=b->kind==NVN_RB_SBUFP && b->rw && !(sh->sb_ro>>b->reg&1);
                 geo_access_add(&a,u->addr,b->kind==NVN_RB_CBUF?cb_len(sh,b->reg,u->size):u->size,write);
-            } else if (b->kind==NVN_RB_SBUFU || b->kind==NVN_RB_SBUFQ || b->kind==NVN_RB_IMG || b->kind==NVN_RB_IMGU || b->kind==NVN_RB_IMGP || b->kind==NVN_RB_TBUF || b->kind==NVN_RB_TBUFU) a.unknown=1;
+            } else if (b->kind==NVN_RB_SBUFU || b->kind==NVN_RB_SBUFQ || b->kind==NVN_RB_IMG || b->kind==NVN_RB_IMGU || b->kind==NVN_RB_IMGP || b->kind==NVN_RB_IMGQ || b->kind==NVN_RB_GMEM) {
+                if (b->rw || b->atom) a.unknown_write=1; else a.unknown_read=1;
+            } else if (b->kind==NVN_RB_GMEML) {
+                a.unknown_write=1;
+            } else if (b->kind==NVN_RB_TBUF || b->kind==NVN_RB_TBUFU) {
+                a.unknown_read=1;
+            }
         }
     }
     return a;
@@ -1069,9 +1075,11 @@ static void geo_span_add(geo_span_set *s, uint64_t lo, uint64_t hi) {
     if (d) { memmove(s->lo + j + d, s->lo + j, (size_t)(s->n - j) * 8); memmove(s->hi + j + d, s->hi + j, (size_t)(s->n - j) * 8); s->n += d; }
     s->lo[i] = lo; s->hi[i] = hi;
 }
-typedef struct { geo_span_set w, r; int unknown; } geo_run_access;
+typedef struct { geo_span_set w, r; int unknown_read, unknown_write; } geo_run_access;
 static int geo_run_conflict(const geo_run_access *u, const geo_access *a) {
-    if (u->unknown || a->unknown) return 1;
+    if (u->unknown_write || a->unknown_write) return 1;
+    if (u->w.n && a->unknown_read) return 1;
+    if (u->unknown_read && a->writes) return 1;
     for (int k = 0; k < a->n; k++) {
         if (geo_span_meets(&u->w, a->r[k].lo, a->r[k].hi)) return 1;
         if ((a->writes >> k & 1) && geo_span_meets(&u->r, a->r[k].lo, a->r[k].hi)) return 1;
@@ -1079,7 +1087,8 @@ static int geo_run_conflict(const geo_run_access *u, const geo_access *a) {
     return 0;
 }
 static void geo_run_note(geo_run_access *u, const geo_access *a) {
-    u->unknown |= a->unknown;
+    u->unknown_read |= a->unknown_read;
+    u->unknown_write |= a->unknown_write;
     for (int k = 0; k < a->n; k++) geo_span_add(a->writes >> k & 1 ? &u->w : &u->r, a->r[k].lo, a->r[k].hi);
 }
 static int g_geo_nrun;
@@ -1460,7 +1469,7 @@ static int geo_run_walk(void) {
     op_cursor cur = {.p = g_exec_next, .ret_n = g_ret_n}; memcpy(cur.ret, g_ret, sizeof(*g_ret) * (size_t)g_ret_n);
     const uint8_t *p; op_hdr h; const void *a;
     static geo_run_access run;   // 128 KiB: not on the stack
-    run.w.n = run.r.n = run.unknown = 0; geo_run_note(&run, &g_geo_run[0].access);
+    run.w.n = run.r.n = run.unknown_read = run.unknown_write = 0; geo_run_note(&run, &g_geo_run[0].access);
     for (int guard = 0; guard < 10000 && n < GEO_RUN && op_next(&cur, &p, &h, &a); guard++) {
         if (geo_run_passes(h.op, a)) continue;
         if (h.op != OP_DRAW && h.op != OP_DRAW_IDX) break;

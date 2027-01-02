@@ -6,7 +6,9 @@
 // Independent scalar oracle: a job may join a run only when no pair of its
 // ranges and an earlier job's ranges overlaps with at least one of them a write.
 static __attribute__((noinline)) int access_reference(const geo_access *a,const geo_access *b) {
-    if(a->unknown||b->unknown)return 1;
+    if(a->unknown_write||b->unknown_write)return 1;
+    if(a->unknown_read&&b->writes)return 1;
+    if(b->unknown_read&&a->writes)return 1;
     for(int i=0;i<a->n;i++)for(int j=0;j<b->n;j++)
         if((a->r[i].write||b->r[j].write)&&a->r[i].lo<b->r[j].hi&&b->r[j].lo<a->r[i].hi)return 1;
     return 0;
@@ -14,7 +16,7 @@ static __attribute__((noinline)) int access_reference(const geo_access *a,const 
 static int run_reference(const geo_access *jobs,int n,const geo_access *b) {for(int i=0;i<n;i++)if(access_reference(&jobs[i],b))return 1;return 0;}
 static geo_run_access run_u;
 static int run_candidate(const geo_access *jobs,int n,const geo_access *b) {
-    run_u.w.n=run_u.r.n=run_u.unknown=0;for(int i=0;i<n;i++)geo_run_note(&run_u,&jobs[i]);return geo_run_conflict(&run_u,b);
+    run_u.w.n=run_u.r.n=run_u.unknown_read=run_u.unknown_write=0;for(int i=0;i<n;i++)geo_run_note(&run_u,&jobs[i]);return geo_run_conflict(&run_u,b);
 }
 static uint32_t access_random(uint32_t *s){*s^=*s<<13;*s^=*s>>17;*s^=*s<<5;return *s;}
 static void access_contract(void) {
@@ -54,8 +56,31 @@ static void access_contract(void) {
     b=(geo_access){0};geo_access_add(&b,0x2020,16,0);
     EXPECT("read just past merged writes stays independent",0,run_candidate(w,2,&b));
     geo_access_add(&a,0x100000,1,0);
-    EXPECT("range overflow remains conservative",1,run_candidate(&a,1,&(geo_access){0}));
-    EXPECT("earlier overflow remains conservative",1,run_candidate(w,2,&a));
+    EXPECT("read-range overflow conflicts with write",1,run_candidate(&a,1,&(geo_access){.r={{0x2000,0x2010,1}},.writes=1,.n=1}));
+    EXPECT("read-range overflow stays independent of read-only draw",0,run_candidate(&a,1,&(geo_access){.r={{0x2000,0x2010,0}},.n=1}));
+    EXPECT("earlier writes conflict with later read-range overflow",1,run_candidate(w,2,&a));
+    // Read-only SBUFU / IMG / TBUF / drv_read[0] set unknown_read (not unknown_write) and hoist together;
+    // writable/atomic SBUFU / IMG / GMEM set unknown_write and still split.
+    {
+        NvProg *rp=[NvProg new]; NvShader *fs=[NvShader new], *gs=[NvShader new];
+        nvn_rbind fb[2]={{.kind=NVN_RB_SBUFU,.reg=0,.rw=0},{.kind=NVN_RB_TBUF,.reg=1,.rw=0}};
+        nvn_rbind gb[1]={{.kind=NVN_RB_SBUFU,.reg=0,.rw=0}};
+        fs->rf.b=fb; fs->rf.nb=2; fs->rf.drv_read[0]=1; gs->rf.b=gb; gs->rf.nb=1;
+        rp->sh[1]=fs;
+        geo_access ro=geo_access_of(rp,gs);
+        EXPECT("read-only SBUFU/TBUF/drv0 sets unknown_read only",1,ro.unknown_read&&!ro.unknown_write);
+        EXPECT("consecutive read-only SBUFU draws hoist without conflict",0,run_candidate(&ro,1,&ro));
+        EXPECT("read-only SBUFU draw still conflicts with known write",1,run_candidate(w,2,&ro));
+        EXPECT("known write still conflicts with earlier read-only SBUFU draw",1,run_candidate(&ro,1,&w[0]));
+        gb[0].rw=1;
+        geo_access rw=geo_access_of(rp,gs);
+        EXPECT("writable SBUFU sets unknown_write",1,rw.unknown_write);
+        EXPECT("writable SBUFU conflicts with read-only draw",1,run_candidate(&ro,1,&rw));
+        gb[0]=(nvn_rbind){.kind=NVN_RB_GMEM,.rw=1};
+        geo_access gm=geo_access_of(rp,gs);
+        EXPECT("writable GMEM sets unknown_write",1,gm.unknown_write);
+        fs->rf.b=NULL; fs->rf.nb=0; gs->rf.b=NULL; gs->rf.nb=0;
+    }
 }
 // After a drain in this submission, a CPU read waits only for writes encoded after it (drw_valid)
 static void drain_contract(void) {
@@ -97,7 +122,7 @@ static int access_benchmark(void) {
             int mode=(trial&1)?1-turn:turn;
             uint64_t t=bp_now();unsigned sum=0;
             for(int k=0;k<200;k++) {   // one whole run, each job checked against the jobs before it
-                if(mode){run_u.w.n=run_u.r.n=run_u.unknown=0;geo_run_note(&run_u,&jobs[0]);for(int i=1;i<GEO_RUN;i++){sum+=geo_run_conflict(&run_u,&jobs[i]);geo_run_note(&run_u,&jobs[i]);}}
+                if(mode){run_u.w.n=run_u.r.n=run_u.unknown_read=run_u.unknown_write=0;geo_run_note(&run_u,&jobs[0]);for(int i=1;i<GEO_RUN;i++){sum+=geo_run_conflict(&run_u,&jobs[i]);geo_run_note(&run_u,&jobs[i]);}}
                 else for(int i=1;i<GEO_RUN;i++)sum+=run_reference(jobs,i,&jobs[i]);
             }
             times[mode]=(bp_now()-t)/1e6;sink+=sum;
@@ -111,11 +136,11 @@ static void empty_stream_contract(void) {
     NvProg *pr=[NvProg new];state_reset();
     S.vbuf[3]=(NVNbufferRange){1,0};S.vbuf[4]=(NVNbufferRange){0x1000,0};
     geo_access a=geo_access_of(pr,nil);
-    EXPECT("empty streams are no unknown access",0,a.unknown);EXPECT("empty streams add no range",0,a.n);
+    EXPECT("empty streams are no unknown access",0,a.unknown_read||a.unknown_write);EXPECT("empty streams add no range",0,a.n);
     static csh_rng r[CSH_RN];int n=0;p_draw d={.count=1,.instances=1};
     EXPECT("a draw with empty streams can move compute past it",1,csh_draw_reads(pr,&d,NULL,r,&n));EXPECT("its list holds no empty stream",0,n);
     S.vbuf[5]=(NVNbufferRange){0x2000,64};a=geo_access_of(pr,nil);n=0;
-    EXPECT("a stream with data stays a known range",1,a.n==1&&!a.unknown);
+    EXPECT("a stream with data stays a known range",1,a.n==1&&!a.unknown_read&&!a.unknown_write);
     EXPECT("a stream with data stays listed",1,csh_draw_reads(pr,&d,NULL,r,&n)&&n==1);
     state_reset();
 }

@@ -311,6 +311,16 @@ int main(void) { @autoreleasepool {
         uint64_t cap0 = g_ubwp_cap ? g_ubwp_cap : (1ull << 14);
         for (uint64_t i = 0; i < cap0; i++) ubwp_page(0x800000ull + i, f_old);
         CHECK(g_ubwp_cap == cap0, "g_ubwp compacts completed pages without growing capacity");
+        // 5d. ubwp_since / ubwp_since_exact bounds fast-reject stays exact across live writes and compaction.
+        uint64_t live_lo = 0x700000000ull;
+        ubwp_mark(live_lo + 64, live_lo + 128, f_live);
+        CHECK(ubwp_since(live_lo, live_lo + 4096, f_old) == 1, "ubwp_since detects live page within bounds");
+        CHECK(ubwp_since(live_lo, live_lo + 4096, f_live) == 0, "ubwp_since fast-rejects when done >= max_fence");
+        CHECK(ubwp_since(live_lo - 4096, live_lo, f_old) == 0, "ubwp_since fast-rejects range below min_lo");
+        CHECK(ubwp_since(live_lo + 4096, live_lo + 8192, f_old) == 0, "ubwp_since fast-rejects range above max_hi");
+        CHECK(ubwp_since_exact(live_lo + 64, live_lo + 96, f_old) == 1, "ubwp_since_exact detects live sub-page overlap");
+        CHECK(ubwp_since_exact(live_lo, live_lo + 64, f_old) == 0, "ubwp_since_exact rejects disjoint sub-page range");
+        CHECK(ubwp_since_exact(live_lo + 64, live_lo + 96, f_live) == 0, "ubwp_since_exact fast-rejects when done >= max_fence");
         pthread_mutex_unlock(&g_sub_mu);
     }
 

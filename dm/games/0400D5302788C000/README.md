@@ -47,6 +47,7 @@ The Switch 2 build runs natively at `60 fps` (`present interval 1`) at `1920 × 
 ## Found on this game
 
 - [NVN2 ray-tracing program initialization with default trace depth and zero static AS slots](../../../docs/reference/nvn-objects.md#nvn2-ray-tracing-program-initialization-with-default-trace-depth-and-zero-static-as-slots) — UE4's `FNvnRayTracingPipelineState` initializes a startup global RT pipeline using `nvnProgramBuilderSetDefaults` (`traceDepth = 2`, `callableDepth = 2`) and modules with zero statically bound AS slots without ever dispatching rays; `mtl_rt_program_set` now accepts `traceDepth` in `1..31` (enforcing depth 1 in the catalog and kernel) and `asSlots.count == 0` (`asSlot = -1`, still failing loudly if dispatched).
+- [Submission-scoped serial-retirement isolation, differential handle-UBO patching, and lock-free texture-span checks](../../../docs/reference/frame-rate.md#submission-scoped-serial-retirement-isolation-differential-handle-ubo-patching-and-lock-free-texture-span-checks) — in split-screen gameplay in The Shed (`66` render passes, `~2,540` draws/frame, headless `DM_NVN_GPUPROF=every:60` on Apple M6 `16 GB`), lowered `NVN submit+present` from p50 `3.41–3.42` / p95 `3.75–3.76 ms` to `3.03–3.12` / `3.40–3.52 ms`, cut `RHIThread` `g_rmu` lock wait from `20.2%` to `9.1%` of active samples, reduced pool-table patch churn by `~90%` (`20.27 → 2.04` patched/frame, `14.9 → 3.9 MB` spare buffers), and lowered CPU energy from `3.44–3.46 W` to `3.28–3.36 W`.
 
 ## Open
 

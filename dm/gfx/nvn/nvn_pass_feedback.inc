@@ -634,13 +634,13 @@ static inline int fb_texu_clean(__unsafe_unretained NvShader *fs, uint64_t *kept
 }
 static inline uint64_t fb_cur_huid(__unsafe_unretained NvShader *fs) {
     sh_hu_snap *sp = fs->ab_hu_snap;
-    return (sp && sp->valid && sp->stage == 1 && sp->match_ugen == g_args_ugen[1] &&
+    return (sp && sp->valid && sp->match_res && sp->stage == 1 && sp->match_ugen == g_args_ugen[1] &&
             sp->match_dgen == g_hu_gen && sp->match_rcg == g_ubo_rc_gen && sp->match_ubdv == g_ubd_ver &&
             sp->match_pgen == pool_gen_cur() && sp->match_np == g_npend) ? sp->id : 0;
 }
 static void fb_depth_rule(ubo_local_rc *urc, __unsafe_unretained NvShader *fs, uint32_t dsw) {
     sh_lists(fs);
-    uint64_t dser = R.rt.depth->serial, dloc = tex_loc_tag(R.rt.depth), fgen = fbc_gen_load();
+    uint64_t dser = R.rt.depth->serial, dloc = tex_loc_tag(R.rt.depth), fgen = fbc_gen_sub();
     if (fs->fb_texu_ok && dser && fs->fbd_dser == dser && fs->fbd_agen == g_args_gen[1] && fs->fbd_fgen == fgen &&
         fb_texu_clean(fs, &fs->fbd_ugen, &fs->fbd_huid, fs->fbd_rcg, fs->fbd_ubdv, fs->fbd_pgen, fs->fbd_np, fs->fbd_tb)) return;
     int slot[4], stid[4], ns = 0;
@@ -753,7 +753,9 @@ static int fb_pool_copy_table(const nvn_rbind *b, const tex_t *depth, id<MTLText
     for (int i = 0; i < POOL_SNAPS; i++) if (g_psnap[i].buf == table) { snap = &g_psnap[i]; break; }
     // A table from the walk budget's fallback can still name views replaced by a newer registration.
     uint64_t need_rg = g_sub_reg_gen ? g_sub_reg_gen : atomic_load(&g_reg_gen);
-    if (!snap || snap->reg < need_rg || snap->ser != g_ser_gen) {
+    uint64_t need_sg = g_sub_ser_gen ? g_sub_ser_gen : atomic_load(&g_ser_gen);
+    uint64_t sg_live = atomic_load(&g_ser_live_gen);
+    if (!snap || snap->reg < need_rg || snap->ser < need_sg || snap->ser_live != sg_live) {
         PD("N %llu pool depth snapshot declined: texture table is waiting for registrations or storage changes", g_stat_pass);
         return 0;
     }
@@ -873,8 +875,9 @@ static int fb_pool_depth(NvShader *fs, uint32_t dsw) {
     }
     if (!pools) return typed_pool;
     if (pools > FB_POOL_TABLES) return 0;
-    const uint64_t reg = atomic_load(&g_reg_gen), storage = atomic_load(&g_ser_gen), sub = g_sub_serial;
+    const uint64_t reg = atomic_load(&g_reg_gen), storage = atomic_load(&g_ser_gen), storage_live = atomic_load(&g_ser_live_gen), sub = g_sub_serial;
     const uint64_t need_reg = g_sub_reg_gen ? g_sub_reg_gen : reg;
+    const uint64_t need_storage = g_sub_ser_gen ? g_sub_ser_gen : storage;
     const int target_changed = g_fb_pool_root != root || g_fb_pool_ser != depth->serial;
     const int snap_changed = !g_fb_pool_snapshot || root.width != g_fb_pool_snapshot.width || root.height != g_fb_pool_snapshot.height ||
         root.pixelFormat != g_fb_pool_snapshot.pixelFormat;
@@ -882,8 +885,8 @@ static int fb_pool_depth(NvShader *fs, uint32_t dsw) {
     const int dirty = g_fb_pool_snap_dw_seq != g_fb_pool_dw_seq || in_pass_dirty;
     const int fresh = target_changed || ((g_fb_pool_bar != g_fb_tex_bar || g_fb_pool_sub != sub) && dirty) || R.clear_d || R.clear_s || (g_nlc && lc_overlaps_tex(depth));
     // A barrier, clear, or new submission changes the pixels copied into the snapshot, not the immutable resource IDs in the copied pool table.
-    const int reset_tables = target_changed || snap_changed || g_fb_pool_reg < need_reg || g_fb_pool_storage != storage ||
-        g_fb_pool_gen != g_tex_snap_gen || g_fb_pool_base != S.tex_base;
+    const int reset_tables = target_changed || snap_changed || g_fb_pool_reg < need_reg || g_fb_pool_storage < need_storage ||
+        g_fb_pool_storage_live != storage_live || g_fb_pool_gen != g_tex_snap_gen || g_fb_pool_base != S.tex_base;
     if (reset_tables) {
         for (int i = 0; i < g_fb_pool_nt; i++) {
             pool_table_give(g_fb_pool_table[i].buf, -1, 0);
@@ -926,8 +929,8 @@ static int fb_pool_depth(NvShader *fs, uint32_t dsw) {
         copies |= g_fb_pool_table[k].buf != nil;
     }
     // The guest can register a texture while the replay prepares the next binding.
-    if ((!g_sub_reg_gen && reg != atomic_load(&g_reg_gen)) || storage != atomic_load(&g_ser_gen) || sub != g_sub_serial) return 0;
-    g_fb_pool_reg = reg; g_fb_pool_storage = storage; g_fb_pool_gen = g_tex_snap_gen; g_fb_pool_base = S.tex_base;
+    if ((!g_sub_reg_gen && reg != atomic_load(&g_reg_gen)) || (!g_sub_ser_gen && storage != atomic_load(&g_ser_gen)) || storage_live != atomic_load(&g_ser_live_gen) || sub != g_sub_serial) return 0;
+    g_fb_pool_reg = reg; g_fb_pool_storage = storage; g_fb_pool_storage_live = storage_live; g_fb_pool_gen = g_tex_snap_gen; g_fb_pool_base = S.tex_base;
     if (copies && !g_fb_pool_copied) {
         if (g_nlc && lc_overlaps_tex(depth)) lc_land_tex(depth);
         rp_flush();
@@ -1004,7 +1007,7 @@ static inline __attribute__((always_inline)) void fb_prepare(__unsafe_unretained
     }
     if (__builtin_expect(fs && g_enc && !prefrag_ds &&
         fs->fb_c_pass == g_pass.serial && fs->fb_c_setrt == g_setrt_n &&
-        fs->fb_c_agen == g_args_gen[1] && fs->fb_c_fgen == fbc_gen_load() &&
+        fs->fb_c_agen == g_args_gen[1] && fs->fb_c_fgen == fbc_gen_sub() &&
         fs->fb_c_spass == g_fb_pass && g_fb_pass == g_stat_pass &&
         !(g_fb_rmask | g_fb_dread | g_fb_rebind) &&
         !(g_fb_pool_seq && g_fb_pool_seq == g_draw_seq) &&
@@ -1056,7 +1059,7 @@ static __attribute__((noinline)) void fb_prepare_slow(__unsafe_unretained NvProg
         if (g_fb_n) { g_fb_seq = g_draw_seq; g_fb_rebind = g_fb_stages; fb_rebind_dirty(g_fb_stages); }
         return;
     }   // vertex-only / pre-fragment depth-only draws can still write either plane and sample depth
-    uint64_t fgen = fbc_gen_load();
+    uint64_t fgen = fbc_gen_sub();
     uint8_t fb_omit = g_enc ? g_pass.dup_omit : rt_dup_omit(&R.rt, R.dup_prefer);
     int rt_same = g_fbsc.fs && fbc_rt_same(fgen, fb_omit);
     uint32_t rt_cmask;

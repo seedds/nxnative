@@ -270,7 +270,23 @@ int main(void) { @autoreleasepool {
         }
         CHECK(tail_ok, "end-of-pool 48-byte UBO copies 48 bytes and zero-pads to 256 without over-reading");
 
-        // 5b. ub_padded and ubo_read read submit-time snapshot bytes after live overwrite.
+        // 5b. mtl_ubq_take recent cache: duplicate hits without growing t->n, larger size refreshes slot, and mtl_ubq_begin clears cache.
+        {
+            uint32_t n_before = t->n;
+            uint64_t a_dup = (uint64_t)(uintptr_t)big_mem + 256;
+            mtl_ubq_take(t, a_dup, 256);   // duplicate at same size -> recent cache / hash dedup
+            mtl_ubq_take(t, a_dup, 256);   // second duplicate hits recent_addr[] directly
+            CHECK(t->n == n_before, "duplicate mtl_ubq_take does not allocate a new slot");
+            mtl_ubq_take(t, a_dup, 512);   // same address, larger size -> must bypass recent cache and widen slot to 512
+            ubq_slot *wide = ubq_find_clean(a_dup, 512);
+            CHECK(t->n == n_before && wide && wide->len == 512, "larger mtl_ubq_take on same address bypasses recent cache and widens slot");
+            mtl_ubq *t2_check = mtl_ubq_begin();
+            CHECK(t2_check != NULL && t2_check->recent_addr[(a_dup >> 8) & (UBQ_RECENT_N - 1)] == 0,
+                  "mtl_ubq_begin clears direct-mapped recent cache");
+            mtl_ubq_seal(t2_check);
+            mtl_ubq_release(t2_check, mtl_completed_fence());
+        }
+        // 5c. ub_padded and ubo_read read submit-time snapshot bytes after live overwrite.
         uint64_t a0 = (uint64_t)(uintptr_t)big_mem;
         *(uint32_t *)(uintptr_t)a0 = 0xDEADBEEFu;   // overwrite live memory after mtl_ubq_take captured 0x5a000000
         dm_host_mutex_lock(&g_sub_mu);

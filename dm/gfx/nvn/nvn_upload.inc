@@ -2592,7 +2592,7 @@ int mtl_tex_release(tex_t *t) {
     os_unfair_lock_unlock(&g_cpu_tex_mu);
     os_unfair_lock_unlock(&g_smu);
     vtex_del(t->serial);   // do not dereference t->pool: a game may finalize a texture after its pool was freed
-    serial_del(t->serial);
+    tex_serial_del(t->serial);
     // Only the first release of a serial retires its descriptors. NVNtexture is plain data: Breath of the Wild copies texture objects and finalizes each copy
     // (about 100 a frame), so the same serial came back here again and again while its descriptor list grew (5,900 IDs registered with one serial); each walk
     // found them all retired already, and the walks took about as much of the game thread as the game. Descriptors registered after the first release are

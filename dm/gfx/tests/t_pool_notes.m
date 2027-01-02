@@ -985,6 +985,53 @@ int main(void) { @autoreleasepool {
         munmap(ms, LEN);
     }
 
+    // Submission-scoped serial-retirement isolation (g_sub_ser_gen / g_ser_live_gen):
+    // concurrent texture finalization (own_note_retire) during a submission does not re-walk or fork pool tables,
+    // while a live own_note() invalidates immediately and the next submission sees the retired serial.
+    {
+        pool_t psub = {0};
+        void *ms = mmap(NULL, LEN, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        memset(ms, 0x44, LEN);
+        pool_builder_t pbs = {.mem = ms, .size = LEN, .flags = NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+        CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&psub, (const NVNmemoryPoolBuilder *)&pbs), "sub-ser-gen pool initialized");
+        NVNtexture tlive = {0}, tconcur = {0};
+        h_nvnTextureBuilderSetDefaults(&tb);
+        h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA8);
+        h_nvnTextureBuilderSetWidth(&tb, 16); h_nvnTextureBuilderSetHeight(&tb, 16);
+        h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&psub, 0);
+        CHECK(h_nvnTextureInitialize(&tlive, &tb), "sub-ser-gen live tex initialized");
+        h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&psub, 4096);
+        CHECK(h_nvnTextureInitialize(&tconcur, &tb), "sub-ser-gen concurrent tex initialized");
+        mtl_reg_tex(30, (const tex_t *)&tlive, NULL);
+        mtl_reg_tex(31, (const tex_t *)&tconcur, NULL);
+        // Materialize both textures and settle the pool table before starting the frozen submission
+        (void)table();
+        (void)table();
+        mtl_sub_begin();
+        uint64_t sg_snap = atomic_load(&g_ser_gen);
+        mtl_sub_set_ser_gen(sg_snap);
+        id<MTLBuffer> p0 = table_current();
+        uint64_t kept0 = g_stat_pool_kept, patched0 = g_stat_pool_patched;
+        // Concurrent texture release bumps g_ser_gen via own_note_retire without bumping g_ser_live_gen:
+        // pool_gpu must hit the fast path without even entering pool_walk!
+        h_nvnTextureFinalize(&tconcur);
+        id<MTLBuffer> p1 = table_current();
+        CHECK(p1 == p0 && g_stat_pool_kept == kept0 && g_stat_pool_patched == patched0,
+              "concurrent texture finalization (own_note_retire) does not re-walk or fork pool table mid-submission");
+        // Live own_note() bumps g_ser_live_gen and IS observed immediately even while g_sub_ser_gen is frozen
+        own_note(((const tex_t *)&tlive)->serial);
+        (void)table_current();
+        CHECK(g_stat_pool_kept + g_stat_pool_patched == kept0 + patched0 + 1,
+              "live own_note() (g_ser_live_gen bump) is observed immediately mid-submission");
+        mtl_sub_set_ser_gen(0);
+        CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "sub-ser-gen submission completed");
+        // Next submission sees the retired serial cleanly
+        mtl_reg_tex(30, NULL, NULL); mtl_reg_tex(31, NULL, NULL);
+        h_nvnTextureFinalize(&tlive);
+        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&psub);
+        munmap(ms, LEN);
+    }
+
     defer_drain(); munmap(ma, LEN); munmap(mb, LEN); munmap(mc, LEN); munmap(md, LEN); munmap(me, LEN);
     printf("t_pool_notes: %d checks, %d failed\n", checks, failed); return failed != 0;
 } }

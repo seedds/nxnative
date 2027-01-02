@@ -366,7 +366,7 @@ int ubwp_since_exact(uint64_t lo, uint64_t hi, uint64_t done);
 
 static inline uint32_t ubq_hash(uint64_t a, uint32_t mask) { return (uint32_t)(((a >> 4) * 0x9E3779B97F4A7C15ull) >> 32) & mask; }
 
-enum { UBQ_SLAB_BYTES = 2u << 20, UBQ_SLAB_KEEP = 4, UBQ_TAB_INIT = 512, UBQ_TAB_POOL = 8, UBQ_MAX = 4096, UBQ_SPAN_N = 8 };
+enum { UBQ_SLAB_BYTES = 2u << 20, UBQ_SLAB_KEEP = 4, UBQ_TAB_INIT = 512, UBQ_TAB_POOL = 8, UBQ_MAX = 4096, UBQ_SPAN_N = 8, UBQ_RECENT_N = 8 };
 typedef struct ubq_slab {
     struct ubq_slab *pool_next;
     uint8_t *cpu;
@@ -385,6 +385,8 @@ typedef struct {
 struct mtl_ubq {
     struct mtl_ubq *active_next, *free_next;
     uint64_t done, plo[UBQ_SPAN_N], phi[UBQ_SPAN_N], span_pgen, span_sgen;
+    uint64_t recent_addr[UBQ_RECENT_N];
+    uint32_t recent_len[UBQ_RECENT_N];
     uint32_t gen, cap, n;
     uint8_t plo_sparse[UBQ_SPAN_N], span_n, span_next;
     ubq_slot *slot;

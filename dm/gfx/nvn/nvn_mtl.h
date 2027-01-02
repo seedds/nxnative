@@ -106,6 +106,10 @@ void mtl_exec_keep_lc(int on);                         // keep lazy clears queue
 void mtl_sub_coalesce_step(int sync_barrier, int ub_changed, int queue_switch, int new_job); // advance per-submit encode caches, texture write polls, and intra-submission barriers before executing a coalesced NQ_COMMANDS node
 uint64_t mtl_reg_gen_now(void);                        // current descriptor/pool registration generation (g_reg_gen)
 void mtl_sub_set_reg_gen(uint64_t rg);                 // freeze submission registration floor during nq_worker replay (0 = live)
+uint64_t mtl_ser_gen_now(void);                        // current texture serial change generation (g_ser_gen)
+void mtl_sub_set_ser_gen(uint64_t sg);                 // freeze submission serial-retire floor during nq_worker replay (0 = live)
+uint64_t mtl_fbc_gen_now(void);                        // current descriptor metadata generation (g_fbc_gen)
+void mtl_sub_set_fbc_gen(uint64_t fg);                 // freeze submission descriptor-metadata floor during nq_worker replay (0 = live)
 
 uint64_t mtl_completed_fence(void);                 // Completed physical submissions, including CPU-visible post effects
 uint64_t mtl_last_fence(void);                       // Fence value of the most recent submit (0 = never submitted)

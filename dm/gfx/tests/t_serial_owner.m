@@ -975,6 +975,57 @@ int main(void) { @autoreleasepool {
         step("standalone deferred release");
     }
 
+    {   // own_note_retire / tex_serial_del separate live vs retire generations, and own_treg_hold_serial inline 1-serial path spills cleanly to CFBag on a 2nd distinct serial
+        uint64_t sg0 = atomic_load(&g_ser_gen), slg0 = atomic_load(&g_ser_live_gen), pg0 = atomic_load(&g_prog_ser_gen);
+        own_note_retire(996001);
+        CHECK(atomic_load(&g_ser_gen) == sg0 + 1 && atomic_load(&g_ser_live_gen) == slg0 && atomic_load(&g_prog_ser_gen) == pg0,
+              "own_note_retire advances g_ser_gen without moving g_ser_live_gen or g_prog_ser_gen");
+        own_note(996002);
+        CHECK(atomic_load(&g_ser_gen) == sg0 + 2 && atomic_load(&g_ser_live_gen) == slg0 + 1,
+              "own_note advances both g_ser_gen and g_ser_live_gen");
+        id obj = [NSObject new];
+        tex_t st_del = texture(996003); tex_live(&st_del);
+        tex_put(st_del.serial, obj);
+        sg0 = atomic_load(&g_ser_gen); slg0 = atomic_load(&g_ser_live_gen); pg0 = atomic_load(&g_prog_ser_gen);
+        tex_serial_del(st_del.serial);
+        tex_end(&st_del);
+        CHECK(!live(996003) && !serial_get(996003) && atomic_load(&g_ser_gen) == sg0 + 1 && atomic_load(&g_ser_live_gen) == slg0 && atomic_load(&g_prog_ser_gen) == pg0,
+              "tex_serial_del drops live texture serial via own_note_retire without bumping g_ser_live_gen or g_prog_ser_gen");
+        step("own_note_retire and tex_serial_del");
+
+        id root = [NSObject new];
+        const void *rp = (__bridge const void *)root;
+        alias_key bk; memset(&bk, 0, sizeof bk); bk.pool = 0xd000; bk.off = 0;
+        bk.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_BUFFER, .format = NVN_FORMAT_RGBA8, .width = 16, .height = 1, .depth = 1, .levels = 1, .samples = 1};
+        // Single-serial inline path (including duplicate holds on the same serial)
+        own_treg_hold_serial(rp, 1, 996101);
+        own_treg_hold_serial(rp, 1, 996101);
+        step("treg inline same-serial hold");
+        // Release one, publish in g_alias as buffer texture, then trigger own_drop_object note emission from inline serial
+        own_treg_hold_serial(rp, -1, 996101);
+        own_alias_publish_retired(&bk, root);
+        uint64_t gn0 = atomic_load(&g_ser_gen);
+        own_drop_object(root);
+        uint64_t noted_ser = 0;
+        CHECK(atomic_load(&g_ser_gen) == gn0 + 1 && own_note_at(gn0 + 1, &noted_ser) && noted_ser == 996101,
+              "inline single-serial treg hold emits targeted serial note on own_drop_object");
+        // Spill to CFBag on a second distinct serial, verify targeted notes for both, then release back to zero
+        own_treg_hold_serial(rp, 1, 996102);
+        step("treg spill to CFBag");
+        own_alias_publish_retired(&bk, root);
+        gn0 = atomic_load(&g_ser_gen);
+        own_drop_object(root);
+        int saw1 = 0, saw2 = 0;
+        for (uint64_t g = gn0 + 1; g <= atomic_load(&g_ser_gen); g++) {
+            uint64_t s = 0;
+            if (own_note_at(g, &s)) { if (s == 996101) saw1 = 1; if (s == 996102) saw2 = 1; }
+        }
+        CHECK(saw1 && saw2, "spilled CFBag treg hold emits targeted notes for both distinct serials");
+        own_treg_hold_serial(rp, -1, 996101);
+        own_treg_hold_serial(rp, -1, 996102);
+        step("treg spill release cleanup");
+    }
+
     printf("serial owner: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 } }

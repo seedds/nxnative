@@ -237,20 +237,24 @@ void defer_idle_commit(void) {
 // pool tables (pool_walk, img_pool_gpu): a change with no note (own_epoch: an upgrade, a pool's shared textures dropped, an upload lost) or one the ring has overwritten leaves its
 // generation absent, sending every texture ID down the slow path or rebuilding the pool table whole. Under g_snote_lk (taken under g_smu or alone, never the other way)
 _Atomic uint64_t g_ser_gen = 1;
+_Atomic uint64_t g_ser_live_gen = 1;
 _Atomic uint64_t g_prog_ser_gen = 1;
 static os_unfair_lock g_snote_lk = OS_UNFAIR_LOCK_INIT;
 typedef struct { uint64_t gen, serial; uint8_t flags; } ser_lnote;
 static ser_lnote g_ser_log[SER_LOG];
 static _Thread_local uint64_t t_own_notes;
 uint64_t own_self_notes(void) { return t_own_notes; }
-static void own_note_flags(uint64_t serial, uint8_t flags) {
+static void own_note_impl(uint64_t serial, uint8_t flags, int live) {
     os_unfair_lock_lock(&g_snote_lk);
     t_own_notes++;
     uint64_t g = atomic_fetch_add(&g_ser_gen, 1) + 1; g_ser_log[g % SER_LOG] = (ser_lnote){g, serial, flags};
+    if (live) atomic_fetch_add(&g_ser_live_gen, 1);
     os_unfair_lock_unlock(&g_snote_lk);
 }
-void own_note(uint64_t serial) { own_note_flags(serial, 0); }
-void own_epoch(void) { t_own_notes++; atomic_fetch_add(&g_ser_gen, 1); }
+static void own_note_flags(uint64_t serial, uint8_t flags) { own_note_impl(serial, flags, 1); }
+void own_note(uint64_t serial) { own_note_impl(serial, 0, 1); }
+void own_note_retire(uint64_t serial) { own_note_impl(serial, 0, 0); }
+void own_epoch(void) { t_own_notes++; atomic_fetch_add(&g_ser_gen, 1); atomic_fetch_add(&g_ser_live_gen, 1); }
 int own_note_info_at(uint64_t gen, uint64_t *serial, uint8_t *flags) {
     os_unfair_lock_lock(&g_snote_lk); const ser_lnote *sn = &g_ser_log[gen % SER_LOG]; int known = sn->gen == gen;
     if (known) { *serial = sn->serial; if (flags) *flags = sn->flags; }
@@ -278,6 +282,8 @@ typedef struct own_res {
     uint32_t direct;
     uint32_t treg;
     uint32_t treg_noser;
+    uint32_t treg_ser1_n;
+    uint64_t treg_ser1;
     void *retire_obj;
     CFMutableSetRef ghost_serials;
     CFMutableBagRef treg_serials;
@@ -303,7 +309,7 @@ static own_res_t *own_res_get_or_new(const void *o) {
 }
 static inline int own_res_held(const own_res_t *r) { return r && (r->live || r->ghost || r->alias_held); }
 static inline void own_res_maybe_free(const void *o, own_res_t *r) {
-    if (!r || r->live || r->ghost || r->alias_held || r->alias_direct || r->pins || r->direct || r->treg || r->treg_noser || r->retire_obj || r->ghost_serials || r->treg_serials) return;
+    if (!r || r->live || r->ghost || r->alias_held || r->alias_direct || r->pins || r->direct || r->treg || r->treg_noser || r->treg_ser1_n || r->retire_obj || r->ghost_serials || r->treg_serials) return;
     uintptr_t k = (uintptr_t)o;
     nvn_hm_del(&g_res_tbl, &k);
     free(r);
@@ -335,7 +341,8 @@ static void pool_tex_del(uint64_t serial) {
     void *p = nvn_hm_del(&g_tex_pool, &serial); if (!p) return;
     uintptr_t pk = (uintptr_t)p; CFMutableSetRef set = nvn_hm_get(&g_pool_tex, &pk); if (!set) return;
     CFSetRemoveValue(set, (const void *)(uintptr_t)serial);
-    if (!CFSetGetCount(set)) { nvn_hm_del(&g_pool_tex, &pk); CFRelease(set); }
+    // Keep the empty set cached in g_pool_tex until own_pool_finalize_locked releases it, avoiding per-texture
+    // CFSetCreateMutable / CFRelease churn when engines create and finalize transient buffer textures on a pool.
 }
 static nvn_hmap g_ghost = {.klen = 8}; static uint64_t g_ghost_puts; static _Atomic uint32_t g_ghost_n;
 typedef struct ghost_use { struct ghost_use *prev, *next; uint64_t serial, frame, sub; uint8_t touched; } ghost_use;   // a ghost entry's last use (touched: re-resolved after put)
@@ -356,10 +363,23 @@ void own_treg_hold_serial(const void *o, int d, uint64_t serial) {
         r->treg++;
         if (serial) {
             if (!r->treg_serials) {
-                r->treg_serials = CFBagCreateMutable(NULL, 0, NULL);
-                if (!r->treg_serials) ODIE("the buffer-texture descriptor serial bag");
+                if (!r->treg_ser1_n) {
+                    r->treg_ser1 = serial;
+                    r->treg_ser1_n = 1;
+                } else if (r->treg_ser1 == serial) {
+                    r->treg_ser1_n++;
+                } else {
+                    r->treg_serials = CFBagCreateMutable(NULL, 0, NULL);
+                    if (!r->treg_serials) ODIE("the buffer-texture descriptor serial bag");
+                    for (uint32_t i = 0; i < r->treg_ser1_n; i++)
+                        CFBagAddValue(r->treg_serials, (const void *)(uintptr_t)r->treg_ser1);
+                    r->treg_ser1 = 0;
+                    r->treg_ser1_n = 0;
+                    CFBagAddValue(r->treg_serials, (const void *)(uintptr_t)serial);
+                }
+            } else {
+                CFBagAddValue(r->treg_serials, (const void *)(uintptr_t)serial);
             }
-            CFBagAddValue(r->treg_serials, (const void *)(uintptr_t)serial);
         } else {
             r->treg_noser++;
         }
@@ -374,6 +394,8 @@ void own_treg_hold_serial(const void *o, int d, uint64_t serial) {
                         CFRelease(r->treg_serials);
                         r->treg_serials = NULL;
                     }
+                } else if (r->treg_ser1_n && r->treg_ser1 == serial) {
+                    if (!--r->treg_ser1_n) r->treg_ser1 = 0;
                 }
             } else if (r->treg_noser) {
                 r->treg_noser--;
@@ -904,6 +926,12 @@ static void live_del_locked(uint64_t k) {
     if (old) { own_res_hold(old, OWN_HOLD_LIVE, -1, 1); own_drop_locked(old); hm_del_id(&g_by_serial, &k); own_note(k); atomic_fetch_add(&g_prog_ser_gen, 1); }
 }
 void serial_del(uint64_t k) { os_unfair_lock_lock(&g_smu); live_del_locked(k); os_unfair_lock_unlock(&g_smu); }
+void tex_serial_del(uint64_t k) {
+    os_unfair_lock_lock(&g_smu);
+    id old = hm_get_id(&g_by_serial, &k);
+    if (old) { own_res_hold(old, OWN_HOLD_LIVE, -1, 1); own_drop_locked(old); hm_del_id(&g_by_serial, &k); own_note_retire(k); }
+    os_unfair_lock_unlock(&g_smu);
+}
 void prog_serial_put(uint64_t k, id o) {
     os_unfair_lock_lock(&g_smu);
     id old = hm_get_id(&g_by_serial, &k);
@@ -1148,6 +1176,7 @@ static uint32_t treg_note_held_locked(const void *o, int *need_epoch) {
     const own_res_t *r = own_res_get(o);
     if (!r || !r->treg) return 0;
     if (r->treg_noser) { if (need_epoch) *need_epoch = 1; return 0; }
+    if (r->treg_ser1_n) { own_note(r->treg_ser1); return 1; }
     if (!r->treg_serials) return 0;
     CFIndex m = CFBagGetCount(r->treg_serials);
     treg_note_ctx ctx = {0, m > 1 ? CFSetCreateMutable(NULL, m, NULL) : NULL};
@@ -1755,10 +1784,13 @@ int own_check_locked(char *why, size_t n) {
         const own_res_t *r = g_res_tbl.vals[i]; if (!r) continue;
         uintptr_t k; memcpy(&k, g_res_tbl.keys + (size_t)i * g_res_tbl.klen, sizeof k);
         const void *p = (const void *)k;
-        if (!r->live && !r->ghost && !r->alias_held && !r->alias_direct && !r->pins && !r->direct && !r->treg && !r->treg_noser && !r->retire_obj && !r->ghost_serials && !r->treg_serials) {
+        if (!r->live && !r->ghost && !r->alias_held && !r->alias_direct && !r->pins && !r->direct && !r->treg && !r->treg_noser && !r->treg_ser1_n && !r->retire_obj && !r->ghost_serials && !r->treg_serials) {
             snprintf(why, n, "empty own_res_t zombie for %#lx", (unsigned long)k); ok = 0; break;
         }
-        uint32_t bag_n = r->treg_serials ? (uint32_t)CFBagGetCount(r->treg_serials) : 0;
+        if ((r->treg_ser1_n != 0) != (r->treg_ser1 != 0) || (r->treg_ser1_n && r->treg_serials)) {
+            snprintf(why, n, "treg inline serial state of %#lx inconsistent (ser1=%llu n=%u bag=%p)", (unsigned long)k, (unsigned long long)r->treg_ser1, r->treg_ser1_n, (void *)r->treg_serials); ok = 0; break;
+        }
+        uint32_t bag_n = r->treg_ser1_n + (r->treg_serials ? (uint32_t)CFBagGetCount(r->treg_serials) : 0);
         if (r->treg != r->treg_noser + bag_n) {
             snprintf(why, n, "treg count of %#lx: %u != noser %u + serials %u", (unsigned long)k, r->treg, r->treg_noser, bag_n); ok = 0; break;
         }

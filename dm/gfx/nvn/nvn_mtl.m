@@ -841,10 +841,17 @@ void mtl_init(void) {
 }
 
 static _Atomic uint64_t g_reg_gen = 1;   // Change generation of memory pool / texture / sampler registration: one of the invalidation conditions for argument buffer reuse
-// Submission-scoped registration floor set by nq_worker across one NQ_COMMANDS replay (0 outside nq_worker): registrations that happen after submission for future frames cannot be referenced by draws already submitted, so pool tables and argument blocks stay valid within the submission instead of re-forking on every concurrent streaming registration.
+// Submission-scoped registration/retirement floors set by nq_worker across one NQ_COMMANDS replay (0 outside nq_worker): registrations and texture
+// finalizations that happen after submission for future frames cannot invalidate draws or deferred-released views of commands already submitted,
+// so pool tables, argument blocks, and feedback/lookahead caches stay valid within the submission instead of re-forking on every concurrent streaming churn.
 static uint64_t g_sub_reg_gen;
+static uint64_t g_sub_ser_gen;
+static uint64_t g_sub_fbc_gen;
 uint64_t mtl_reg_gen_now(void) { return atomic_load_explicit(&g_reg_gen, memory_order_acquire); }
 void mtl_sub_set_reg_gen(uint64_t rg) { g_sub_reg_gen = rg; }
+uint64_t mtl_ser_gen_now(void) { return atomic_load_explicit(&g_ser_gen, memory_order_acquire); }
+void mtl_sub_set_ser_gen(uint64_t sg) { g_sub_ser_gen = sg; }
+void mtl_sub_set_fbc_gen(uint64_t fg) { g_sub_fbc_gen = fg; }
 // The changes behind g_reg_gen, by generation: a texture or sampler registration (under g_rmu) records the generation it made and its ID, so a pool table (pool_gpu) built at an earlier
 // generation can take just those IDs again. One the ring has overwritten makes the table be built whole. A memory pool added or removed (mtl_pool_add / mtl_pool_del) records REG_POOL
 // and no ID: it changes no registration, only which storage exists, so a table takes again only the IDs it found without storage. The IDs of a pool that Finalize removes are marked

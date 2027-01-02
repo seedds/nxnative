@@ -89,6 +89,7 @@ static inline id tex_get(uint64_t k) { return (__bridge id)own_resolve_ref(k); }
 // Changes (each takes g_smu)
 void serial_put(uint64_t k, id o);        // a live serial's object; the one it replaces is dropped (notes g_ser_gen and g_prog_ser_gen)
 void serial_del(uint64_t k);              // a live serial's entry goes (a finalize); a ghost entry of the serial stays, as a replayed record may still resolve it
+void tex_serial_del(uint64_t k);          // a live texture serial's entry goes (mtl_tex_release): moves into g_ghost and emits own_note_retire without bumping g_prog_ser_gen or g_ser_live_gen
 void prog_serial_put(uint64_t k, id o);   // a live program serial's object (NvProg): updates g_prog_ser_gen without disturbing texture caches (g_ser_gen)
 void prog_serial_del(uint64_t k);         // a live program serial's entry goes: updates g_prog_ser_gen without disturbing texture caches (g_ser_gen)
 id own_ext_take(uint64_t k);         // an external texture's live entry (2^62 and up) goes and its object comes back to the caller, unretired (nil: none)
@@ -190,13 +191,17 @@ int own_tex_end_locked(tex_t *t);   // a finalize: -1 when t is a copy and the o
 // Program pins (takes its own lock); mtl_prog_release and mtl_prog_unpin (nvn_obj.h) also require the submission lock
 void own_prog_pin(uint64_t serial);
 
-// The change generations. g_ser_gen counts texture-serial changes (and generic serial_put/del); g_prog_ser_gen counts program-serial changes (prog_serial_put/del and generic serial_put/del).
-// Both are read directly (atomic loads on the hot paths); only the owner's functions change them
+// The change generations. g_ser_gen counts every texture-serial change (including concurrent texture finalizations via own_note_retire);
+// g_ser_live_gen counts only live storage/object changes (creations, upgrades, re-uploads, evictions, pool finalizations) that an in-flight
+// submission must observe immediately; g_prog_ser_gen counts program-serial changes (prog_serial_put/del and generic serial_put/del).
+// All three are read directly (atomic loads on the hot paths); only the owner's functions change them
 enum { SER_LOG = 32768, OWN_NOTE_GHOST_EVICT = 1u << 0 };   // notes kept by generation: a cache further behind rebuilds whole
 extern _Atomic uint64_t g_ser_gen;
+extern _Atomic uint64_t g_ser_live_gen;
 extern _Atomic uint64_t g_prog_ser_gen;
-void own_note(uint64_t serial);                                  // what serial stands for changed (the replay layer: a packaged texture's upload replaced); +1
-void own_epoch(void);                                            // a change no one serial names (an upload lost); +1
+void own_note(uint64_t serial);                                  // what serial stands for changed (the replay layer: a packaged texture's upload replaced); +1 (bumps g_ser_gen and g_ser_live_gen)
+void own_note_retire(uint64_t serial);                           // a texture object retired (mtl_tex_release / treg_retire_serial): +1 g_ser_gen without bumping g_ser_live_gen
+void own_epoch(void);                                            // a change no one serial names (an upload lost); +1 (bumps g_ser_gen and g_ser_live_gen)
 uint64_t own_self_notes(void);                                   // how many g_ser_gen bumps (own_note / own_epoch) the calling thread has emitted
 int own_note_at(uint64_t gen, uint64_t *serial);                 // the serial noted at generation gen (0 for a change that touches no one serial's texture, a takeover): 1; 0 when that
                                                                  // change made no note (own_epoch) or the log has been overwritten since: the reader rebuilds whole

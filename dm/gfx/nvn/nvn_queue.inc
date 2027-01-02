@@ -19,6 +19,8 @@ typedef struct nq_node {
     mtl_b2tq *b2tq;   // NQ_COMMANDS: submit-time buffer-to-texture upload snapshots in pooled GPU buffers (mtl_b2tq_take)
     mtl_sbq *sbq;     // NQ_COMMANDS: submit-time read-only compute storage snapshots in pooled GPU buffers (mtl_sbq_take)
     uint64_t submit_rg;   // NQ_COMMANDS: g_reg_gen at publish time so replay does not re-fork pool tables for future frames' concurrent registrations
+    uint64_t submit_sg;   // NQ_COMMANDS: g_ser_gen at publish time so concurrent texture finalizations do not thrash an in-flight submission
+    uint64_t submit_fg;   // NQ_COMMANDS: g_fbc_gen at publish time so future registrations do not invalidate in-flight feedback/border caches
     uint64_t submit_vtex; // NQ_COMMANDS: vtex publish sequence so future frames' TextureInitialize cannot carve gmem_map out from under this submission
     size_t vis_last_off;  // NQ_COMMANDS: offset in bytes of last SAMPLES_PASSED reset/report for O(1) visibility pre-linking (SIZE_MAX when none)
     nq_receipt *wreceipt;   // NQ_COMMANDS with tracked GPU writes: published with this node's own fence when it is committed (nvn_queue_wait_range)
@@ -488,6 +490,8 @@ static void *nq_worker(void *unused) {
                 mtl_sub_set_vtex_seq(n->submit_vtex);
                 mtl_sub_begin(); mtl_sub_ready(j->submitted>q->wait_passed?j->submitted:q->wait_passed); nvn_ft_poll();
                 uint64_t sub_rg = mtl_reg_gen_now(); mtl_sub_set_reg_gen(sub_rg);
+                uint64_t sub_sg = mtl_ser_gen_now(); mtl_sub_set_ser_gen(sub_sg);
+                uint64_t sub_fg = mtl_fbc_gen_now(); mtl_sub_set_fbc_gen(sub_fg);
                 mtl_exec_rest(NULL,0);
                 nq_receipt *local_fences[NQ_COALESCE_MAX];
                 unsigned nlocal_fences = 0, co_nodes = 0;
@@ -582,11 +586,15 @@ static void *nq_worker(void *unused) {
                         cur_q = picked_q;
                     }
                     if (nx->submit_rg > sub_rg) { sub_rg = mtl_reg_gen_now(); mtl_sub_set_reg_gen(sub_rg); }
+                    if (nx->submit_sg > sub_sg) { sub_sg = mtl_ser_gen_now(); mtl_sub_set_ser_gen(sub_sg); }
+                    if (nx->submit_fg > sub_fg) { sub_fg = mtl_fbc_gen_now(); mtl_sub_set_fbc_gen(sub_fg); }
                     cur = nx;
                 }
                 mtl_exec_keep_lc(0);
                 fence=mtl_sub_commit();
                 mtl_sub_set_reg_gen(0);
+                mtl_sub_set_ser_gen(0);
+                mtl_sub_set_fbc_gen(0);
             } else {
                 nvn_cap_present(&n->texture,n->crop);
                 present=mtl_present(&n->texture,n->period,n->crop,n->present_flags,&copy); mtl_tex_unpin(n->texture.serial);
@@ -653,11 +661,13 @@ static nq_node *nq_append(nq_job *j,unsigned kind) {
 static void nq_publish_staged(nq_job *j) {
     if(!j->staged_first) return;
     uint64_t pub_rg = mtl_reg_gen_now();
+    uint64_t pub_sg = mtl_ser_gen_now();
+    uint64_t pub_fg = mtl_fbc_gen_now();
     uint64_t pub_vs = 0; int has_cmd = 0;
     for(nq_node *n=j->staged_first;n;n=n->next) if(n->kind==NQ_COMMANDS) { has_cmd = 1; break; }
     if (has_cmd) pub_vs = mtl_vtex_publish_seq();
     for(nq_node *n=j->staged_first;n;n=n->next) {
-        if(n->kind==NQ_COMMANDS) { n->submit_rg=pub_rg; n->submit_vtex=pub_vs; }
+        if(n->kind==NQ_COMMANDS) { n->submit_rg=pub_rg; n->submit_sg=pub_sg; n->submit_fg=pub_fg; n->submit_vtex=pub_vs; }
         if(n->sync_source) {
             if(n->kind==NQ_FENCE) nq_set_sync((sync_t *)n->sync_source,n->receipt);
             else nq_snapshot_sync(n,n->sync_source);

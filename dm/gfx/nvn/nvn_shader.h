@@ -127,14 +127,14 @@ typedef struct {
     uint8_t sbufp_reg[8];
 } sh_ab_rw;
 
-enum { SH_HU_MAX = 32 };
+enum { SH_HU_MAX = 255 };
 typedef struct {
     uint64_t id, first_ugen, tb2_gen;
     uint64_t match_ugen, match_dgen, match_rcg, match_ubdv, match_pgen, match_sgen;
     int match_np;
-    uint8_t n, stage, valid;
-    uint8_t bix[SH_HU_MAX];
-    uint64_t val[SH_HU_MAX];
+    uint8_t n, stage, valid, match_res;
+    uint8_t *bix;
+    uint64_t val[];
 } sh_hu_snap;
 
 @interface NvShader : NSObject { @public
@@ -156,7 +156,7 @@ typedef struct {
     NSMutableDictionary *geo_mesh;   // a vertex shader's mesh entries by lean kernel key (geo_mesh_fn; NSNull: none)
     uint32_t *cb_ext;   // 16 uniform read-extent entries when cb_extent.tsv bounds this shader (NULL otherwise)
     uint8_t *lists_buf, *buf_idx, *tex_idx, *dsr_idx;   // compact per-shader buffer/texture/draw_samples_rt binding index lists (sh_lists_make)
-    uint64_t dsr_c_pass, dsr_c_rtver, dsr_c_rg, dsr_c_sg, dsr_c_pg, dsr_c_pgen, dsr_c_rcg, dsr_c_ubdv, dsr_c_agen, dsr_c_ugen, dsr_c_huid; int dsr_c_flags, dsr_c_tb, dsr_c_np, dsr_c_nu;   // per-shader negative cache for draw_samples_rt
+    uint64_t dsr_c_pass, dsr_c_rtver, dsr_c_rg, dsr_c_sg, dsr_c_sgl, dsr_c_pg, dsr_c_pgen, dsr_c_rcg, dsr_c_ubdv, dsr_c_agen, dsr_c_ugen, dsr_c_huid; int dsr_c_flags, dsr_c_tb, dsr_c_np, dsr_c_nu;   // per-shader negative cache for draw_samples_rt
     uint64_t ubdt_agen, ubdt_fgen;   // per-shader negative cache for ubd_conflict_textures (no bound buffer texture at g_args_gen[st] and g_fbc_gen)
     uint64_t ubsc_ver, ubsc_sgen, ubsc_agen, ubsc_ugen, ubsc_fgen;   // per-shader negative cache for ubd_conflict_sh (no deferred-update hit at g_ubd_ver and sparse gen)
     uint64_t fbd_agen, fbd_fgen, fbd_dser, fbd_ugen, fbd_rcg, fbd_ubdv, fbd_pgen, fbd_huid; int fbd_np, fbd_tb;   // per-shader negative cache for fb_depth_rule (no depth-attachment read at g_args_gen[1], g_fbc_gen, R.rt.depth->serial, and TEXU UBOs)

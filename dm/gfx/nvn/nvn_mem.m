@@ -2136,6 +2136,7 @@ mtl_ubq *mtl_ubq_begin(void) {
     if (t) {
         t->done = atomic_load_explicit(&g_done, memory_order_acquire);
         t->span_n = 0; t->span_next = 0; t->span_pgen = 0; t->span_sgen = 0; t->n = 0; t->cur_slab = NULL; t->nslabs = 0;
+        memset(t->recent_addr, 0, sizeof t->recent_addr);
         if (!++t->gen) { memset(t->slot, 0, (size_t)t->cap * sizeof *t->slot); t->gen = 1; }
         t->active_next = g_ubq_active; g_ubq_active = t;
     }
@@ -2208,11 +2209,20 @@ void mtl_ubq_take(mtl_ubq *t, uint64_t addr, uint64_t size) {
     if (!t || !addr || !size || size > UBQ_MAX) return;
     uint64_t len = (size + 255ull) & ~UINT64_C(255);
     if (len > UBQ_MAX) return;
+    unsigned ri = (unsigned)((addr >> 8) & (UBQ_RECENT_N - 1));
+    if (__builtin_expect(t->recent_addr[ri] == addr && len <= t->recent_len[ri], 1)) return;
     if (t->n * 2 >= t->cap && !ubq_grow(t)) return;
     uint32_t mask = t->cap - 1, h = ubq_hash(addr, mask);
     for (;; h = (h + 1) & mask) {
         if (t->slot[h].gen != t->gen) break;
-        if (t->slot[h].addr == addr) { if (len <= t->slot[h].len) return; break; }
+        if (t->slot[h].addr == addr) {
+            if (len <= t->slot[h].len) {
+                t->recent_addr[ri] = addr;
+                t->recent_len[ri] = t->slot[h].len;
+                return;
+            }
+            break;
+        }
     }
     uint64_t pgen = pool_gen_cur(), sgen = nvn_sparse_gen_fast();
     if (__builtin_expect(t->span_pgen != pgen || t->span_sgen != sgen, 0)) { t->span_n = 0; t->span_next = 0; t->span_pgen = pgen; t->span_sgen = sgen; }
@@ -2238,6 +2248,8 @@ void mtl_ubq_take(mtl_ubq *t, uint64_t addr, uint64_t size) {
     if (copy_len < len) memset(dst + copy_len, 0, (size_t)(len - copy_len));
     if (t->slot[h].gen != t->gen) t->n++;
     t->slot[h] = (ubq_slot){ addr, s->gpu + off, dst, s->buf, (uint32_t)len, (uint32_t)copy_len, t->gen, 0 };
+    t->recent_addr[ri] = addr;
+    t->recent_len[ri] = (uint32_t)len;
 }
 void mtl_ubq_seal(mtl_ubq *t) {
     if (!t || !t->cur_slab) return;

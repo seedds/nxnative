@@ -347,26 +347,26 @@ int main(void) { @autoreleasepool {
         CHECK(enc_n() == e5 + 1 && reuse_n() == r5 + 1, "unchanged bindings reuse patched bindless block");
 
         bu1.addr = (uint64_t)(uintptr_t)h2; state_op(OP_BIND_UBO, &bu1);
-        RUN5(vbl, pvbl);   // handle UBO changed -> full encode: x[0] += 2 + 1000 (= 1307)
-        CHECK(enc_n() == e5 + 2 && patch_n() == p5 + 1, "changing handle UBO reg forces full encode");
+        RUN5(vbl, pvbl);   // handle UBO changed (RO SBUFU) -> differential handle-UBO patch: x[0] += 2 + 1000 (= 1307)
+        CHECK(enc_n() == e5 + 1 && patch_n() == p5 + 2, "changing RO SBUFU in handle UBO uses differential handle-UBO patch");
 
         // Unrelated deferred OP_UPDATE_UB (on u3, disjoint from h2) leaves bindless patch eligible when cb0 changes
         ubd_dirty((uint64_t)(uintptr_t)u3, (uint64_t)(uintptr_t)u3 + 16);
         bu0.addr = (uint64_t)(uintptr_t)u1; state_op(OP_BIND_UBO, &bu0);
         RUN5(vbl, pvbl);   // patch hit: x[0] += 1 + 1000 (= 2308)
-        CHECK(enc_n() == e5 + 2 && patch_n() == p5 + 2, "unrelated ubd_dirty keeps bindless shader patchable");
+        CHECK(enc_n() == e5 + 1 && patch_n() == p5 + 3, "unrelated ubd_dirty keeps bindless shader patchable");
 
-        // Overlapping ubd_dirty on handle UBO reg 1 forces full encode
+        // Overlapping ubd_dirty on handle UBO reg 1 re-reads the updated handle UBO and differentially patches RO SBUFU
         h2[0] = (uint64_t)(uintptr_t)sb1;
         ubd_dirty((uint64_t)(uintptr_t)h2, (uint64_t)(uintptr_t)h2 + 16);
-        RUN5(vbl, pvbl);   // full encode: x[0] += 1 + 100 (= 2409)
-        CHECK(enc_n() == e5 + 3 && patch_n() == p5 + 2, "overlapping ubd_dirty on handle UBO forces full encode");
+        RUN5(vbl, pvbl);   // differential handle-UBO patch: x[0] += 1 + 100 (= 2409)
+        CHECK(enc_n() == e5 + 1 && patch_n() == p5 + 4, "overlapping ubd_dirty on readable handle UBO differentially patches RO SBUFU");
 
         // sbw_note invalidates bindless patch epoch
         sbw_note((uint64_t)(uintptr_t)y, 64, SBW_GPU);
         bu0.addr = (uint64_t)(uintptr_t)u2; state_op(OP_BIND_UBO, &bu0);
         RUN5(vbl, pvbl);   // full encode: x[0] += 2 + 100 (= 2511)
-        CHECK(enc_n() == e5 + 4 && patch_n() == p5 + 2, "sbw_note forces full encode on bindless shader");
+        CHECK(enc_n() == e5 + 2 && patch_n() == p5 + 4, "sbw_note forces full encode on bindless shader");
 
         // pool_gen_cur() bump invalidates bindless patch epoch
         uint8_t *tmp_pool = NULL;
@@ -374,7 +374,7 @@ int main(void) { @autoreleasepool {
             mtl_pool_add(tmp_pool, 4096);
             bu0.addr = (uint64_t)(uintptr_t)u1; state_op(OP_BIND_UBO, &bu0);
             RUN5(vbl, pvbl);   // full encode: x[0] += 1 + 100 (= 2612)
-            CHECK(enc_n() == e5 + 5 && patch_n() == p5 + 2, "pool_gen bump forces full encode on bindless shader");
+            CHECK(enc_n() == e5 + 3 && patch_n() == p5 + 4, "pool_gen bump forces full encode on bindless shader");
             mtl_pool_del(tmp_pool);
             free(tmp_pool);
         } else {
@@ -992,6 +992,102 @@ int main(void) { @autoreleasepool {
             CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "handle-UBO submission completed"); mtl_drain();
             CHECK(dst1[0] == 35u, "initial + CBUF-patched dispatches both wrote dst1 with payloads 10 + 25");
             CHECK(dst2[0] == 77u, "changed-handle dispatch wrote dst2 with payload 77");
+        }
+    }
+    // Dynamic sh_hu_snap (>32 bindless handles), negative sh_hu_snap_match caching, differential TEXU+SAMPU handle-UBO patching
+    // (encode_args_patch_hu), and lock-free treg_span_read mirror for dsr_check_tids.
+    {
+        // 1. Dynamic sh_hu_snap accepts > 32 bindings (40 TEXU bindings)
+        NvShader *s40 = [NvShader new]; s40->rf.nb = 40;
+        for (int i = 0; i < 40; i++)
+            s40->rf.b[i] = (nvn_rbind){.kind = NVN_RB_TEXU, .reg = 0, .off = i * 4, .aid = (uint16_t)i, .dtt = MTLTextureType2D, .dpf = NVN_DPF_FLOAT};
+        ab_hu_snap_build(s40);
+        CHECK(s40->ab_hu_ok == 1 && s40->ab_hu_snap != NULL && s40->ab_hu_snap->n == 40 && s40->ab_hu_snap->bix[39] == 39,
+              "ab_hu_snap_build dynamically sizes snapshot past 32 bindings");
+
+        // 2. Differential TEXU+SAMPU handle-UBO patching + negative sh_hu_snap_match cache
+        id<MTLLibrary> lib_dhu = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
+            "struct ArgsDHU { device uint *out [[id(0)]]; constant uint *cb0 [[id(1)]]; texture2d<float> t0 [[id(2)]]; texture2d<float> t1 [[id(3)]]; sampler s0 [[id(4)]]; };\n"
+            "kernel void vdhu(constant ArgsDHU &a [[buffer(0)]]) {\n"
+            "    uint r0 = (uint)(a.t0.sample(a.s0, float2(0.5, 0.5)).r * 255.0 + 0.5);\n"
+            "    uint r1 = (uint)(a.t1.sample(a.s0, float2(0.5, 0.5)).r * 255.0 + 0.5);\n"
+            "    a.out[a.cb0[0]] = r0 + (r1 << 8) + (a.cb0[1] << 16);\n"
+            "}\n" options:nil error:&error];
+        CHECK(lib_dhu != nil, "differential handle-UBO TEXU+SAMPU shader compiles");
+        NvShader *sdhu = [NvShader new]; sdhu->stage = 2; sdhu->fn = [lib_dhu newFunctionWithName:@"vdhu"]; sdhu->rf.nb = 5;
+        snprintf(sdhu->key, sizeof sdhu->key, "72000000000000c3_d");
+        sdhu->rf.b[0] = (nvn_rbind){.kind = NVN_RB_SBUFP, .rw = 1, .reg = 0, .aid = 0};
+        sdhu->rf.b[1] = (nvn_rbind){.kind = NVN_RB_CBUF, .reg = 0, .aid = 1};
+        sdhu->rf.b[2] = (nvn_rbind){.kind = NVN_RB_TEXU, .reg = 1, .off = 0, .aid = 2, .dtt = MTLTextureType2D, .dpf = NVN_DPF_FLOAT};
+        sdhu->rf.b[3] = (nvn_rbind){.kind = NVN_RB_TEXU, .reg = 1, .off = 4, .aid = 3, .dtt = MTLTextureType2D, .dpf = NVN_DPF_FLOAT};
+        sdhu->rf.b[4] = (nvn_rbind){.kind = NVN_RB_SAMPU, .reg = 1, .off = 0, .aid = 4};
+        id<MTLComputePipelineState> pdhu = [g_dev newComputePipelineStateWithFunction:sdhu->fn error:&e];
+        CHECK(pdhu != nil, "differential handle-UBO TEXU+SAMPU pipeline");
+        if (pdhu) {
+            tex_t dt1 = {.magic = MAGIC('T','E','X',0), .serial = 93701, .mem = data}, dt2 = {.magic = MAGIC('T','E','X',0), .serial = 93702, .mem = data + 4096}, dt3 = {.magic = MAGIC('T','E','X',0), .serial = 93703, .mem = data + 8192};
+            dt1.d = dt2.d = dt3.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 2, .height = 2, .depth = 1, .levels = 1, .samples = 1};
+            nvn_tex_layout(&dt1.d, &dt1.L); nvn_tex_layout(&dt2.d, &dt2.L); nvn_tex_layout(&dt3.d, &dt3.L);
+            MTLTextureDescriptor *td = tex_desc(&dt1, 0); td.storageMode = MTLStorageModeShared;
+            id<MTLTexture> m1 = [g_dev newTextureWithDescriptor:td], m2 = [g_dev newTextureWithDescriptor:td], m3 = [g_dev newTextureWithDescriptor:td];
+            uint8_t p1[16], p2[16], p3[16];
+            for (int i = 0; i < 4; i++) { p1[4*i]=11; p1[4*i+3]=255; p2[4*i]=22; p2[4*i+3]=255; p3[4*i]=33; p3[4*i+3]=255; }
+            [m1 replaceRegion:MTLRegionMake2D(0, 0, 2, 2) mipmapLevel:0 withBytes:p1 bytesPerRow:8];
+            [m2 replaceRegion:MTLRegionMake2D(0, 0, 2, 2) mipmapLevel:0 withBytes:p2 bytesPerRow:8];
+            [m3 replaceRegion:MTLRegionMake2D(0, 0, 2, 2) mipmapLevel:0 withBytes:p3 bytesPerRow:8];
+            res_add(m1); res_add(m2); res_add(m3); mtl_tex_init(&dt1); mtl_tex_init(&dt2); mtl_tex_init(&dt3);
+            serial_put(dt1.serial, m1); serial_put(dt2.serial, m2); serial_put(dt3.serial, m3);
+            mtl_reg_tex(940, &dt1, NULL); mtl_reg_tex(941, &dt2, NULL); mtl_reg_tex(942, &dt3, NULL);
+            // Verify treg_span_read mirrors (serial, mem, L.size) lock-free
+            uint64_t rs = 0, rm = 0, rsz = 0;
+            CHECK(treg_span_read(940, &rs, &rm, &rsz) && rs == dt1.serial && rm == (uint64_t)dt1.mem && rsz == dt1.L.size,
+                  "treg_span_read returns registered texture serial, mem, and size lock-free");
+            samp_par sp_l = {.magf = 1, .minf = 1}; mtl_reg_samp(94, &sp_l);
+            uint32_t *outd = (uint32_t *)(data + 4096); memset(outd, 0, 64);
+            uint32_t *dc0 = (uint32_t *)(data + 8192), *dc1 = (uint32_t *)(data + 8448), *dc2 = (uint32_t *)(data + 8704);
+            uint32_t *hu0 = (uint32_t *)(data + 12288), *hu1 = (uint32_t *)(data + 12544), *hu2 = (uint32_t *)(data + 12800);
+            dc0[0] = 0; dc0[1] = 1; dc1[0] = 1; dc1[1] = 2; dc2[0] = 2; dc2[1] = 3;
+            hu0[0] = 940u | (94u << 20); hu0[1] = 941u | (94u << 20);
+            hu1[0] = 940u | (94u << 20); hu1[1] = 942u | (94u << 20);   // only t1 changed (941 -> 942)
+            hu2[0] = 940u | (94u << 20); hu2[1] = 942u | (94u << 20);   // new address, identical handles to hu1
+            mtl_pc_claim();
+            mtl_sub_begin(); state_reset();
+            id<MTL4ComputeCommandEncoder> endhu = enc_c_begin(); args_dirty_all();
+            p_bind_buf bs = {.stage = 2, .index = 0, .addr = (uint64_t)(uintptr_t)outd, .size = 64};
+            p_bind_buf bu0 = {.stage = 2, .index = 0, .addr = (uint64_t)(uintptr_t)dc0, .size = 16};
+            p_bind_buf bu1 = {.stage = 2, .index = 1, .addr = (uint64_t)(uintptr_t)hu0, .size = 16};
+            state_op(OP_BIND_SSBO, &bs); state_op(OP_BIND_UBO, &bu0); state_op(OP_BIND_UBO, &bu1);
+            uint64_t ed0 = enc_n(), pd0 = patch_n();
+            CHECK(encode_args((id<MTLCommandEncoder>)endhu, sdhu, 2, 0), "dhu initial encode");
+            CHECK(enc_n() == ed0 + 1 && sdhu->ab_hu_snap && sdhu->ab_hu_snap->valid, "dhu initial full encode populates sh_hu_snap");
+            uint64_t id0 = sdhu->ab_hu_snap->id;
+            enc_c_pso(endhu, pdhu); enc_c_dispatch(endhu, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
+            [endhu barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+            // Change only t1 inside handle UBO (hu0 -> hu1): sh_hu_snap_match caches negative result (match_res == 0), then encode_args_patch_hu patches t1 + cb0 without encode_args_slow!
+            bu0.addr = (uint64_t)(uintptr_t)dc1; state_op(OP_BIND_UBO, &bu0);
+            bu1.addr = (uint64_t)(uintptr_t)hu1; state_op(OP_BIND_UBO, &bu1);
+            CHECK(sh_hu_snap_match(sdhu, 2) == 0 && sdhu->ab_hu_snap->match_ugen == g_args_ugen[2] && sdhu->ab_hu_snap->match_res == 0,
+                  "sh_hu_snap_match caches negative mismatch result");
+            CHECK(encode_args((id<MTLCommandEncoder>)endhu, sdhu, 2, 0), "dhu differential patch encode");
+            CHECK(enc_n() == ed0 + 1 && patch_n() == pd0 + 1 && sdhu->ab_hu_snap->id != id0,
+                  "changing 1 TEXU in handle UBO uses encode_args_patch_hu and advances sh_hu_snap->id");
+            enc_c_dispatch(endhu, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
+            [endhu barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+            // New UBO address hu2 with same updated handles as hu1: sh_hu_snap_match now hits positive (match_res == 1) and patches CBUF only
+            bu0.addr = (uint64_t)(uintptr_t)dc2; state_op(OP_BIND_UBO, &bu0);
+            bu1.addr = (uint64_t)(uintptr_t)hu2; state_op(OP_BIND_UBO, &bu1);
+            CHECK(sh_hu_snap_match(sdhu, 2) == 1 && sdhu->ab_hu_snap->match_res == 1, "sh_hu_snap_match hits positive against updated snapshot");
+            CHECK(encode_args((id<MTLCommandEncoder>)endhu, sdhu, 2, 0), "dhu post-patch CBUF patch");
+            CHECK(enc_n() == ed0 + 1 && patch_n() == pd0 + 2, "identical updated handles at new UBO address take CBUF patch path");
+            enc_c_dispatch(endhu, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
+            enc_c_end(endhu);
+            CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "dhu submission completed"); mtl_drain();
+            CHECK(outd[0] == (11u | (22u << 8) | (1u << 16)), "dhu dispatch 0 read t0=11, t1=22, cb0=1");
+            CHECK(outd[1] == (11u | (33u << 8) | (2u << 16)), "dhu dispatch 1 read unchanged t0=11, patched t1=33, cb0=2");
+            CHECK(outd[2] == (11u | (33u << 8) | (3u << 16)), "dhu dispatch 2 read t0=11, t1=33, cb0=3 after UBO move");
+            mtl_reg_tex(940, NULL, NULL); mtl_reg_tex(941, NULL, NULL); mtl_reg_tex(942, NULL, NULL);
+            CHECK(treg_span_read(940, &rs, &rm, &rsz) && rs == 0 && rm == 0 && rsz == 0,
+                  "treg_span_read zeroes serial, mem, and size after unregister");
+            mtl_tex_release(&dt1); mtl_tex_release(&dt2); mtl_tex_release(&dt3);
         }
     }
     printf("t_args_gen: %d checks, %d failed\n", checks, failed); return failed != 0;

@@ -395,10 +395,42 @@ static int *g_treg_transient; static size_t g_ntreg_transient, g_treg_transient_
 static uint64_t g_treg_trans_gen = 1;
 static int g_treg_sub_transient_any;
 static uint64_t g_retired_used_sub;   // g_sub_serial when any retired registration was directly bound outside pool_walk
+static uint64_t *g_retired_used_sers; static size_t g_nretired_used_sers, g_retired_used_cap;
+static inline void treg_retired_used_note(uint64_t ser) {
+    if (g_retired_used_sub != g_sub_serial) { g_retired_used_sub = g_sub_serial; g_nretired_used_sers = 0; }
+    if (!ser) return;
+    if (__builtin_expect(g_nretired_used_sers == g_retired_used_cap, 0)) {
+        size_t nc = g_retired_used_cap ? g_retired_used_cap * 2 : 64;
+        g_retired_used_sers = realloc_or_die(g_retired_used_sers, nc * sizeof *g_retired_used_sers, "retired descriptor ghost touch list");
+        g_retired_used_cap = nc;
+    }
+    g_retired_used_sers[g_nretired_used_sers++] = ser;
+}
 // Lock-free copy of texture ID → serial (the replay hot path only needs the serial): texture IDs are 20 bits, fixed 1M entries (BSS, only touched pages are used),
 // release write at registration, relaxed atomic read on the reader side, without entering g_rmu (the former h_ser locked and unlocked on every lookup, thousands of times per frame in the camp)
 static _Atomic uint64_t g_tser[1 << 20];
 static _Atomic uint64_t g_tloc[1 << 20];   // non-zero hash of (pool, off) for lock-free aliased-backing feedback prefilter; 0 when no pool / empty
+static _Atomic int g_has_aniso_lone;       // 1 once any sampler has a game-anisotropy twin (g_srid_g[sid] != 0)
+// Lock-free seqlock mirror of (serial, mem, L.size) for dsr_check_tids: written under g_rmu in reg_tex_locked_ex, read without g_rmu on replay.
+typedef struct {
+    _Atomic uint32_t seq;   // odd while updating under g_rmu, even when stable
+    uint32_t pad;
+    _Atomic uint64_t ser, mem, sz;
+} treg_span_t;
+static treg_span_t g_tspan[1 << 20];
+static inline int treg_span_read(int tid, uint64_t *ser, uint64_t *mem, uint64_t *sz) {
+    if (__builtin_expect((unsigned)tid >= (1u << 20), 0)) return 0;
+    const treg_span_t *sp = &g_tspan[tid];
+    uint32_t s0 = atomic_load_explicit(&sp->seq, memory_order_acquire);
+    if (__builtin_expect(s0 & 1u, 0)) return 0;
+    uint64_t vser = atomic_load_explicit(&sp->ser, memory_order_relaxed);
+    uint64_t vmem = atomic_load_explicit(&sp->mem, memory_order_relaxed);
+    uint64_t vsz = atomic_load_explicit(&sp->sz, memory_order_relaxed);
+    atomic_thread_fence(memory_order_acquire);
+    if (__builtin_expect(atomic_load_explicit(&sp->seq, memory_order_relaxed) != s0, 0)) return 0;
+    *ser = vser; *mem = vmem; *sz = vsz;
+    return 1;
+}
 static inline uint64_t tid_ser(int tid) { return tid >= 0 && tid < (1 << 20) ? atomic_load_explicit(&g_tser[tid], memory_order_relaxed) : 0; }
 static inline uint64_t tid_loc(int tid) { return tid >= 0 && tid < (1 << 20) ? atomic_load_explicit(&g_tloc[tid], memory_order_relaxed) : 0; }
 static inline uint64_t tex_loc_tag(const tex_t *t) {
@@ -409,9 +441,20 @@ static inline uint64_t tex_loc_tag(const tex_t *t) {
 }
 // Generation bumped whenever a texture ID's registration metadata changes (mtl_reg_tex / treg_gone) or S/R is reset, switched, or restored outside state_op.
 // Readers snapshot it before scanning (acquire) and stamp negative caches with the pre-scan value so concurrent registrations (release) always invalidate.
+// g_fbc_live_gen tracks immediate invalidations (pool finalizations, state resets) that must be observed mid-submission even while g_sub_fbc_gen freezes concurrent mtl_reg_tex churn.
 static _Atomic uint64_t g_fbc_gen = 1;
+static _Atomic uint64_t g_fbc_live_gen = 1;
 static inline uint64_t fbc_gen_load(void) { return atomic_load_explicit(&g_fbc_gen, memory_order_acquire); }
 static inline void fbc_gen_bump(void) { atomic_fetch_add_explicit(&g_fbc_gen, 1, memory_order_release); }
+static inline void fbc_gen_bump_live(void) {
+    atomic_fetch_add_explicit(&g_fbc_gen, 1, memory_order_release);
+    atomic_fetch_add_explicit(&g_fbc_live_gen, 1, memory_order_release);
+}
+uint64_t mtl_fbc_gen_now(void) { return fbc_gen_load(); }
+static inline uint64_t fbc_gen_sub(void) {
+    if (!g_sub_fbc_gen) return fbc_gen_load();
+    return (1ull << 63) | (g_sub_fbc_gen + atomic_load_explicit(&g_fbc_live_gen, memory_order_acquire));
+}
 static samp_par *g_sreg; static uint8_t *g_sreg_ok; static uint64_t *g_sreg_occ; static int g_nsreg_occ; static void **g_sview; static uint64_t *g_srid; static int g_nsreg;   // g_sview: sampler ID → MTLSamplerState (retained); g_sreg_occ mirrors g_sreg_ok (under g_rmu)
 static void **g_sview_w; static uint64_t *g_srid_w; static float (*g_sbk)[4];   // a sampler's twin for a border colour Metal lacks (retained, NULL = none) and the shader's factors k (see nvn_border.h)
 static void **g_sview_g; static uint64_t *g_srid_g;   // a sampler DM_NVN_ANISO raised: its state at the game's own anisotropy, for single-level textures (retained, NULL = not raised; nvn_aniso.h)
@@ -467,7 +510,7 @@ static void treg_retire_serial(uint64_t ser) {
     }
     // Replay can consume serial_del's note before the descriptors retire. Notify it again
     // while holding the descriptor lock so tables pick up the change to view lifetime.
-    if (head) own_note(ser);
+    if (head) own_note_retire(ser);
     os_unfair_lock_unlock(&g_rmu);
 }
 static void pool_snap_res_check(void);
@@ -526,26 +569,10 @@ static void treg_drop_transient_all(int force) {   // caller holds g_rmu
     if (force && dropped_owned) g_treg_trans_gen++;
 }
 static void treg_ghost_touch_sub(void) {
-    if (g_retired_used_sub != g_sub_serial || !own_ghost_any()) return;
-    uint64_t stack_sers[64], *sers = stack_sers;
-    size_t ns = 0, cap = sizeof stack_sers / sizeof stack_sers[0];
-    os_unfair_lock_lock(&g_rmu);
-    for (size_t i = 0; i < g_ntreg_transient; i++) {
-        int tid = g_treg_transient[i];
-        const treg_t *r = &g_treg[tid];
-        if (!r->ok || !r->retired || !r->t.serial || r->used_sub != g_sub_serial) continue;
-        if (ns == cap) {
-            size_t ncap = cap * 2;
-            uint64_t *nb = sers == stack_sers ? malloc(ncap * sizeof *nb) : realloc(sers, ncap * sizeof *nb);
-            if (!nb) break;
-            if (sers == stack_sers) memcpy(nb, stack_sers, ns * sizeof *nb);
-            sers = nb; cap = ncap;
-        }
-        sers[ns++] = r->t.serial;
-    }
-    os_unfair_lock_unlock(&g_rmu);
-    if (ns) own_ghost_touch_batch(sers, ns);
-    if (sers != stack_sers) free(sers);
+    size_t ns = (g_retired_used_sub == g_sub_serial) ? g_nretired_used_sers : 0;
+    g_nretired_used_sers = 0;
+    if (!ns || !own_ghost_any()) return;
+    own_ghost_touch_batch(g_retired_used_sers, ns);
 }
 static void treg_finish_submission(void) {
     // Owner-held retired views stay valid across submissions until the owner releases their backing (ghost eviction, storage takeover, or pool finalization
@@ -875,9 +902,12 @@ static void big_drop_chunk_textures(NSArray<id<MTLBuffer>> *old_bufs, int gpu_dr
     else tb2_gone_drop_bufs(NULL, -1);
     os_unfair_lock_unlock(&g_rmu);
     if (any_treg_dropped && (!atomic_load(&g_sub_thread_set) || on_sub_thread())) {
-        // Advance the submission registration floor so bindless pool tables and cached argument blocks
+        // Advance the submission registration/retirement floors so bindless pool tables and cached argument blocks
         // rebuild within this submission instead of holding freed/unresident gpuResourceIDs.
         if (g_sub_reg_gen) g_sub_reg_gen = mtl_reg_gen_now();
+        if (g_sub_ser_gen) g_sub_ser_gen = mtl_ser_gen_now();
+        if (g_sub_fbc_gen) g_sub_fbc_gen = mtl_fbc_gen_now();
+        fbc_gen_bump_live();
         args_dirty_all();
     }
     if (gpu_drained) defer_drain_buffers(buf_set);
@@ -1250,7 +1280,7 @@ static void treg_gone(treg_t *r) {
     int was = r->gone;
     if (!was) { reg_bump((int)(r - g_treg), 0); bcp_idx((int)(r - g_treg), &r->t, 0); ua_reg_idx((int)(r - g_treg), &r->t, 0); imshape_treg_idx((int)(r - g_treg), &r->t, 0); }   // its pool table entries become the dummy: the tables take the ID again (pool_gpu); no pair side while its storage is gone
     r->gone = 1;
-    if (!was) fbc_gen_bump();
+    if (!was) fbc_gen_bump_live();
     treg_drop_views(r);
     treg_drop_stand(r);
 }
@@ -1463,6 +1493,14 @@ static int reg_tex_locked_ex(int id_, const tex_t *t, const view_t *v, int bump_
         g_treg_sp[g_ntreg_sp++] = id_; rr->sp = 1;
     }
     if (!same && id_ < (1 << 20)) {
+        treg_span_t *sp = &g_tspan[id_];
+        uint32_t seq = atomic_load_explicit(&sp->seq, memory_order_relaxed);
+        atomic_store_explicit(&sp->seq, seq + 1u, memory_order_relaxed);
+        atomic_thread_fence(memory_order_release);
+        atomic_store_explicit(&sp->ser, t ? t->serial : 0, memory_order_relaxed);
+        atomic_store_explicit(&sp->mem, t ? (uint64_t)t->mem : 0, memory_order_relaxed);
+        atomic_store_explicit(&sp->sz, t ? t->L.size : 0, memory_order_relaxed);
+        atomic_store_explicit(&sp->seq, seq + 2u, memory_order_release);
         atomic_store_explicit(&g_tloc[id_], tex_loc_tag(t), memory_order_release);
         atomic_store_explicit(&g_tser[id_], t ? t->serial : 0, memory_order_release);
     }
@@ -1741,7 +1779,7 @@ static void *tex_by_id_ref(int tid) {
     treg_t *rp = &g_treg[tid];
     if (!g_pool_walk) {
         rp->used = g_tu_now;   // a binding: a use (tu_pass)
-        if (__builtin_expect(rp->retired, 0)) { rp->used_sub = g_sub_serial; g_retired_used_sub = g_sub_serial; }
+        if (__builtin_expect(rp->retired && rp->used_sub != g_sub_serial, 0)) { rp->used_sub = g_sub_serial; treg_retired_used_note(rp->t.serial); }
     }
     const void *sp0 = rp->view_span;
     uint64_t sg = treg_ep(), dg = nvn_dirty_now(), rg0 = nvn_dirty_span_gen(sp0);   // Take the generations first and then look up: if a change happens in between, the next time must take the slow path
@@ -1884,7 +1922,7 @@ static void *tex_by_id_ref(int tid) {
 static inline __attribute__((always_inline)) void *tex_fast(int tid) {
     uint64_t ep = treg_ep();   // first: a sync clears view_ser of the IDs whose serials changed, which the test below must see
     if (tid >= 0 && tid < g_ntreg && g_treg[tid].ok && g_treg[tid].view && g_treg[tid].view_ser == ep && treg_view_fresh(&g_treg[tid])) {
-        if (!g_pool_walk) { g_treg[tid].used = g_tu_now; if (__builtin_expect(g_treg[tid].retired, 0)) { g_treg[tid].used_sub = g_sub_serial; g_retired_used_sub = g_sub_serial; } }
+        if (!g_pool_walk) { g_treg[tid].used = g_tu_now; if (__builtin_expect(g_treg[tid].retired && g_treg[tid].used_sub != g_sub_serial, 0)) { g_treg[tid].used_sub = g_sub_serial; treg_retired_used_note(g_treg[tid].t.serial); } }
         return g_treg[tid].view;
     }
     return tex_by_id_ref(tid);
@@ -2161,7 +2199,7 @@ static id<MTLTexture> tex_float_fit(int tid, id<MTLTexture> t, uint64_t *rid) {
 static inline __attribute__((always_inline)) uint64_t tex_fast_rid_meta(int tid, void **out, uint8_t *tt, uint32_t *pf) {
     uint64_t ep = treg_ep();   // first, as in tex_fast
     if (tid >= 0 && tid < g_ntreg && g_treg[tid].ok && g_treg[tid].view && g_treg[tid].view_ser == ep && treg_view_fresh(&g_treg[tid])) {
-        if (!g_pool_walk) { g_treg[tid].used = g_tu_now; if (__builtin_expect(g_treg[tid].retired, 0)) { g_treg[tid].used_sub = g_sub_serial; g_retired_used_sub = g_sub_serial; } }   // a binding: a use (tu_pass)
+        if (!g_pool_walk) { g_treg[tid].used = g_tu_now; if (__builtin_expect(g_treg[tid].retired && g_treg[tid].used_sub != g_sub_serial, 0)) { g_treg[tid].used_sub = g_sub_serial; treg_retired_used_note(g_treg[tid].t.serial); } }   // a binding: a use (tu_pass)
         if (out) *out = g_treg[tid].view;
         if (tt) *tt = g_treg[tid].view_tt;
         if (pf) *pf = g_treg[tid].view_pf;
@@ -2338,7 +2376,7 @@ static id<MTLSamplerState> samp_by_id(int sid) {   // Caller holds g_rmu
     if (raised_aniso) {   // DM_NVN_ANISO raised it: keep the game's own state too, for single-level textures (nvn_aniso.h nvn_aniso_tex)
         NSUInteger raised = d.maxAnisotropy; d.maxAnisotropy = game_aniso;
         id<MTLSamplerState> g = [g_dev newSamplerStateWithDescriptor:d];
-        if (g) { g_sview_g[sid] = (void *)CFBridgingRetain(g); g_srid_g[sid] = g.gpuResourceID._impl; }
+        if (g) { g_sview_g[sid] = (void *)CFBridgingRetain(g); g_srid_g[sid] = g.gpuResourceID._impl; atomic_store_explicit(&g_has_aniso_lone, 1, memory_order_relaxed); }
         d.maxAnisotropy = raised;
     }
     if (s && twin) {
@@ -3291,7 +3329,7 @@ static void prog_resolve(void) {
     static unsigned n; if (!n++ || !(n & (n - 1))) MLOG("combined program taken again after a state restore: its ring slot had been reused (%u times so far)", n);
 }
 static inline void state_restore_caches(void) {
-    args_dirty_all(); cbsize_dirty_all(); fbc_gen_bump();
+    args_dirty_all(); cbsize_dirty_all(); fbc_gen_bump_live();
     g_ed_dirty = ED_ALL_DYN;
     g_vattr_gen++; g_vstream_gen++;
     g_vbuf_unaligned_mask = 0x10000u; g_vbuf_dirty = 0xffffu; g_vbuf_ubd_clean = 0;

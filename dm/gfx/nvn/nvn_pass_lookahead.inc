@@ -1023,18 +1023,27 @@ static const char *dsr_check_tids(const dsr_tid_ent *ents, int n, int rt_n, uint
                                   const uint64_t *c_lo, const uint64_t *c_hi, uint64_t c_min_lo, uint64_t c_max_hi,
                                   int c_has_mem, int fast_disjoint, uint16_t rt_sa, uint16_t rt_sra) {
     uint64_t t_ser[64], t_mem[64], t_sz[64];
-    os_unfair_lock_lock(&g_rmu);
-    int can_cache = atomic_load_explicit(&g_reg_gen, memory_order_relaxed) == safe_rg;
+    int need_lock = 0;
     for (int i = 0; i < n; i++) {
-        int tid = ents[i].tid;
-        if (tid < g_ntreg && g_treg[tid].ok) {
-            const tex_t *tp = &g_treg[tid].t;
-            t_ser[i] = tp->serial; t_mem[i] = (uint64_t)tp->mem; t_sz[i] = tp->L.size;
-        } else {
-            t_ser[i] = 0; t_mem[i] = 0; t_sz[i] = 0;
-        }
+        if (!treg_span_read(ents[i].tid, &t_ser[i], &t_mem[i], &t_sz[i])) { need_lock = 1; break; }
     }
-    os_unfair_lock_unlock(&g_rmu);
+    int can_cache = 0;
+    if (__builtin_expect(need_lock, 0)) {
+        os_unfair_lock_lock(&g_rmu);
+        can_cache = atomic_load_explicit(&g_reg_gen, memory_order_relaxed) == safe_rg;
+        for (int i = 0; i < n; i++) {
+            int tid = ents[i].tid;
+            if (tid >= 0 && tid < g_ntreg && g_treg[tid].ok) {
+                const tex_t *tp = &g_treg[tid].t;
+                t_ser[i] = tp->serial; t_mem[i] = (uint64_t)tp->mem; t_sz[i] = tp->L.size;
+            } else {
+                t_ser[i] = 0; t_mem[i] = 0; t_sz[i] = 0;
+            }
+        }
+        os_unfair_lock_unlock(&g_rmu);
+    } else {
+        can_cache = atomic_load_explicit(&g_reg_gen, memory_order_acquire) == safe_rg;
+    }
     for (int i = 0; i < n; i++) {
         uint64_t ser = t_ser[i], mem = t_mem[i], sz = t_sz[i];
         if (!ser) return "unreg";
@@ -1138,17 +1147,20 @@ static int draw_samples_rt(NvProg *pr) {   // Keep storage-alias guards for reso
         && !g_pass_swrite && !g_nrtm && !g_nbcrt && !g_nbcp;
     int narrow = rt_texu_on();
     int dsr_flags = (g_samples_fb_left & 3) | (same_nobar << 2) | (narrow << 3) | ((fb_mode() != 0) << 4) | ((fb_depth_on() != 0) << 5);
-    uint64_t cur_rg = atomic_load_explicit(&g_reg_gen, memory_order_acquire), cur_sg = 0, cur_pg = 0, cur_pgen = 0, cur_rcg = 0, cur_ubdv = 0;
+    uint64_t cur_rg_live = atomic_load_explicit(&g_reg_gen, memory_order_acquire);
+    uint64_t cur_rg = 0, cur_sg = 0, cur_sgl = 0, cur_pg = 0, cur_pgen = 0, cur_rcg = 0, cur_ubdv = 0;
     int cur_np = 0, cur_nu = 0;
     int can_memo = g_enc && g_pass.serial && !g_pend_over && !g_sbw_over;
     if (can_memo) {
-        cur_sg = atomic_load_explicit(&g_ser_gen, memory_order_acquire);
+        cur_rg = g_sub_reg_gen ? g_sub_reg_gen : cur_rg_live;
+        cur_sg = g_sub_ser_gen ? g_sub_ser_gen : atomic_load_explicit(&g_ser_gen, memory_order_acquire);
+        cur_sgl = atomic_load_explicit(&g_ser_live_gen, memory_order_acquire);
         cur_pg = atomic_load_explicit(&g_prog_ser_gen, memory_order_acquire);
         cur_pgen = pool_gen_cur();
         cur_rcg = g_ubo_rc_gen; cur_ubdv = g_ubd_ver; cur_np = g_npend; cur_nu = g_nubd;
     }
-    if (__builtin_expect(c_rt_ver != g_dsr_safe_rtver || cur_rg != g_dsr_safe_rg, 0)) {
-        g_dsr_safe_gen++; g_dsr_safe_rtver = c_rt_ver; g_dsr_safe_rg = cur_rg;
+    if (__builtin_expect(c_rt_ver != g_dsr_safe_rtver || cur_rg_live != g_dsr_safe_rg, 0)) {
+        g_dsr_safe_gen++; g_dsr_safe_rtver = c_rt_ver; g_dsr_safe_rg = cur_rg_live;
     }
     uint64_t safe_gen = g_dsr_safe_gen;
     int fast_disjoint = !c_any_bad && !rt_sa && !rt_sra;
@@ -1158,7 +1170,7 @@ static int draw_samples_rt(NvProg *pr) {   // Keep storage-alias guards for reso
         sh_lists(sh);
         if (can_memo && !sh->dsr_ubo_bad && sh->dsr_c_pass == g_pass.serial && sh->dsr_c_rtver == c_rt_ver &&
             sh->dsr_c_flags == dsr_flags && sh->dsr_c_tb == S.tex_base && sh->dsr_c_agen == g_args_gen[st] &&
-            sh->dsr_c_rg == cur_rg && sh->dsr_c_sg == cur_sg && sh->dsr_c_pg == cur_pg && sh->dsr_c_pgen == cur_pgen &&
+            sh->dsr_c_rg == cur_rg && sh->dsr_c_sg == cur_sg && sh->dsr_c_sgl == cur_sgl && sh->dsr_c_pg == cur_pg && sh->dsr_c_pgen == cur_pgen &&
             (!sh->dsr_ubo_mask || (sh->dsr_c_np == cur_np && sh->dsr_c_nu == cur_nu && sh->dsr_c_rcg == cur_rcg && sh->dsr_c_ubdv == cur_ubdv))) {
             int ubo_ok = 1;
             if (sh->dsr_ubo_mask && sh->dsr_c_ugen != g_args_ugen[st]) {
@@ -1234,7 +1246,7 @@ static int draw_samples_rt(NvProg *pr) {   // Keep storage-alias guards for reso
                 if (ntids && tids[ntids - 1].tid == tid && tids[ntids - 1].fb_col == fb_col && tids[ntids - 1].fb_dep == fb_dep) continue;
                 tids[ntids++] = (dsr_tid_ent){tid, fb_col, fb_dep};
                 if (ntids == 64) {
-                    const char *why = dsr_check_tids(tids, ntids, rt_n, safe_gen, cur_rg, c_ser, c_ser_min, c_ser_max, c_lo, c_hi, c_min_lo, c_max_hi, c_has_mem, fast_disjoint, rt_sa, rt_sra);
+                    const char *why = dsr_check_tids(tids, ntids, rt_n, safe_gen, cur_rg_live, c_ser, c_ser_min, c_ser_max, c_lo, c_hi, c_min_lo, c_max_hi, c_has_mem, fast_disjoint, rt_sa, rt_sra);
                     if (why) DSR(why);
                     ntids = 0;
                 }
@@ -1243,7 +1255,7 @@ static int draw_samples_rt(NvProg *pr) {   // Keep storage-alias guards for reso
         st_checked |= (uint8_t)(1u << st);
     }
     if (ntids) {
-        const char *why = dsr_check_tids(tids, ntids, rt_n, safe_gen, cur_rg, c_ser, c_ser_min, c_ser_max, c_lo, c_hi, c_min_lo, c_max_hi, c_has_mem, fast_disjoint, rt_sa, rt_sra);
+        const char *why = dsr_check_tids(tids, ntids, rt_n, safe_gen, cur_rg_live, c_ser, c_ser_min, c_ser_max, c_lo, c_hi, c_min_lo, c_max_hi, c_has_mem, fast_disjoint, rt_sa, rt_sra);
         if (why) DSR(why);
     }
     if (can_memo && st_checked && !g_pend_over && !g_sbw_over) {
@@ -1253,10 +1265,10 @@ static int draw_samples_rt(NvProg *pr) {   // Keep storage-alias guards for reso
             sh->dsr_c_pass = g_pass.serial; sh->dsr_c_rtver = c_rt_ver; sh->dsr_c_flags = dsr_flags;
             sh->dsr_c_tb = S.tex_base; sh->dsr_c_np = cur_np; sh->dsr_c_nu = cur_nu;
             sh->dsr_c_rcg = cur_rcg; sh->dsr_c_ubdv = cur_ubdv;
-            sh->dsr_c_rg = cur_rg; sh->dsr_c_sg = cur_sg; sh->dsr_c_pg = cur_pg; sh->dsr_c_pgen = cur_pgen;
+            sh->dsr_c_rg = cur_rg; sh->dsr_c_sg = cur_sg; sh->dsr_c_sgl = cur_sgl; sh->dsr_c_pg = cur_pg; sh->dsr_c_pgen = cur_pgen;
             sh->dsr_c_agen = g_args_gen[st]; sh->dsr_c_ugen = g_args_ugen[st];
             sh_hu_snap *sp = sh->ab_hu_snap;
-            sh->dsr_c_huid = (sp && sp->valid && sp->stage == (uint8_t)st && sp->match_ugen == g_args_ugen[st] &&
+            sh->dsr_c_huid = (sp && sp->valid && sp->match_res && sp->stage == (uint8_t)st && sp->match_ugen == g_args_ugen[st] &&
                               sp->match_dgen == g_hu_gen && sp->match_rcg == cur_rcg && sp->match_ubdv == cur_ubdv &&
                               sp->match_pgen == cur_pgen && sp->match_np == cur_np) ? sp->id : 0;
         }
